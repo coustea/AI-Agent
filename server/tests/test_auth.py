@@ -1,0 +1,126 @@
+"""认证模块单元测试：注册、重复邮箱冲突、登录、JWT 鉴权与资料查询。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.responses import Response
+import pytest
+
+from app.auth.security import AuthError, AuthIdentity, create_token, current_user_ctx, get_current_user
+from app.middleware.jwt import JWTAuthMiddleware
+from app.models import User
+from tests.conftest import make_test_client
+
+
+class _DisabledAgent:
+    """占位禁用 Agent，仅用于测试非对话端点。"""
+
+    enabled: bool = False
+
+
+@pytest.mark.asyncio
+async def test_auth_register_login_and_profile(test_engine: Any, temp_roots: tuple[Path, Path]) -> None:
+    """验证注册、重复邮箱拦截、登录与受保护 /api/v1/profile 完整链路。"""
+    ws, mem = temp_roots
+    async with make_test_client(agent=_DisabledAgent(), workspace_root=ws, memory_root=mem) as client:
+        unauth = await client.get("/api/v1/profile")
+        assert unauth.status_code == 401
+        assert unauth.json()["code"] == 40100
+
+        reg = await client.post(
+            "/api/v1/auth/register",
+            json={"username": "Alice", "email": "alice@example.com", "password": "password123"},
+        )
+        assert reg.status_code == 200
+        body = reg.json()
+        assert body["code"] == 0
+        token = body["data"]["token"]
+        assert body["data"]["user"]["email"] == "alice@example.com"
+
+        dup = await client.post(
+            "/api/v1/auth/register",
+            json={"username": "Alice2", "email": "ALICE@example.com", "password": "password123"},
+        )
+        assert dup.status_code == 409
+
+        bad_login = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "alice@example.com", "password": "wrong"},
+        )
+        assert bad_login.status_code == 401
+
+        login = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "alice@example.com", "password": "password123"},
+        )
+        assert login.status_code == 200
+        assert login.json()["code"] == 0
+
+        prof = await client.get("/api/v1/profile", headers={"Authorization": f"Bearer {token}"})
+        assert prof.status_code == 200
+        assert prof.json()["data"]["username"] == "Alice"
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "authorization", "expected_status"),
+    [
+        ("GET", "/healthz", "Bearer invalid", 204),
+        ("GET", "/readyz", "", 204),
+        ("POST", "/api/v1/auth/register", "", 204),
+        ("POST", "/api/v1/auth/login", "", 204),
+        ("OPTIONS", "/api/v1/profile", "", 204),
+        ("GET", "/docs", "", 204),
+        ("GET", "/api/v1/profile", "", 401),
+        ("GET", "/api/v1/profile", "Basic invalid", 401),
+        ("GET", "/api/v1/profile", "Bearer invalid", 401),
+    ],
+)
+async def test_jwt_middleware_access_rules(
+    method: str, path: str, authorization: str, expected_status: int,
+) -> None:
+    """验证公开路径、预检请求放行，以及受保护路径的认证拦截。"""
+    request = Request({
+        "type": "http", "method": method, "path": path,
+        "headers": [(b"authorization", authorization.encode())],
+    })
+
+    async def call_next(req: Request) -> Response:
+        """返回已到达下游处理函数的标记响应。"""
+        return Response(status_code=204)
+
+    response = await JWTAuthMiddleware(FastAPI()).dispatch(request, call_next)
+    assert response.status_code == expected_status
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_jwt_middleware_restores_identity(fail: bool) -> None:
+    """验证认证身份向下游传递，并在正常结束或异常时恢复上下文。"""
+    user = User(email="alice@example.com", username="Alice", password_hash="unused")
+    token = create_token(user)
+    request = Request({
+        "type": "http", "method": "GET", "path": "/api/v1/profile",
+        "headers": [(b"authorization", f"Bearer {token}".encode())],
+    })
+    previous = AuthIdentity(user_id="outer", username="Outer", email="outer@example.com")
+    ctx_token = current_user_ctx.set(previous)
+
+    async def call_next(req: Request) -> Response:
+        """核实下游身份并按测试分支返回或抛出异常。"""
+        assert get_current_user().user_id == user.id
+        if fail:
+            raise AuthError("下游认证失败")
+        return Response(status_code=204)
+
+    try:
+        if fail:
+            with pytest.raises(AuthError, match="下游认证失败"):
+                await JWTAuthMiddleware(FastAPI()).dispatch(request, call_next)
+        else:
+            response = await JWTAuthMiddleware(FastAPI()).dispatch(request, call_next)
+            assert response.status_code == 204
+        assert current_user_ctx.get() is previous
+    finally:
+        current_user_ctx.reset(ctx_token)

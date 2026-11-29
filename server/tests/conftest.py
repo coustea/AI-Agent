@@ -1,9 +1,79 @@
+"""Pytest 共享测试夹具：内存异步 SQLite、隔离工作区与可注入测试客户端。"""
+
 from __future__ import annotations
 
-import sys
+from collections.abc import AsyncGenerator
 from pathlib import Path
+import sys
+from typing import Any
+
+from httpx import ASGITransport, AsyncClient
+import pytest
+import pytest_asyncio
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlmodel import SQLModel
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+SERVER_ROOT = Path(__file__).resolve().parents[1]
+if str(SERVER_ROOT) not in sys.path:
+    sys.path.insert(0, str(SERVER_ROOT))
+
+from app import db as db_mod  # noqa: E402
+from app import models as _models  # noqa: E402, F401
+from app.main import create_app  # noqa: E402
 
 
-SERVER_DIR = Path(__file__).resolve().parents[1]
-if str(SERVER_DIR) not in sys.path:
-    sys.path.insert(0, str(SERVER_DIR))
+@pytest_asyncio.fixture()
+async def test_engine(tmp_path: Path) -> AsyncGenerator[AsyncEngine, None]:
+    """创建独立 SQLite 文件，允许后台任务使用不同连接并模拟连接取消。"""
+    eng = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'test.sqlite'}", echo=False)
+    async with eng.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all)
+    db_mod.set_engine(eng)
+    try:
+        yield eng
+    finally:
+        await eng.dispose()
+
+
+@pytest_asyncio.fixture()
+async def db_session(test_engine: AsyncEngine) -> AsyncGenerator[AsyncSession, None]:
+    """提供独立异步数据库会话。"""
+    async with AsyncSession(test_engine, expire_on_commit=False) as session:
+        yield session
+
+
+@pytest.fixture()
+def temp_roots(tmp_path: Path) -> tuple[Path, Path]:
+    """为每个测试提供隔离的工作区目录与记忆目录。"""
+    ws = tmp_path / "chat"
+    mem = tmp_path / "memory"
+    ws.mkdir(parents=True, exist_ok=True)
+    mem.mkdir(parents=True, exist_ok=True)
+    return ws, mem
+
+
+def make_test_client(
+    *,
+    agent: Any,
+    workspace_root: Path,
+    memory_root: Path,
+) -> AsyncClient:
+    """构造绑定测试 FastAPI 实例的异步 HTTP 客户端。"""
+    application = create_app(
+        agent=agent,
+        workspace_root=workspace_root,
+        memory_root=memory_root,
+        init_database=False,
+    )
+    transport = ASGITransport(app=application)
+    return AsyncClient(transport=transport, base_url="http://testserver")
+
+
+async def run_to_end(client: AsyncClient, url: str, **kwargs: Any) -> Any:
+    """通过真实新接口启动任务并消费最终事件流，供业务回归测试复用。"""
+    kwargs.setdefault("json", {})
+    response = await client.post(url, **kwargs)
+    if response.status_code != 202:
+        return response
+    return await client.get(f"/api/v1/runs/{response.json()['data']['id']}/events", headers=kwargs.get("headers"))
