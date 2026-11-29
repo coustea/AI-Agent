@@ -1,5 +1,1 @@
-"""系统中间件模块。"""
-
-from app.middleware.jwt import JWTMiddleware
-
-__all__ = ["JWTMiddleware"]
+"""应用 HTTP 自定义中间件。"""

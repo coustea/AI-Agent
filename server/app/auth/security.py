@@ -1,30 +1,40 @@
-"""认证安全模块：密码哈希、JWT 签发及身份上下文访问。"""
+"""认证安全工具：密码哈希、JWT 签发与校验、协程级身份上下文。"""
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import timedelta
+
 import bcrypt
 import jwt
-from fastapi import Request
 
-from app.auth.schemas import UserClaims
-from app.config import JWT_ALGO, JWT_EXPIRE, JWT_SECRET
-from app.infra.logging import get_logger
-from app.infra.models import User
-from app.middleware.jwt import current_user_ctx
+from app.config import settings
+from app.db import utcnow
+from app.models import User
 
-logger = get_logger(__name__)
+
+@dataclass(frozen=True)
+class AuthIdentity:
+    """已认证请求的用户身份快照。"""
+
+    user_id: str
+    username: str
+    email: str
+
+
+current_user_ctx: ContextVar[AuthIdentity | None] = ContextVar("current_user_ctx", default=None)
 
 
 class AuthError(Exception):
-    """认证业务异常，支持携带字段名以供前端表单绑定。"""
+    """认证失败业务异常。"""
 
-    def __init__(self, message: str, field: str = "", code: int = 401) -> None:
-        """初始化认证异常。"""
-        self.message = message
-        self.field = field
-        self.code = code
-        super().__init__(message)
+
+def _jwt_secret() -> str:
+    """读取 JWT 签名密钥，未配置时立即失败。"""
+    if not settings.jwt_secret:
+        raise RuntimeError("jwt.secret_key is required in server/config.yaml")
+    return settings.jwt_secret
 
 
 def hash_password(password: str) -> str:
@@ -33,61 +43,50 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(plain: str, hashed: str) -> bool:
-    """验证明文密码与哈希值是否匹配。"""
-    return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
+    """校验明文密码与 bcrypt 哈希是否匹配。"""
+    try:
+        return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
+    except ValueError:
+        return False
 
 
-def create_token(user: User | UserClaims) -> str:
-    """签发包含常用用户信息的 JWT Token（纯无状态，不访问数据库）。"""
-    now = datetime.now(timezone.utc)
-    expire = now + timedelta(days=JWT_EXPIRE)
+def create_token(user: User) -> str:
+    """为用户签发 HS256 JWT Token。"""
+    now = utcnow()
+    expire = now + timedelta(days=settings.jwt_expire_days)
     payload = {
-        "sub": str(user.id),
-        "id": user.id,
+        "sub": user.id,
         "username": user.username,
         "email": user.email,
-        "role": getattr(user, "role", "user"),
-        "onboarding_completed": bool(user.onboarding_completed),
         "iat": int(now.timestamp()),
         "exp": int(expire.timestamp()),
     }
-    return jwt.encode(
-        payload,
-        JWT_SECRET or "dev-secret-change-in-production-long-enough",
-        algorithm=JWT_ALGO,
-    )
+    return jwt.encode(payload, _jwt_secret(), algorithm=settings.jwt_algorithm)
 
 
-def decode_token(token: str) -> UserClaims:
-    """解码并校验 JWT Token，返回 UserClaims。"""
+def decode_token(token: str) -> AuthIdentity:
+    """解码并验证 JWT Token，返回用户身份快照。"""
     try:
-        payload = jwt.decode(
-            token,
-            JWT_SECRET or "dev-secret-change-in-production-long-enough",
-            algorithms=[JWT_ALGO],
+        payload = jwt.decode(token, _jwt_secret(), algorithms=[settings.jwt_algorithm])
+        user_id = str(payload.get("sub") or "").strip()
+        if not user_id:
+            raise AuthError("无效的登录凭据")
+        return AuthIdentity(
+            user_id=user_id,
+            username=str(payload.get("username") or ""),
+            email=str(payload.get("email") or ""),
         )
-        return UserClaims.model_validate(payload)
     except jwt.ExpiredSignatureError as exc:
-        raise AuthError("Token 已过期", code=401) from exc
-    except (jwt.PyJWTError, Exception) as exc:
-        raise AuthError("无效 Token", code=401) from exc
+        raise AuthError("登录状态已过期，请重新登录") from exc
+    except AuthError:
+        raise
+    except Exception as exc:
+        raise AuthError("无效的登录凭据") from exc
 
 
-def get_current_user(request: Request | None = None) -> UserClaims:
-    """从协程上下文中获取当前用户 UserClaims（0 次数据库 I/O，无需传参）。"""
-    user = current_user_ctx.get()
-    if user is None and request is not None:
-        user = getattr(request.state, "user", None)
-    if user is None:
-        raise AuthError("未登录或登录已过期", code=401)
-    return user
-
-
-__all__ = [
-    "AuthError",
-    "hash_password",
-    "verify_password",
-    "create_token",
-    "decode_token",
-    "get_current_user",
-]
+def get_current_user() -> AuthIdentity:
+    """从协程上下文提取已认证用户身份，缺失时抛出 AuthError。"""
+    identity = current_user_ctx.get()
+    if identity is None:
+        raise AuthError("未登录或登录已过期")
+    return identity

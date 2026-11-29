@@ -1,71 +1,94 @@
-"""统一 HTTP 响应封装模块。
+"""统一 HTTP 响应信封与 SSE 传输编码工具（对齐前端协议）。"""
 
-定义标准的 API 响应格式 {code, message, data}，
-所有接口统一使用 HttpResponse.success() 和 HttpResponse.error() 返回。
-"""
-
-# 本模块定义统一响应信封 {code, message, data}，并提供 success/error 构造方法
 from __future__ import annotations
 
+import asyncio
+import json
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any
 
+from anyio import CancelScope
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+
+SSE_HEADERS: dict[str, str] = {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",
+}
+
+HEARTBEAT_FRAME = ": ping\n\n"
 
 
-# 统一 HTTP 响应信封模型：所有接口响应均遵循 {code, message, data}
-class HttpResponse(BaseModel):
-    """HTTP 响应信封模型。
+def ok(data: Any = None, message: str = "ok", status_code: int = 200) -> JSONResponse:
+    """构造成功 JSON 响应（业务码 code=0）。"""
+    payload: dict[str, Any] = {"code": 0, "message": message}
+    if data is not None:
+        payload["data"] = jsonable_encoder(data)
+    return JSONResponse(status_code=status_code, content=payload)
 
-    所有 API 响应都遵循此格式：
-    {
-        "code": 200,       // 业务状态码
-        "message": "success", // 提示信息
-        "data": {...}       // 响应数据（可选）
-    }
-    """
-    # 业务状态码，默认 200
-    code: int = 200
-    # 提示信息
-    message: str = "success"
-    # 响应数据，可以是任意类型
-    data: Any = None
 
-    # 构造成功响应（业务 code=200），Pydantic 模型按 JSON 模式序列化
-    @staticmethod
-    def success(data: Any = None, message: str = "success", status_code: int = 200) -> JSONResponse:
-        """创建成功响应。
+def fail(status_code: int, message: str) -> JSONResponse:
+    """构造错误 JSON 响应（业务码统一为 `status_code * 100`）。"""
+    return JSONResponse(
+        status_code=status_code, content={"code": status_code * 100, "message": message}
+    )
 
-        Args:
-            data: 响应数据
-            message: 提示信息
-            status_code: HTTP 状态码（创建资源时用 201）
 
-        Returns:
-            JSONResponse 对象
-        """
-        # 将 Pydantic 模型转为字典，mode="json" 确保 datetime 等类型正确序列化
-        body = HttpResponse(code=200, message=message, data=data).model_dump(mode="json")
-        return JSONResponse(status_code=status_code, content=body)
+def encode_sse(event: str, data: dict[str, Any]) -> str:
+    """将事件名与字典载荷编码为标准 SSE 帧文本。"""
+    body = json.dumps(jsonable_encoder(data), ensure_ascii=False, separators=(",", ":"))
+    return f"event: {event}\ndata: {body}\n\n"
 
-    # 构造错误响应：业务状态码同时作为 HTTP 状态码
-    @staticmethod
-    def error(
-        code: int = 500,
-        message: str = "error",
-        data: Any = None,
-    ) -> JSONResponse:
-        """创建错误响应。
 
-        使用业务状态码作为 HTTP 状态码，保持信封格式一致。
+_STREAM_END = object()
 
-        Args:
-            code: 业务状态码（同时作为 HTTP 状态码）
-            message: 错误提示信息
-            data: 附加错误数据（可选）
 
-        Returns:
-            JSONResponse 对象
-        """
-        body = HttpResponse(code=code, message=message, data=data).model_dump(mode="json")
-        return JSONResponse(status_code=code, content=body)
+async def sse_with_heartbeat(
+    source: AsyncIterator[tuple[str, dict[str, Any]]],
+    *,
+    heartbeat_seconds: float = 15.0,
+) -> AsyncGenerator[str, None]:
+    """将领域事件异步流包装为带空闲心跳的 SSE 文本流，单任务消费以保持 ContextVar 与取消作用域一致。"""
+    queue: asyncio.Queue[tuple[str, dict[str, Any]] | BaseException | object] = asyncio.Queue(
+        maxsize=32
+    )
+
+    async def _pump() -> None:
+        """在单一协程任务内持续拉取源事件并推入队列。"""
+        try:
+            async for item in source:
+                await queue.put(item)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            await queue.put(exc)
+        else:
+            await queue.put(_STREAM_END)
+        finally:
+            close = getattr(source, "aclose", None)
+            if close is not None:
+                await close()
+
+    producer = asyncio.create_task(_pump())
+    try:
+        while True:
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=heartbeat_seconds)
+            except TimeoutError:
+                yield HEARTBEAT_FRAME
+                continue
+            if item is _STREAM_END:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            assert isinstance(item, tuple)
+            event_name, data = item
+            yield encode_sse(event_name, data)
+    finally:
+        # ASGI 使用 AnyIO 的持续取消；清理作用域必须屏蔽后续取消，防止保存尚未结束就释放请求依赖。
+        with CancelScope(shield=True):
+            if not producer.done():
+                producer.cancel()
+            await asyncio.gather(producer, return_exceptions=True)
