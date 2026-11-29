@@ -1,0 +1,223 @@
+export interface ApiEnvelope<T> {
+  code: number;
+  message: string;
+  data?: T;
+}
+
+export interface User {
+  id: string;
+  username: string;
+  email: string;
+}
+
+export type ProficiencyLevel = "beginner" | "intermediate" | "advanced";
+export type LearningStyle = "code_first" | "theory_first" | "example_driven" | "socratic";
+
+export interface LearnerProfile {
+  user_id: string;
+  background: string;
+  learning_goal: string;
+  proficiency_level: ProficiencyLevel;
+  learning_style: LearningStyle;
+  preferred_languages: string[];
+  weak_points: string[];
+  memory_notes: string;
+  updated_at: string;
+}
+
+export interface LearnerProfileUpdatePayload {
+  background: string;
+  learning_goal: string;
+  proficiency_level: ProficiencyLevel;
+  learning_style: LearningStyle;
+  preferred_languages: string[];
+  weak_points: string[];
+  memory_notes: string;
+}
+
+export interface LoginResp {
+  token: string;
+  user: User;
+}
+
+export interface ContextBreakdown {
+  system: number;
+  tools: number;
+  summary: number;
+  user: number;
+  assistant: number;
+  tool_results: number;
+}
+
+export interface Conversation {
+  id: string;
+  title: string;
+  context_tokens: number;
+  context_window: number;
+  context_breakdown?: ContextBreakdown | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AttachmentBrief {
+  id: string;
+  filename: string;
+  kind: string;
+  mime: string;
+  size: number;
+  download_url: string;
+}
+
+export interface Attachment extends AttachmentBrief {
+  text_length?: number;
+  extract_error?: string;
+}
+
+export type RunStatus = "running" | "completed" | "failed" | "cancelled";
+
+export interface AgentRun {
+  id: string;
+  conversation_id: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
+  error: string;
+  created_at: string;
+}
+
+export interface CommandExecution {
+  id: string;
+  command: string;
+  status: "running" | "completed" | "failed" | "cancelled" | "timed_out" | "interrupted";
+  elapsed_ms?: number;
+  exit_code?: number | null;
+}
+
+export interface ApiToolStep {
+  call_id: string;
+  agent: string;
+  parent_call_id?: string | null;
+  name: string;
+  args?: Record<string, unknown>;
+  result?: string;
+  status: RunStatus;
+}
+
+export interface ApiMessageBlock {
+  type: "text" | "tools";
+  text?: string | null;
+  steps?: ApiToolStep[] | null;
+}
+
+export interface Message {
+  id: number;
+  role: "user" | "assistant" | string;
+  content: string;
+  status: RunStatus;
+  tokens?: number;
+  attachment_ids?: string[];
+  attachments?: AttachmentBrief[];
+  blocks?: ApiMessageBlock[] | null;
+  created_at: string;
+}
+
+export interface WorkspaceFile {
+  name: string;
+  path: string;
+  size: number;
+  modified_at: string;
+  download_url: string;
+}
+
+export interface PreviewableFile {
+  name: string;
+  path?: string;
+  size: number;
+  download_url: string;
+}
+
+export interface MessageEventData {
+  text: string;
+  reset?: boolean;
+  call_id?: string;
+}
+
+export interface ThinkingEventData {
+  text: string;
+  reset?: boolean;
+  call_id?: string;
+}
+
+export interface ErrorEventData {
+  message: string;
+  retryable?: boolean;
+}
+
+export interface ProgressEventData {
+  type: "progress";
+  agent: string;
+  call_id: string;
+  phase: "model" | "tool" | "prepare";
+  parent_call_id?: string | null;
+  step?: number;
+  args?: Record<string, unknown>;
+  result?: string;
+  name: string;
+  state: "running" | "completed" | "failed" | "cancelled";
+  elapsed_ms: number;
+}
+
+export interface ContextEventData {
+  context_tokens: number;
+  context_window: number;
+  context_breakdown?: ContextBreakdown | null;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  total_tokens?: number | null;
+}
+
+export interface DoneEventData {
+  message_id: number;
+  status: RunStatus;
+  elapsed_ms: number;
+  context_tokens: number;
+  context_window: number;
+  context_breakdown?: ContextBreakdown | null;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  total_tokens?: number | null;
+  thinking_ms?: number;
+  tool_calls?: string[];
+}
+
+export interface ToolStep {
+  callId: string;
+  name: string;
+  args?: Record<string, unknown>;
+  result?: string;
+  elapsedMs?: number;
+  agent: string;
+  parentCallId?: string | null;
+  status: RunStatus;
+}
+
+export type MessageBlock =
+  | {
+      type: "thinking";
+      callId?: string;
+      text: string;
+      startedAt?: number;
+      elapsedMs?: number;
+      streaming?: boolean;
+    }
+  | { type: "text"; text: string; callId?: string }
+  | { type: "tools"; steps: ToolStep[] };
+
+export interface ChatMessageItem extends Omit<Message, "blocks" | "status"> {
+  status: RunStatus | "streaming";
+  clientId: string;
+  blocks?: MessageBlock[];
+  errorMessage?: string;
+  retryable?: boolean;
+  elapsedMs?: number;
+  localOnly?: boolean;
+  progress?: Record<string, ProgressEventData>;
+}

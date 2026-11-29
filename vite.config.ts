@@ -1,71 +1,58 @@
-import { defineConfig, loadEnv } from 'vite'
-import vue from '@vitejs/plugin-vue'
-import tailwindcss from '@tailwindcss/vite'
-import { fileURLToPath, URL } from 'node:url'
+import path from "node:path";
+import tailwindcss from "@tailwindcss/vite";
+import react from "@vitejs/plugin-react";
+import { fileViewerRenderers } from "@file-viewer/vite-plugin";
+import { viteStaticCopy } from "vite-plugin-static-copy";
+import { defineConfig } from "vite";
 
-export default defineConfig(({ mode }) => {
-  const env = loadEnv(mode, process.cwd(), '')
-  const apiProxyTarget = env.VITE_API_PROXY_TARGET || 'http://127.0.0.1:9999'
+const apiTarget = process.env.VITE_API_TARGET || "http://127.0.0.1:9999";
 
-  return {
-    plugins: [
-      vue(),
-      tailwindcss(),
-    ],
-    resolve: {
-      alias: {
-        '@': fileURLToPath(new URL('./src', import.meta.url)),
-        '@ppt-manifest': fileURLToPath(new URL('./server/app/resource/templates/ppt_manifest.json', import.meta.url)),
+export default defineConfig({
+  plugins: [
+    react(),
+    tailwindcss(),
+    // 仅部署 Office 所需的 Worker 与静态资源，运行时不依赖公共 CDN。
+    fileViewerRenderers({
+      formats: ["doc", "docx", "ppt", "pptx", "xls", "xlsx", "odt", "rtf", "ods", "odp", "csv", "tsv"],
+      inject: false,
+      copyAssets: true,
+    }),
+    // libmedia 的异步模块需与播放器入口同目录，避免生产构建后出现 404。
+    viteStaticCopy({
+      targets: [{
+        src: "node_modules/@libmedia/avplayer-ui/dist/esm/[0-9]*.avplayer.js",
+        dest: "assets",
+        rename: { stripBase: true },
+      }],
+    }),
+  ],
+  optimizeDeps: {
+    // 保留库自身的模块地址，开发时异步解码模块才能从同目录加载。
+    exclude: ["@libmedia/avplayer-ui"],
+  },
+  resolve: {
+    alias: {
+      "@": path.resolve(__dirname, "./src"),
+    },
+  },
+  server: {
+    port: 5173,
+    proxy: {
+      "/api": {
+        target: apiTarget,
+        changeOrigin: true,
+      },
+      "/healthz": {
+        target: apiTarget,
+        changeOrigin: true,
+      },
+      "/readyz": {
+        target: apiTarget,
+        changeOrigin: true,
       },
     },
-    server: {
-      proxy: {
-        '/api': {
-          target: apiProxyTarget,
-          changeOrigin: true,
-        },
-        '/static': {
-          target: apiProxyTarget,
-          changeOrigin: true,
-        },
-      },
-      watch: {
-        ignored: ['**/server/**'],
-      },
+    watch: {
+      ignored: ["**/server/**"],
     },
-    worker: {
-      format: 'es',
-    },
-    build: {
-      rollupOptions: {
-        output: {
-          manualChunks(id) {
-            if (!id.includes('node_modules')) return
-
-            if (id.includes('echarts') || id.includes('vue-echarts')) {
-              return 'vendor-charts'
-            }
-
-            if (
-              id.includes('markmap') ||
-              id.includes('shiki') ||
-              id.includes('@shikijs') ||
-              id.includes('katex') ||
-              id.includes('remark-') ||
-              id.includes('rehype-') ||
-              id.includes('unified')
-            ) {
-              return 'vendor-renderers'
-            }
-
-            if (id.includes('monaco-editor')) {
-              return 'vendor-monaco'
-            }
-
-            return 'vendor'
-          },
-        },
-      },
-    },
-  }
-})
+  },
+});
