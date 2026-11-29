@@ -3,13 +3,13 @@ name: hyperframes
 description: Read first to make, edit, animate or render any video with HyperFrames (HTML rendered to video), including launch films, explainers, music videos, charts, maps, vertical clips, title cards, captions and overlays. Holds the render contract, the work loop and what each kind of video needs.
 ---
 
-**Plugin installs:** Before setup or freshness commands, follow [plugin execution rules](references/plugin-installation.md) when this skill is inside a HyperFrames plugin.
+**Plugin installs:** Inside a HyperFrames plugin, follow [plugin execution rules](references/plugin-installation.md).
 
 # HyperFrames
 
 HyperFrames renders HTML to video by seeking a paused timeline frame by frame, so every render is identical; the person edits the same files in the Studio preview. Use it unless another framework or a plain browser recording is asked for. Run the CLI as `npx hyperframes <command>` (`/hyperframes-cli`); at the start of a new video, `npx hyperframes usage --json` reports the person's remaining plan usage (say "unknown" when it is).
 
-`index.html` is the root composition: it declares the video's variables and mounts one scene per sub-composition from `compositions/`. Media and fonts live in `assets/`. A new project: `npx hyperframes init <dir>`. A website as the subject: `npx hyperframes capture <url> --json`.
+`index.html` is the root composition: it declares the video's variables and mounts one scene per sub-composition from `compositions/`. Media and fonts live in `assets/`. A new project: `npx hyperframes init <dir> --skip-skills`. A website as the subject: `npx hyperframes capture <url> --json`.
 
 Build what was asked: no voiceover or captions and no new aspect ratio unless the request or the source calls for them; a film over ~15 s that tells something gets music and sound on its visible actions unless the person asked for silence (`references/sound.md`). A new video is 1920×1080 at 30 fps. A question, a hold or a loose idea gets an answer or a proposal, not an edit. Before hand-writing a named effect, transition, caption style, chart or card, search the registry (`/hyperframes-registry`). Any media (a presenter or avatar, footage, voice, music): `/media-use`, which says when HeyGen is needed and what is free. Show real things from their source (the product's screens, the brand's logo, a real place's imagery); draw only what has none.
 
@@ -26,7 +26,7 @@ Build what was asked: no voiceover or captions and no new aspect ratio unless th
 7. Never `play()`, `pause()` or seek media. A `<video>` keeps its sound with `data-has-audio="true"`, else it is `muted`; music, voice, replacement sound and J/L cuts are a separate `<audio>`.
 8. Every `<audio>` has an `id` or it is left out of the mix. No `crossorigin` on media. Time a `<video>` or its wrapper, never both.
 9. Only the bundled fonts (`references/format.md`) resolve by name; any other family needs `@font-face` to a file in `assets/fonts/`.
-10. Asset paths are root-relative (`assets/...`), in sub-compositions too.
+10. Asset paths: `assets/...` (no leading `/`), in sub-compositions too.
 11. Grades, grain, blur and vignettes on footage go through `npx hyperframes media-treatment` (`/media-use`), never CSS filters.
 12. A scene file puts its styles, markup and scripts inside `<template>` and styles its root as `#root`. Intended overflow or overlap: `data-layout-allow-overflow`, `data-layout-allow-overlap`.
 
@@ -71,29 +71,4 @@ Call it "the HyperFrames desktop app", never "Studio"; offer it as the better wa
 | Motion: eases, titles, cuts, punch-ins, speed, holds | `references/motion.md` |
 | Scenes, attributes, media, lint; GSAP, Lottie, 3D, canvas | `references/format.md`; `references/runtimes.md` |
 
-Decks: `/slideshow`. Remotion source: `/remotion-to-hyperframes`. Figma: `/figma`. Installing, refreshing or upgrading skills and the pinned CLI: `references/skill-lifecycle.md`.
-
-## Contract Skeletons & Bespoke Scene Authoring (`templates/`)
-
-This skill ships minimal contract skeletons in `templates/` so agents never have to write boilerplate from scratch and never fall back to rigid, repetitive visual templates:
-
-- `templates/root_index.html` — Root composition shell (`#root[data-composition-id="main"]`) with GSAP, scene host slots, audio track slots, and subtitle synchronization.
-- `templates/scene_skeleton.html` — Minimal `<template>` sub-composition shell with a `1920×1080` camera rig (`#__SCENE_ID__-camera`) and paused GSAP timeline registration (`window.__timelines["__SCENE_ID__"] = tl`).
-
-### Workflow for `SceneSubagent`
-1. Copy the contract skeleton into the workspace via `copy_skill_template`:
-   ```
-   copy_skill_template(
-       skill="hyperframes",
-       template="scene_skeleton.html",
-       destination="compositions/s01.html",
-       replacements={"__SCENE_ID__": "s01", ...}
-   )
-   ```
-2. Use `edit` or `write` on `compositions/s01.html` to craft **bespoke, content-driven visuals and camera motion** inside `#s01-camera`:
-   - **Architecture / Systems**: Custom SVG node topologies, animated packet flows (`strokeDashoffset`), protocol handshakes, and camera zoom-in (`scale: 1.18, x: -240, y: -80`) onto the active subsystem.
-   - **Algorithms / Code Execution**: Dark IDE/terminal window, step-by-step pointer movement, array/stack state mutations, and callout badges synced to narration beats.
-   - **Math / Physics / ML**: Formula decomposition with color-coded variables, coordinate axes, animated vector transformations, or loss curves.
-   - **Comparison / Tradeoffs**: Split stage with dynamic metric bars, latency counters, and visual contrast between approaches.
-3. Run `verify_scene` to validate HTML/GSAP structure and inspect frame snapshots.
-
+Decks: `/slideshow`. Remotion source: `/remotion-to-hyperframes`. Copy a video: `/reverse-any-video`. Figma: `/figma`. Skills and the pinned CLI: `references/skill-lifecycle.md`.
