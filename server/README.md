@@ -72,7 +72,7 @@ server/
 │   ├── response.py           # HttpResponse 统一 JSON 响应封装
 │   ├── routes.py             # 路由集中注册
 │   └── main.py               # FastAPI 应用入口与 lifespan 生命周期
-├── skills/                   # Agent 技能包 (pptx / hyperframes / hyperframes-cli / hyperframes-registry / media-use)
+├── .agents/skills/           # Agent 技能包 (pptx / docx / pdf / xlsx / hyperframes / media-use / antv 可视化等)
 ├── tests/                    # pytest 测试套件 (按业务模块划分)
 ├── config.example.yaml       # 配置文件模板
 ├── docker-compose.yml        # 本地开发 MySQL 8.4 容器配置

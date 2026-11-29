@@ -131,7 +131,7 @@ def _parse_context_window(raw: Any, *, model_enabled: bool) -> int:
 def load_settings() -> AppSettings:
     """从 config.yaml 构建强类型配置对象。"""
     workspace_root = (SERVER_DIR / str(get_cfg("paths.workspace", "workspace"))).resolve()
-    skills_dir = (SERVER_DIR / str(get_cfg("paths.skills", "skills"))).resolve()
+    skills_dir = (SERVER_DIR / str(get_cfg("paths.skills", ".agents/skills"))).resolve()
     logs_dir = (SERVER_DIR / str(get_cfg("paths.logs", "logs"))).resolve()
     text_base_url = str(get_cfg("models.text.base_url", "")).strip()
     text_api_key = str(get_cfg("models.text.api_key", "")).strip()

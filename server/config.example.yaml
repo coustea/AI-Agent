@@ -46,7 +46,7 @@ search:
 
 paths:
   workspace: "workspace"
-  skills: "skills"
+  skills: ".agents/skills"
   logs: "logs"
 
 logging:
