@@ -1,79 +1,35 @@
-"""认证模块数据模型（请求与响应 Schema）。"""
+"""认证接口请求与响应 DTO（对齐 Mentorly 前端契约）。"""
 
 from __future__ import annotations
 
-from datetime import datetime
 from pydantic import BaseModel, Field
 
 
-class UserRegister(BaseModel):
-    """用户注册请求体。"""
+class RegisterReq(BaseModel):
+    """邮箱注册请求。"""
 
     username: str = Field(min_length=2, max_length=50)
-    password: str = Field(min_length=5, max_length=100)
-    email: str | None = None
+    email: str = Field(min_length=5, max_length=100)
+    password: str = Field(min_length=6, max_length=80)
 
 
-class UserLogin(BaseModel):
-    """用户登录请求体。"""
+class LoginReq(BaseModel):
+    """邮箱登录请求。"""
 
+    email: str = Field(min_length=3, max_length=100)
+    password: str = Field(min_length=1, max_length=80)
+
+
+class UserResp(BaseModel):
+    """用户基础信息响应。"""
+
+    id: str
     username: str
-    password: str
+    email: str
 
 
-class UserUpdate(BaseModel):
-    """更新用户信息请求体（PATCH 语义，字段可选）。"""
+class LoginResp(BaseModel):
+    """登录与注册成功返回载荷。"""
 
-    username: str | None = None
-    email: str | None = None
-    avatar: str | None = None
-    onboarding_completed: bool | None = None
-
-    # 基础信息（原 profile base_info，onboarding 填写）
-    school: str | None = None
-    school_level: str | None = None
-    major: str | None = None
-    grade: str | None = None
-    daily_study_time: str | None = None
-    global_learning_goal: str | None = None
-    programming_languages: list[str] | None = None
-    courses: list[str] | None = None
-
-
-class UserClaims(BaseModel):
-    """JWT Token Payload 中的常用用户信息模型。"""
-
-    id: int
-    username: str
-    email: str | None = None
-    role: str = "user"
-    onboarding_completed: bool = False
-
-    model_config = {"from_attributes": True}
-
-
-class UserRead(BaseModel):
-    """用户信息响应体（排除密码等敏感字段）。"""
-
-    id: int
-    username: str
-    email: str | None = None
-    avatar: str | None = None
-    onboarding_completed: bool = False
-
-    # 基础信息
-    school: str | None = None
-    school_level: str | None = None
-    major: str | None = None
-    grade: str | None = None
-    daily_study_time: str | None = None
-    global_learning_goal: str | None = None
-    programming_languages: list[str] | None = None
-    courses: list[str] | None = None
-
-    created_at: datetime | None = None
-
-    model_config = {"from_attributes": True}
-
-
-__all__ = ["UserRegister", "UserLogin", "UserUpdate", "UserRead", "UserClaims"]
+    token: str
+    user: UserResp

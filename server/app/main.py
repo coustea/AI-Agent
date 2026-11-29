@@ -1,133 +1,193 @@
-"""FastAPI 应用入口文件。
+"""FastAPI 应用入口：生命周期初始化、JWT 认证中间件、异常处理与模块依赖装配。"""
 
-负责创建和配置 FastAPI 应用实例，包括生命周期管理、中间件、异常处理、路由注册等。
-支持通过命令行直接运行开发服务器。
-"""
-
-# 本模块是服务入口：定义应用生命周期、创建 FastAPI 实例并挂载路由/中间件/静态资源
 from __future__ import annotations
 
-import sys
-import asyncio
-
-if sys.platform == "win32":
-    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
-
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse
+from loguru import logger
 
-from app.config import WORKPLACE_DIR
-from app.exceptions import install_exception_handlers
-from app.infra.database import check_all, init_db
-from app.infra.logging import configure_logging, get_logger
-from app.routes import install_routes
-from app.middleware import JWTMiddleware
-
-
-@asynccontextmanager
-# 应用生命周期管理器：启动阶段初始化数据库与知识库，关闭阶段暂留空
-async def lifespan(app: FastAPI):
-    """FastAPI 应用生命周期管理器。
-
-    启动阶段（yield 之前）：
-    1. 初始化数据库连接（创建表、建立连接池）
-    2. 执行数据库健康检查
-
-    关闭阶段（yield 之后）：
-    - 当前未实现清理逻辑，可在此添加关闭连接池等操作
-    """
-    # 初始化数据库：创建表结构（如果不存在）
-    await init_db()
-    # 执行数据库连接检查，确保连接可用
-    await check_all()
-    # 把上次进程遗留的进行中运行标记为中断
-    from app.chat.service import mark_interrupted_runs
-
-    interrupted = await mark_interrupted_runs()
-    if interrupted:
-        get_logger("main").warning("[Chat] 标记中断运行: %d 条", interrupted)
-
-    log.info("[Main] 应用启动完成，开始接受请求")
-
-    # yield 将控制权交给 FastAPI 应用，开始处理请求
-    yield
-
-    # 应用关闭时的清理逻辑
-    log.info("[Main] 应用正在关闭，开始清理资源")
+from app.auth.api import router as auth_router
+from app.auth.security import AuthError
+from app.chat import repo as chat_repo
+from app.chat.agent import TutorAgent
+from app.chat.api import router as chat_router
+from app.chat.attachments.storage import InvalidUploadError
+from app.chat.attachments.vision import VisionClient
+from app.chat.model import build_chat_model
+from app.chat.service import (
+    AgentUnavailableError,
+    ChatService,
+    ConversationBusyError,
+    EmptyQuestionError,
+    RegenerateUnavailableError,
+)
+from app.config import settings
+from app.db import check_db_ready, init_db
+from app.logger import error_reason, setup_logger
+from app.middleware.jwt import JWTAuthMiddleware
+from app.profile.api import router as profile_router
+from app.response import fail, ok
 
 
-# 创建并配置 FastAPI 应用实例：日志、CORS、异常处理器、静态目录与路由注册
-def create_app() -> FastAPI:
-    """创建并配置 FastAPI 应用实例。
+async def _chat_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+    """在 SSE 建立前统一转换明确的 Chat 领域异常。"""
+    status = {
+        AgentUnavailableError: 503,
+        ConversationBusyError: 409,
+        EmptyQuestionError: 400,
+        RegenerateUnavailableError: 400,
+        InvalidUploadError: 400,
+        chat_repo.ConversationNotFoundError: 404,
+        chat_repo.AttachmentNotFoundError: 400,
+    }[type(exc)]
+    return fail(status, str(exc))
 
-    初始化步骤：
-    1. 配置日志系统
-    2. 创建 FastAPI 实例（绑定生命周期钩子）
-    3. 添加 CORS 中间件（允许跨域请求）
-    4. 安装全局异常处理器
-    5. 注册所有 API 路由
-    """
-    # 配置日志输出格式和级别（统一输出关键日志）
-    configure_logging()
 
-    # 创建 FastAPI 实例，绑定 lifespan 生命周期管理器
-    app = FastAPI(title="AI Learning Platform", lifespan=lifespan)
+async def _auth_error_handler(_request: Request, exc: AuthError) -> JSONResponse:
+    """将 AuthError 统一转换为 401 标准错误信封。"""
+    return fail(401, str(exc))
 
-    # 添加 CORS 中间件，允许前端跨域访问
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],        # 允许所有来源（生产环境应限制具体域名）
-        allow_credentials=True,      # 允许携带 Cookie / Authorization
-        allow_methods=["*"],         # 允许所有 HTTP 方法
-        allow_headers=["*"],         # 允许所有请求头
+
+async def _validation_error_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    """将请求参数校验异常转换为 400 响应。"""
+    errors = exc.errors()
+    first = errors[0].get("msg", "请求参数不合法") if errors else "请求参数不合法"
+    return fail(400, str(first))
+
+
+async def _http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
+    """将 FastAPI HTTPException 统一映射为标准信封。"""
+    return fail(exc.status_code, str(exc.detail))
+
+
+async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """兜底未捕获异常，记录完整堆栈并防止对外泄露内部细节。"""
+    logger.opt(exception=exc).error(
+        "未捕获异常 {} {}；原因：{}；影响：返回 HTTP 500",
+        request.method,
+        request.url.path,
+        error_reason(exc),
+    )
+    return fail(500, "服务内部错误，请稍后重试")
+
+
+system_router = APIRouter()
+
+
+@system_router.get("/healthz")
+async def healthz() -> JSONResponse:
+    """存活探测接口。"""
+    return ok({"status": "ok"})
+
+
+@system_router.get("/readyz")
+async def readyz() -> JSONResponse:
+    """数据库就绪探测接口。"""
+    try:
+        await check_db_ready()
+    except Exception as exc:
+        logger.opt(exception=exc).warning(
+            "数据库就绪探测未通过；原因：{}；影响：返回 HTTP 503", error_reason(exc)
+        )
+        return fail(503, "数据库未就绪")
+    return ok({"status": "ready"})
+
+
+def create_app(
+    *,
+    agent: TutorAgent | None = None,
+    workspace_root: Path | None = None,
+    memory_root: Path | None = None,
+    init_database: bool = True,
+) -> FastAPI:
+    """构造并装配 FastAPI 应用实例（支持测试注入自定义 Agent 与隔离目录）。"""
+    ws_root = (workspace_root or settings.chat_workspace_dir).resolve()
+    mem_root = (memory_root or settings.memory_dir).resolve()
+    tutor = agent if agent is not None else TutorAgent(cfg=settings)
+    vision = VisionClient(settings.vision_model)
+    chat_service = ChatService(
+        agent=tutor,
+        workspace_root=ws_root,
+        memory_root=mem_root,
+        vision=vision,
+        planner_model=build_chat_model(settings),
     )
 
-    # 添加全局 JWT 认证中间件
-    app.add_middleware(JWTMiddleware)
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        """应用启动期初始化日志、建表并确保工作区与记忆目录存在，退出时冲洗日志队列。"""
+        log_file = setup_logger()
+        ws_root.mkdir(parents=True, exist_ok=True)
+        mem_root.mkdir(parents=True, exist_ok=True)
+        if init_database:
+            await init_db()
+        await chat_service.start()
+        logger.info(
+            "服务启动完成 app={} model={}/{} agent_enabled={} vision_enabled={} log_file={}",
+            settings.app_name,
+            settings.text_model.provider or "default",
+            settings.text_model.model_name or "unconfigured",
+            tutor.enabled,
+            vision.enabled,
+            log_file,
+        )
+        try:
+            yield
+        finally:
+            await chat_service.close()
+            logger.info("服务正在关闭 app={}", settings.app_name)
+            await logger.complete()
 
-    # 注册全局异常处理器（AuthError、HTTPException 等）
-    install_exception_handlers(app)
+    application = FastAPI(title=settings.app_name, lifespan=_lifespan)
+    application.state.memory_root = mem_root
+    application.state.chat_service = chat_service
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    application.add_middleware(JWTAuthMiddleware)
+    application.add_exception_handler(AuthError, _auth_error_handler)
+    application.add_exception_handler(RequestValidationError, _validation_error_handler)
+    application.add_exception_handler(HTTPException, _http_exception_handler)
+    application.add_exception_handler(Exception, _unhandled_exception_handler)
+    for error in (
+        AgentUnavailableError,
+        ConversationBusyError,
+        EmptyQuestionError,
+        RegenerateUnavailableError,
+        InvalidUploadError,
+        chat_repo.ConversationNotFoundError,
+        chat_repo.AttachmentNotFoundError,
+    ):
+        application.add_exception_handler(error, _chat_error_handler)
 
-    # 确保 workplace 目录存在，并挂载静态文件目录
-    WORKPLACE_DIR.mkdir(parents=True, exist_ok=True)
-    app.mount("/static", StaticFiles(directory=str(WORKPLACE_DIR)), name="static")
-
-    # 注册所有业务路由（auth、chat、resource、path 等）
-    install_routes(app)
-
-    return app
+    application.include_router(system_router)
+    application.include_router(auth_router, prefix="/api/v1", tags=["auth"])
+    application.include_router(profile_router, prefix="/api/v1", tags=["profile"])
+    application.include_router(chat_router, prefix="/api/v1", tags=["chat"])
+    return application
 
 
-# 创建 FastAPI 应用实例（供 uvicorn / gunicorn 等 ASGI 服务器加载）
-# 模块级应用实例，作为 ASGI 入口被服务器加载
 app = create_app()
 
 
 def main() -> None:
-    """命令行入口：启动开发服务器。
-
-    使用方式：
-        python -m app.main
-        python app/main.py
-
-    生产环境请使用 uvicorn app.main:app --host 0.0.0.0 --port 9999
-    """
+    """命令行入口：使用 Uvicorn 启动服务并交由 Loguru 统一输出日志。"""
     import uvicorn
 
-    from app.config import HOST, PORT
-
     uvicorn.run(
-        "app.main:app",
-        host=HOST,
-        port=PORT,
-        reload=False,
-        reload_dirs=["app"],
+        "app.main:app", host=settings.host, port=settings.port, reload=False, log_config=None
     )
 
 
 if __name__ == "__main__":
     main()
-
