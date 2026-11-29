@@ -132,7 +132,7 @@ flowchart LR
 │   │   ├── response.py               # HttpResponse 统一响应信封
 │   │   ├── routes.py                 # 路由集中挂载
 │   │   └── main.py                   # FastAPI 应用创建与生命周期管理
-│   ├── skills/                       # Agent 技能目录 (pptx, hyperframes, hyperframes-cli, hyperframes-registry, media-use)
+│   ├── .agents/skills/               # Agent 技能目录 (pptx, docx, pdf, xlsx, hyperframes, media-use, antv 可视化等)
 │   ├── tests/                        # 后端单元测试与集成测试 (镜像 app/ 目录结构)
 │   ├── config.example.yaml           # 配置文件模板（复制为 config.yaml 使用）
 │   ├── docker-compose.yml            # 本地开发 MySQL 8.4 容器编排
@@ -368,7 +368,7 @@ POST /api/v1/ai/path-plan
 1. **前端构建与托管**：执行 `npm run build` 生成 `dist/` 静态产物，由 Nginx 托管，并将 `/api` 与 `/static` 反向代理至后端 FastAPI 服务。
 2. **SSE 反向代理配置**：Nginx 代理 `/api/v1/ai/chat/runs/`、`/api/v1/ai/resources/` 与 `/api/v1/ai/path-plan/` 的 SSE 端点时，需配置 `proxy_buffering off;`、`proxy_cache off;` 与充足的 `proxy_read_timeout`（建议 `3600s`）。
 3. **进程模型说明**：当前聊天运行态注册表（`_active_runs`）与路径规划事件通道保存在单进程内存中。生产部署建议使用单 Worker（`uvicorn app.main:app --workers 1`），若需多 Worker 水平扩展，需将进程内通知机制替换为 Redis Pub/Sub。
-4. **系统级渲染工具链**：如需在生产环境启用 PPT 与教学视频生成，部署宿主机或容器镜像需安装 Node.js ≥ 22、LibreOffice (`soffice`)、Poppler (`pdftoppm`)、FFmpeg / `ffprobe` 及中文字体，并确保仓库根目录已执行 `npm ci`（供 `node_modules/.bin/hyperframes` 与 `pptxgenjs` 调用）。详见 [server/skills/README.md](file:///Users/apple/Code/Python/software/server/skills/README.md)。
+4. **系统级渲染工具链**：如需在生产环境启用 PPT 与教学视频生成，部署宿主机或容器镜像需安装 Node.js ≥ 22、LibreOffice (`soffice`)、Poppler (`pdftoppm`)、FFmpeg / `ffprobe` 及中文字体，并确保仓库根目录已执行 `npm ci`（供 `node_modules/.bin/hyperframes` 与 `pptxgenjs` 调用）。详见 [server/.agents/skills/README.md](file:///Users/apple/Code/Python/software/server/.agents/skills/README.md)。
 
 ---
 
@@ -379,7 +379,7 @@ POST /api/v1/ai/path-plan
 | 启动报错 `database.url` 为空 | 检查 `server/config.yaml` 是否存在且已配置 `mysql+aiomysql://` 连接串 |
 | 数据库报错列不存在或表结构不匹配 | `SQLModel.metadata.create_all` 不会自动迁移旧表；开发环境下请删除并重建 `agent` 数据库后重启后端 |
 | 知识库检索未生效 | 确认 `config.yaml` 中 `knowledge.enabled: true`，嵌入服务可访问，并已执行 `uv run python -m app.rag.build` |
-| PPT 生成失败或中文乱码 | 确认 `soffice`、`pdftoppm` 及中文字体已安装并在 `PATH` 中；macOS Headless 环境可参考 `server/skills/README.md` 字体说明 |
+| PPT 生成失败或中文乱码 | 确认 `soffice`、`pdftoppm` 及中文字体已安装并在 `PATH` 中；macOS Headless 环境可参考 `server/.agents/skills/README.md` 字体说明 |
 | 教学视频生成失败 | 确认根目录已运行 `npm ci` 安装 `hyperframes`，且 Node.js ≥ 22、`ffmpeg`、`ffprobe` 可用 |
 | `pytest` 报 `httpx.InvalidURL: Invalid port ':1]'` | 本机环境变量 `NO_PROXY` / `no_proxy` 含 `[::1]` 等格式时触发，执行 `unset NO_PROXY no_proxy` 后重跑测试 |
 
@@ -389,4 +389,4 @@ POST /api/v1/ai/path-plan
 
 - **前端详细文档**：[src/README.md](file:///Users/apple/Code/Python/software/src/README.md)
 - **后端详细文档**：[server/README.md](file:///Users/apple/Code/Python/software/server/README.md)
-- **Agent 技能与多媒体运行时说明**：[server/skills/README.md](file:///Users/apple/Code/Python/software/server/skills/README.md)
+- **Agent 技能与多媒体运行时说明**：[server/.agents/skills/README.md](file:///Users/apple/Code/Python/software/server/.agents/skills/README.md)

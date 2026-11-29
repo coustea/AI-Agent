@@ -47,7 +47,7 @@ search:
 # 路径配置
 paths:
   workspace: "workspace"
-  skills: "skills"
+  skills: ".agents/skills"
   logs: "logs"
 
 # 日志配置（输出目录复用 paths.logs）
