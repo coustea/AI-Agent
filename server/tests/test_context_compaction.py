@@ -1,0 +1,247 @@
+"""有效上下文捕获、原生序列化、严格恢复及新表初始化。"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import (
+    AIMessage,
+    HumanMessage,
+    ToolMessage,
+    message_to_dict,
+)
+from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlmodel import SQLModel
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from app.chat import repo
+from app.chat.agent import build_graph
+from app.chat.messages import dump_messages, load_messages, validate_messages
+from app.chat.schemas import RunResult
+from app.chat.workspace import ChatPrincipal, build_backend
+from app.config import settings
+from app.db import init_db
+from app.models import Conversation
+
+
+class BoundModel(FakeMessagesListChatModel):
+    """允许生产图绑定工具的离线响应模型。"""
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+        """复用既定响应，不连接外部服务。"""
+        return self
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        [{"type": "not-a-message", "data": {}}],
+        [{"type": "tool", "data": {"content": "孤立结果", "tool_call_id": "missing"}}],
+        [
+            {
+                "type": "ai",
+                "data": {"content": "", "tool_calls": [{"id": "a", "name": "x", "args": {}}]},
+            }
+        ],
+        [{"type": "human", "data": {}}],
+    ],
+)
+def test_corrupt_native_context_is_rejected(broken: list[dict]) -> None:
+    """损坏原生消息必须报错，不恢复空历史或伪造普通正文。"""
+    with pytest.raises((ValueError, TypeError)):
+        load_messages(broken)
+
+
+def test_native_roundtrip_preserves_tool_protocol_and_strips_reasoning() -> None:
+    """保留完整调用、ID 和元数据；思考仅流式展示不持久化。"""
+    original = [
+        HumanMessage(content="问题", id="user"),
+        AIMessage(
+            content="正文",
+            id="ai",
+            additional_kwargs={"reasoning_content": "秘密思考"},
+            tool_calls=[{"id": "c", "name": "read_file", "args": {"file_path": "/x"}}],
+        ),
+        ToolMessage(
+            content="结果",
+            tool_call_id="c",
+            name="read_file",
+            status="error",
+            artifact={"exit_code": 2},
+        ),
+    ]
+    restored = load_messages(dump_messages(original))
+    assert restored[1].id == "ai" and restored[1].tool_calls == original[1].tool_calls
+    assert "reasoning_content" not in restored[1].additional_kwargs
+    assert restored[2].artifact == {"exit_code": 2} and restored[2].status == "error"
+    assert original[1].additional_kwargs["reasoning_content"] == "秘密思考"
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_dump_messages_cleans_only_ai_reasoning_in_independent_copy(structured: bool) -> None:
+    """序列化清理覆盖全部思考块，不改原对象、非助手消息或工具协议元数据。"""
+    content = [
+        "正文前缀",
+        {"type": "text", "text": "正文内容"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+        *[
+            {"type": kind, "text": "不持久化的思考"}
+            for kind in ("thinking", "reasoning", "reasoning_content", "redacted_thinking")
+        ],
+    ]
+    original = [
+        HumanMessage(content="问题", additional_kwargs={"reasoning": "用户数据"}),
+        AIMessage(
+            content=content if structured else "正文",
+            id="native-ai",
+            additional_kwargs={
+                "reasoning": "思考",
+                "reasoning_content": "供应商思考",
+                "metadata": {"agent": "tutor"},
+            },
+            response_metadata={"model": "offline"},
+            usage_metadata={"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+            tool_calls=[{"id": "call", "name": "read_file", "args": {"file_path": "/a.md"}}],
+        ),
+        ToolMessage(
+            content="结果",
+            tool_call_id="call",
+            status="error",
+            artifact={"exit_code": 2},
+            additional_kwargs={"reasoning": "工具数据"},
+        ),
+    ]
+    before = [message_to_dict(message) for message in original]
+    saved = dump_messages(original)
+    expected = [message_to_dict(message) for message in original]
+    expected_ai = expected[1]["data"]
+    expected_ai["additional_kwargs"] = {"metadata": {"agent": "tutor"}}
+    if structured:
+        expected_ai["content"] = content[:3]
+    assert saved == expected
+    assert [message_to_dict(message) for message in original] == before
+    validate_messages(load_messages(saved))
+    saved[1]["data"]["additional_kwargs"]["metadata"]["agent"] = "changed"
+    assert original[1].additional_kwargs["metadata"]["agent"] == "tutor"
+
+
+async def test_official_summary_snapshot_is_actual_request_not_raw_graph_state(
+    tmp_path: Path,
+) -> None:
+    """多次运行从实际请求快照恢复，不以 Graph messages 或摘要水位推断。"""
+    principal = ChatPrincipal("u", "c", tmp_path / "ws", tmp_path / "memory")
+    (tmp_path / "skills").mkdir()
+    backend = build_backend(principal, skills_dir=tmp_path / "skills", shell_timeout=2)
+    (principal.memory_dir / "AGENTS.md").write_text("学习者")
+    cfg = replace(
+        settings,
+        skills_dir=tmp_path / "skills",
+        text_model=replace(settings.text_model, context_window=16000, max_output_tokens=512),
+    )
+    history = [HumanMessage(content="最初约束")]
+    for i in range(4):
+        history.extend(
+            [
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": f"c{i}", "name": "read_file", "args": {"file_path": "/x"}}],
+                ),
+                ToolMessage(content="大段检索结果" * 900, tool_call_id=f"c{i}", name="read_file"),
+            ]
+        )
+    history.append(HumanMessage(content="当前问题"))
+    for iteration in range(2):
+        result = RunResult()
+        model = BoundModel(
+            responses=[
+                AIMessage(
+                    content="完整最终答案",
+                    id=f"final-{iteration}",
+                    response_metadata={"native": True},
+                )
+            ]
+        )
+        summary = BoundModel(responses=[AIMessage(content="保留最初约束的摘要")])
+        graph = build_graph(
+            model, summary, backend=backend, principal=principal, result=result, cfg=cfg, tools=[]
+        )
+        state = await graph.ainvoke({"messages": history}, context=principal)
+        assert result.context_messages[0].additional_kwargs.get("lc_source") == "summarization"
+        assert len(result.context_messages) < len(state["messages"])
+        assert result.final_message is not None and result.final_message.id == f"final-{iteration}"
+        snapshot = load_messages(dump_messages([*result.context_messages, result.final_message]))
+        validate_messages(snapshot)
+        history = [*snapshot, HumanMessage(content="更多上下文" * 10000)]
+    assert list((principal.workspace_dir / "conversation_history").rglob("*"))
+    assert not (principal.workspace_dir / "workspace").exists()
+    await backend.close()
+
+
+async def test_large_tool_result_is_saved_at_real_workspace_path(tmp_path: Path) -> None:
+    """生产图将长工具结果落盘到真实会话目录，并向模型返回相同可读路径。"""
+    from langchain_core.tools import tool
+
+    payload = "完整工具输出 password=fake-only\n" + "x" * 90000
+
+    @tool
+    def long_output() -> str:
+        """返回超过框架归档阈值的虚构工具输出。"""
+        return payload
+
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    principal = ChatPrincipal("u", "c", tmp_path / "workspace/chat/u/c", tmp_path / "memory")
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    model = BoundModel(
+        responses=[
+            AIMessage(content="", tool_calls=[{"id": "long", "name": "long_output", "args": {}}]),
+            AIMessage(content="完成"),
+        ]
+    )
+    result = RunResult()
+    graph = build_graph(
+        model,
+        model,
+        backend=backend,
+        principal=principal,
+        result=result,
+        cfg=replace(settings, skills_dir=skills),
+        tools=[long_output],
+    )
+    await graph.ainvoke({"messages": [HumanMessage(content="读取工具结果")]}, context=principal)
+    files = list((principal.workspace_dir / "large_tool_results").rglob("*"))
+    saved = next(file for file in files if file.is_file())
+    assert saved.read_text() == payload
+    tool_message = next(
+        message for message in result.context_messages if isinstance(message, ToolMessage)
+    )
+    assert str(saved) in str(tool_message.content)
+    assert backend.download_files([str(saved)])[0].content.decode() == payload
+    assert not (principal.workspace_dir / "workspace").exists()
+    await backend.close()
+
+
+async def test_init_db_creates_snapshot_tables_and_preserves_existing_rows(
+    test_engine: AsyncEngine,
+) -> None:
+    """开发库从空表初始化后可保存快照，重复启动不会清空已有会话。"""
+    async with test_engine.begin() as connection:
+        await connection.run_sync(SQLModel.metadata.drop_all)
+    await init_db()
+    async with AsyncSession(test_engine, expire_on_commit=False) as session:
+        conv = await repo.create_conversation(session, "u", "新会话")
+        assert conv.context_messages == []
+        question = await repo.save_user_turn(session, conv, content="问题", input_context=[])
+        conv.context_messages = dump_messages([HumanMessage(content="问题")])
+        await session.commit()
+        conversation_id, question_id = conv.id, question.id
+    await init_db()
+    async with AsyncSession(test_engine) as session:
+        conv = await session.get(Conversation, conversation_id)
+        assert load_messages(conv.context_messages)[0].content == "问题"
+        question = await repo.get_last_user_message(session, conversation_id)
+        assert question.id == question_id and question.input_context == []
