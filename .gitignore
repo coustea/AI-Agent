@@ -5,6 +5,13 @@ node_modules
 dist
 dist-ssr
 
+# 预览库在 dev/build 时从锁定依赖生成的运行资源
+/public/flyfish-viewer-assets.json
+/public/vendor/docx/
+/public/vendor/pptx/
+/public/vendor/ppt/
+/public/vendor/xlsx/
+
 # Logs
 logs
 *.log
@@ -48,13 +55,6 @@ server/.langgraph_api/
 server/data/
 server/doc/
 server/scripts/
-server/tests/*
-!server/tests/shared/
-server/tests/shared/*
-!server/tests/shared/test_ppt_agent.py
-!server/tests/profile/
-server/tests/profile/*
-!server/tests/profile/test_learner_context.py
 server/GEMINI.md
 server/mindmap.zip
 server/test_pdf_md.py

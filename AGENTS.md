@@ -15,7 +15,7 @@ npm run dev      # Vite dev server on :5173
 ### Backend (`server/`)
 ```bash
 uv sync                                  # install Python deps (requires Python >=3.13)
-uv run fastapi dev app/main.py --port 9999
+uv run fastapi dev app/main.py --host 127.0.0.1 --port 9999 --reload-dir app
 uv run pytest                            # all tests
 uv run pytest -x                         # stop on first failure
 uv run pytest tests/chat/ -q             # single module
@@ -45,6 +45,9 @@ Frontend has no tests.
 
 - Frontend: TypeScript, Vue SFCs `<script setup lang="ts">` + `<style scoped>`, 2-space indent, no semicolons. Components `PascalCase.vue`, composables `useXxx.ts`.
 - Backend: 4-space indent, type hints, snake_case modules.
+- **全局架构与极简原则（必须严格遵守）**：
+  - 开发任何新功能或改动前，必须先通读相关全链路代码并做**全局设计**，严禁局部打补丁或堆叠兼容性代码（需要改表结构时直接更新模型并重建表，不写过渡/兜底兼容层）。
+  - **减少过度封装与边界样板**：拒绝无意义的 1 行透传包装、过度拆分的单函数子包、纯转发 `__all__` 样板及无关平台的防御规则；每次改动同步删除多余代码和文件。
 - **Function Contract & Docstrings**: 每个函数/方法（包括异步函数、内部辅助函数及闭包）**必须**具备完整的参数与返回值类型注解，并第一行提供精炼准确的中文 docstring 说明，格式规范如下：
   ```python
   async def build_messages(ctx: TutorInput) -> list[Message]:

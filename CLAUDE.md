@@ -86,8 +86,11 @@ Key domains:
   - `resource/workflow/` — LangGraph parent workflow
   - `resource/orchestrator.py` — background job orchestration
 - `path` — learning-path planning, node workspace, quizzes, auxiliary node resources, path evaluation
-  - `path/workflows.py` — LangGraph learn workflow
-  - `path/service.py` — `PathService.run_generation()`, `PathPlannerAgent`
+  - `path/planner.py` — the only model-facing module; generates stages and nodes
+  - `path/workflows.py` — tutorial and node-quiz generation, both delegated to `resource/agent/`
+  - `path/resources.py` — node auxiliary resources dispatched to `resource/agent/`
+  - `path/repository.py` — ownership checks, state guards, node-scoped queries
+  - `path/service.py` — use-case orchestration and background entrypoints
 - `profile` — learner profile inference and retrieval
 - `evaluation` — learning events and summaries
 - `dashboard` — homepage aggregation and recommendations
@@ -154,10 +157,10 @@ The `path` domain is not just another view over standalone resources.
 It owns its own API surface, background generation flow, and persistence models.
 Typical flow:
 1. `POST /api/v1/ai/path-plan` creates a path-generation task
-2. background generation in `PathService.run_generation()` and `PathPlannerAgent` builds stages and nodes
+2. background generation in `path/service.py::run_generation()` calls `path/planner.py` to build stages and nodes
 3. `GET /api/v1/ai/path-plan/nodes/{node_id}/workspace` drives the node workspace
-4. node learning uses the LangGraph learn workflow exposed by `server/app/path/workflows.py`
-5. node resources are generated and stored as `PathNodeResource`
+4. node learning calls `server/app/path/workflows.py`, which delegates tutorial and quiz generation to `resource/agent/`
+5. node resources are generated through `server/app/path/resources.py` and stored as `PathNodeResource`
 6. path learning events feed profile/evaluation updates
 
 Path-node resources are stored and queried separately from standalone resource records. Preserve that boundary.
