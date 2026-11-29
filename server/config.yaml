@@ -1,8 +1,10 @@
 # 应用配置
 app:
+  name: "Mentorly"
   host: "127.0.0.1"
   port: 9999
 
+# MySQL 数据库配置
 database:
   url: "mysql+aiomysql://coustea:Aa123456@127.0.0.1:3306/agent"
   echo: false
@@ -11,72 +13,58 @@ database:
   pool_recycle: 1800
   pool_timeout: 30
 
-# JWT 配置
+# JWT 认证配置
 jwt:
   secret_key: "agent-platform-secret-key-2024-min-32-bytes"
   algorithm: "HS256"
   expire_days: 7
 
-# ============ 模型配置 ============
-# 全系统统一定义两个模型：文本模型 (text) 与 视觉模型 (vision)
+# 主文本与视觉模型配置
 models:
   text:
-    base_url: "https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions"
+    provider: "spark"
+    base_url: "https://maas-api.cn-huabei-1.xf-yun.com/v2"
     api_key: "ak-b9b6c6935fcc4f06b6a8472af909f383"
     model_name: "spark-x2.6"
+    context_window: 1048576
+    max_output_tokens: 131072
     timeout: 300
-    max_retries: 2
+    max_retries: 5
   vision:
     base_url: "https://open.bigmodel.cn/api/paas/v4/"
     api_key: "a905a82165e24eaea6acbfc22a521872.5i9Hyi99pIEygWWC"
     model_name: "glm-4.6v-flash"
-    timeout: 300
-    max_retries: 2
+    max_tokens: 2048
+    timeout: 60
+    max_retries: 1
 
-
-# 星火 WebSocket API（Vision 用，TTS 也回退到此配置）
-spark:
-  app_id: "97c2a0c6"
-  api_key: "5cf1d35fd6233ccdc47449f1a72980b1"
-  api_secret: "ZDE0OTY1NTRmMGJkMDY1Mzg1ODIxYWEz"
+# 联网搜索配置（Tavily，留空 api_key 自动禁用）
+search:
+  provider: "tavily"
+  api_key: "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"
+  max_results: 5
 
 # 路径配置
 paths:
-  workplace: "static"
+  workspace: "workspace"
+  skills: "skills"
   logs: "logs"
 
-# Memory 压缩与长期记忆
-memory:
-  # 会话压缩阈值
-  compress_keep_recent_messages: 4
-  compress_min_messages: 16
-  compress_min_tokens: 4000
-  summary_context_blocks: 3
-  # 画像/长期记忆更新阈值（累积够了就触发）
-  update_min_messages: 12
-  update_min_tokens: 6000
-  # 长期记忆最低置信度
-  ltm_min_confidence: 0.75
+# 日志配置（输出目录复用 paths.logs）
+logging:
+  level: "INFO"
+  rotation: "00:00"
+  retention: "7 days"
 
-# Chat 附件与保护机制
+# Chat 执行参数
 chat:
-  # 单个文件最大读取字符数，超过则截断
-  max_file_content_chars: 15000
-  # 单次上传最大文件数量
-  max_upload_files: 12
-  # 支持的图片扩展名
-  image_extensions:
-    - png
-    - jpg
-    - jpeg
-    - gif
-    - webp
-  # 构建对话上下文时拉取的历史消息条数
-  history_limit: 20
+  max_steps: 100
+  shell_timeout: 7200
+  run_timeout: 14400
+  heartbeat_seconds: 15
 
-# 路径规划配置
-paths_config:
-  # 路径节点测验题目数量
-  quiz_size: 5
-  # 通过测验的最低分数
-  pass_score: 3
+# 附件配置（文档 + 图片）
+attachments:
+  max_bytes: 10485760
+  max_extract_chars: 24000
+  max_per_message: 5

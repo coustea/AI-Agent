@@ -2,11 +2,12 @@
 # config.yaml 已被 .gitignore 忽略，请勿提交真实密钥。
 
 app:
+  name: "Mentorly"
   host: "127.0.0.1"
   port: 9999
 
 database:
-  url: "mysql+aiomysql://USER:PASSWORD@127.0.0.1:3306/agent"
+  url: "mysql+aiomysql://user:password@127.0.0.1:3306/agent"
   echo: false
   pool_size: 20
   max_overflow: 30
@@ -14,64 +15,52 @@ database:
   pool_timeout: 30
 
 jwt:
-  secret_key: "CHANGE_ME_TO_A_RANDOM_STRING_AT_LEAST_32_CHARS"
+  secret_key: "replace-with-a-random-32-byte-secret"
   algorithm: "HS256"
   expire_days: 7
 
-# 全系统统一定义两个模型：文本模型 (text) 与视觉模型 (vision)
+# 主文本与视觉模型配置（provider 支持 spark / deepseek / llamacpp，留空则透传）
 models:
   text:
-    base_url: "https://your-llm-endpoint/v1"
-    api_key: "YOUR_API_KEY"
-    model_name: "your-text-model"
-    timeout: 300
-    max_retries: 2
+    provider: "spark"
+    base_url: "https://maas-api.cn-huabei-1.xf-yun.com/v2"
+    api_key: "your-api-key"
+    model_name: "spark-x2.6"
+    context_window: 128000
+    max_output_tokens: 16384
+    timeout: 60
+    max_retries: 1
   vision:
-    base_url: "https://your-vision-endpoint/v1"
-    api_key: "YOUR_API_KEY"
-    model_name: "your-vision-model"
-    timeout: 300
-    max_retries: 2
+    base_url: "https://open.bigmodel.cn/api/paas/v4/"
+    api_key: "your-vision-api-key"
+    model_name: "glm-4.6v-flash"
+    max_tokens: 2048
+    timeout: 60
+    max_retries: 1
 
-# 预留配置：当前版本未调用讯飞星火能力，如后续启用再填写
-spark:
-  app_id: ""
+# 联网搜索配置（Tavily，留空 api_key 自动禁用）
+search:
+  provider: "tavily"
   api_key: ""
-  api_secret: ""
+  max_results: 5
 
 paths:
-  workplace: "./storage/workplace"
-  logs: "./storage/logs"
-  knowledge: "./storage/knowledge"
+  workspace: "workspace"
+  skills: "skills"
+  logs: "logs"
 
-knowledge:
-  enabled: false
-  embed_model: "bge-m3:latest"
-  embed_base_url: "http://127.0.0.1:11434/v1"
-  embed_api_key: "YOUR_EMBED_API_KEY"
-  top_k: 4
-  max_context_chars: 6000
-
-memory:
-  compress_keep_recent_messages: 4
-  compress_min_messages: 16
-  compress_min_tokens: 4000
-  summary_context_blocks: 3
-  update_min_messages: 12
-  update_min_tokens: 6000
-  ltm_min_confidence: 0.75
+logging:
+  level: "INFO"
+  rotation: "00:00"
+  retention: "7 days"
 
 chat:
-  max_file_content_chars: 15000
-  max_upload_files: 12
-  image_extensions:
-    - png
-    - jpg
-    - jpeg
-    - gif
-    - webp
-  history_limit: 20
+  max_steps: 40
+  shell_timeout: 7200
+  run_timeout: 14400
+  heartbeat_seconds: 15
 
-paths_config:
-  quiz_size: 5
-  pass_score: 3
+attachments:
+  max_bytes: 10485760
+  max_extract_chars: 24000
+  max_per_message: 5
