@@ -1,159 +1,151 @@
-"""Chat 模块统一数据契约 —— 涵盖 AgentInput、运行状态、步骤时间线、SSE 事件与历史消息 DTO。"""
+"""Chat HTTP DTO、统一运行状态及单轮结果契约。"""
 
 from __future__ import annotations
 
-import time
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Literal
-from uuid import uuid4
 
+from langchain_core.messages import BaseMessage
 from pydantic import BaseModel, Field
 
-from app.auth.schemas import UserClaims
+AgentEvent = tuple[str, dict[str, Any]]
 
-DiagramMode = Literal["auto", "required"]
-
-TerminalStatus = Literal["completed", "failed", "cancelled", "interrupted"]
-RunStatus = Literal["queued", "running"] | TerminalStatus
-
-RunPhase = Literal[
-    "queued",
-    "preparing",
-    "waiting_model",
-    "saving",
-    "cancelling",
-    "tool_calling",
-    "streaming",
-    "completed",
-    "failed",
-    "cancelled",
-    "interrupted",
-]
-
-StepStatus = Literal["running", "completed", "failed", "cancelled"]
-
-TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled", "interrupted"})
+RunStatus = Literal["running", "completed", "failed", "cancelled"]
+STATUS_COMPLETED = "completed"
+STATUS_FAILED = "failed"
+STATUS_CANCELLED = "cancelled"
 
 
-class AttachmentInput(BaseModel):
-    """用户随消息上传的单个附件描述。"""
+class CreateConversationReq(BaseModel):
+    """创建会话请求参数。"""
 
-    url: str
-    file_type: str = "document"
-    original_name: str = ""
-    mime_type: str | None = None
-    size_bytes: int = Field(default=0, ge=0)
+    title: str = Field(default="", max_length=200)
 
 
-class ChatRequest(BaseModel):
-    """前端提交的单轮聊天请求，不包含身份与运行登记字段。"""
+class RenameConversationReq(BaseModel):
+    """重命名会话标题请求参数。"""
 
-    question: str = ""
-    session_id: str = Field(default_factory=lambda: str(uuid4()))
-    attachments: list[AttachmentInput] = Field(default_factory=list)
-    diagram_mode: DiagramMode = "auto"
-    video_mode: bool = False
+    title: str = Field(min_length=1, max_length=200)
 
 
-class AgentInput(ChatRequest):
-    """单轮对话的请求与登记信息，统一承载从 JWT 解码的 UserClaims 身份并服务编排上下文。"""
+class StartRunReq(BaseModel):
+    """统一启动提问或重新生成，content 为空表示重新生成最后一轮。"""
 
-    user: UserClaims | None = None
-    user_id: int = 0
-    username: str = ""
-    run_id: str = Field(default_factory=lambda: str(uuid4()))
-    user_message_id: int = 0
-    is_first_turn: bool = False
-
-    def model_post_init(self, __context: Any) -> None:
-        """统一对齐 UserClaims 与 user_id / username，保证链路数据契约一致性。"""
-        if self.user is not None:
-            if not self.user_id:
-                self.user_id = self.user.id
-            if not self.username:
-                self.username = self.user.username
-        elif self.user_id:
-            self.user = UserClaims(id=self.user_id, username=self.username or f"user_{self.user_id}")
-
-    @property
-    def effective_question(self) -> str:
-        """返回非空的用户提问文本（仅传附件时自动补齐默认引导语）。"""
-        text = self.question.strip()
-        if text:
-            return text
-        return "请分析我上传的附件，并解答其中的问题。"
+    content: str | None = Field(default=None, min_length=1, max_length=20000)
+    attachment_ids: list[str] = Field(default_factory=list, max_length=10)
+    enable_thinking: bool = False
 
 
-class SourceItem(BaseModel):
-    """知识库或外部检索的引用来源条目。"""
+class ContextBreakdownResp(BaseModel):
+    """对话上下文各组成部分 Token 估算明细。"""
 
-    source: str = ""
-    title: str = ""
-    heading: str = ""
-    url: str = ""
-    summary: str = ""
-    score: float | None = None
+    system: int = 0
+    tools: int = 0
+    summary: int = 0
+    user: int = 0
+    assistant: int = 0
+    tool_results: int = 0
 
 
-class SubStep(BaseModel):
-    """子智能体（如 PPT / 视频生成）内部的实时子步骤。"""
+class ConversationResp(BaseModel):
+    """会话列表项及创建成功响应。"""
 
     id: str
     title: str
-    timestamp: float = Field(default_factory=time.time)
+    context_tokens: int = 0
+    context_window: int = 0
+    context_breakdown: ContextBreakdownResp | None = None
+    created_at: datetime
+    updated_at: datetime
 
 
-class RunStep(BaseModel):
-    """Agent 运行过程中的单个透明可观测步骤（推理、工具调用、子智能体执行）。"""
-
-    step_id: str
-    title: str
-    subtitle: str = ""
-    status: StepStatus = "running"
-    tool_name: str = ""
-    input_preview: str = ""
-    output_preview: str = ""
-    error: str = ""
-    started_at: float = Field(default_factory=time.time)
-    elapsed_ms: int = 0
-    sub_steps: list[SubStep] = Field(default_factory=list)
-
-
-class RunArtifact(BaseModel):
-    """运行产出的可下载/可预览多模态资源（教学视频 / PPT 课件）。"""
+class AttachmentBrief(BaseModel):
+    """历史消息内联展示的附件轻量摘要。"""
 
     id: str
+    filename: str
     kind: str
-    title: str = ""
-    url: str = ""
-    preview_url: str | None = None
-    metadata: dict[str, Any] = Field(default_factory=dict)
+    mime: str
+    size: int
+    download_url: str
 
 
-class RunState(BaseModel):
-    """一次 Agent 运行的完整实时快照，同时服务 SSE 首帧同步与历史回放。"""
+class AttachmentResp(AttachmentBrief):
+    """附件上传完成响应（含预提取字数与非阻断提取警告）。"""
 
-    run_id: str
-    status: RunStatus = "queued"
-    phase: RunPhase = "queued"
-    phase_label: str = "等待处理"
-    content: str = ""
-    error: str = ""
-    total_elapsed_ms: int = 0
-    steps: list[RunStep] = Field(default_factory=list)
-    artifacts: list[RunArtifact] = Field(default_factory=list)
-    sources: list[SourceItem] = Field(default_factory=list)
+    text_length: int = 0
+    extract_error: str = ""
 
 
-def encode_chat_sse(state: RunState) -> str:
-    """将完整运行快照编码为唯一的 run.state SSE 帧。"""
-    return f"event: run.state\ndata: {state.model_dump_json()}\n\n"
+class AttachmentLookupReq(BaseModel):
+    """按当前会话查询已经上传且原件完整的附件。"""
+
+    conversation_id: str = Field(min_length=1, max_length=36)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    size: int = Field(gt=0)
 
 
-class ChatMessageItem(BaseModel):
-    """会话历史消息 DTO，仅面向前端展示 user 与最终 assistant 对话轮次。"""
+class ToolStepResp(BaseModel):
+    """历史消息时间线中的单次工具调用记录。"""
+
+    call_id: str
+    name: str
+    agent: str = "tutor"
+    parent_call_id: str | None = None
+    args: dict[str, Any] = Field(default_factory=dict)
+    result: str = ""
+    status: RunStatus = "running"
+
+
+class MessageBlockResp(BaseModel):
+    """历史消息时间线中的有序内容块（正文段或工具调用组）。"""
+
+    type: Literal["text", "tools"]
+    text: str | None = None
+    steps: list[ToolStepResp] | None = None
+
+
+class MessageResp(BaseModel):
+    """面向前端渲染的可见历史问答消息项。"""
 
     id: int
-    role: Literal["user", "assistant"]
-    content: list[dict[str, Any]] = Field(default_factory=list)
-    run: dict[str, Any] | None = None
-    created_at: Any = None
+    role: str
+    content: str
+    status: str
+    tokens: int = 0
+    attachment_ids: list[str] | None = None
+    attachments: list[AttachmentBrief] | None = None
+    blocks: list[MessageBlockResp] | None = None
+    created_at: datetime
+
+
+class WorkspaceFileResp(BaseModel):
+    """会话 output 目录内可下载产物的元数据。"""
+
+    name: str
+    path: str
+    size: int
+    modified_at: datetime
+    download_url: str
+
+
+@dataclass
+class RunResult:
+    """本轮回答、执行轨迹与有效上下文；原生消息持久化时剥离思考正文。"""
+
+    final_message: BaseMessage | None = None
+    thinking_ms: int = 0
+    status: RunStatus = "running"
+    message_id: int = 0
+    tool_calls: list[str] = field(default_factory=list)
+    transcript: list[BaseMessage] = field(default_factory=list)
+    context_messages: list[BaseMessage] | None = None
+    partial_text: str = ""
+    error: str = ""
+    context_tokens: int = 0
+    context_breakdown: dict[str, int] | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    elapsed_ms: int = 0
