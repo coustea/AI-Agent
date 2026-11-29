@@ -2,7 +2,7 @@
 
 Mentorly 是一个面向个性化学习场景的全栈 AI 学习平台。前端基于 **Vue 3 + TypeScript + Vite 7** 构建单页应用，后端基于 **FastAPI + SQLModel (SQLAlchemy Async) + MySQL** 提供异步 API，围绕 **AI 辅导对话、多模态资源生成、学习路径规划、题库与错题本、7 维学习者画像、学习评估** 构建完整学习闭环。
 
-> **编排说明**：系统采用自研轻量 Agent 运行时——`TutorAgent` 使用基于 `learn-claude-code` 思想的无状态 ReAct / 工具循环与 `RunHooks` 快照状态机；多模态资源生成使用自研 `asyncio` 四阶段 DAG 编排；学习路径规划使用两阶段工作流，**不依赖 LangGraph**。
+> **编排说明**：`TutorAgent` 使用无状态 DeepAgent 与块级增量事件；资源生成按规划和类型任务调度；路径内容直接生成；课件与教学视频各自使用 LangGraph 编排验收与修复。
 
 ---
 
@@ -28,7 +28,7 @@ Mentorly 是一个面向个性化学习场景的全栈 AI 学习平台。前端�
 
 - **AI 辅导对话 (`chat`)**：基于 `RunState` 全量快照的 SSE 实时流式输出，支持多模态附件（图片视觉理解与 PDF/Word/Excel/CSV/Markdown 文档解析）、强制 Mermaid 图解模式（`diagram_mode`）、PPT 课件生成与教学视频生成（`video_mode`），并实时展示推理与工具调用步骤时间线（含子智能体内部进度）。
 - **三层记忆与个性化档案 (`memory` & `profile`)**：融合会话未压缩近期历史、滚动会话摘要块（`ChatSessionSummaryBlock`）、7 类跨会话长期记忆（`ChatLongTermMemory`）、7 维学习者画像以及个性化教学指令档案（`AGENT.md`）与生效辅导策略。
-- **多模态资源生成 (`resource`)**：单次任务通过四阶段 DAG（`Planning → Base Agents → Aggregation Agents → Finalize`）协同生成课程讲解、思维导图、随堂练习题、代码实操、拓展阅读、可编辑 PPTX 课件与带中文配音字幕的 MP4 动画视频。
+- **多模态资源生成 (`resource`)**：单次任务先规划、再并行生成文档，讲义就绪后即可生成媒体，最终汇总真实交付状态；支持生成课程讲解、思维导图、随堂练习题、代码实操、拓展阅读、可编辑 PPTX 课件与带中文配音字幕的 MP4 动画视频。
 - **学习路径规划 (`path`)**：通过 `research → strategist` 两阶段生成课程级阶段与节点（含自动修复与兜底路径），节点内形成「主教程生成 → 5 题闯关测验 → 按需衍生思维导图/代码/PPT/阅读/视频辅助资源」的学习闭环。
 - **题库与错题本 (`quiz`)**：覆盖 408 核心科目（数据结构与算法、计算机组成原理、计算机网络、操作系统），支持单选、多选、判断、填空与主观分析题；客观题与精确填空规则判分，主观题支持单题/批量并发 LLM 审阅；答错题目自动归集至错题本并累计错误次数。
 - **7 维学习者画像 (`profile`)**：知识层 3 维（知识基础、易错点偏好、知识缺口模式）+ 认知层 4 维（认知风格、学习目标导向、难度耐受度、自纠能力水平），支持 Onboarding 基线采集、事件驱动画像更新与首页能力雷达图。
@@ -45,7 +45,7 @@ flowchart LR
 
     API --> AUTH["auth / 认证与用户"]
     API --> CHAT["chat / TutorAgent"]
-    API --> RES["resource / 四阶段 DAG"]
+    API --> RES["resource / 规划与类型任务调度"]
     API --> PATH["path / 路径规划与节点学习"]
     API --> QUIZ["quiz / 题库与错题本"]
     API --> PROFILE["profile / 7 维画像与看板"]
@@ -76,8 +76,8 @@ flowchart LR
 ```
 
 - **前端**：Vue 3 SPA，开发环境通过 Vite 将 `/api` 与 `/static` 代理到后端 `127.0.0.1:9999`；Markdown 渲染在独立 Web Worker 中完成语法高亮与公式排版。
-- **后端**：FastAPI 单服务，按领域模块化组织（`api.py` → `service.py` → `schemas.py`）；启动时自动建表、清理上次进程遗留的未完成聊天运行，并检查 RAG 索引健康状态。
-- **数据与存储**：MySQL 存储全部业务与运行快照数据；用户上传附件、头像、生成的 PPTX/PDF/预览图与 MP4/WebVTT 字幕存储在本地 `storage/workplace` 目录并通过 `/static` 挂载访问。
+- **后端**：FastAPI 单服务，按领域模块化组织（`api.py` → `service.py` → `schemas.py`）；启动时自动建表并收口上次进程遗留的聊天、资源和路径任务；关闭时取消并等待后台生成任务清理。
+- **数据与存储**：MySQL 存储全部业务与运行快照数据；用户上传附件、头像、生成的 PPTX/PDF/预览图与 MP4/WebVTT 字幕存储在 `paths.workplace` 配置的本地目录并通过 `/static` 挂载访问。
 
 ---
 
@@ -89,7 +89,7 @@ flowchart LR
 | **前端渲染与可视化** | Unified / Remark / Rehype (Web Worker) · KaTeX · Shiki · Mermaid 12 · markmap · ECharts 6 · D3 · GSAP · Monaco Editor |
 | **后端核心** | Python ≥ 3.13 · FastAPI · SQLModel · SQLAlchemy 2.0 Async · `aiomysql` · Pydantic v2 · Loguru |
 | **鉴权与安全** | PyJWT（HS256）· Passlib / bcrypt · 全局 `JWTMiddleware` |
-| **Agent 运行时** | 自研无状态 ReAct 循环 (`run_tutor_agent`) · `RunHooks` 快照状态机 · `ToolRegistry` · 沙箱工具集 · 无状态子智能体 |
+| **Agent 运行时** | DeepAgents · LangGraph · HarnessEventBus / RunTraceCollector · 无状态领域生成入口 |
 | **课件与视频** | PptxGenJS · LibreOffice (`soffice`) · Poppler (`pdftoppm`) · HyperFrames CLI · Edge TTS · FFmpeg / `ffprobe` |
 | **数据库** | MySQL 8.0+（`server/docker-compose.yml` 提供 MySQL 8.4 容器） |
 | **测试与工程化** | `pytest` · `pytest-asyncio` · Vitest · `vue-tsc` · `uv` · `npm` |
@@ -118,8 +118,8 @@ flowchart LR
 ├── server/                           # FastAPI 后端工程
 │   ├── app/
 │   │   ├── auth/                     # 用户注册、登录、JWT 校验、个人资料与头像上传
-│   │   ├── chat/                     # TutorAgent 循环、RunHooks 快照流、上下文组装、三层记忆、沙箱与业务工具
-│   │   ├── resource/                 # 多模态资源生成四阶段 DAG 编排器、7 类 Agent 实现与确定性校验器
+│   │   ├── chat/                     # TutorAgent、块级增量流、上下文组装、会话与长期记忆、领域工具
+│   │   ├── resource/                 # 规划与类型任务调度、7 类资源生成与契约校验
 │   │   ├── path/                     # 学习路径两阶段规划、节点教程/测验/辅助资源工作流与 SSE 事件流
 │   │   ├── profile/                  # 7 维学习者画像服务、Onboarding 落库、AGENT.md 生成与仪表盘推荐
 │   │   ├── quiz/                     # 题库分页检索、客观题判分、主观题单题/批量 LLM 审阅、错题本管理
@@ -184,7 +184,7 @@ cd server
 uv sync
 cp config.example.yaml config.yaml
 # 编辑 config.yaml，填写 database.url、jwt.secret_key、models.text（及可选的 models.vision）
-uv run fastapi dev app/main.py --port 9999
+uv run fastapi dev app/main.py --host 127.0.0.1 --port 9999 --reload-dir app
 ```
 
 - 交互式 API 文档（Swagger UI）：<http://127.0.0.1:9999/docs>
@@ -249,64 +249,50 @@ npm run build
 
 ### 1. AI 辅导对话 (`server/app/chat/`)
 
-重构后的 `chat` 模块遵循线性、无冗余后台任务嵌套的设计：
-
 ```text
-POST /api/v1/ai/chat/messages (ChatRequest)
-  → 构造统一契约 AgentInput（注入 user_id, username, run_id）
-  → prepare_chat_run：
-      1. 校验上传附件归属与本地文件存在性 (_validate_attachments)
-      2. 行锁获取或创建 ChatSession，检查/恢复异常中断的遗留运行
-      3. 落库用户 ChatMessage、更新会话 Token 水位、创建 queued 状态的 ChatRun
-      4. 在进程内注册 RunHooks 状态容器 (_active_runs[run_id])
-  → BackgroundTasks 启动 execute_chat_run(inp)：
-      1. preparing 阶段：build_turn_messages 并行加载未压缩历史、滚动摘要、生效辅导策略与 AGENT.md，
-         注入当前日期、附件清单、强制视频 (video_mode) 或强制 Mermaid 图解 (diagram_mode) 指令
-      2. 装配工具：build_tutor_tools 构建 13 个工具并绑定子智能体进度回调 hooks.on_subagent_progress
-      3. 执行循环：run_tutor_agent 驱动无状态 ReAct 循环（最多 8 步模型调用 / 6 轮工具调用），
-         流式文本与工具执行状态实时更新至 RunHooks 并唤醒 SSE 订阅队列
-      4. saving 阶段：save_run_result 在单个数据库事务中一次性写入本轮新增的 assistant/tool 消息链、
-         更新会话记忆水位并持久化 ChatRun 终态快照，随后向 SSE 订阅者发布最终快照
-      5. 后置任务：若运行 completed，通过 asyncio.gather 并发执行会话摘要压缩 (compress_session)、
-         长期记忆增量更新 (update_long_term_memory)、学习事件记录 (record_dialogue_event) 与首轮标题生成
+POST /api/v1/ai/chat/stream
+  → prepare_chat_turn：校验附件和会话归属，行锁检查活跃运行，登记用户消息与 ChatRun
+  → stream_chat_turn：请求级队列与 RunTraceCollector，按需预压缩早期历史
+  → prepare_harness：并行加载历史、摘要、长期记忆目录、辅导策略与附件索引，装配工具和技能
+  → run_tutor_agent：无状态 DeepAgent 最多 8 次推理，领域工具执行并广播 block.start / delta / end
+  → save_run_result：提交有序模型/工具消息链与本轮块、来源、产物和终态
+  → 按需整合会话摘要与长期记忆，首轮标题和学习事件在后台记录
 ```
 
-- **快照流式协议 (`event: run.state`)**：`GET /api/v1/ai/chat/runs/{run_id}/events` 不推送碎片化的增量事件，而是每次状态变更时推送完整 `RunState` 快照（通过容量为 1 的通知队列 + `0.1s` 节流合并，最高约 10 次/秒，空闲 25 秒心跳）。前端刷新或断线重连后直接挂载最新快照即可无缝恢复。
-- **随时取消**：`POST /api/v1/ai/chat/runs/{run_id}/cancel` 直接取消运行中的 `asyncio.Task`（进入 `saving` 阶段后保护事务不被打断）。
+当前对话通过 `POST /api/v1/conversations/{id}/runs` 创建独立后台运行，SSE 仅订阅持久事件并通过 `after` 游标补发。断开连接不取消任务；停止操作调用显式取消接口。通用 Bash 支持长任务、完整日志与进程组清理，文档、视频、图解共享执行链路。最新接口与限制见 [后端运行说明](server/README.md#通用-agent-运行与产物生成)。
 
 ### 2. 多模态资源生成 (`server/app/resource/`)
 
 ```text
 POST /api/v1/ai/resources
-  → 冻结请求快照 (request_snapshot_json) 并创建 GeneratedResource 任务记录
-  → Stage 1 [Planning]：PlanningAgent 生成结构化 ResourcePlan 并校验任务分配一致性
-  → Stage 2 [Base Agents]：按全局并发信号量 (Semaphore=3) 并行运行已选基础 Agent，
-      经过确定性结构校验 (validate_agent_result) 后落库，并提取 DownstreamContext 交接素材
-  → Stage 3 [Aggregation Agents]：并行运行已选聚合 Agent (ppt / cartoon)，消费上游 handoffs 素材
-  → Stage 4 [Finalize]：汇总任务终态 (completed / partial / failed) 并持久化广播完成事件
+  → 冻结请求快照并创建 GeneratedResource 与去重后的 AgentRun 记录
+  → planning：生成 ExecutionPlan；规划失败时使用覆盖全部已选类型的默认大纲
+  → 文档任务并行：content / mindmap / quiz / code / reading，每项单独校验并提交
+  → 媒体任务：content 结束即启动 ppt / cartoon；讲义失败时使用大纲，不阻塞其他资源
+  → finalize：按实际产物汇总 completed / partial / failed，原子提交总终态与事件
 ```
 
 | Agent ID | 名称 | 类型 | 产物格式 | 超时时间 | 说明 |
 |----------|------|------|----------|----------|------|
 | `content` | 课程内容 | `base` | `markdown` | 600s | 体系化课程精讲文档 |
 | `mindmap` | 思维导图 | `base` | `markdown` | 600s | 知识结构思维导图（前端 markmap 渲染） |
-| `quiz` | 练习题 | `base` | `json` | 600s | 按预设确定性蓝图（题型/难度槽位）生成的随堂习题 |
+| `quiz` | 练习题 | `base` | `json` | 600s | 校验题型、选项和答案一致性的随堂习题 |
 | `code` | 代码示例 | `base` | `markdown` | 600s | 可运行代码实操案例与注释说明 |
 | `reading` | 拓展阅读 | `base` | `json` | 600s | 分层次的延伸阅读与资料推荐 |
 | `ppt` | PPT 文稿 | `aggregation` | `pptx` | 1800s | 消费基础 Agent 素材，调用 `PPTAgent` 生成可编辑课件 |
 | `cartoon` | 动画讲解 | `aggregation` | `mp4` | 1800s | 消费基础 Agent 素材，调用 `CartoonAgent` 生成配音字幕视频 |
 
-- 单次生成请求至少启用 **3 个 Agent**；若启用 `ppt` 或 `cartoon` 等聚合 Agent，则至少需要搭配 1 个基础 Agent 提供上游素材。
+- 可选择任意已支持的资源类型；重复选择会去重。单独生成 PPT 或动画时使用规划大纲作为素材，不强制同时生成其他资源。
 - 所有进度事件先写入 `generated_resource_run_events` 表分配递增 `sequence` 序号，再推送至内存队列；SSE 端点支持 `after_sequence` 与 `Last-Event-ID` 断线续传。
 
 ### 3. 学习路径规划与节点学习 (`server/app/path/`)
 
 ```text
 POST /api/v1/ai/path-plan
-  → PathPlannerAgent 两阶段规划 (research → strategist) + repair_plan 结构对齐修复（异常时降级至 build_fallback_plan）
+  → 直接生成结构化学习计划 + repair_plan 结构对齐修复（异常时使用 build_fallback_plan）
   → 生成阶段与 PathNode（初始首节点 available，其余 locked）
-  → 节点学习工作流 (run_learn_workflow)：
-      1. start 阶段：调用 RAG 知识库与画像，生成节点主教程 (PathNodeTutorial) 并标记节点为 in_progress
+  → 节点学习工作流：
+      1. 教程阶段：使用路径目标、节点主题与画像生成主教程 (PathNodeTutorial)，标记节点为 in_progress
       2. questions 阶段：基于当前教程生成 5 道单选题 (PathNodeQuestion)
       3. quiz 阶段：提交作答并自动判分（答错题自动同步至错题本 WrongQuestion）；
          得分 ≥ 3/5 标记节点 completed（否则 completed_with_gaps），自动解锁后续节点并更新路径总进度
@@ -325,24 +311,21 @@ POST /api/v1/ai/path-plan
 
 ## Agent 运行时
 
-| 模块路径 | 核心职责 |
-|----------|----------|
-| [`server/app/chat/schemas.py`](file:///Users/apple/Code/Python/software/server/app/chat/schemas.py) | 定义 `ChatRequest`、`AgentInput`、`RunState`、`RunStep`、`SubStep`、`RunArtifact`、`SourceItem` 与 `encode_chat_sse` |
-| [`server/app/chat/service.py`](file:///Users/apple/Code/Python/software/server/app/chat/service.py) | 负责 `prepare_chat_run`、`execute_chat_run`、`save_run_result`（单事务落库）、运行取消与会话/历史查询 |
-| [`server/app/chat/context.py`](file:///Users/apple/Code/Python/software/server/app/chat/context.py) | 历史消息加载、孤立 `tool_calls` 配对清洗、早期长工具输出裁剪，以及并行注入摘要/辅导策略/`AGENT.md` |
-| [`server/app/chat/agent.py`](file:///Users/apple/Code/Python/software/server/app/chat/agent.py) | `run_tutor_agent`：纯净的无状态模型流式调用与工具执行循环，返回 `AgentResult(answer, new_messages)` |
-| [`server/app/chat/hooks.py`](file:///Users/apple/Code/Python/software/server/app/chat/hooks.py) | `RunHooks`：记录真实运行阶段、耗时、工具参数/输出预览、引用来源与产物，通过单槽位通知队列驱动 SSE |
-| [`server/app/chat/memory.py`](file:///Users/apple/Code/Python/software/server/app/chat/memory.py) | 基于水位线的会话滚动摘要压缩（`compress_session`）与基于稳定信号/阈值的 7 类长期记忆更新（`update_long_term_memory`） |
-| [`server/app/chat/tools.py`](file:///Users/apple/Code/Python/software/server/app/chat/tools.py) | 装配 TutorAgent 的 12 个工具，并将 PPT / 视频子智能体的内部进度桥接到 `RunHooks.on_subagent_progress` |
-| [`server/app/chat/files.py`](file:///Users/apple/Code/Python/software/server/app/chat/files.py) | 聊天上传文件安全校验、沙箱路径解析及多格式文档（PDF/Docx/Excel/CSV/文本）内容提取 |
-| [`server/app/shared/tools/`](file:///Users/apple/Code/Python/software/server/app/shared/tools/__init__.py) | `Tool` / `ToolRegistry`、工作区越界防护 (`sandbox.py`)、`SkillLoader` (`skills.py`)、无状态子智能体 (`subagent.py`) 与 7 个内置沙箱工具 (`builtin/`) |
-| [`server/app/shared/ppt/agent.py`](file:///Users/apple/Code/Python/software/server/app/shared/ppt/agent.py) | `PPTAgent`：最多 60 步工具循环，PptxGenJS 编写 → LibreOffice/pdftoppm 渲染 → 视觉模型逐页审查修复（最多 3 轮） |
-| [`server/app/shared/cartoon/agent.py`](file:///Users/apple/Code/Python/software/server/app/shared/cartoon/agent.py) | `CartoonAgent`：最多 50 步工具循环，Edge TTS 合成中文旁白 → HyperFrames CLI 关键帧截图审查 → 渲染 1080p MP4 并经 `ffprobe` 核验 |
+| 入口 | 编排与职责 | 产物 |
+|---|---|---|
+| `chat/service.py` → `chat/harness.py` → `chat/agent.py` | 服务层负责历史与持久化，Harness 装配模型、技能和工具，Agent 执行无状态推理；工具进度按调用上下文归属 | 回答、图解、课件与视频引用 |
+| `resource/agent.py` | planning 生成大纲；基础文档并行；讲义结束后即可启动媒体，不等待慢测验；每项独立提交产物，最后原子提交总终态与事件 | 独立学习资源包 |
+| `path/planner.py` / `path/workflows.py` / `path/service.py` | 只有路径规划由 `planner.py` 直连模型；教程、节点测验与辅助资源统一调用 `resource/agent/` 的独立智能体，产物单独存入路径域 | 路径节点及其资源 |
+| `shared/ppt/` | 结构化课件 → 固定 PptxGenJS 脚本 → OOXML/PDF/逐页图片 → 视觉验收，最多修订两次 | 可编辑 PPTX、PDF、PNG |
+| `shared/cartoon/` | 直接生成分镜 → 校验 → 并发配音与字幕 → 直接生成单文件 HTML → 静态/视觉验收 → 渲染与音画核验 | 有声 MP4、HTML、WebVTT |
 
-**TutorAgent 可用工具（共 12 个）**
+普通文档由模型返回内容，服务端校验并写入每次调用的独立目录；只有代码资源使用文件工具与固定的 `run_code(file_path, language)` 运行 Python/JavaScript 脚本。代码运行次数受限，失败未修复时不交付成功。测验校验题型与答案；阅读清单必须使用本轮真实检索结果中的链接，需要配置 `agent.tavily`。
 
-- **沙箱工作区工具（7 个）**：`bash`、`read`、`write`、`edit`、`glob`、`grep`、`view_image`
-- **教学业务工具（5 个）**：`read_document`、`get_learner_profile`、`get_long_term_memory`、`generate_ppt_deck`、`generate_teaching_video`
+聊天提供文档读取、图片识别、画像、记忆、课件和视频等领域工具，以及 DeepAgents 的工作区文件工具。模型工厂关闭默认通用 `task` 子代理和任意 `execute` 工具，避免领域编排之外的隐藏委派。文本资源并发上限为 3，媒体制作并发上限为 2；这些限制在单个应用事件循环内生效。
+
+资源状态、产物与运行事件由数据库保存。SSE 在线通知只负责唤醒查询，断线、队列拥塞或通知丢失后按事件序号补发。路径事件仍使用进程内频道，部署使用单个应用进程；当前实现不提供跨进程任务恢复或多 worker 调度。生成任务中断后保留已经提交的资源，未完成项收口为失败或中断，避免永久显示生成中。
+
+运行依赖和配置见 [后端运行说明](server/README.md#教学-ppt-和视频生成环境)。
 
 ---
 
@@ -353,7 +336,7 @@ POST /api/v1/ai/path-plan
 | 路由前缀 | 所属模块 | 核心端点 |
 |----------|----------|----------|
 | `/api/v1/users` | `auth` | `POST ""`（注册）、`POST /auth`（登录）、`POST /auth/logout`、`GET /auth/status`、`GET/PATCH /me`、`POST /me/avatar` |
-| `/api/v1/ai/chat` | `chat` | `POST /messages`、`POST /upload`、`GET /runs/{run_id}`、`GET /runs/{run_id}/events`（SSE）、`POST /runs/{run_id}/cancel`、`GET/POST/PATCH/DELETE /sessions`、`GET /history` |
+| `/api/v1` | `chat` | `POST /conversations/{id}/runs`、`GET /runs/{id}`、`GET /runs/{id}/events`（SSE）、`POST /runs/{id}/cancel`、`GET /executions/{id}/logs`、会话、消息、附件与工作区接口 |
 | `/api/v1/ai/resources` | `resource` | `POST ""`（创建生成任务）、`GET ""`（列表）、`GET /{id}`（详情）、`GET /{id}/status`、`GET /{id}/events`（SSE） |
 | `/api/v1/ai/path-plan` | `path` | `POST ""`（创建路径）、`GET /{id}/runs/{run_id}/events`（SSE）、`GET /latest`、`GET /history`、`GET /{id}`、`GET /nodes/{id}/workspace`、`POST /nodes/{id}/start-learning`、`POST /nodes/{id}/tutorial`、`GET/POST /nodes/{id}/questions`、`POST /nodes/{id}/quiz-submit`、`POST /nodes/{id}/resources/{type}`、`POST /{id}/events`、`GET /{id}/evaluation` |
 | `/api/v1/ai/profile` | `profile` | `GET/PATCH /profile`、`GET/PATCH /profile/onboarding`、`GET /schools/search` |
@@ -370,7 +353,7 @@ POST /api/v1/ai/path-plan
 | 业务域 | 数据表 |
 |--------|--------|
 | **用户与基础数据** | `users`、`user_daily_activities`、`schools` |
-| **AI 辅导与用量** | `chat_sessions`、`chat_messages`、`chat_runs`、`llm_usage` |
+| **AI 辅导与执行** | `conversations`、`messages`、`agent_runs`、`run_events`、`command_executions` |
 | **会话摘要与长期记忆** | `chat_session_summary_blocks`、`chat_long_term_memories` |
 | **学习者画像** | `user_profiles`、`user_profile_dimensions` |
 | **多模态资源生成** | `generated_resources`、`generated_resource_items`、`generated_resource_agent_runs`、`generated_resource_run_events` |

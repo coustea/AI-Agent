@@ -3,7 +3,7 @@
 Mentorly 后端基于 **Python 3.13+ · FastAPI · SQLModel (SQLAlchemy 2.0 Async) · MySQL (`aiomysql`)** 构建，提供用户认证、AI 辅导对话、多模态资源生成、学习路径规划、题库与错题本、7 维学习者画像、学习评估与混合检索知识库（RAG）服务。
 
 > **架构设计原则**：
-> 1. **自研轻量 Agent 运行时**：`TutorAgent` 采用无跨轮状态的 ReAct 循环 (`run_tutor_agent`) + `RunHooks` 内存快照状态机；资源生成采用四阶段 `asyncio` DAG 编排；学习路径采用两阶段自定义工作流，**不依赖 LangGraph**（LangChain 仅用于 RAG 离线文档切分）。
+> 1. **Agent 运行时**：`TutorAgent` 采用无状态 DeepAgent 与块级增量事件；资源使用 `asyncio.TaskGroup` 调度，路径内容直接生成，课件与视频各自通过 LangGraph 编排验收和有限修复。
 > 2. **清晰分层与单事务持久化**：每个业务模块遵循 `api.py`（HTTP/SSE 路由）→ `service.py`（业务编排与事务落库）→ `schemas.py`（Pydantic 契约）。
 > 3. **领域边界隔离**：`resource`（独立资源生成）与 `path`（学习路径节点资源）复用 `shared` 中的底层 Agent 与工具基础设施，但拥有完全独立的数据表、API 与生命周期管理。
 
@@ -18,9 +18,9 @@ Mentorly 后端基于 **Python 3.13+ · FastAPI · SQLModel (SQLAlchemy 2.0 Asyn
 | **Web 框架与 ORM** | FastAPI · SQLModel · SQLAlchemy 2.0 Async · Pydantic v2 |
 | **数据库与驱动** | MySQL 8.0+ · `aiomysql`（测试环境支持 `aiosqlite`） |
 | **鉴权与安全** | PyJWT（HS256）· Passlib (`bcrypt`) · 全局 `JWTMiddleware` |
-| **大模型接入** | OpenAI Async SDK（统一封装 `LLM`：支持文本模型 `text` 与视觉模型 `vision`） |
-| **Agent 核心** | `run_tutor_agent` · `RunHooks` · `ToolRegistry` · `SkillLoader` · 无状态子智能体 (`run_subagent`) |
-| **课件与视频生产** | PptxGenJS · LibreOffice (`soffice`) · Poppler (`pdftoppm`) · HyperFrames CLI · Edge TTS · FFmpeg / `ffprobe` |
+| **大模型接入** | LangChain ChatOpenAI（由 `infra/llm.py` 读取文本和视觉模型配置） |
+| **Agent 核心** | DeepAgents · LangGraph · ChatHarness · HarnessEventBus / RunTraceCollector · run_subagent |
+| **课件与视频生产** | PptxGenJS · LibreOffice (`soffice`) · Poppler (`pdftoppm`) · HyperFrames CLI · Edge TTS · FFmpeg / `ffprobe` · LangGraph |
 | **测试工具** | `pytest` · `pytest-asyncio` |
 
 ---
@@ -33,41 +33,42 @@ server/
 │   ├── auth/                 # 用户注册、登录、JWT 鉴权、个人资料更新、头像上传
 │   ├── chat/                 # AI 辅导对话模块
 │   │   ├── api.py            # HTTP 与 SSE 路由 (/api/v1/ai/chat/*)
-│   │   ├── service.py        # prepare_chat_run / execute_chat_run / save_run_result / 会话与历史管理
-│   │   ├── context.py        # 历史加载、孤立 tool_calls 清洗、长输出裁剪、摘要/策略/AGENT.md 动态注入
+│   │   ├── service.py        # prepare_chat_turn / stream_chat_turn / save_run_result / 会话与历史管理
+│   │   ├── harness.py        # 历史、记忆、策略、附件与技能装配；调用级子任务进度
 │   │   ├── agent.py          # run_tutor_agent 无状态 ReAct 循环，返回 AgentResult(answer, new_messages)
-│   │   ├── hooks.py          # RunHooks 状态容器与单槽位 SSE 通知队列、工具调用中文描述映射
-│   │   ├── memory.py         # 会话滚动摘要压缩 (compress_session) 与 7 类长期记忆更新 (update_long_term_memory)
-│   │   ├── tools.py          # 13 个 TutorAgent 工具装配与 PPT/视频子智能体进度回调绑定
+│   │   ├── hooks.py          # HarnessEventBus、RunTraceCollector 与工具/产物/来源呈现
+│   │   ├── memory.py         # 会话摘要压缩与 5 类数据库长期记忆整合
+│   │   ├── tools.py          # 画像、记忆、文档、图像、PPT/视频与可选搜索工具装配
 │   │   ├── files.py          # 上传附件存储、路径越界防护与 PDF/Docx/Excel/CSV/文本解析
-│   │   ├── schemas.py        # ChatRequest / AgentInput / RunState / RunStep / encode_chat_sse 等契约
+│   │   ├── schemas.py        # ChatRequest / AgentInput / RunState / AgentBlock / AgentEvent 等契约
 │   │   └── prompts/          # tutor_agent.md / compression.md / ltm_update.md
 │   ├── resource/             # 独立多模态资源生成模块
 │   │   ├── api.py            # 资源任务创建、状态查询、断点续传 SSE、资源列表与详情
-│   │   ├── orchestrator.py   # 四阶段 DAG 编排 (Planning → Base 并行 → Aggregation 并行 → Finalize)
-│   │   ├── catalog.py        # 7 类资源 Agent 静态元数据目录 (content/mindmap/quiz/code/reading/ppt/cartoon)
-│   │   ├── validator.py      # 产物结构确定性校验与上游核心素材提取 (extract_core_content)
+│   │   ├── agent.py          # 大纲、文档与媒体调度；独立目录；类型校验；中断收口
 │   │   ├── event.py          # 数据库序号持久化的 ResourceEvents SSE 广播通道
 │   │   ├── service.py        # 资源任务、AgentRun 与事件持久化服务
-│   │   ├── schemas.py        # ResourceGenerationRequest / ResourcePlan / Quiz 确定性蓝图等契约
-│   │   └── agents/           # planning 及 7 类资源生成 Agent 实现
+│   │   ├── schemas.py        # ResourceGenerationRequest / ExecutionPlan / TaskNode / AgentResult / Quiz/Reading 内容契约
+│   │   └── prompts/          # planning 与基础资源的内容生成规范
 │   ├── path/                 # 学习路径规划与节点学习模块
-│   │   ├── api.py            # 路径创建、规划 SSE、节点工作区、教程/测验/节点资源接口
-│   │   ├── workflows.py      # PathPlannerAgent (research → strategist) 与 NodeLearningAgent 节点学习工作流
-│   │   ├── service.py        # 路径、节点、教程、测验与节点辅助资源编排服务
-│   │   ├── ppt.py / cartoon.py # 路径节点级 PPT 与教学视频生成适配
-│   │   └── event.py          # PathEvents 实时进度通道
+│   │   ├── api.py            # 路径创建、节点工作区、教程/测验/节点资源接口
+│   │   ├── errors.py         # PathError 领域异常与统一错误信封映射
+│   │   ├── planner.py        # 唯一的模型直连点：阶段与节点结构生成
+│   │   ├── repository.py     # 归属校验、状态守卫与节点维度查询
+│   │   ├── workflows.py      # 教程与节点测验：调用资源域智能体并落库
+│   │   ├── resources.py      # 节点辅助资源：按类型调度资源域智能体
+│   │   ├── service.py        # 用例编排：路径、工作区、测验提交、评估与后台任务
+│   │   └── prompts/          # 仅保留 planner_system.md
 │   ├── profile/              # 7 维学习者画像模块 (Onboarding、维度推理评分、AGENT.md 生成、首页推荐与雷达图)
 │   ├── quiz/                 # 408 题库检索、客观题提交判分、主观题单题/批量 AI 审阅、错题本管理
 │   ├── evaluation/           # 学习行为事件、页面会话时长、7 天窗口事实聚合、评估报告与辅导策略更新
 │   ├── shared/               # 跨模块 Agent 共享底座
-│   │   ├── tools/            # ToolRegistry、sandbox 路径防护、SkillLoader、subagent 及 7 个 builtin 工具
-│   │   ├── ppt/              # PPTAgent (PptxGenJS + LibreOffice + 逐页视觉审查)
-│   │   └── cartoon/          # CartoonAgent (HyperFrames CLI + Edge TTS + 关键帧视觉审查 + ffprobe 校验)
+│   │   ├── tools.py          # 文件路径防护与图像工具
+│   │   ├── media.py          # 媒体命令执行、视觉验收和进度回调
+│   │   ├── ppt/              # 课件：agent.py 入口、nodes.py 状态与图、prompts/、render.cjs
+│   │   └── cartoon/          # 教学视频：agent.py 入口与媒体操作、graph.py 编排、nodes.py 状态与节点、prompts/
 │   ├── infra/                # 数据库连接 (database.py)、26 张表定义 (models.py)、LLM 客户端 (llm.py)、日志与种子数据
 │   ├── middleware/           # JWTMiddleware
 │   ├── config.py             # config.yaml 解析与路径辅助函数
-│   ├── exceptions.py         # 全局异常处理器
 │   ├── response.py           # HttpResponse 统一 JSON 响应封装
 │   ├── routes.py             # 路由集中注册
 │   └── main.py               # FastAPI 应用入口与 lifespan 生命周期
@@ -96,8 +97,24 @@ cp config.example.yaml config.yaml
 docker compose up -d mysql
 
 # 4. 启动开发服务器（端口 9999）
-uv run fastapi dev app/main.py --port 9999
+uv run fastapi dev app/main.py --host 127.0.0.1 --port 9999 --reload-dir app
 ```
+
+### 通用 Agent 运行与产物生成
+
+文档、课件、图解和视频均由同一个 Agent 按需加载技能，通过文件工具与 `execute` 完成，不提供专用视频执行服务。技能目录只读，工具安装、硬件探测、渲染参数和产物检查由 Agent 依据实际环境决定。
+
+- `POST /api/v1/conversations/{id}/runs` 返回 `202` 和运行标识；传 `content` 启动提问，省略 `content` 重新生成最后一轮。
+- `GET /api/v1/conversations/{id}/runs/latest` 恢复最近任务；`GET /api/v1/runs/{id}` 查询状态。
+- `GET /api/v1/runs/{id}/events?after=cursor` 订阅并补发持久事件。关闭页面或断开连接不会停止任务；前端依据每帧 `cursor` 去重。
+- `POST /api/v1/runs/{id}/cancel` 显式停止，并等待进程组清理和结果保存。
+- `GET /api/v1/executions/{id}/logs?offset=字节位置` 读取最多 64 KiB 的日志；返回下一次读取位置。完整日志保存在会话 `.executions/`，模型仅接收有界摘要。
+
+`chat.shell_timeout` 默认 7200 秒，`chat.run_timeout` 默认 14400 秒；模型请求使用独立的模型超时配置。一次 Bash 调用异步等待最终结果，等待期间不会调用模型轮询。前端记录连接恢复游标，刷新后通过最近运行重建展示。
+
+部署使用单个应用进程。正常停止和优雅关闭会清理进程组；服务重启将遗留记录标记为 `interrupted`，不自动重放命令。不提供跨重启续跑、分布式调度或服务被强制杀死后的孤儿进程回收。中断后应先检查文件与日志，再继续任务。
+
+真实执行数据、验证范围与 STAR 素材见 [项目成果记录](docs/项目成果记录.md)。
 
 - Swagger UI 文档：<http://127.0.0.1:9999/docs>
 - 生产环境启动：
@@ -109,7 +126,7 @@ uv run fastapi dev app/main.py --port 9999
 
 ## 数据库与会话约定
 
-- **唯一权威模型**：所有 26 张 SQLModel 表定义在 [`app/infra/models.py`](file:///Users/apple/Code/Python/software/server/app/infra/models.py)，并注册在 `REGISTERED_MODELS` 元组中。
+- **唯一权威模型**：当前 SQLModel 表定义在 [`app/models.py`](app/models.py)，包含通用运行、持久事件和命令执行记录。
 - **自动建表说明**：应用启动时 `init_db()` 执行 `SQLModel.metadata.create_all` 创建缺失表，但**不会修改已有表结构**。开发期调整字段后需重建数据库。
 - **会话使用模式**：
   - 路由请求级依赖注入使用 `Depends(get_session)`（`expire_on_commit=False`）。

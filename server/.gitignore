@@ -11,6 +11,6 @@ wheels/
 
 # Test / temp files
 test_async_db.py
-workplace/
+workspace/
 .*
 docs
