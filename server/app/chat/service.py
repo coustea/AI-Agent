@@ -1,545 +1,802 @@
-"""聊天业务编排 —— 负责接收 AgentInput、构建上下文、调度 Agent 循环、单事务落库结果与管理会话历史。"""
+"""Chat 应用服务：独立运行生命周期、持久事件、会话与产物访问控制。"""
 
 from __future__ import annotations
 
 import asyncio
+import codecs
 import re
-from collections.abc import Sequence
+import time
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
+from functools import partial
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
 from uuid import uuid4
 
-from sqlmodel import func, select
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage
+from loguru import logger
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.chat.agent import run_tutor_agent
-from app.chat.context import build_turn_messages, build_user_content
-from app.chat.files import ALLOWED_IMAGE_EXT, resolve_user_file
-from app.chat.hooks import RunHooks
-from app.chat.memory import (
-    estimate_token_count,
-    extract_content_text,
-    now_utc,
-    compress_session,
-    update_long_term_memory,
+from app.chat import repo
+from app.chat.agent import TutorAgent
+from app.chat.attachments.storage import (
+    InvalidUploadError,
+    get_attachment_kind,
+    get_attachment_path,
+    get_image_size,
+    original_matches,
+    sanitize_filename,
+    validate_upload,
+    write_original,
 )
-from app.chat.schemas import AgentInput, AttachmentInput, ChatMessageItem, RunState, TerminalStatus
-from app.chat.tools import build_tutor_tools
-from app.evaluation.event_types import CHAT_DIALOGUE, MODULE_CHAT
-from app.evaluation.schemas import LearningEventCreate
-from app.evaluation.service import EvaluationService
-from app.config import MAX_UPLOAD_FILES_PER_REQUEST
-from app.infra.database import session_scope
-from app.infra.llm import LLM, Message, HumanMessage, SystemMessage
-from app.infra.logging import get_logger
-from app.infra.models import ChatMessage, ChatRun as ChatRunRow, ChatSession, ChatSessionSummaryBlock
-from app.shared.tools import ToolRegistry
-
-logger = get_logger(__name__)
-
-DEFAULT_SESSION_TITLE = "新对话"
-TITLE_MAX_LENGTH = 100
-
-
-class RunAlreadyActive(ValueError):
-    """当前会话已有尚未结束的运行。"""
-
-
-_active_runs: dict[str, RunHooks] = {}
-
-
-def _validate_attachments(inp: AgentInput) -> list[AttachmentInput]:
-    """校验本轮上传附件归属与本地文件存在性，并补齐真实文件类型与字节大小。"""
-    if len(inp.attachments) > MAX_UPLOAD_FILES_PER_REQUEST:
-        raise ValueError(f"每次最多添加 {MAX_UPLOAD_FILES_PER_REQUEST} 个附件")
-    prefix = f"/static/{inp.username}/chat/{inp.session_id}/uploads/"
-    seen_urls: set[str] = set()
-    validated: list[AttachmentInput] = []
-
-    for item in inp.attachments:
-        url = item.url.strip()
-        if not url.startswith(prefix) or url in seen_urls:
-            raise ValueError("附件地址无效或不属于当前会话")
-        filename = url.removeprefix(prefix)
-        path = resolve_user_file(
-            username=inp.username,
-            session_id=inp.session_id,
-            filename=filename,
-        )
-        file_type = "image" if path.suffix.lower() in ALLOWED_IMAGE_EXT else "document"
-        validated.append(
-            AttachmentInput(
-                url=url,
-                file_type=file_type,
-                original_name=item.original_name or filename,
-                mime_type=item.mime_type or None,
-                size_bytes=path.stat().st_size,
-            )
-        )
-        seen_urls.add(url)
-    return validated
+from app.chat.attachments.vision import VisionClient
+from app.chat.context import prepare_turn
+from app.chat.messages import (
+    dump_messages,
+    extract_message_text,
+    load_messages,
+    preview_args,
+)
+from app.chat.schemas import (
+    STATUS_CANCELLED,
+    STATUS_COMPLETED,
+    STATUS_FAILED,
+    RunResult,
+    AttachmentBrief,
+    AttachmentResp,
+    ConversationResp,
+    MessageBlockResp,
+    MessageResp,
+    ToolStepResp,
+    WorkspaceFileResp,
+)
+from app.chat.stream import format_run_error
+from app.chat.workspace import (
+    ChatPrincipal,
+    build_backend,
+    guess_mime,
+    list_workspace_files,
+    resolve_workspace_file,
+    safe_join,
+)
+from app.config import settings
+from app.db import session_scope, utcnow
+from app.logger import error_reason
+from app.models import AgentRun, Attachment, CommandExecution, Conversation, Message, RunEvent
+from app.profile import service as profile_service
 
 
-async def prepare_chat_run(inp: AgentInput) -> RunHooks:
-    """校验 AgentInput，在同一事务中落库用户消息与运行记录，并注册内存流对象。"""
-    inp.attachments = _validate_attachments(inp)
-    content_blocks = build_user_content(inp.effective_question, inp.attachments)
+def build_message_blocks(
+    hidden_rows: list[Message], answer_row: Message
+) -> list[MessageBlockResp] | None:
+    """还原真实轨迹，未返回的工具按本轮终态展示。
 
-    async with session_scope() as db:
-        db_session = (
-            await db.exec(
-                select(ChatSession).where(ChatSession.id == inp.session_id).with_for_update()
-            )
-        ).first()
-        if db_session is None:
-            db_session = ChatSession(
-                id=inp.session_id,
-                user_id=inp.user_id,
-                title=DEFAULT_SESSION_TITLE,
-            )
-            db.add(db_session)
-            await db.flush()
-        elif db_session.user_id != inp.user_id or db_session.is_archived:
-            raise PermissionError("无权访问该会话")
+    Args:
+        hidden_rows: 当前轮次按保存顺序排列的原生执行轨迹。
+        answer_row: 展示回答及本轮终态。
 
-        unfinished = (await db.exec(select(ChatRunRow).where(
-            ChatRunRow.session_id == inp.session_id,
-            ChatRunRow.status.in_(["queued", "running"]),
-        ))).all()
-        recovered: list[str] = []
-        for row in unfinished:
-            hooks = _active_runs.get(row.id)
-            if hooks is None or hooks.state.status in {"queued", "running"}:
-                raise RunAlreadyActive("当前回答尚未完成，请稍候")
-            # 上次写库失败但进程已结束：数据库恢复后先补写失败终态。
-            row.sqlmodel_update(hooks.state.model_dump(exclude={"run_id"}))
-            row.finished_at = now_utc()
-            db.add(row)
-            recovered.append(row.id)
-
-        prior_count = int(
-            (
-                await db.exec(
-                    select(func.count())
-                    .select_from(ChatMessage)
-                    .where(
-                        ChatMessage.session_id == inp.session_id,
-                        ChatMessage.role == "user",
-                    )
+    Returns:
+        有序正文与工具块，无展示内容时返回 None。
+    """
+    blocks: list[MessageBlockResp] = []
+    steps: dict[tuple[str, str | None, str], ToolStepResp] = {}
+    for row in hidden_rows:
+        data = row.model_message.get("data") if isinstance(row.model_message, dict) else None
+        if not isinstance(data, dict):
+            continue
+        extra = data.get("additional_kwargs", {})
+        agent = extra.get("agent", "tutor")
+        parent_call_id = extra.get("parent_call_id")
+        if row.role == repo.ROLE_ASSISTANT:
+            if agent == "tutor" and row.content.strip():
+                blocks.append(MessageBlockResp(type="text", text=row.content))
+            for call in data.get("tool_calls", []):
+                if not call.get("id"):
+                    continue  # 无效调用没有可配对标识，不生成伪造工具记录。
+                step = ToolStepResp(
+                    call_id=call["id"],
+                    name=call["name"],
+                    agent=agent,
+                    parent_call_id=parent_call_id,
+                    args=preview_args(call["name"], call["args"]),
+                    status="cancelled" if answer_row.status == "cancelled" else "failed",
                 )
-            ).one()
-            or 0
-        )
-        inp.is_first_turn = prior_count == 0
-
-        msg = ChatMessage(
-            session_id=inp.session_id,
-            role="user",
-            content=content_blocks,
-        )
-        db.add(msg)
-        await db.flush()
-        await db.refresh(msg)
-        inp.user_message_id = int(msg.id or 0)
-
-        tokens = estimate_token_count(extract_content_text(content_blocks))
-        db_session.summary_token_count += tokens
-        db_session.ltm_token_count += tokens
-        db_session.ltm_message_count += 1
-        db_session.updated_at = now_utc()
-        db.add(db_session)
-
-        db.add(
-            ChatRunRow(
-                id=inp.run_id,
-                session_id=inp.session_id,
-                user_id=inp.user_id,
-                user_message_id=inp.user_message_id,
-                status="queued",
-                phase="queued",
-                phase_label="等待处理",
+                steps[(agent, parent_call_id, call["id"])] = step
+                if blocks and blocks[-1].type == "tools":
+                    blocks[-1].steps.append(step)
+                else:
+                    blocks.append(MessageBlockResp(type="tools", steps=[step]))
+        elif row.role == repo.ROLE_TOOL:
+            # 同名子代理可并行执行，必须连同父调用标识匹配，不能只按工具 ID 关联。
+            step = steps.get((agent, parent_call_id, data.get("tool_call_id")))
+            if step is None:
+                continue
+            step.result = row.content[:400]
+            step.status = extra.get(
+                "state", "failed" if data.get("status") == "error" else "completed"
             )
-        )
-
-    for run_id in recovered:
-        _active_runs.pop(run_id, None)
-    hooks = RunHooks(inp.run_id)
-    _active_runs[inp.run_id] = hooks
-    return hooks
+    if answer_row.content:
+        blocks.append(MessageBlockResp(type="text", text=answer_row.content))
+    return blocks or None
 
 
-async def save_run_result(
-    inp: AgentInput,
-    state: RunState,
-    new_messages: Sequence[Message] = (),
-) -> None:
-    """在单个数据库事务中一次性写入本轮新增消息链、会话记忆水位与运行终态快照。"""
-    async with session_scope() as db:
-        session = await db.get(ChatSession, inp.session_id)
-        if session is not None and session.user_id == inp.user_id and new_messages:
-            added_tokens = 0
-            for m in new_messages:
-                text = (m.content or "").strip()
-                content = [{"type": "text", "text": text}] if text else []
-                db.add(ChatMessage(
-                    session_id=inp.session_id,
-                    run_id=inp.run_id,
-                    role=m.role,
-                    content=content,
-                    tool_calls=[
-                        {"id": call.id, "name": call.name, "args": dict(call.args)}
-                        for call in m.tool_calls
-                    ] or None,
-                    tool_call_id=m.tool_call_id,
-                ))
-                added_tokens += estimate_token_count(text)
-
-            session.summary_token_count += added_tokens
-            session.ltm_token_count += added_tokens
-            session.ltm_message_count += len(new_messages)
-            session.updated_at = now_utc()
-            db.add(session)
-
-        row = await db.get(ChatRunRow, inp.run_id)
-        if row is not None:
-            row.sqlmodel_update(state.model_dump(exclude={"run_id"}))
-            row.finished_at = now_utc()
-            db.add(row)
-
-
-async def execute_chat_run(inp: AgentInput) -> None:
-    """准备依赖、执行循环、保存结果，最后发布终态并更新会话记忆。"""
-    hooks = _active_runs[inp.run_id]
-    hooks.task = asyncio.current_task()
-    new_messages: list[Message] = []
-    answer = ""
-    status: TerminalStatus = "completed"
-    error = ""
-    try:
-        if hooks.cancel_requested:
-            raise asyncio.CancelledError
-        async with asyncio.timeout(1800):
-            hooks.set_phase("preparing", "正在准备上下文")
-            messages = await build_turn_messages(inp)
-            tools = ToolRegistry(tools=build_tutor_tools(
-                user_id=inp.user_id,
-                username=inp.username,
-                session_id=inp.session_id,
-                on_subagent_progress=hooks.on_subagent_progress,
-            ))
-            result = await run_tutor_agent(
-                messages=messages,
-                llm=LLM(provider="text", temperature=0.7, max_tokens=8192),
-                registry=tools,
-                hooks=hooks,
-            )
-            answer = result.answer
-            new_messages = result.new_messages
-    except asyncio.CancelledError:
-        status, error = "cancelled", "用户停止生成"
-    except TimeoutError:
-        status, error = "failed", "运行超过 1800 秒"
-    except Exception as exc:
-        logger.exception("[ChatService] 运行失败 run_id=%s", inp.run_id)
-        status, error = "failed", str(exc)
-
-    # 保存期间继续显示运行状态，提交完成后才能宣布结束。
-    final_state = hooks.result_state(status, error)
-    hooks.state.steps = final_state.steps
-    hooks.set_phase("saving", "正在保存回答")
-    saved = False
-    try:
-        await save_run_result(inp, final_state, new_messages)
-        saved = True
-    except Exception as exc:
-        logger.exception("[ChatService] 保存终态失败 run_id=%s", inp.run_id)
-        final_state = hooks.result_state("failed", f"保存回答失败：{exc}")
-    finally:
-        hooks.state = final_state
-        hooks.publish()
-        hooks.task = None
-        # 保存失败时保留内存终态，避免重连后又看到数据库中的 queued。
-        if saved:
-            _active_runs.pop(inp.run_id, None)
-
-    if hooks.state.status == "completed":
-        post_jobs = [
-            compress_session(inp.user_id, inp.session_id),
-            update_long_term_memory(inp.user_id, inp.session_id, inp.effective_question, answer),
-            record_dialogue_event(inp.user_id, inp.session_id),
-        ]
-        if inp.is_first_turn:
-            post_jobs.append(generate_session_title(
-                user_id=inp.user_id,
-                session_id=inp.session_id,
-                first_message=inp.effective_question,
-            ))
-        for result in await asyncio.gather(*post_jobs, return_exceptions=True):
-            if isinstance(result, BaseException):
-                logger.warning("[ChatService] 回答后任务失败: %s", result)
-
-
-def get_active_run(run_id: str) -> RunHooks | None:
-    """获取当前进程内正在活跃执行的 RunHooks。"""
-    return _active_runs.get(run_id)
-
-
-def run_state(row: ChatRunRow) -> RunState:
-    """将数据库 ChatRun 行（或活跃内存流）转换为前端所需的 RunState 快照。"""
-    active = _active_runs.get(row.id)
-    if active is not None:
-        return active.snapshot()
-
-    return RunState(
-        run_id=row.id,
-        status=row.status,
-        phase=row.phase,
-        phase_label=row.phase_label,
-        content=row.content,
-        error=row.error,
-        total_elapsed_ms=row.total_elapsed_ms,
-        steps=row.steps,
-        artifacts=row.artifacts,
-        sources=row.sources,
+def attachment_response(attachment: Attachment) -> AttachmentResp:
+    """将附件元数据转换为上传和去重查询共用的响应。"""
+    return AttachmentResp(
+        id=attachment.id,
+        filename=attachment.filename,
+        kind=attachment.kind,
+        mime=attachment.mime,
+        size=attachment.size,
+        text_length=len(attachment.text),
+        extract_error=attachment.extract_error,
+        download_url=f"/api/v1/attachments/{attachment.id}/download",
     )
 
 
-async def get_run_state(user_id: int, run_id: str) -> RunState | None:
-    """按用户权限读取指定运行的完整状态快照。"""
-    async with session_scope() as db:
-        row = (
-            await db.exec(
-                select(ChatRunRow).where(
-                    ChatRunRow.id == run_id,
-                    ChatRunRow.user_id == user_id,
+class AgentUnavailableError(Exception):
+    """主对话模型未配置或不可用异常（映射 HTTP 503）。"""
+
+
+class ConversationBusyError(Exception):
+    """同一会话已有正在执行的对话轮次冲突异常（映射 HTTP 409）。"""
+
+
+class EmptyQuestionError(Exception):
+    """用户提交纯空白提问内容异常（映射 HTTP 400）。"""
+
+
+class RegenerateUnavailableError(Exception):
+    """当前会话不满足最后一轮重新生成前置条件异常（映射 HTTP 400）。"""
+
+
+class ChatService:
+    """统一管理会话 CRUD、单轮流式对话生命周期、附件存取与工作区产物访问的应用服务。"""
+
+    def __init__(
+        self,
+        *,
+        agent: TutorAgent,
+        workspace_root: Path | None = None,
+        memory_root: Path | None = None,
+        vision: VisionClient | None = None,
+        planner_model: BaseChatModel | None = None,
+        max_attachments_per_message: int | None = None,
+    ) -> None:
+        """初始化业务依赖与进程内会话运行占用。"""
+        self._agent = agent
+        self._workspace_root = (workspace_root or settings.chat_workspace_dir).resolve()
+        self._memory_root = (memory_root or settings.memory_dir).resolve()
+        self._vision = vision
+        self._planner_model = planner_model
+        self._max_attachments = max_attachments_per_message or settings.chat.max_attachments_per_message
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._closing = False
+
+    async def create_conversation(
+        self, session: AsyncSession, user_id: str, title: str = ""
+    ) -> ConversationResp:
+        """创建会话并校验响应字段。
+
+        Args:
+            session: 当前请求的数据库会话。
+            user_id: 会话所属用户。
+            title: 初始标题。
+
+        Returns:
+            包含模型上下文窗口的会话响应。
+        """
+        conversation = await repo.create_conversation(session, user_id, title)
+        await session.commit()
+        response = ConversationResp.model_validate(conversation, from_attributes=True)
+        response.context_window = settings.text_model.context_window
+        response.context_breakdown = response.context_breakdown if conversation.context_breakdown else None
+        return response
+
+    async def list_conversations(
+        self, session: AsyncSession, user_id: str, limit: int = 50
+    ) -> list[ConversationResp]:
+        """按最近活跃时间倒序列出用户会话。
+
+        Args:
+            session: 当前请求的数据库会话。
+            user_id: 会话所属用户。
+            limit: 返回数量上限。
+
+        Returns:
+            包含模型上下文窗口的会话响应列表。
+        """
+        rows = await repo.list_conversations(session, user_id, limit)
+        responses: list[ConversationResp] = []
+        for conversation in rows:
+            response = ConversationResp.model_validate(conversation, from_attributes=True)
+            response.context_window = settings.text_model.context_window
+            response.context_breakdown = response.context_breakdown if conversation.context_breakdown else None
+            responses.append(response)
+        return responses
+
+    async def delete_conversation(self, session: AsyncSession, conversation_id: str, user_id: str) -> None:
+        """在会话行锁内校验占用并软删除，避免删除与启动任务并发。"""
+        conversation = await repo.get_conversation(session, conversation_id, user_id, lock=True)
+        if await repo.get_active_run(session, conversation_id) is not None:
+            raise ConversationBusyError("会话正在运行，请等待本轮结束")
+        conversation.deleted_at = utcnow()
+        session.add(conversation)
+        await session.commit()
+
+    async def list_messages(
+        self,
+        session: AsyncSession,
+        conversation_id: str,
+        user_id: str,
+        limit: int = 0,
+    ) -> list[MessageResp]:
+        """查询会话可见问答历史，按时间顺序还原工具与前文块并批量装配内联附件摘要。"""
+        await repo.get_conversation(session, conversation_id, user_id)
+        rows = await repo.list_messages(session, conversation_id)
+
+        entries: list[tuple[Message, list[Message]]] = []
+        pending_hidden: list[Message] = []
+        # 隐藏消息属于随后出现的助手回答；遇到新提问时清空，避免跨轮拼接时间线。
+        for row in rows:
+            if not row.visible:
+                pending_hidden.append(row)
+            elif row.role == repo.ROLE_USER:
+                pending_hidden = []
+                entries.append((row, []))
+            else:
+                entries.append((row, pending_hidden))
+                pending_hidden = []
+
+        if limit > 0:
+            entries = entries[:limit]
+
+        all_ids = [aid for message, _ in entries for aid in (message.attachment_ids or [])]
+        # 一次查询历史页涉及的全部附件，避免每条消息分别访问数据库。
+        attachments = await repo.find_attachments(session, user_id, conversation_id, all_ids)
+        attachments_by_id = {row.id: row for row in attachments}
+
+        messages: list[MessageResp] = []
+        for message, hidden in entries:
+            attachment_briefs = [
+                AttachmentBrief(
+                    id=attachments_by_id[aid].id,
+                    filename=attachments_by_id[aid].filename,
+                    kind=attachments_by_id[aid].kind,
+                    mime=attachments_by_id[aid].mime,
+                    size=attachments_by_id[aid].size,
+                    download_url=f"/api/v1/attachments/{attachments_by_id[aid].id}/download",
+                )
+                for aid in (message.attachment_ids or [])
+                if aid in attachments_by_id
+            ]
+            messages.append(
+                MessageResp(
+                    id=int(message.id or 0),
+                    role=message.role,
+                    content=message.content,
+                    status=message.status,
+                    tokens=message.tokens,
+                    attachment_ids=message.attachment_ids or None,
+                    attachments=attachment_briefs or None,
+                    blocks=build_message_blocks(hidden, message) if message.role == repo.ROLE_ASSISTANT else None,
+                    created_at=message.created_at,
                 )
             )
-        ).first()
-    if row is None:
-        return None
-    return run_state(row)
+        return messages
 
-
-async def cancel_run(user_id: int, run_id: str) -> str | None:
-    """校验归属后请求取消；保存结果期间不再打断任务。"""
-    state = await get_run_state(user_id, run_id)
-    if state is None:
-        return None
-    hooks = _active_runs.get(run_id)
-    if hooks is None or state.status not in {"queued", "running"}:
-        return state.status
-    if state.phase == "saving":
-        return "saving"
-    if not hooks.cancel_requested:
-        hooks.cancel_requested = True
-        hooks.set_phase("cancelling", "正在停止")
-        if hooks.task is not None:
-            hooks.task.cancel()
-    return "cancelling"
-
-
-async def mark_interrupted_runs() -> int:
-    """服务启动时将上次进程遗留的 queued/running 运行标记为 interrupted。"""
-    async with session_scope() as db:
-        result = await db.execute(
-            select(ChatRunRow).where(ChatRunRow.status.in_(["queued", "running"]))
-        )
-        runs = list(result.scalars().all())
-        for run in runs:
-            run.status = "interrupted"
-            run.phase = "interrupted"
-            run.phase_label = "服务重启，运行已中断"
-            run.error = "服务重启，运行已中断"
-            db.add(run)
-        return len(runs)
-
-
-async def list_sessions(user_id: int, limit: int = 20) -> list[ChatSession]:
-    """按最后更新时间倒序查询用户的活跃会话列表。"""
-    async with session_scope() as db:
-        stmt = (
-            select(ChatSession)
-            .where(
-                ChatSession.user_id == user_id,
-                ChatSession.is_archived == False,  # noqa: E712
+    async def save_result(
+        self, conversation: Conversation, result: RunResult, *, user_message_id: int, regenerate: bool
+    ) -> None:
+        """原子保存业务历史和快照；重新生成只有成功后才能替换旧记录。"""
+        if regenerate and result.status != STATUS_COMPLETED:
+            return
+        answer_message = result.final_message
+        answer_row = (
+            repo.to_message_row(answer_message, result.status, visible=True)
+            if answer_message is not None and result.status == STATUS_COMPLETED
+            else Message(
+                role=repo.ROLE_ASSISTANT,
+                content=result.partial_text or result.error or "[本轮生成已停止]",
+                status=result.status,
+                visible=True,
             )
-            .order_by(ChatSession.updated_at.desc())
-            .limit(limit)
         )
-        return list((await db.exec(stmt)).all())
+        transcript = [
+            repo.to_message_row(
+                message, message.additional_kwargs.get("state", STATUS_COMPLETED), visible=False
+            )
+            for message in result.transcript
+            if not (
+                answer_message is not None
+                and message.id == answer_message.id
+                and isinstance(message, AIMessage)
+                and message.additional_kwargs.get("agent") == "tutor"
+            )
+        ]
+        async with session_scope() as session:
+            current = await repo.get_conversation(session, conversation.id, conversation.user_id)
+            if result.context_messages is None:
+                # 准备失败时未发出新的模型请求，不能以默认零值覆盖仍然有效的展示统计。
+                result.context_tokens = current.context_tokens
+                result.context_breakdown = current.context_breakdown
+            if regenerate:
+                await repo.delete_messages_after(session, conversation.id, user_message_id)
+            await repo.save_run(
+                session,
+                current,
+                transcript,
+                answer_row,
+                context_messages=dump_messages(result.context_messages)
+                if result.context_messages is not None
+                else current.context_messages,
+                context_tokens=result.context_tokens,
+                context_breakdown=result.context_breakdown,
+            )
+            result.message_id = answer_row.id
 
-
-async def create_session(user_id: int, title: str = DEFAULT_SESSION_TITLE) -> ChatSession:
-    """为用户创建一条新会话并立即持久化。"""
-    async with session_scope() as db:
-        chat_session = ChatSession(
-            id=str(uuid4()),
-            user_id=user_id,
-            title=(title or DEFAULT_SESSION_TITLE)[:TITLE_MAX_LENGTH],
-        )
-        db.add(chat_session)
-        await db.flush()
-        await db.refresh(chat_session)
-        return chat_session
-
-
-async def archive_session(user_id: int, session_id: str) -> bool:
-    """将指定会话标记为已归档。"""
-    async with session_scope() as db:
-        chat_session = (
-            await db.exec(
-                select(ChatSession).where(
-                    ChatSession.id == session_id,
-                    ChatSession.user_id == user_id,
+    async def start_run(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: str,
+        conversation_id: str,
+        question: str | None,
+        attachment_ids: list[str],
+        enable_thinking: bool,
+    ) -> AgentRun:
+        """在同一事务中校验会话、保存提问并注册运行，提交后启动后台任务。"""
+        if self._closing or not self._agent.enabled:
+            raise AgentUnavailableError("对话能力未启用")
+        conversation = await repo.get_conversation(session, conversation_id, user_id, lock=True)
+        if await repo.get_active_run(session, conversation_id) is not None:
+            raise ConversationBusyError("会话正在运行，请等待本轮结束")
+        regenerate = question is None
+        if regenerate:
+            user_message = await repo.get_last_user_message(session, conversation_id)
+            if user_message is None or user_message.input_context is None:
+                raise RegenerateUnavailableError("该会话缺少可重新生成的输入快照")
+            question = user_message.content
+            attachment_ids = user_message.attachment_ids or []
+        if not question.strip():
+            raise EmptyQuestionError("问题内容不能为空")
+        attachment_ids = list(dict.fromkeys(item.strip() for item in attachment_ids if item.strip()))
+        if len(attachment_ids) > self._max_attachments:
+            raise InvalidUploadError(f"单条消息最多附带 {self._max_attachments} 个附件")
+        if conversation.context_messages is None:
+            raise RegenerateUnavailableError("会话缺少有效上下文，请修复后继续；历史与文件仍可查看")
+        attachments = await repo.find_attachments(session, user_id, conversation_id, attachment_ids)
+        if len(attachments) != len(attachment_ids):
+            raise repo.AttachmentNotFoundError("附件不存在或不属于当前用户和会话")
+        run = AgentRun(user_id=user_id, conversation_id=conversation_id, active_key=conversation_id)
+        session.add(run)
+        try:
+            if not regenerate:
+                first_turn = await repo.get_last_user_message(session, conversation_id) is None
+                user_message = await repo.save_user_turn(
+                    session, conversation, content=question,
+                    attachment_ids=attachment_ids or None,
+                    input_context=conversation.context_messages,
+                    auto_title=re.sub(r"\s+", " ", question).strip()[:20] if first_turn else None,
                 )
-            )
-        ).first()
-        if chat_session is None:
-            return False
-        chat_session.is_archived = True
-        chat_session.updated_at = now_utc()
-        db.add(chat_session)
-        return True
+            await session.commit()
+        except IntegrityError as exc:
+            await session.rollback()
+            if await repo.get_active_run(session, conversation_id) is None:
+                raise
+            raise ConversationBusyError("会话正在运行，请等待本轮结束") from exc
+        for entity in [conversation, run, user_message, *attachments]:
+            session.expunge(entity)
+        if self._closing:
+            await self._finish_run(run.id, "interrupted", "服务已关闭；未自动重放命令")
+            raise AgentUnavailableError("服务正在关闭")
+        task = asyncio.create_task(self._run(
+            run.id, conversation=conversation, user_message=user_message, attachments=attachments,
+            enable_thinking=enable_thinking, regenerate=regenerate,
+        ), name=f"agent-run:{run.id}")
+        self._tasks[run.id] = task
 
+        def release(finished: asyncio.Task[None]) -> None:
+            """统一移除已结束任务，并记录未能提交终态的系统错误。"""
+            self._tasks.pop(run.id, None)
+            if not finished.cancelled() and (error := finished.exception()) is not None:
+                logger.opt(exception=error).error("运行收尾失败 run_id={}", run.id)
 
-async def update_session_title(user_id: int, session_id: str, title: str) -> bool:
-    """更新指定会话的标题。"""
-    cleaned = (title or "").strip()[:TITLE_MAX_LENGTH]
-    if not cleaned:
-        return False
-    async with session_scope() as db:
-        chat_session = (
-            await db.exec(
-                select(ChatSession).where(
-                    ChatSession.id == session_id,
-                    ChatSession.user_id == user_id,
-                )
-            )
-        ).first()
-        if chat_session is None:
-            return False
-        chat_session.title = cleaned
-        chat_session.updated_at = now_utc()
-        db.add(chat_session)
-        return True
+        task.add_done_callback(release)
+        return run
 
+    async def start(self) -> None:
+        """启动时结束遗留运行，不自动重复执行有副作用的命令。"""
+        async with session_scope() as session:
+            runs = (await session.exec(select(AgentRun).where(AgentRun.active_key.is_not(None)))).all()
+            for run in runs:
+                run.status, run.active_key, run.finished_at = "interrupted", None, utcnow()
+                run.error = "服务已重启；请检查工作区和日志后继续，未自动重放命令"
+                session.add(run)
+            commands = (await session.exec(select(CommandExecution).where(CommandExecution.status == "running"))).all()
+            for command in commands:
+                command.status = "interrupted"
+                session.add(command)
+                session.add(RunEvent(run_id=command.run_id, name="execution", data={
+                    "id": command.id, "command": command.command, "status": "interrupted",
+                    "elapsed_ms": command.elapsed_ms, "exit_code": command.exit_code,
+                }))
 
-async def get_history(
-    *,
-    user_id: int,
-    session_id: str | None = None,
-    limit: int = 50,
-) -> list[ChatMessageItem]:
-    """查询会话历史并附带对应的 Agent 运行快照，仅返回 user 与最终 assistant 消息。"""
-    target_session_id = session_id
-    if not target_session_id:
-        recent = await list_sessions(user_id=user_id, limit=1)
-        if not recent:
-            return []
-        target_session_id = recent[0].id
+    async def close(self) -> None:
+        """取消并等待应用持有的任务，尚未开始的运行也通过统一入口提交中断状态。"""
+        self._closing = True
+        tasks = dict(self._tasks)
+        for task in tasks.values():
+            if not task.cancelling():
+                task.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+        for run_id in tasks:
+            await self._finish_run(run_id, "interrupted", "服务已关闭；未自动重放命令")
 
-    async with session_scope() as db:
-        messages = list(
-            reversed(
-                (
-                    await db.exec(
-                        select(ChatMessage)
-                        .join(ChatSession, ChatSession.id == ChatMessage.session_id)
-                        .where(
-                            ChatSession.user_id == user_id,
-                            ChatSession.is_archived == False,  # noqa: E712
-                            ChatMessage.session_id == target_session_id,
-                            ChatMessage.role == "user",
-                        )
-                        .order_by(ChatMessage.id.desc())
-                        .limit((limit + 1) // 2)
+    async def get_run(self, user_id: str, run_id: str) -> AgentRun:
+        """只允许读取当前用户未删除会话的运行。"""
+        async with session_scope() as session:
+            run = await session.get(AgentRun, run_id)
+            if run is None or run.user_id != user_id:
+                raise repo.ConversationNotFoundError()
+            await repo.get_conversation(session, run.conversation_id, user_id)
+            return run
+
+    async def latest_run(self, user_id: str, conversation_id: str) -> AgentRun | None:
+        """恢复页面时获取最近运行，包括已经结束但尚未消费的结果。"""
+        async with session_scope() as session:
+            await repo.get_conversation(session, conversation_id, user_id)
+            return (await session.exec(select(AgentRun).where(
+                AgentRun.conversation_id == conversation_id,
+            ).order_by(AgentRun.created_at.desc()).limit(1))).first()
+
+    async def cancel_run(self, user_id: str, run_id: str) -> AgentRun:
+        """验证归属并等待取消清理，已经结束的运行直接返回原有终态。"""
+        run = await self.get_run(user_id, run_id)
+        if run.active_key is None:
+            return run
+        task = self._tasks.get(run_id)
+        if task is not None:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+            await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+        return await self._finish_run(run_id, "cancelled", "任务已停止")
+
+    async def _finish_run(
+        self, run_id: str, status: str, error: str = "", events: list[RunEvent] | None = None,
+    ) -> AgentRun:
+        """原子提交事件与运行终态；重复取消或服务关闭不能覆盖已经完成的结果。"""
+        async with session_scope() as session:
+            run = await session.get(AgentRun, run_id, with_for_update=True)
+            if run.active_key is not None:
+                run.status, run.error = status, error
+                run.active_key, run.finished_at = None, utcnow()
+                session.add(run)
+                session.add_all(events or [])
+            return run
+
+    async def _run(
+        self, run_id: str, *, conversation: Conversation, user_message: Message,
+        attachments: list[Attachment], enable_thinking: bool, regenerate: bool,
+    ) -> None:
+        """执行唯一的准备、推理和收尾流程，事件观察者不参与任务生命周期。"""
+        result = RunResult()
+        pending: list[RunEvent] = []
+        last_flush = time.monotonic()
+        started = last_flush
+        backend = None
+        memory_path = None
+        memory_before = None
+        stage, stage_started = "会话初始化", started
+        deadline = asyncio.timeout(settings.chat.run_timeout)
+        run_log = logger.bind(user_id=conversation.user_id, conversation_id=conversation.id)
+
+        async def emit(name: str, data: dict[str, Any]) -> None:
+            """有界批量提交正文，阶段变化立即可见。"""
+            nonlocal last_flush
+            pending.append(RunEvent(run_id=run_id, name=name, data=data))
+            if name in {"progress", "error"} or len(pending) >= 32 or time.monotonic() - last_flush >= .1:
+                async with session_scope() as session:
+                    session.add_all(pending)
+                pending.clear()
+                last_flush = time.monotonic()
+
+        try:
+            async with session_scope() as session:
+                run = await session.get(AgentRun, run_id)
+                run.status = "running"
+                session.add(run)
+            async with deadline:
+                await emit("progress", {
+                    "type": "progress", "agent": "tutor", "call_id": "prepare", "phase": "prepare",
+                    "name": "准备上下文与附件", "state": "running", "elapsed_ms": 0,
+                })
+                async with session_scope() as session:
+                    memory_path = await profile_service.ensure_memory(
+                        session, conversation.user_id, self._memory_root,
                     )
-                ).all()
-            )
-        )
-        if not messages:
-            return []
-        runs = (
-            await db.exec(
-                select(ChatRunRow).where(
-                    ChatRunRow.user_id == user_id,
-                    ChatRunRow.user_message_id.in_([message.id for message in messages]),
+                stage, stage_started = "上下文恢复", time.monotonic()
+                history = load_messages(user_message.input_context)
+                memory_before = memory_path.read_bytes()
+                principal = ChatPrincipal(
+                    conversation.user_id, conversation.id,
+                    safe_join(self._workspace_root, conversation.user_id, conversation.id), memory_path.parent,
                 )
-            )
-        ).all()
-
-    runs_by_message = {run.user_message_id: run for run in runs}
-    result: list[ChatMessageItem] = []
-    for message in messages:
-        result.append(
-            ChatMessageItem(
-                id=message.id,
-                role="user",
-                content=message.content,
-                created_at=message.created_at,
-            )
-        )
-        run = runs_by_message.get(message.id)
-        if run is not None:
-            state = run_state(run)
-            result.append(
-                ChatMessageItem(
-                    id=-message.id,
-                    role="assistant",
-                    content=[{"type": "text", "text": state.content}] if state.content else [],
-                    run=state.model_dump(),
-                    created_at=run.created_at,
+                backend = build_backend(
+                    principal, skills_dir=settings.skills_dir, shell_timeout=settings.chat.shell_timeout,
+                    record_execution=partial(self.record_execution, run_id),
                 )
+                stage, stage_started = "附件准备", time.monotonic()
+                async with session_scope() as session:
+                    prepared = await prepare_turn(
+                        session, principal=principal, history=history, question=user_message.content,
+                        attachments=attachments, workspace_root=self._workspace_root,
+                        vision=self._vision, planner_model=self._planner_model, enable_thinking=enable_thinking,
+                    )
+                await emit("progress", {
+                    "type": "progress", "agent": "tutor", "call_id": "prepare", "phase": "prepare",
+                    "name": "准备上下文与附件", "state": "completed", "elapsed_ms": int((time.monotonic() - started) * 1000),
+                })
+                stage, stage_started = "Agent 执行", time.monotonic()
+                async with aclosing(self._agent.stream_run(prepared, result, backend)) as stream:
+                    async for name, data in stream:
+                        await emit(name, data)
+                if result.final_message is None or not extract_message_text(result.final_message.content).strip():
+                    raise ValueError("Agent 未返回有效的最终回答")
+                result.context_messages = [*result.context_messages, result.final_message]
+                result.status = STATUS_COMPLETED
+        except asyncio.CancelledError:
+            result.status = STATUS_CANCELLED
+            run_log.info("对话已取消 stage={}；原因：收到显式停止或服务关闭信号", stage)
+        except Exception as exc:
+            result.status = STATUS_FAILED
+            result.error, retryable = format_run_error(exc)
+            reason = f"整轮执行达到 {settings.chat.run_timeout:g} 秒上限" if deadline.expired() else error_reason(exc)
+            run_log.opt(exception=exc).error(
+                "对话执行终止\n    原因：{}\n    发生阶段：{}\n    整轮耗时：{:.2f} 秒\n    阶段耗时：{:.2f} 秒\n    异常类型：{}",
+                reason, stage, time.monotonic() - started, time.monotonic() - stage_started, type(exc).__name__,
             )
-    return result[-limit:]
+            await emit("error", {"message": result.error, "retryable": retryable})
+        finally:
+            async def finalize() -> None:
+                """等待实际资源释放与回答保存，再原子发布终态。"""
+                phase = "资源清理"
+                save_deadline = None
+                try:
+                    if backend is not None:
+                        await backend.close()
+                    phase = "结果保存"
+                    save_deadline = asyncio.timeout(10)
+                    async with save_deadline:
+                        await self.save_result(conversation, result, user_message_id=user_message.id, regenerate=regenerate)
+                except Exception as exc:
+                    reason = f"{phase}达到 10 秒等待上限" if save_deadline is not None and save_deadline.expired() else error_reason(exc)
+                    run_log.opt(exception=exc).error("{}未完成；原因：{}", phase, reason)
+                    result.status, result.message_id, result.error = STATUS_FAILED, 0, "保存或清理对话结果失败"
+                if memory_path is not None:
+                    profile_deadline = asyncio.timeout(5)
+                    try:
+                        if memory_path.read_bytes() != memory_before:
+                            async with profile_deadline, session_scope() as session:
+                                await profile_service.sync_memory_from_disk(session, conversation.user_id, self._memory_root)
+                    except Exception as exc:
+                        reason = "画像同步达到 5 秒上限" if profile_deadline.expired() else error_reason(exc)
+                        run_log.opt(exception=exc).warning("画像同步未完成，已提交的对话结果保留；原因：{}", reason)
+                result.elapsed_ms = int((time.monotonic() - started) * 1000)
+                status = "interrupted" if self._closing and result.status != STATUS_COMPLETED else result.status
+                if result.message_id and status != "interrupted":
+                    pending.append(RunEvent(run_id=run_id, name="done", data={
+                        "message_id": result.message_id, "status": result.status, "elapsed_ms": result.elapsed_ms,
+                        "thinking_ms": result.thinking_ms, "context_tokens": result.context_tokens,
+                        "context_window": settings.text_model.context_window, "context_breakdown": result.context_breakdown,
+                        "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
+                        "total_tokens": result.total_tokens, "tool_calls": result.tool_calls or None,
+                    }))
+                elif result.error:
+                    pending.append(RunEvent(run_id=run_id, name="error", data={"message": result.error, "retryable": False}))
+                error = "服务已关闭；未自动重放命令" if status == "interrupted" else result.error
+                if status == STATUS_CANCELLED:
+                    error = "任务已停止"
+                await self._finish_run(run_id, status, error, pending)
+
+            cleanup = asyncio.create_task(finalize())
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                await cleanup
+
+    async def events(self, run: AgentRun, after: int) -> AsyncGenerator[tuple[int, str, dict[str, Any]], None]:
+        """为已验证归属的运行补发游标之后的事件，订阅取消不影响后台任务。"""
+        run_id = run.id
+        while True:
+            async with session_scope() as session:
+                run = await session.get(AgentRun, run_id)
+                rows = (await session.exec(select(RunEvent).where(
+                    RunEvent.run_id == run_id, RunEvent.id > after,
+                ).order_by(RunEvent.id).limit(100))).all()
+            for row in rows:
+                after = row.id
+                yield row.id, row.name, row.data
+            if not rows and run.active_key is None:
+                yield after, "end", {"status": run.status, "message": run.error}
+                return
+            await asyncio.sleep(.2)
+
+    async def record_execution(self, run_id: str, data: dict[str, Any]) -> None:
+        """记录通用命令起止信息，并发布可读取日志的执行标识。"""
+        async with session_scope() as session:
+            execution = await session.get(CommandExecution, data["id"])
+            if execution is None:
+                execution = CommandExecution(id=data["id"], run_id=run_id, command=data["command"])
+            execution.status = data["status"]
+            execution.exit_code = data.get("exit_code")
+            execution.elapsed_ms = data.get("elapsed_ms", 0)
+            session.add(execution)
+            session.add(RunEvent(run_id=run_id, name="execution", data=data))
+
+    async def execution_logs(self, user_id: str, execution_id: str, offset: int) -> dict[str, Any]:
+        """验证执行归属后按字节游标读取有限日志，避免整文件加载。"""
+        async with session_scope() as session:
+            execution = await session.get(CommandExecution, execution_id)
+            if execution is None:
+                raise repo.ConversationNotFoundError()
+        run = await self.get_run(user_id, execution.run_id)
+        path = safe_join(self._workspace_root, user_id, run.conversation_id, ".executions", execution_id + ".log")
+        def read() -> bytes:
+            """读取一个有界日志窗口。"""
+            with path.open("rb") as file:
+                file.seek(offset)
+                return file.read(65536)
+        content = await asyncio.to_thread(read)
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        output = decoder.decode(content, final=execution.status != "running" and len(content) < 65536)
+        offset += len(content) - len(decoder.getstate()[0])
+        elapsed = execution.elapsed_ms if execution.status != "running" else int((utcnow() - execution.created_at).total_seconds() * 1000)
+        return {"id": execution_id, "status": execution.status, "elapsed_ms": elapsed,
+                "output": output, "offset": offset}
 
 
-def clean_session_title(value: str) -> str:
-    """清理会话标题中的换行、引号与首尾标点并截断长度。"""
-    title = re.sub(r"[\r\n\t]+", " ", value or "").strip()
-    title = title.strip("`'\"“”‘’《》[]（）()，。！？!?：:；;、 ")
-    title = re.sub(r"\s+", " ", title)
-    return title[:TITLE_MAX_LENGTH]
+    async def lookup_attachment(
+        self, session: AsyncSession, *, user_id: str, conversation_id: str, sha256: str, size: int
+    ) -> AttachmentResp | None:
+        """先验证会话归属，仅复用当前会话内原件完整且大小一致的附件。"""
+        await repo.get_conversation(session, conversation_id, user_id)
+        attachment = await repo.find_attachment_by_hash(session, user_id, conversation_id, sha256)
+        await session.commit()
+        if attachment is None or attachment.size != size:
+            return None
+        if not await asyncio.to_thread(original_matches, attachment, self._workspace_root):
+            return None
+        return attachment_response(attachment)
 
+    async def upload_attachment(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: str,
+        conversation_id: str,
+        filename: str,
+        data: bytes,
+        sha256: str,
+    ) -> AttachmentResp:
+        """校验并保存原件，通过唯一约束收敛同会话内的并发上传。
 
-async def generate_session_title(user_id: int, session_id: str, first_message: str) -> bool:
-    """根据首条用户消息调用 LLM 生成简短中文会话标题。"""
-    fallback = clean_session_title(first_message) or DEFAULT_SESSION_TITLE
-    title = fallback
-    try:
-        llm = LLM(temperature=0.7, max_tokens=32)
-        resp = await llm.text(
-            [
-                SystemMessage(content="你是会话标题生成器。只输出一个简短中文标题，不要标点、引号或解释。"),
-                HumanMessage(content=f"为这段学习辅导对话生成标题，最多12个中文字符：\n{first_message}"),
-            ],
-            max_tokens=32,
+        Args:
+            session: 当前请求会话，提交及回滚由本操作负责。
+            user_id: 当前认证用户。
+            conversation_id: 已创建的目标会话。
+            filename: 原始展示名称，不用于物理文件命名。
+            data: 大小受限的原始文件字节。
+            sha256: 浏览器计算的摘要，必须与后端重算结果一致。
+
+        Returns:
+            新附件或复用的原附件；名称、解析缓存和 ID 保持一致。
+
+        Raises:
+            InvalidUploadError: 文件格式、大小或摘要不合法。
+            repo.ConversationNotFoundError: 会话不存在或不属于当前用户。
+        """
+        await repo.get_conversation(session, conversation_id, user_id)
+        ext = await asyncio.to_thread(validate_upload, filename, data, sha256)
+        attachment = await repo.find_attachment_by_hash(session, user_id, conversation_id, sha256)
+        await session.commit()  # 结束读取事务，磁盘操作不占用数据库连接。
+        if attachment is not None:
+            if not await asyncio.to_thread(original_matches, attachment, self._workspace_root):
+                await write_original(attachment, data, self._workspace_root)
+            return attachment_response(attachment)
+
+        attachment_id = str(uuid4())
+        kind = get_attachment_kind(ext)
+        width, height = get_image_size(data) if kind == "image" else (None, None)
+        attachment = Attachment(
+            id=attachment_id,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            filename=sanitize_filename(filename),
+            ext=ext,
+            kind=kind,
+            mime=guess_mime(filename),
+            size=len(data),
+            sha256=sha256,
+            stored=safe_join(
+                self._workspace_root, user_id, conversation_id, "attachments", f"{attachment_id}{ext}"
+            )
+            .relative_to(self._workspace_root)
+            .as_posix(),
+            width=width,
+            height=height,
         )
-        title = clean_session_title(resp) or fallback
-    except Exception as exc:
-        logger.warning("[ChatService] 生成标题失败: user_id=%s session_id=%s err=%s", user_id, session_id, exc)
+        candidate = get_attachment_path(attachment, self._workspace_root)
+        try:
+            await write_original(attachment, data, self._workspace_root)
+            session.add(attachment)
+            await session.flush()
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            candidate.unlink(missing_ok=True)
+            # 并发首传只有唯一约束冲突才可复用；其他完整性错误必须继续向外传播。
+            winner = await repo.find_attachment_by_hash(session, user_id, conversation_id, sha256)
+            if winner is None:
+                raise
+            await session.commit()
+            if not await asyncio.to_thread(original_matches, winner, self._workspace_root):
+                await write_original(winner, data, self._workspace_root)
+            attachment = winner
+        except BaseException:
+            candidate.unlink(missing_ok=True)
+            await session.rollback()
+            raise
+        logger.info("附件已保存 conversation_id={} attachment_id={} size={}", conversation_id, attachment.id, attachment.size)
+        return attachment_response(attachment)
 
-    async with session_scope() as db:
-        chat_session = (
-            await db.exec(
-                select(ChatSession).where(
-                    ChatSession.id == session_id,
-                    ChatSession.user_id == user_id,
-                )
+    async def get_attachment_file(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: str,
+        attachment_id: str,
+    ) -> tuple[Attachment, Path]:
+        """校验附件用户归属并返回物理文件路径供安全下载。"""
+        attachment = await repo.get_attachment_for_user(session, attachment_id, user_id)
+        path = get_attachment_path(attachment, self._workspace_root)
+        if not path.is_file():
+            raise FileNotFoundError("附件原件已丢失")
+        return attachment, path
+
+    async def list_workspace(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: str,
+        conversation_id: str,
+    ) -> list[WorkspaceFileResp]:
+        """校验会话归属后递归列出 output 目录内的可下载文件。"""
+        await repo.get_conversation(session, conversation_id, user_id)
+        entries = list_workspace_files(self._workspace_root, user_id, conversation_id)
+        return [
+            WorkspaceFileResp(
+                name=entry.name,
+                path=entry.path,
+                size=entry.size,
+                modified_at=entry.modified_at,
+                download_url=f"/api/v1/workspaces/{quote(conversation_id, safe='')}/files/{quote(entry.path, safe='/')}",
             )
-        ).first()
-        if not chat_session:
-            return False
-        chat_session.title = title[:TITLE_MAX_LENGTH]
-        chat_session.updated_at = now_utc()
-        db.add(chat_session)
-    return True
+            for entry in entries
+        ]
 
-
-async def record_dialogue_event(user_id: int, session_id: str) -> None:
-    """记录本轮辅导学习事件，供画像与评估更新使用。"""
-    async with session_scope() as db:
-        summary = (await db.exec(select(ChatSessionSummaryBlock.summary_markdown).where(
-            ChatSessionSummaryBlock.session_id == session_id,
-        ).order_by(ChatSessionSummaryBlock.block_index.desc()).limit(1))).first()
-        await EvaluationService().record_event(db, user_id=user_id, payload=LearningEventCreate(
-            module=MODULE_CHAT, entity_id=session_id, event_type=CHAT_DIALOGUE,
-            event_metadata={"summary_length": len(summary or ""), "turn_count": 1},
-        ))
+    async def get_workspace_file(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: str,
+        conversation_id: str,
+        filename: str,
+    ) -> Path:
+        """校验会话归属与安全路径后返回工作区产物物理路径。"""
+        await repo.get_conversation(session, conversation_id, user_id)
+        return resolve_workspace_file(self._workspace_root, user_id, conversation_id, filename)

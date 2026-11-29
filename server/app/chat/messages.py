@@ -1,0 +1,144 @@
+"""消息协议转换、展示预览和思考清理；不推断摘要覆盖边界。"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    ToolMessage,
+    message_to_dict,
+    messages_from_dict,
+)
+
+_REASONING_BLOCK_TYPES = frozenset({"thinking", "reasoning", "reasoning_content"})
+
+
+def extract_message_text(content: Any) -> str:
+    """从 LangChain 消息或流式分片的 content 字段中提取纯文本（忽略思考块与非文本块）。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        # 正文提取只接纳字符串和 text 块，避免图片信息或推理块混进最终回答。
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text") or ""))
+        return "".join(parts)
+    return ""
+
+
+def extract_reasoning_text(msg: BaseMessage) -> str:
+    """从消息或分片的 `additional_kwargs` / 内容块中提取思考过程文本。"""
+    # 扩展字段与内容块可能同时出现，优先使用扩展字段并直接返回，避免重复拼接思考。
+    for key in ("reasoning_content", "reasoning"):
+        val = msg.additional_kwargs.get(key)
+        if isinstance(val, str) and val:
+            return val
+    if isinstance(msg.content, list):
+        parts: list[str] = []
+        for block in msg.content:
+            if isinstance(block, dict) and block.get("type") in _REASONING_BLOCK_TYPES:
+                text = block.get("thinking") or block.get("reasoning") or block.get("text")
+                if isinstance(text, str) and text:
+                    parts.append(text)
+        return "".join(parts)
+    return ""
+
+
+def dump_messages(messages: list[BaseMessage]) -> list[dict[str, Any]]:
+    """以框架格式保存消息，在序列化副本中剥离历史思考正文。
+
+    Args:
+        messages: 待持久化的原生消息，不修改实时流或同轮工具调用使用的原对象。
+
+    Returns:
+        保留角色、ID、工具协议和元数据的框架消息字典。
+    """
+    serialized = []
+    for message in messages:
+        item = message_to_dict(message)
+        if isinstance(message, AIMessage):
+            # 框架已创建独立字典，直接清理即可，不再复制整条消息对象。
+            data = item["data"]
+            data["additional_kwargs"].pop("reasoning", None)
+            data["additional_kwargs"].pop("reasoning_content", None)
+            if isinstance(data["content"], list):
+                data["content"] = [
+                    block
+                    for block in data["content"]
+                    if not (
+                        isinstance(block, dict)
+                        and block.get("type") in _REASONING_BLOCK_TYPES | {"redacted_thinking"}
+                    )
+                ]
+        serialized.append(item)
+    return serialized
+
+
+class ContextDataError(ValueError):
+    """原生上下文损坏，禁止通过空历史或纯文本继续运行。"""
+
+
+def load_messages(raw: list[dict[str, Any]]) -> list[BaseMessage]:
+    """严格恢复原生消息，损坏或工具关联不合法时直接报错。"""
+    try:
+        messages = messages_from_dict(raw)
+        validate_messages(messages)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ContextDataError("会话上下文数据损坏，请修复后继续；历史与文件仍保留") from exc
+    return messages
+
+
+def validate_messages(messages: Sequence[BaseMessage]) -> None:
+    """检查模型输入中的工具关联；不修补或删除损坏消息。"""
+    pending: set[str] = set()
+    seen: set[str] = set()
+    for message in messages:
+        if isinstance(message, ToolMessage):
+            if message.tool_call_id not in pending:
+                raise ValueError("上下文包含无对应调用或重复返回的工具结果")
+            pending.remove(message.tool_call_id)
+        else:
+            if pending:
+                raise ValueError("上下文的工具调用尚未完整返回")
+            if isinstance(message, AIMessage):
+                for call in message.tool_calls:
+                    call_id = call.get("id")
+                    if not call_id or not call.get("name") or call_id in seen:
+                        raise ValueError("上下文包含无效或重复的工具调用 ID")
+                    pending.add(call_id)
+                    seen.add(call_id)
+    if pending:
+        raise ValueError("上下文末尾存在未完成工具调用")
+
+
+def preview_args(
+    name: str,
+    args: dict[str, Any],
+) -> dict[str, Any]:
+    """为日志和前端保留原始参数结构，只截短长文本字段；Todo 清单保持完整。
+
+    Args:
+        name: 原始工具名称，用于选择 Todo 展示规则。
+        args: 原始工具参数，不修改执行时使用的内容。
+
+    Returns:
+        可同时用于日志和进度事件的结构化参数预览。
+    """
+
+    def clean(value: Any) -> Any:
+        """保留参数结构，仅截短长文本值。"""
+        if isinstance(value, str):
+            return value if name == "write_todos" or len(value) <= 300 else value[:300] + "…"
+        if isinstance(value, dict):
+            return {key: clean(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        return value
+
+    return clean(args)
