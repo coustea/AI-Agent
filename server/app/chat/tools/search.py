@@ -1,4 +1,4 @@
-"""联网检索工具构建；未配置供应商时返回 None，由 Agent 决定是否注册。"""
+"""联网检索工具构建；未配置 Tavily 凭据时返回 None，由 Agent 决定是否注册。"""
 
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ def build_web_search(cfg: AppSettings) -> BaseTool | None:
         Tavily 检索工具；未启用 Tavily 或缺少凭据时返回 None。
     """
     search = cfg.search
-    if search.provider != "tavily" or not search.api_key:
+    if not search.api_key:
         return None
     # 只向模型暴露 query 参数：完整供应商 Schema 的参数说明会占用大量请求预算，
     # 且多数高级参数在通用任务中并不需要。

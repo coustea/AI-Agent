@@ -4,17 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import openai
-from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
 from langchain_core.exceptions import (
     ModelAPIError,
@@ -22,7 +19,7 @@ from langchain_core.exceptions import (
     ModelRateLimitError,
     ModelTimeoutError,
 )
-from langchain_core.language_models import LanguageModelInput
+from langchain_core.language_models import BaseChatModel, LanguageModelInput
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 from langchain_openai import ChatOpenAI, StreamChunkTimeoutError
@@ -49,16 +46,7 @@ _TOOL_INDEX: ContextVar[_ToolIndex | None] = ContextVar("tool_index", default=No
 _FINISH_REASONS = frozenset({"stop", "tool_calls", "length", "content_filter", "function_call"})
 
 
-class ModelOutputTruncatedError(RuntimeError):
-    """模型输出达到上限，响应未完整结束。"""
-
-
-class ModelProtocolError(RuntimeError):
-    """模型流或工具调用协议不完整。"""
-
-
-# 模型调用与摘要调用共用的可重试异常，避免 SDK、Runnable 和中间件重复重试。
-# 鉴权、权限、模型不存在、上下文溢出和取消都不在此列：重试无法改变结果。
+# 模型调用和摘要共用的可重试异常；实际重试交给框架。
 RETRY_ERRORS = (
     ModelAPIError,
     ModelConnectionError,
@@ -69,124 +57,16 @@ RETRY_ERRORS = (
 )
 
 
-_PROXY_ENV_KEYS = (
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-)
+class ModelOutputTruncatedError(RuntimeError):
+    """模型输出达到上限，响应未完整结束。"""
 
 
-def _normalize_proxy_environment() -> None:
-    """规范化 HTTPX 可读取的代理环境变量。
-
-    HTTPX 使用 `socks5://` 表示 SOCKS5 代理，不识别部分客户端写入的
-    `socks://` 通用协议名。这里只修正协议名，不修改主机、端口、认证信息
-    或 HTTP/HTTPS 代理配置。
-    """
-    normalized_keys: list[str] = []
-    uses_socks5 = False
-
-    for key in _PROXY_ENV_KEYS:
-        value = os.environ.get(key)
-        if not value:
-            continue
-
-        try:
-            parsed = urlsplit(value.strip())
-        except ValueError as exc:
-            raise ValueError(f"代理环境变量 {key} 不是有效的 URL") from exc
-
-        if parsed.scheme.lower() == "socks":
-            value = urlunsplit(parsed._replace(scheme="socks5"))
-            os.environ[key] = value
-            parsed = urlsplit(value)
-            normalized_keys.append(key)
-
-        if parsed.scheme.lower() == "socks5":
-            uses_socks5 = True
-
-    if normalized_keys:
-        # 只记录变量名，不输出代理 URL，避免泄露代理认证信息。
-        logger.warning(
-            "检测到非标准 socks:// 代理协议，已规范化为 socks5://；环境变量：{}",
-            ", ".join(normalized_keys),
-        )
-
-    if uses_socks5:
-        try:
-            __import__("socksio")
-        except ImportError as exc:
-            raise RuntimeError(
-                "当前配置使用 SOCKS5 代理，但项目环境缺少 socksio。"
-                "请在 server 目录执行：uv add 'httpx[socks]'"
-            ) from exc
-
-
-def get_model_budget(cfg: AppSettings) -> tuple[int, int]:
-    """计算 Tutor 与 Worker 共用的输入与输出 Token 预算。
-
-    Args:
-        cfg: 运行配置。
-
-    Returns:
-        输入预算与输出预算，单位 Token。
-
-    Raises:
-        ValueError: 配置无法为输出预留空间。
-    """
-    config = cfg.agent.llm
-    output_budget = config.max_output_tokens
-    input_budget = min(
-        cfg.agent.context.working_tokens,
-        int(config.context_window * 0.95) - output_budget,
-    )
-    if input_budget <= 0 or output_budget <= 0:
-        raise ValueError("模型输入或输出预算配置无效：context_window 不足以容纳 max_output_tokens")
-    return input_budget, output_budget
-
-
-def get_explorer_budget(cfg: AppSettings) -> tuple[int, int]:
-    """计算 Explorer 独立的小输入与输出预算。
-
-    Args:
-        cfg: 运行配置。
-
-    Returns:
-        输入预算与输出预算，单位 Token。
-
-    Raises:
-        ValueError: 配置无法为输出预留空间。
-    """
-    config = cfg.agent.llm
-    output_budget = min(cfg.agent.context.explorer_max_output_tokens, config.max_output_tokens)
-    input_budget = min(
-        cfg.agent.context.explorer_working_tokens,
-        cfg.agent.context.working_tokens,
-        int(config.context_window * 0.95) - output_budget,
-    )
-    if input_budget <= 0 or output_budget <= 0:
-        raise ValueError("Explorer 预算配置无效：context_window 不足以容纳输出预算")
-    return input_budget, output_budget
+class ModelProtocolError(RuntimeError):
+    """模型流或工具调用协议不完整。"""
 
 
 def validate_model_response(message: AIMessage) -> None:
-    """在提交工具结果或摘要前校验模型响应是否完整结束。
-
-    参数无法解析的调用必须在此终止：框架只有在存在合法 `tool_calls` 时才会回到模型，
-    只有 `invalid_tool_calls` 的响应会直接结束图并留下一段空回答。这里抛出明确协议
-    错误，让用户看到真实原因并按可重试任务处理。参数格式合法但字段不符的调用不在此
-    终止，由工具参数校验返回错误回执，模型可以在同一轮修正。
-
-    Args:
-        message: 已完整聚合的模型响应。
-
-    Raises:
-        ModelOutputTruncatedError: 响应达到输出上限，内容被截断。
-        ModelProtocolError: 工具调用参数无法解析。
-    """
+    """在执行工具或提交摘要前校验聚合响应。"""
     if message.response_metadata.get("finish_reason") == "length":
         raise ModelOutputTruncatedError(
             "模型输出达到最大长度，响应未完整结束；请缩小本次输出规模后继续"
@@ -199,7 +79,6 @@ class ReasoningChatOpenAI(ChatOpenAI):
     """保留同一轮工具续写所需的原始思考字段的 OpenAI 兼容客户端。"""
 
     total_timeout: float = Field(default=300.0, gt=0, allow_inf_nan=False, exclude=True)
-    use_max_tokens: bool = Field(default=False, exclude=True)
     model_source: str = Field(default="", exclude=True)
 
     async def _astream(
@@ -209,22 +88,7 @@ class ReasoningChatOpenAI(ChatOpenAI):
         run_manager: AsyncCallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[ChatGenerationChunk]:
-        """限制每次流式请求总时长，并校验响应是否真正完整结束。
-
-        Args:
-            messages: 已准备好的模型输入。
-            stop: 提供给模型的停止序列。
-            run_manager: 框架传入的异步回调管理器。
-            **kwargs: 原样传递的模型请求参数。
-
-        Yields:
-            原始模型分片，不执行未完成的工具参数。
-
-        Raises:
-            ModelTimeoutError: 本次请求达到总时限。
-            ModelConnectionError: 流未收到合法 finish_reason。
-            ModelProtocolError: 工具参数残缺或分片无法归属到唯一调用。
-        """
+        """限定单次流式请求总时长并校验结束标记与原始工具参数。"""
         deadline = asyncio.timeout(self.total_timeout)
         chunks_received = 0
         finished = False
@@ -382,14 +246,15 @@ class ReasoningChatOpenAI(ChatOpenAI):
         stop: list[str] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """仅回传同轮工具思考，并使用配置中选定的输出字段。"""
+        """仅回传同轮工具思考，并统一使用供应商支持的 max_tokens 字段。"""
         messages = project_reasoning(self._convert_input(input_).to_messages(), self.model_source)
         # 先剥离历史思考，再让 SDK 转换图片、工具结果及正文块，以保留其标准编码。
         payload = super()._get_request_payload(messages, stop=stop, **kwargs)
-        # SDK 会重命名输出参数；最终请求按端点配置统一纠正，只保留一个预算字段。
-        limit = payload.pop("max_completion_tokens", payload.pop("max_tokens", None))
+        # 当前支持的 Spark、DeepSeek 与 llama.cpp Chat Completions 均使用 max_tokens。
+        # LangChain 新版本可能将其转换为 max_completion_tokens，这里统一恢复为供应商字段。
+        limit = payload.pop("max_completion_tokens", None)
         if limit is not None:
-            payload["max_tokens" if self.use_max_tokens else "max_completion_tokens"] = limit
+            payload["max_tokens"] = limit
         for raw, msg in zip(payload["messages"], messages, strict=True):
             if isinstance(msg, AIMessage):
                 for key in REASONING_FIELDS:
@@ -398,32 +263,52 @@ class ReasoningChatOpenAI(ChatOpenAI):
         return payload
 
 
-async def prepare_model_request(
-    request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    *, max_output_tokens: int,
-) -> ModelResponse:
-    """约束本次输出并在工具执行前校验响应协议完整性。
+def thinking_parameters(
+    provider: str,
+    model_name: str,
+    enable_thinking: bool,
+) -> dict[str, Any]:
+    """根据供应商和模型系列生成思考开关参数，不把供应商协议暴露给前端。"""
+    if provider in {"spark", "deepseek"}:
+        return {
+            "thinking": {
+                "type": "enabled" if enable_thinking else "disabled",
+            }
+        }
 
-    Args:
-        request: 即将发送的模型请求。
-        handler: 下游模型调用入口。
-        max_output_tokens: 当前 Agent 的输出上限。
+    if provider == "llamacpp":
+        name = model_name.lower().replace("_", "-")
+        if "qwen3" in name or "qwen-3" in name:
+            # Qwen3 的 llama.cpp Jinja 模板通过 enable_thinking 控制思考模式。
+            return {"chat_template_kwargs": {"enable_thinking": enable_thinking}}
 
-    Returns:
-        通过协议校验的模型响应。
+        # 其他本地模板遵循 llama.cpp 的 reasoning_effort 约定；
+        # none 关闭思考，其余值将思考强度交给模型模板决定。
+        return {"reasoning_effort": "high" if enable_thinking else "none"}
 
-    Raises:
-        ModelOutputTruncatedError: 响应达到输出上限，内容被截断。
-        ModelProtocolError: 工具调用参数无法解析。
-    """
-    response = await handler(request.override(model_settings={
-        **request.model_settings,
-        "max_tokens": min(max_output_tokens, request.model_settings.get("max_tokens", max_output_tokens)),
-    }))
-    for message in response.result:
-        if isinstance(message, AIMessage):
-            validate_model_response(message)
-    return response
+    raise ValueError(f"不支持的模型供应商: {provider}")
+
+
+def configure_model_thinking(
+    model: BaseChatModel,
+    cfg: AppSettings,
+    *,
+    enable_thinking: bool,
+) -> BaseChatModel:
+    """为当前请求浅拷贝模型配置，复用底层 HTTP 客户端而不修改共享实例。"""
+    if not isinstance(model, ReasoningChatOpenAI):
+        return model
+
+    model_settings = cfg.agent.llm
+    return model.model_copy(
+        update={
+            "extra_body": thinking_parameters(
+                model_settings.provider,
+                model_settings.model,
+                enable_thinking,
+            )
+        }
+    )
 
 
 def build_chat_model(
@@ -431,39 +316,29 @@ def build_chat_model(
     *,
     enable_thinking: bool = False,
 ) -> ReasoningChatOpenAI | None:
-    """按 agent.llm 配置构造客户端，并合并本轮思考的额外参数。
-
-    Args:
-        cfg: 应用配置，省略时使用全局配置。
-        enable_thinking: 是否开启模型思考。
-
-    Returns:
-        模型客户端；凭据或模型地址未配置时返回 None。
-    """
+    """按后端配置构造模型客户端；思考参数由本轮 enable_thinking 决定。"""
     config = (cfg or settings).agent.llm
     if not config.model:
         return None
 
-    # ChatOpenAI 初始化内部 HTTPX 客户端时会读取代理环境变量，必须先规范化。
-    _normalize_proxy_environment()
-
-    # 每次构造独立的参数字典，开启思考只覆盖同名顶层键。
-    extra_body = {**config.extra_body, **(config.thinking_extra_body if enable_thinking else {})}
     return ReasoningChatOpenAI(
         model=config.model,
         api_key=config.api_key,
         base_url=config.base_url.rstrip("/"),
+        temperature=config.temperature,
         max_tokens=config.max_output_tokens,
-        timeout=httpx.Timeout(connect=config.connect_timeout, read=config.read_timeout,
-                              write=config.read_timeout, pool=config.connect_timeout),
-        total_timeout=config.timeout,
+        timeout=httpx.Timeout(config.request_timeout),
+        total_timeout=config.total_timeout,
         max_retries=0,
         streaming=True,
-        stream_usage=config.stream_usage,
+        stream_usage=True,
         use_responses_api=False,
         stream_chunk_timeout=config.stream_chunk_timeout,
-        extra_body=extra_body or None,
-        use_max_tokens=config.max_tokens is not None,
+        extra_body=thinking_parameters(
+            config.provider,
+            config.model,
+            enable_thinking,
+        ),
         model_source=config.source_id,
         profile={"max_input_tokens": config.context_window},
     )

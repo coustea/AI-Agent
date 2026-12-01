@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from functools import partial
 from typing import Any
 
 from deepagents.middleware._state import private_state_field_names
@@ -20,7 +19,6 @@ from langchain.agents.middleware import (
     ModelRefusalMiddleware,
     ModelRetryMiddleware,
     TodoListMiddleware,
-    wrap_model_call,
 )
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool
@@ -31,12 +29,12 @@ from app.chat.agent.worker import build_worker_agent
 from app.chat.context import PreparedTurn
 from app.chat.middleware.context import ToolHistoryEdit
 from app.chat.middleware.filesystem import WorkspaceFilesystemMiddleware
-from app.chat.middleware.summary import build_summary_middleware
+from app.chat.middleware.summary import build_summary_middleware, get_context_budget
 from app.chat.middleware.tokens import TokenMiddleware, count_context_tokens
 from app.chat.middleware.tool_guard import guard_tool_call
 from app.chat.middleware.tool_result import ToolResultMiddleware
 from app.chat.middleware.trace import TraceMiddleware
-from app.chat.model import RETRY_ERRORS, build_chat_model, get_model_budget, prepare_model_request
+from app.chat.model import RETRY_ERRORS, build_chat_model, configure_model_thinking
 from app.chat.messages import REASONING_CONTEXT
 from app.chat.prompt import build_execution_paths, join_blocks, load_prompt
 from app.chat.schemas import AgentEvent, RunResult
@@ -74,7 +72,7 @@ def build_tutor_agent(
     Raises:
         ValueError: 模型预算或 Todo 提示词配置无效。
     """
-    budget, max_output_tokens = get_model_budget(cfg)
+    budget, _ = get_context_budget(cfg)
     paths = build_execution_paths(principal, cfg)
     prompt = load_prompt("agents/tutor")
     todo_prompt = load_prompt("middleware/todo")
@@ -136,11 +134,6 @@ def build_tutor_agent(
         ),
         PatchToolCallsMiddleware(),
         UnsupportedContentMiddleware(),
-        # wrap 按列表顺序嵌套：先限制输出并校验协议，再裁剪/摘要，最后进入可重试的模型调用。
-        wrap_model_call(
-            partial(prepare_model_request, max_output_tokens=max_output_tokens),
-            name="model_request",
-        ),
         # 唯一的工具历史裁剪入口，先于摘要释放空间。
         ContextEditingMiddleware(
             edits=[
@@ -160,7 +153,7 @@ def build_tutor_agent(
             budget=budget,
         ),
         ModelRetryMiddleware(
-            max_retries=cfg.agent.llm.max_retries,
+            max_retries=cfg.agent.execution.model_retries,
             retry_on=RETRY_ERRORS,
             on_failure="error",
         ),
@@ -207,15 +200,14 @@ class TutorAgent:
         model: BaseChatModel | None = None,
         cfg: AppSettings | None = None,
     ) -> None:
-        """初始化可跨轮复用的普通模型与思考模型。
+        """初始化唯一基础模型；每轮按请求复制思考参数，不重复创建客户端。
 
         Args:
-            model: 可选注入模型，同时用于普通模式与思考模式。
+            model: 测试或集成场景注入的模型。
             cfg: 运行配置，缺省使用应用配置。
         """
         self.cfg = cfg or settings
-        self.model = model or build_chat_model(self.cfg, enable_thinking=False)
-        self.thinking_model = model or build_chat_model(self.cfg, enable_thinking=True)
+        self.model = model if model is not None else build_chat_model(self.cfg)
         # 由应用启动阶段填充，避免每轮重复启动 MCP Server。
         self.mcp_tools: list[BaseTool] = []
 
@@ -244,13 +236,22 @@ class TutorAgent:
             RuntimeError: 当前模式的对话模型未配置。
         """
         cfg = self.cfg
-        model = self.thinking_model if prepared.enable_thinking else self.model
+        model = (
+            configure_model_thinking(
+                self.model,
+                cfg,
+                enable_thinking=prepared.enable_thinking,
+            )
+            if self.model is not None
+            else None
+        )
+        # 摘要固定使用非思考模式，避免摘要请求也消耗思考 Token。
         summary_model = self.model
         token = REASONING_CONTEXT.set(cfg.agent.llm.source_id)
         try:
             if model is None or summary_model is None:
                 raise RuntimeError("对话能力未启用")
-            # 全局模型客户端复用，每轮只隔离 Graph、中间件和工作区状态。
+            # 复用底层模型客户端；本轮模型副本只覆盖供应商思考参数。
             graph = build_tutor_agent(
                 model, summary_model, backend=backend, principal=prepared.principal,
                 result=result, cfg=cfg, mcp_tools=self.mcp_tools,

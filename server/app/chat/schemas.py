@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any, Literal
 
 from langchain_core.messages import BaseMessage
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 AgentEvent = tuple[str, dict[str, Any]]
 
@@ -30,7 +30,9 @@ class RenameConversationReq(BaseModel):
 
 
 class StartRunReq(BaseModel):
-    """统一启动提问或重新生成，content 为空表示重新生成最后一轮。"""
+    """统一启动提问或重新生成；前端只允许控制本轮是否开启思考。"""
+
+    model_config = ConfigDict(extra="forbid")
 
     content: str | None = Field(default=None, min_length=1, max_length=20000)
     attachment_ids: list[str] = Field(default_factory=list, max_length=10)
