@@ -22,23 +22,26 @@ jwt:
 # Agent 的模型连接、执行限制与上下文预算
 agent:
   llm:
-    base_url: "https://maas-api.cn-huabei-1.xf-yun.com/v2"
-    api_key: "ak-b9b6c6935fcc4f06b6a8472af909f383"
-    model: "spark-x2.6-4b"
-    # 实测该端点接受 33 万级输入；输出在 8192 处正常收尾，16384 会断连。
-    context_window: 393216
+    # 本地 llama.cpp OpenAI 兼容端点（由 ~/Models/llama-tuning/configs/mentorly.sh 启动）
+    base_url: "http://127.0.0.1:18080/v1"
+    api_key: "local"
+    model: "qwen3-coder-30b"
+    # 本地 Qwen3-Coder-30B-A3B；llama-server ctx=131072，parallel=2 时每槽位 65536。
+    context_window: 131072
+    # 输出预算下调到 8192：模型对代码任务自然在 2K-4.3K 收尾，8192 足够，
+    # 且避免 finish_reason=length 触发截断错误；同时保证输入预算仍为 65536。
     max_tokens: 8192
     max_retries: 1
-    # 每次流式请求尝试的总时限（秒）。
-    timeout: 600
+    # 每次流式请求尝试的总时限（秒）：55K 预填充~80s + 8K 输出~420s + 余量。
+    timeout: 900
     connect_timeout: 10
     read_timeout: 120
     # 相邻模型流式分片之间允许的最长等待时间。
     stream_chunk_timeout: 120
     stream_usage: true
-    # Spark 兼容端点：用 thinking 开关控制思考，按 max_tokens 限制输出，流式回传 usage。
+    # 本地端点会忽略 thinking 字段（保留以兼容开关逻辑，llama.cpp 忽略未知字段）。
     extra_body: {"thinking": {"type": "disabled"}}
-    # 本轮开启思考时覆盖 extra_body 的同名顶层键。
+    # 本轮开启思考时覆盖 extra_body 的同名顶层键（本地同样被忽略）。
     thinking_extra_body: {"thinking": {"type": "enabled"}}
   vision:
     base_url: "https://open.bigmodel.cn/api/paas/v4/"
