@@ -7,7 +7,7 @@ Mentorly 是一个通用 AI 学习辅导系统：前端为 React 19 + TypeScript
 ## 目录
 
 - [技术栈](#技术栈)
-- [环境要求](#环境要求)
+- [环境与依赖清单](#环境与依赖清单)
 - [安装与配置](#安装与配置)
 - [启动服务](#启动服务)
 - [Agent 架构](#agent-架构)
@@ -35,18 +35,98 @@ Mentorly 是一个通用 AI 学习辅导系统：前端为 React 19 + TypeScript
 
 ---
 
-## 环境要求
+## 环境与依赖清单
 
-| 依赖 | 版本 | 用途 | 必须 |
-|------|------|------|:----:|
-| Python | ≥ 3.13 | 后端运行时 | 是 |
-| uv | 最新版 | 后端依赖与虚拟环境 | 是 |
-| MySQL | ≥ 8.0 | 业务数据库 | 是 |
-| Node.js | ≥ 22 | 前端构建；MCP Server（`npx`）依赖 | 是 |
-| FFmpeg / ffprobe | ≥ 4.0 | 视频生成与音视频校验 | 可选 |
-| LibreOffice + Poppler | 最新版 | PPTX 转 PDF 与逐页预览 | 可选 |
-| 中文字体 | 任意 | 课件与视频中文渲染 | 可选 |
-| espeak-ng + libsndfile | 最新版 | Kokoro 语音合成 | 可选 |
+按能力分层：基础能力必须安装；文档 / PPT / 视频 / TTS 工具按需安装，缺失时对应技能报明确错误，不影响对话、文件与代码任务。
+
+### 1. 必备运行环境
+
+| 依赖 | 版本 | 用途 |
+|------|------|------|
+| Python | ≥ 3.13 | 后端运行时（`server/pyproject.toml` 声明 `requires-python >=3.13`） |
+| uv | 最新版 | 后端依赖与虚拟环境（`uv sync` / `uv run`） |
+| MySQL | ≥ 8.0 | 业务数据库；`server/docker-compose.yml` 提供 8.4 容器 |
+| Node.js 与 npm/npx | ≥ 22 | 前端构建；MCP Server 与 HyperFrames CLI 通过 `npx` 启动 |
+| Bash | 系统自带 | Agent 的 `execute` 工具以服务账户权限执行非交互命令 |
+
+### 2. 后端 Python 库（由 `uv sync` 安装）
+
+| 类别 | 主要库 |
+|------|--------|
+| Web / ORM | `fastapi[standard]`、`uvicorn`、`sqlmodel`、`SQLAlchemy 2.0`（经 SQLModel）、`aiomysql`、测试用 `aiosqlite` |
+| 鉴权与配置 | `pyjwt`、`passlib[bcrypt]`、`pyyaml`、`pydantic v2`（经 FastAPI/SQLModel） |
+| Agent 运行时 | `deepagents==0.7.38`、`langgraph==1.2.22`、`langchain-core==1.8.0`、`langchain-openai==1.8.0`、`langchain[mcp]`、`langchain-tavily` |
+| 日志与网络 | `loguru`、`httpx`、`requests`、`mutagen` |
+| 文档解析 | `PyMuPDF`、`python-docx`、`python-pptx`、`markitdown[pptx]`、`pypdf`、`openpyxl`、`pandas`、`xlrd`、`beautifulsoup4`、`lxml`、`markdown`、`defusedxml` |
+| 图片与多媒体 | `Pillow`、`fonttools`、`pygments`、`mutagen`、`soundfile` |
+| TTS 推理 | `torch`、`kokoro`、`misaki[zh]`、`en_core_web_sm`、`numpy`、`huggingface-hub` |
+| 视觉与浏览器 | `playwright`（Python 包，Chromium 二进制需单独安装）、`google-genai`、`anthropic` |
+| 测试 | `pytest`、`pytest-asyncio`、`python-jose`、`vulture` |
+
+版本与传递依赖锁定在 `server/uv.lock`，不要用系统 pip 逐项安装替代。
+
+### 3. 前端 Node 依赖（由 `pnpm install` 安装）
+
+| 类别 | 主要包 |
+|------|--------|
+| 框架与 UI | `react`、`react-dom`、`@radix-ui/*`、`sonner`、`lucide-react`、`tailwindcss`、`@tailwindcss/vite` |
+| 构建与测试 | `vite`、`typescript`、`vitest`、`@vitejs/plugin-react`、`vite-plugin-static-copy` |
+| Markdown 与代码展示 | `streamdown`、`@streamdown/cjk`、`@streamdown/code`、`@streamdown/math`、`@uiw/react-codemirror`、`@codemirror/language-data`、`katex` |
+| 文件预览 | `@embedpdf/viewer-react`、`@file-viewer/react`、`@file-viewer/vite-plugin` 及 `renderer-word/presentation/spreadsheet`、`@libmedia/avplayer-ui`、`yet-another-react-lightbox`、`rtf.js` |
+| 工具类 | `clsx`、`tailwind-merge`、`@iconify/react`、`@iconify-icons/vscode-icons` |
+
+`@file-viewer/vite-plugin` 在 dev/build 时从锁定依赖生成 `public/flyfish-viewer-assets.json` 与 `public/vendor/` 下的渲染资源（已 gitignore），renderer 包必须保留。
+
+### 4. 系统工具（按能力可选）
+
+| 能力 | 需要的系统工具 | 安装示例 |
+|------|----------------|----------|
+| TTS 语音合成 | `espeak-ng`、`libsndfile` | macOS `brew install espeak-ng libsndfile`；Ubuntu `apt install espeak-ng libsndfile1` |
+| TTS / 视频转码 | `ffmpeg`、`ffprobe`（≥ 4.0） | macOS `brew install ffmpeg`；Ubuntu `apt install ffmpeg` |
+| PPT / Office 转 PDF、Excel 公式重算 | LibreOffice (`soffice`) | macOS `brew install libreoffice`；Ubuntu `apt install libreoffice` |
+| PDF 转图片逐页审核 | Poppler (`pdftoppm`) | macOS `brew install poppler`；Ubuntu `apt install poppler-utils` |
+| 文档格式转换 | `pandoc`（处理 `.doc`/`.odt`/`.rtf`/`.tex` 等小众格式） | macOS `brew install pandoc`；Ubuntu `apt install pandoc` |
+| PPT 页面视觉审核 | Playwright 的 Chromium 二进制 | `cd server && uv run python -m playwright install chromium` |
+| 中文渲染 | 中文字体（如 Noto Sans CJK） | 系统字体包或手动安装 |
+| 图表 MCP | Node/npx（启动 `@antv/mcp-server-chart@0.9.10`） | 随 Node.js 安装 |
+
+### 5. TTS 所需环境与模型
+
+语音合成由 `server/.agents/skills/kokoro-tts/scripts/kokoro_tts.py` 使用本地模型完成，不使用在线 TTS：
+
+- Python 库（已由 `uv sync` 安装）：`kokoro`、`torch`、`misaki[zh]`、`en_core_web_sm`（英文 G2P）、`soundfile`、`numpy`、`huggingface-hub`。
+- 系统库：`espeak-ng`（OOV 后备）、`libsndfile`（WAV 读写）。
+- 模型权重放 `server/models/kokoro/`（约 344 MiB，不入库）：`config.json`、`kokoro-v1_1-zh.pth`、`voices/*.pt`；下载命令见 [server/README.md](server/README.md#环境安装与验证)。
+- 输出为 24 kHz / 16-bit / 单声道 WAV；需要 MP3 时用 FFmpeg 转码。
+
+### 6. 视频渲染所需环境
+
+- HyperFrames CLI：`npx hyperframes <command>`，需要 Node.js ≥ 22；版本与参数以 `npx hyperframes --help` 为准。
+- FFmpeg / `ffprobe`：视频编码与音视频校验；硬件编码（`nvenc` / `videotoolbox` / `vaapi` / `qsv`）取决于本机 FFmpeg 构建，不是必需。
+- 浏览器：HyperFrames 逐帧渲染依赖 Chromium / Playwright 浏览器环境。
+- 配音：使用上节 Kokoro TTS，不是 `npx hyperframes tts` 或其他 TTS 方案。
+- 素材处理：`media-use` 技能可调用 HeyGen（需环境变量与账号）或本地 FFmpeg、图片处理工具；具体见技能文档。
+
+### 7. PPT 生成所需环境
+
+- `ppt-master` 技能以 Python 标准库 + SVG/模板为主；其 `requirements.txt` 列出按需安装的可选库：`PyYAML`、`python-pptx`、`XlsxWriter`、`skia-pathops`、`uharfbuzz`、`PyMuPDF`、`mammoth`、`markdownify`、`ebooklib`、`nbconvert`、`openpyxl`、`Pillow`、`numpy`、`requests`、`beautifulsoup4`、`curl_cffi`、`google-genai`、`flask`、`edge-tts` 等。后端 `pyproject.toml` 已包含其中一部分，其余按需安装。
+- 页面视觉审核：`playwright` Python 包 + Chromium 二进制（见上表）。
+- PPTX 转 PDF / 图片：LibreOffice (`soffice`) 与 Poppler (`pdftoppm`)。
+- 上游 `pptx`、`docx`、`xlsx` 技能按各自 SKILL.md 使用 `pptxgenjs`、`docx` 等 npm 包（技能文档标注为预装，缺失时才安装），并依赖 LibreOffice 做转换与公式重算。
+- 中文字体与 SVG 图标素材需预先具备；技能自带模板与图标库。
+
+### 8. 配置与环境注入
+
+Agent 的 Shell 由后端注入运行环境，保留真实 `PATH`、`HOME`、区域设置与 `NODE_PATH`，并提供：
+
+| 变量 | 含义 |
+|------|------|
+| `$WORKSPACE` | 当前会话工作区 |
+| `$SKILLS_DIR` | 技能目录（`server/.agents/skills`） |
+| `$SERVER_DIR` | 后端项目目录 |
+| `$SERVER_PYTHON` | 后端虚拟环境的 Python 解释器绝对路径 |
+
+额外的宿主环境变量需在 `agent.execution.shell_env_passthrough` 按名称列出；不要放入服务凭据。Shell 使用服务账户权限，不提供操作系统级沙箱。
 
 ---
 

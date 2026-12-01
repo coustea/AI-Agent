@@ -113,17 +113,92 @@ Swagger UI：<http://127.0.0.1:9999/docs>；健康检查：`/healthz`、`/readyz
 
 ---
 
-## 技能工具链（可选）
+## 环境安装与验证
 
-Agent 复用服务 PATH 与真实 HOME 中已有的工具链，Python 优先使用 `server/.venv`。从会话目录运行 Python 时显式指定项目，避免发现和同步到其他环境：
+完整依赖清单见 [根目录 README](../README.md#环境与依赖清单)。以下为后端侧的安装与自检命令；Agent 复用服务 PATH 与真实 HOME 中已有的工具链，Python 优先使用 `server/.venv`，从会话目录运行时显式指定项目：
 
 ```bash
 uv run --no-sync --project "$SERVER_DIR" python script.py
 ```
 
-- **Kokoro TTS**：模型放 `server/models/kokoro/`（`config.json`、`kokoro-v1_1-zh.pth`、`voices/*.pt`，约 344 MiB，不入库）。运行 `.agents/skills/kokoro-tts/scripts/kokoro_tts.py` 生成 24 kHz 单声道 WAV，stdout 返回包含真实时长的 JSON。
-- **Office / PPT**：LibreOffice (`soffice`) 与 Poppler (`pdftoppm`) 用于转换与逐页视觉审核；中文字体需预先安装。
-- **HyperFrames**：视频技能依赖 Node.js ≥ 22、FFmpeg/ffprobe；参数以 `npx hyperframes render --help` 为准，不预设硬件编码能力。
+### 1. 必备环境
+
+| 依赖 | 验证命令 |
+|------|----------|
+| Python ≥ 3.13 | `python -V` |
+| uv | `uv --version` |
+| Node.js ≥ 22 | `node -v && npx -v` |
+| MySQL ≥ 8.0 | `mysql --version` |
+| `uv sync` 完成 | `uv run python -c 'import fastapi, deepagents, langgraph; print("ok")'` |
+
+### 2. TTS（Kokoro）
+
+Python 库由 `uv sync` 安装（`kokoro`、`torch`、`misaki[zh]`、`en_core_web_sm`、`soundfile`、`numpy`、`huggingface-hub`），系统还需 `espeak-ng` 与 `libsndfile`：
+
+```bash
+# macOS
+brew install espeak-ng libsndfile
+# Ubuntu / Debian
+sudo apt install -y espeak-ng libsndfile1
+```
+
+模型不入库，需手动下载到 `server/models/kokoro/`（约 344 MiB）：
+
+```bash
+cd server
+mkdir -p models/kokoro
+HF_ENDPOINT=https://hf-mirror.com \
+  uv run hf download hexgrad/Kokoro-82M-v1.1-zh \
+  --revision 01e7505bd6a7a2ac4975463114c3a7650a9f7218 \
+  --include "config.json" "kokoro-v1_1-zh.pth" "voices/*.pt" \
+  --local-dir models/kokoro
+```
+
+### 3. 视频渲染
+
+HyperFrames 通过 `npx` 运行，需要 Node.js ≥ 22；FFmpeg / ffprobe 用于编码与音视频校验：
+
+```bash
+npx hyperframes --version
+npx hyperframes render --help
+ffmpeg -version && ffprobe -version
+ffmpeg -encoders | grep -E 'nvenc|videotoolbox|vaapi|qsv'   # 仅用于确认硬件编码能力
+```
+
+浏览器渲染依赖 Playwright Chromium（Python 包已由 `uv sync` 安装，浏览器二进制需单独下载）：
+
+```bash
+cd server
+uv run python -m playwright install chromium
+```
+
+配音使用上节 Kokoro 脚本，不是 `npx hyperframes tts` 或其他 TTS。
+
+### 4. PPT / Office
+
+LibreOffice (`soffice`) 用于 PPTX/DOCX 转 PDF 与 Excel 公式重算；Poppler (`pdftoppm`) 用于逐页图片审核；PPT 页面视觉审核使用 Playwright + Chromium：
+
+```bash
+# macOS
+brew install libreoffice poppler
+# Ubuntu / Debian
+sudo apt install -y libreoffice poppler-utils
+soffice --version && pdftoppm -v
+```
+
+中文渲染需安装中文字体（如 Noto Sans CJK）。`ppt-master` 技能自带模板与图标库；其 `requirements.txt` 中的其余 Python 库按需安装，后端 `pyproject.toml` 已覆盖大部分。`pptx` / `docx` / `xlsx` 技能使用的 `pptxgenjs`、`docx` 等 npm 包按技能文档处理。
+
+### 5. 完整自检
+
+```bash
+cd server
+uv run pytest -q                                  # 后端测试
+uv run python -c 'import torch, kokoro, misaki, soundfile; print("tts ok")'
+uv run python -c 'from playwright.sync_api import sync_playwright; print("browser api ok")'
+node -v && npx hyperframes --version && ffmpeg -version | head -1
+```
+
+未安装的可选能力会在对应技能执行时报明确错误，不影响对话与代码任务。
 
 ---
 
