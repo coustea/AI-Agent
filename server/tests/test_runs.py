@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -14,9 +15,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.chat import service as service_module
 from app.chat.context import PreparedTurn
 from app.chat.schemas import RunResult, AgentEvent
-from app.chat.service import AgentUnavailableError, ChatService
+from app.chat.service import AgentUnavailableError, ChatService, buffer_event
 from app.chat.workspace import WorkspaceBackend
 from app.models import AgentRun, CommandExecution, RunEvent
 from tests.conftest import make_test_client
@@ -46,6 +48,64 @@ class CommandAgent:
         self.calls += 1
         result.final_message = AIMessage(content="已验证执行完成")
         yield "message", {"text": "已验证执行完成", "call_id": "m2"}
+
+
+async def test_run_deadline_reports_task_timeout_and_keeps_completed_files(
+    test_engine: Any, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """整轮达到时限时发布准确终态，并保留超时前已提交的文件。"""
+    cfg = service_module.settings
+    monkeypatch.setattr(service_module, "settings", replace(cfg, chat=replace(cfg.chat, run_timeout=0.3)))
+    agent = ScriptAgent()
+    agent.release = asyncio.Event()
+    async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
+        headers = await login(client)
+        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        accepted = await client.post(
+            f"/api/v1/conversations/{conv}/runs", headers=headers, json={"content": "生成文件后等待"},
+        )
+        run_id = accepted.json()["data"]["id"]
+        events = parse_sse((await client.get(f"/api/v1/runs/{run_id}/events", headers=headers)).text)
+        error = next(data["message"] for name, data in events if name == "error")
+        assert "本轮任务超过 0.3 秒时限" in error
+        assert events[-1][1]["status"] == "failed"
+        assert next(temp_roots[0].rglob("output/demo.md")).read_text().startswith("# Demo")
+        run = (await client.get(f"/api/v1/runs/{run_id}", headers=headers)).json()["data"]
+        assert run["status"] == "failed" and run["error"] == error
+
+
+async def test_run_passes_configured_environment_to_shell(
+    test_engine: Any, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """经 HTTP 启动的实际任务使用部署配置的变量和宿主 HOME，不继承未知凭据。"""
+    host_home = temp_roots[0].parent / "host-home"
+    host_home.mkdir()
+    monkeypatch.setenv("HOME", str(host_home))
+    monkeypatch.setenv("TOOLCHAIN_ROOT", "/deployed/toolchain")
+    monkeypatch.setenv("SERVICE_ONLY_SECRET", "do-not-leak")
+    cfg = service_module.settings
+    monkeypatch.setattr(service_module, "settings", replace(
+        cfg, chat=replace(cfg.chat, shell_env_passthrough=["TOOLCHAIN_ROOT"]),
+    ))
+    agent = CommandAgent(
+        'test "$TOOLCHAIN_ROOT" = /deployed/toolchain && '
+        'test -z "${SERVICE_ONLY_SECRET+x}" && '
+        'printf "%s" "$HOME" > output/home.txt',
+    )
+    async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
+        headers = await login(client)
+        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        accepted = await client.post(
+            f"/api/v1/conversations/{conv}/runs", headers=headers, json={"content": "复用环境"},
+        )
+        assert accepted.status_code == 202
+        events = parse_sse((await client.get(
+            f"/api/v1/runs/{accepted.json()['data']['id']}/events", headers=headers,
+        )).text)
+        assert events[-1][0] == "done"
+        output = next(temp_roots[0].rglob("output/home.txt"))
+        assert output.read_text() == str(host_home)
+        assert not (output.parent.parent / ".home").exists()
 
 
 async def test_http_disconnect_replay_logs_and_ownership(
@@ -263,3 +323,19 @@ async def test_full_log_survives_bounded_summary_and_utf8_windows(
                 break
             offset = page["offset"]
         assert output == "中" * 100000 + "\n" and offset == 300001
+
+
+def test_stream_delta_events_merge_until_boundary() -> None:
+    """连续正文分片合并为一条事件，重置换行和类型切换保留边界。"""
+    pending: list[RunEvent] = []
+    buffer_event(pending, "run", "message", {"call_id": "c1", "text": "你"})
+    buffer_event(pending, "run", "message", {"call_id": "c1", "text": "好"})
+    buffer_event(pending, "run", "message", {"call_id": "c1", "text": "", "reset": True})
+    buffer_event(pending, "run", "message", {"call_id": "c1", "text": "新回答"})
+    buffer_event(pending, "run", "thinking", {"call_id": "c1", "text": "思考"})
+    assert [(event.name, event.data) for event in pending] == [
+        ("message", {"call_id": "c1", "text": "你好"}),
+        ("message", {"call_id": "c1", "text": "", "reset": True}),
+        ("message", {"call_id": "c1", "text": "新回答"}),
+        ("thinking", {"call_id": "c1", "text": "思考"}),
+    ]

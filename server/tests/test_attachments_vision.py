@@ -14,6 +14,7 @@ from docx import Document as DocxDocument
 from langchain_core.exceptions import ModelTimeoutError
 from langchain_core.messages import AIMessage
 from PIL import Image
+from pydantic import ValidationError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.chat import repo
@@ -23,7 +24,6 @@ from app.chat.attachments.vision import VisionClient
 from app.chat.context import prepare_turn
 from app.chat.messages import dump_messages, load_messages
 from app.chat.service import ChatService
-from app.chat.tools import build_search_tools
 from app.chat.workspace import ChatPrincipal
 from app.models import Attachment
 
@@ -32,18 +32,20 @@ from app.models import Attachment
     {"keywords": "循环等待", "chunk_ids": []},
     {"keywords": [], "chunk_ids": 2},
     {"keywords": None, "chunk_ids": []},
-    {"keywords": [], "chunk_ids": [True, "2", 2.5, 0, 4]},
+    {"keywords": [], "chunk_ids": [True, "2", 2.5]},
 ])
 def test_search_plan_rejects_invalid_json_types(payload: dict[str, Any]) -> None:
     """外部规划输出不能将字符串拆成字符，或将布尔、小数强转为片段编号。"""
-    assert pipeline_mod._parse_search_plan(json.dumps(payload), 3) is None
+    with pytest.raises(ValidationError):
+        pipeline_mod.SearchPlan.model_validate(payload)
 
 
 def test_search_plan_keeps_valid_unique_terms_and_chunk_ids() -> None:
-    """代码围栏内的合法规划保留有效关键词与片段，去掉重复项和错误类型。"""
-    payload = {"keywords": [" 银行家算法 ", "银行家算法", 3], "chunk_ids": [2, 2, True, "3", 4]}
-    plan = pipeline_mod._parse_search_plan("```json\n" + json.dumps(payload) + "\n```", 3)
-    assert plan == pipeline_mod.SearchPlan(("银行家算法",), (2,))
+    """类型化规划去掉空关键词与重复术语，不强转错误编号。"""
+    plan = pipeline_mod.SearchPlan.model_validate(
+        {"keywords": [" 银行家算法 ", "银行家算法", ""], "chunk_ids": [2]},
+    )
+    assert plan.keywords == ("银行家算法",) and plan.chunk_ids == (2,)
 
 
 async def upload_attachment(
@@ -109,12 +111,27 @@ class _FakePlannerModel:
         self._fail = fail
         self.prompts: list[str] = []
 
-    async def ainvoke(self, messages: list[Any]) -> AIMessage:
-        """记录提示词并返回预设 JSON 规划。"""
+    def with_structured_output(self, schema: Any, *, method: str) -> _FakePlannerModel:
+        """验证生产路径明确选择工具调用结构化输出。"""
+        assert schema is pipeline_mod.SearchPlan and method == "function_calling"
+        return self
+
+    async def ainvoke(self, messages: list[Any]) -> pipeline_mod.SearchPlan:
+        """记录提示词并返回经过真实 Schema 校验的规划。"""
         self.prompts.append(str(messages[-1].content))
         if self._fail:
             raise ModelTimeoutError("planner timeout")
-        return AIMessage(content=self._payload)
+        return pipeline_mod.SearchPlan.model_validate_json(self._payload)
+
+
+async def test_planner_rejects_ids_outside_actual_input_map() -> None:
+    """即使编号属于文档总范围，也不能引用本次地图中没有的片段。"""
+    model = _FakePlannerModel('{"keywords": ["模型关键词"], "chunk_ids": [2]}')
+    plan = await pipeline_mod.plan_document_search(
+        model, filename="sample.md", question="local", doc_map="[C1] 开始\n[C3] 结束",
+        max_chunk_id=3,
+    )
+    assert plan.keywords == ("local",) and plan.chunk_ids == (1, 3)
 
 
 @pytest.mark.parametrize(
@@ -139,7 +156,7 @@ def test_document_selection_preserves_ranking_and_budget(
     assert [chunk.chunk_id for chunk in selected] == expected_ids
     assert len(selected) == 1 or sum(len(chunk.body) + 32 for chunk in selected) <= budget
     assert (
-        pipeline_mod.select_chunks([], pipeline_mod.SearchPlan((), ()), budget_chars=budget) == []
+        pipeline_mod.select_chunks([], pipeline_mod.SearchPlan(keywords=(), chunk_ids=()), budget_chars=budget) == []
     )
 
 
@@ -153,11 +170,7 @@ async def test_turn_driven_vision_and_multi_turn_history_without_tools(
     conv = await repo.create_conversation(db_session, "u1", "无工具附件测试")
     fake_vision = _FakeVision()
 
-    # 1. 验证已彻底移除全部自定义附件工具
-    tool_names = {t.name for t in build_search_tools()}
-    assert tool_names.isdisjoint({"list_attachments", "read_attachment", "inspect_image"})
-
-    # 2. 上传 DOCX（保留标题）与 PNG（仅落盘与读尺寸，不调视觉模型）
+    # 上传 DOCX（保留标题）与 PNG（仅落盘与读尺寸，不调视觉模型）。
     docx_att = await upload_attachment(
         db_session,
         user_id="u1",
@@ -359,7 +372,7 @@ async def test_attachment_explanations_and_cache_writeback(
     status: str,
     explanation: str,
 ) -> None:
-    """统一 content 后，异常和空附件仍注入状态说明，缓存只在主协程回写。"""
+    """附件块直接传入提示词，异常说明保留，缓存只在主协程回写。"""
     ws, mem = temp_roots
     conv = await repo.create_conversation(db_session, "u")
     filename, data = "image.png", _make_png_bytes()
@@ -398,7 +411,8 @@ async def test_attachment_explanations_and_cache_writeback(
         text_budget=4000,
     )
     assert att.text == att.extract_error == ""
-    assert item.status == status and explanation in item.content
+    assert item.status == status and explanation in item.body
+    assert item.filename == filename and item.path == str(att_mod.get_attachment_path(att, ws))
     prepared = await prepare_turn(
         db_session,
         principal=ChatPrincipal("u", conv.id, ws / "u" / conv.id, mem / "u"),

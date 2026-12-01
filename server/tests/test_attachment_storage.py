@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import subprocess
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import pytest
+from docx import Document
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.chat import repo
 from app.chat.attachments import storage as storage_mod
+from app.chat.attachments.pipeline import _prepare_attachment
 from app.chat.attachments.storage import InvalidUploadError, get_attachment_path
 from app.chat.context import prepare_turn
 from app.chat.service import ChatService
@@ -190,6 +194,89 @@ async def test_invalid_upload_does_not_write(
     assert not (await db_session.exec(select(Attachment))).all()
 
 
+def test_docx_extraction_preserves_tables_between_sections() -> None:
+    """表格保留在所属标题之后，后续正文和另一章节仍按原始顺序排列。"""
+    doc = Document()
+    doc.add_heading("第一节", level=1)
+    doc.add_paragraph("表格前")
+    doc.add_table(rows=1, cols=1).cell(0, 0).text = "第一节数据"
+    doc.add_paragraph("表格后")
+    doc.add_heading("第二节", level=1)
+    doc.add_paragraph("第二节正文")
+    buffer = BytesIO()
+    doc.save(buffer)
+    assert storage_mod.extract_document_text(".docx", buffer.getvalue()).splitlines() == [
+        "# 第一节", "表格前", "第一节数据", "表格后", "# 第二节", "第二节正文",
+    ]
+
+
+@pytest.mark.parametrize("stored", ["../outside.md", "/etc/passwd", "missing.md"])
+async def test_unreadable_attachment_degrades_without_aborting_turn(
+    db_session: AsyncSession, temp_roots: tuple[Path, Path], stored: str,
+) -> None:
+    """非法路径和丢失原件只标记附件不可用，不重新解析路径后终止整轮提问。"""
+    service = ChatService(agent=ScriptAgent(), workspace_root=temp_roots[0])
+    conv = await repo.create_conversation(db_session, "u")
+    response = await upload(service, db_session, "u", conv.id)
+    attachment = await db_session.get(Attachment, response.id)
+    attachment.stored = stored
+    prepared, update = await _prepare_attachment(
+        attachment, question="请读取", workspace_root=temp_roots[0],
+        vision=None, planner_model=None, text_budget=4000,
+    )
+    assert prepared.status == ("original_missing" if stored == "missing.md" else "read_failed")
+    assert prepared.body and not update
+
+
+async def test_doc_converter_timeout_does_not_abort_turn(
+    db_session: AsyncSession, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """外部 DOC 转换器超时进入附件解析失败分支，原件仍保留供后续处理。"""
+    service = ChatService(agent=ScriptAgent(), workspace_root=temp_roots[0])
+    conv = await repo.create_conversation(db_session, "u")
+    response = await upload(service, db_session, "u", conv.id, filename="sample.doc")
+    attachment = await db_session.get(Attachment, response.id)
+
+    def timeout(command: list[str], **kwargs: Any) -> Any:
+        """在实际转换器边界注入超时，不调用宿主机应用。"""
+        raise subprocess.TimeoutExpired(command, 30)
+
+    def converter(name: str) -> str:
+        """提供隔离的转换器路径。"""
+        return "/test/converter"
+
+    monkeypatch.setattr(storage_mod.shutil, "which", converter)
+    monkeypatch.setattr(storage_mod.subprocess, "run", timeout)
+    prepared, update = await _prepare_attachment(
+        attachment, question="提取文本", workspace_root=temp_roots[0],
+        vision=None, planner_model=None, text_budget=4000,
+    )
+    assert prepared.status == "extraction_failed" and "转换超时" in prepared.body
+    assert update is None
+    assert get_attachment_path(attachment, temp_roots[0]).read_bytes() == DATA
+
+
+async def test_attachment_removed_during_read_does_not_cache_io_error(
+    db_session: AsyncSession, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """存在性检查后的读取失败应降级，瞬时 I/O 错误不写入永久解析缓存。"""
+    service = ChatService(agent=ScriptAgent(), workspace_root=temp_roots[0])
+    conv = await repo.create_conversation(db_session, "u")
+    response = await upload(service, db_session, "u", conv.id)
+    attachment = await db_session.get(Attachment, response.id)
+
+    def missing(path: Path) -> bytes:
+        """模拟文件在检查后被移走。"""
+        raise FileNotFoundError("文件已移走")
+
+    monkeypatch.setattr(Path, "read_bytes", missing)
+    prepared, update = await _prepare_attachment(
+        attachment, question="提取文本", workspace_root=temp_roots[0],
+        vision=None, planner_model=None, text_budget=4000,
+    )
+    assert prepared.status == "read_failed" and update is None
+
+
 async def test_commit_failure_only_removes_candidate(
     db_session: AsyncSession, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -304,7 +391,7 @@ async def test_http_lookup_upload_and_history_download(
         ).json()["data"]["attachment"]
         assert att["id"] == hit["id"]
         assert (await client.get(att["download_url"], headers=headers)).content == DATA
-        assert (await client.get(f"/api/v1/workspaces/{conv}/files", headers=headers)).json()[
+        assert (await client.get(f"/api/v1/conversations/{conv}/outputs", headers=headers)).json()[
             "data"
         ] == []
 
@@ -312,14 +399,14 @@ async def test_http_lookup_upload_and_history_download(
 async def test_nested_output_http_downloads(
     test_engine: Any, temp_roots: tuple[Path, Path]
 ) -> None:
-    """中文子目录及同名产物通过各自相对路径预览下载，根目录附件不会混入。"""
+    """中文子目录与同名成品按路径下载，隐藏项、草稿和附件不会混入。"""
     async with make_test_client(
         agent=ScriptAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1]
     ) as client:
         headers = await login(client)
         created = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]
         conv = created["id"]
-        async with AsyncSession(test_engine) as session:
+        async with AsyncSession(test_engine, expire_on_commit=False) as session:
             row = await session.get(repo.Conversation, conv)
             directory = temp_roots[0] / row.user_id / conv
         for name in [
@@ -332,14 +419,14 @@ async def test_nested_output_http_downloads(
             path = directory / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(name)
-        files = (await client.get(f"/api/v1/workspaces/{conv}/files", headers=headers)).json()[
+        files = (await client.get(f"/api/v1/conversations/{conv}/outputs", headers=headers)).json()[
             "data"
         ]
         assert {item["path"] for item in files} == {"第一份/报告.md", "第二份/报告.md"}
         assert len({item["download_url"] for item in files}) == 2
         for item in files:
             response = await client.get(item["download_url"], headers=headers)
-            assert response.text == "output/" + item["path"]
+            assert response.text == f"output/{item['path']}"
             assert "filename*=utf-8''" in response.headers["content-disposition"].lower()
 
 

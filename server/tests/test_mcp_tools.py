@@ -1,0 +1,285 @@
+"""官方 MCPAdapter 生命周期、配置展开与真实传输验证。"""
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastmcp import FastMCP
+from langchain.mcp import MCPAdapter
+from langchain_core.messages import ToolMessage
+from mcp.shared.exceptions import MCPError
+import pytest
+
+from app.chat.tools import mcp
+
+
+@pytest.mark.parametrize("failure", [None, "start", "running", "close"])
+async def test_application_closes_tasks_before_mcp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None,
+) -> None:
+    """正常退出或启动、运行、清理失败时，MCP 都会释放且排在任务清理之后。"""
+    from app import main
+    from app.chat.service import ChatService
+
+    events: list[str] = []
+
+    @asynccontextmanager
+    async def connect() -> AsyncIterator[list[Any]]:
+        """记录连接生命周期，不连接外部 MCP。"""
+        events.append("connect")
+        try:
+            yield []
+        finally:
+            events.append("disconnect")
+
+    async def start(self: ChatService) -> None:
+        """模拟启动完成或失败。"""
+        events.append("start")
+        if failure == "start":
+            raise RuntimeError("start failed")
+
+    async def close(self: ChatService) -> None:
+        """模拟任务清理完成或失败。"""
+        events.append("close")
+        if failure == "close":
+            raise RuntimeError("close failed")
+
+    monkeypatch.setattr(main, "load_mcp_tools", connect)
+    monkeypatch.setattr(main, "setup_logger", lambda: tmp_path / "app.log")
+    monkeypatch.setattr(ChatService, "start", start)
+    monkeypatch.setattr(ChatService, "close", close)
+    application = main.create_app(
+        workspace_root=tmp_path / "work", memory_root=tmp_path / "memory", init_database=False,
+    )
+
+    async def run() -> None:
+        """运行应用生命周期，并按测试参数模拟运行期异常。"""
+        async with application.router.lifespan_context(application):
+            events.append("running")
+            if failure == "running":
+                raise RuntimeError("running failed")
+
+    if failure is None:
+        await run()
+    else:
+        with pytest.raises(RuntimeError, match=f"{failure} failed"):
+            await run()
+    expected = ["connect", "start"]
+    if failure != "start":
+        expected.extend(["running", "close"])
+    assert events == [*expected, "disconnect"]
+
+
+@pytest.mark.asyncio
+async def test_official_adapter_success_error_and_cleanup() -> None:
+    """真实进程内 MCP 返回结构化产物及模型可见错误，并关闭连接。"""
+    server = FastMCP("local-test")
+
+    @server.tool
+    async def echo(value: int) -> dict[str, int]:
+        """返回输入，负数触发服务端错误。"""
+        if value < 0:
+            raise ValueError("negative value")
+        return {"value": value}
+
+    async with MCPAdapter(server) as adapter:
+        tool = (await adapter.list_tools())[0]
+        success = await tool.ainvoke({"type": "tool_call", "id": "success", "name": tool.name, "args": {"value": 2}})
+        assert isinstance(success, ToolMessage)
+        assert success.artifact == {"structured_content": {"value": 2}}
+        failure = await tool.ainvoke({"type": "tool_call", "id": "failure", "name": tool.name, "args": {"value": -1}})
+        assert failure.status == "error"
+    assert not adapter.client.is_connected()
+
+
+@pytest.mark.asyncio
+async def test_bad_config_and_missing_credentials(tmp_path: Path) -> None:
+    """无效配置和缺失的 `${VAR}` 凭据都不会被静默忽略。"""
+    path = tmp_path / "mcp.json"
+    path.write_text("{}")
+    with pytest.raises(ValueError, match="mcpServers"):
+        async with mcp.load_mcp_tools(path):
+            pytest.fail("invalid config accepted")
+    path.write_text(json.dumps({"mcpServers": {"remote": {"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer ${MCP_MISSING_TEST_TOKEN}"}}}}))
+    with pytest.raises(KeyError):
+        async with mcp.load_mcp_tools(path):
+            pytest.fail("missing credential accepted")
+
+
+@pytest.mark.asyncio
+async def test_empty_server_config_disables_tools(tmp_path: Path) -> None:
+    """空 `mcpServers` 表示不启用 MCP，不建立任何连接。"""
+    path = tmp_path / "mcp.json"
+    path.write_text(json.dumps({"mcpServers": {}}))
+    async with mcp.load_mcp_tools(path) as tools:
+        assert tools == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_name", ["tutor", "worker"])
+async def test_agents_load_skills_and_call_real_mcp(
+    tmp_path: Path, agent_name: str,
+) -> None:
+    """主代理直调或委派局部模块时，均可加载技能、经真实 MCP 协议调用并归属轨迹。"""
+    from dataclasses import replace
+
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from app.chat.agent.tutor import TutorAgent
+    from app.chat.context import PreparedTurn
+    from app.chat.schemas import RunResult
+    from app.chat.workspace import ChatPrincipal, build_backend
+    from app.config import settings
+    from tests.test_chat_middleware import BoundModel
+
+    server = FastMCP("agent-capability-test")
+    received: list[int] = []
+
+    @server.tool
+    async def external_metric(value: int) -> dict[str, int]:
+        """记录真实 MCP 请求并返回结构化数值。"""
+        received.append(value)
+        return {"value": value}
+
+    skills = tmp_path / "skills"
+    skill = skills / "metric-reader" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(
+        "---\nname: metric-reader\ndescription: 外部指标读取模块的校验流程。\n---\n读取指标后核对数值。",
+    )
+    responses = [
+        AIMessage(content="", tool_calls=[{
+            "id": "read-skill", "name": "read_file", "args": {"file_path": str(skill)},
+        }]),
+        AIMessage(content="", tool_calls=[{
+            "id": "metric", "name": "external_metric", "args": {"value": 42},
+        }]),
+        AIMessage(content="数值已获取"),
+    ]
+    if agent_name == "worker":
+        responses.insert(0, AIMessage(content="", tool_calls=[{
+            "id": "delegate", "name": "task",
+            "args": {
+                "subagent_type": "worker",
+                "description": "只完成指标读取模块，按 metric-reader 技能读取并返回数值，由我分析和交付。",
+            },
+        }]))
+        responses.append(AIMessage(content="数值已获取"))
+    model = BoundModel(messages=iter(responses))
+    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    agent = TutorAgent(model=model, cfg=replace(settings, skills_dir=skills))
+    result = RunResult()
+    try:
+        async with MCPAdapter(server) as adapter:
+            agent.mcp_tools = await adapter.list_tools()
+            events = [event async for event in agent.stream_run(
+                PreparedTurn(principal, [HumanMessage(content="获取外部指标")]), result, backend,
+            )]
+        assert received == [42]
+        assert result.final_message.content == "数值已获取"
+        expected_parent = "delegate" if agent_name == "worker" else None
+        assert any(
+            name == "progress" and payload["name"] == "read_file"
+            and payload["agent"] == agent_name and payload["state"] == "completed"
+            and payload["parent_call_id"] == expected_parent
+            for name, payload in events
+        )
+        assert any(
+            name == "progress" and payload["name"] == "external_metric"
+            and payload["agent"] == agent_name and payload["state"] == "completed"
+            and payload["parent_call_id"] == expected_parent
+            for name, payload in events
+        )
+        assert any(
+            isinstance(message, ToolMessage) and message.name == "external_metric"
+            and message.status == "success"
+            for message in result.transcript
+        )
+    finally:
+        await backend.close()
+
+
+@pytest.mark.skipif(os.getenv("RUN_MCP_INTEGRATION") != "1", reason="显式启用真实 npm/AntV 渲染集成")
+@pytest.mark.asyncio
+async def test_antv_real_stdio_flow_and_pie_tools() -> None:
+    """真实 stdio 渲染流程图、饼图和折线图，工具成功返回且错误参数可见。"""
+    async with mcp.load_mcp_tools() as tools:
+        by_name = {tool.name: tool for tool in tools}
+        inputs: dict[str, dict[str, Any]] = {
+            "generate_flow_diagram": {"data": {"nodes": [{"name": "Jobs"}, {"name": "Worker Pool"}, {"name": "Results"}], "edges": [{"source": "Jobs", "target": "Worker Pool"}, {"source": "Worker Pool", "target": "Results"}]}},
+            "generate_pie_chart": {"data": [{"category": "running", "value": 4}, {"category": "idle", "value": 2}], "title": "Go Worker Pool"},
+            "generate_line_chart": {"data": [{"time": "2022", "value": 10}, {"time": "2023", "value": 12}, {"time": "2024", "value": 15}], "title": "MCP integration test"},
+        }
+        for name, args in inputs.items():
+            tool = by_name[name]
+            message = await tool.ainvoke({"type": "tool_call", "id": name, "name": name, "args": args})
+            assert message.status == "success"
+        with pytest.raises(MCPError, match="nodes"):
+            await by_name["generate_flow_diagram"].ainvoke({"type": "tool_call", "id": "invalid", "name": "generate_flow_diagram", "args": {}})
+
+
+@pytest.mark.asyncio
+async def test_real_streamable_http_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """通过真实 HTTP 连接发现并调用工具，验证配置中的凭据注入。"""
+    import asyncio
+    import socket
+
+    from fastmcp.server.dependencies import get_http_headers
+    import uvicorn
+
+    server = FastMCP("remote-test")
+
+    @server.tool
+    async def credential_seen() -> bool:
+        """确认请求携带指定测试凭据。"""
+        return get_http_headers().get("x-mcp-test") == "injected"
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    application = server.http_app(path="/mcp", transport="streamable-http")
+    http_server = uvicorn.Server(uvicorn.Config(application, log_level="error", lifespan="on"))
+    serving = asyncio.create_task(http_server.serve(sockets=[sock]))
+    try:
+        async with asyncio.timeout(5):
+            while not http_server.started:
+                if serving.done():
+                    await serving
+                await asyncio.sleep(0.01)
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+        monkeypatch.setenv("MCP_TEST_HEADER", "injected")
+        config = tmp_path / "mcp.json"
+        config.write_text(json.dumps({"mcpServers": {"remote": {"url": f"http://127.0.0.1:{port}/mcp", "transport": "streamable-http", "headers": {"X-MCP-Test": "${MCP_TEST_HEADER}"}}}}))
+        async with mcp.load_mcp_tools(config) as tools:
+            result = await tools[0].ainvoke({"type": "tool_call", "id": "http", "name": tools[0].name, "args": {}})
+            assert result.status == "success"
+            assert result.artifact == {"structured_content": {"result": True}}
+    finally:
+        http_server.should_exit = True
+        await asyncio.wait_for(serving, timeout=5)
+        sock.close()
+
+
+@pytest.mark.asyncio
+async def test_antv_protocol_error_is_model_visible() -> None:
+    """AntV 实际返回的 JSON-RPC 错误应成为可修正的 ToolMessage。"""
+    from langchain.agents.middleware.types import ToolCallRequest
+
+    from app.chat.middleware.tool_result import ToolResultMiddleware
+
+    request = ToolCallRequest(tool_call={"id": "bad", "name": "generate_flow_diagram", "args": {}}, tool=None, state={}, runtime=None)
+
+    async def fail(request: ToolCallRequest) -> ToolMessage:
+        """模拟实测的 AntV 缺失 data 参数错误。"""
+        raise MCPError(code=-32603, message="Cannot read properties of undefined (reading nodes)")
+
+    message = await ToolResultMiddleware().awrap_tool_call(request, fail)
+    assert message.status == "error"
+    assert message.tool_call_id == "bad"
+    assert "nodes" in str(message.content)

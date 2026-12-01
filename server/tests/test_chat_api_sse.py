@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
+import subprocess
 from collections.abc import AsyncIterator, Iterator
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 import pytest
+import fitz
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from loguru import logger
 from sqlmodel import select
@@ -92,6 +95,7 @@ class ScriptAgent:
         result.final_message = AIMessage(
             content="完整回答", id="native-final", response_metadata={"native": True}
         )
+        result.context_messages.append(result.final_message)
         yield "message", {"text": "完整回答", "call_id": "m1"}
 
 
@@ -232,9 +236,10 @@ async def test_chat_full_sse_flow_and_workspace_download(
         ]
         assert steps[0]["status"] == "completed" and isinstance(steps[0]["args"], dict)
         assert steps[0]["args"]["content"].endswith("…")
-        files = (await client.get(f"/api/v1/workspaces/{conv}/files", headers=headers)).json()[
-            "data"
-        ]
+        files = (await client.get(url + "/outputs", headers=headers)).json()["data"]
+        assert [item["name"] for item in files] == ["demo.md"]
+        assert not any(event == "artifact_created" for event, _ in events)
+        assert not any(block["type"] == "artifact" for block in rows[-1]["blocks"] or [])
         assert (
             await client.get(files[0]["download_url"], headers=headers)
         ).text == "# Demo\nHello Mentorly"
@@ -247,6 +252,69 @@ async def test_chat_full_sse_flow_and_workspace_download(
             await client.patch(url, headers=headers, json={"title": "新标题"})
         ).status_code == 200
         assert (await client.delete(url, headers=headers)).status_code == 200
+
+
+async def test_video_and_document_live_outputs_and_download(test_engine: Any, temp_roots: tuple[Path, Path]) -> None:
+    """真实生成短视频与 PDF，验证未结束即可从 output 列举、鉴权 Range 下载及完成后仍可访问。"""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("真实媒体验证需要 ffmpeg")
+
+    class MediaAgent:
+        """使用本地真实渲染代替模型外呼，保留完整 HTTP 与数据库链路。"""
+
+        enabled = True
+
+        def __init__(self) -> None:
+            """允许在发布后、最终回答前观察即时产物。"""
+            self.published = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def stream_run(self, prepared: PreparedTurn, result: RunResult, backend: WorkspaceBackend) -> AsyncIterator[AgentEvent]:
+            """生成实际可解析文件，经过同一个显式发布工具后再完成回答。"""
+            output = prepared.principal.workspace_dir / "output"
+            video = output / "演示.mp4"
+            await asyncio.to_thread(subprocess.run, [ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=32x32:d=0.2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(video)], check=True, capture_output=True, timeout=10)
+            document = output / "讲义.pdf"
+            with fitz.open() as pdf:
+                page = pdf.new_page()
+                page.insert_text((72, 72), "A real document")
+                pdf.save(document)
+            self.published.set()
+            await self.release.wait()
+            result.context_messages = list(prepared.messages)
+            result.final_message = AIMessage(content="视频与讲义已完成", id="media-final")
+            yield "message", {"text": "视频与讲义已完成", "call_id": "final"}
+
+    agent = MediaAgent()
+    async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
+        headers = await login(client)
+        conversation = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        base = f"/api/v1/conversations/{conversation}"
+        started = await client.post(base + "/runs", headers=headers, json={"content": "制作视频和讲义"})
+        run = started.json()["data"]
+        await asyncio.wait_for(agent.published.wait(), timeout=15)
+        try:
+            live = (await client.get(base + "/outputs", headers=headers)).json()["data"]
+            assert {item["name"] for item in live} == {"演示.mp4", "讲义.pdf"}
+            other = await client.post("/api/v1/auth/register", json={"username": "Other", "email": "other@example.com", "password": "password123"})
+            other_headers = {"Authorization": "Bearer " + other.json()["data"]["token"]}
+            assert (await client.get(base + "/outputs", headers=other_headers)).status_code == 404
+            for output in live:
+                response = await client.get(output["download_url"], headers=headers)
+                assert response.status_code == 200 and len(response.content) == output["size"]
+                assert response.headers["content-type"] in {"video/mp4", "application/pdf"}
+                ranged = await client.get(output["download_url"], headers={**headers, "Range": "bytes=0-31"})
+                assert ranged.status_code == 206 and ranged.content == response.content[:32]
+                assert (await client.get(output["download_url"], headers=other_headers)).status_code == 404
+        finally:
+            agent.release.set()
+        response = await client.get(f"/api/v1/runs/{run['id']}/events", headers=headers)
+        assert parse_sse(response.text)[-1][0] == "done"
+        history = (await client.get(base + "/messages", headers=headers)).json()["data"]
+        restored = (await client.get(base + "/outputs", headers=headers)).json()["data"]
+        assert {item["name"] for item in restored} == {"演示.mp4", "讲义.pdf"}
+        assert not any(block["type"] == "artifact" for block in history[-1]["blocks"] or [])
 
 
 @pytest.mark.parametrize("failed", [False, True])
@@ -263,6 +331,8 @@ async def test_regenerate_is_atomic_and_restores_input_snapshot(
         url = f"/api/v1/conversations/{conv}"
         await run_to_end(client, url + "/runs", headers=headers, json={"content": "原问题"})
         before = (await client.get(url + "/messages", headers=headers)).json()["data"]
+        original_outputs = (await client.get(url + "/outputs", headers=headers)).json()["data"]
+        assert [item["name"] for item in original_outputs] == ["demo.md"]
         agent.fail = failed
         events = parse_sse((await run_to_end(client, url + "/runs", headers=headers)).text)
         after = (await client.get(url + "/messages", headers=headers)).json()["data"]
@@ -270,8 +340,12 @@ async def test_regenerate_is_atomic_and_restores_input_snapshot(
         if failed:
             assert after == before and events[-1][0] == "error"
             assert not any(name == "done" for name, _ in events)
+            assert (await client.get(url + "/outputs", headers=headers)).json()["data"] == original_outputs
         else:
             assert events[-1][0] == "done" and events[-1][1]["message_id"] == after[-1]["id"]
+            outputs = (await client.get(url + "/outputs", headers=headers)).json()["data"]
+            assert [item["name"] for item in outputs] == ["demo.md"]
+            assert (await client.get(outputs[0]["download_url"], headers=headers)).text == "# Demo\nHello Mentorly"
         assert list(temp_roots[0].rglob("demo.md"))
 
 
