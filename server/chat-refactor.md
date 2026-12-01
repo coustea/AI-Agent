@@ -1,119 +1,177 @@
-# Chat 重构记录
+# Chat Agent 重构记录
 
-## 实际结构
+以下是 2026-11-30 的当前实现；文末保留的历史记录仅说明当时的改动，不能作为当前接口或配置说明。
 
-保留 `api.py → service.py → agent.py` 的业务边界。
+## 0. 2026-12-01 深度复审与职责收敛
+
+在原有重构基础上，按“系统提供能力、Agent 自主决策”的原则进一步收敛职责：
+
+- `stream.py` 删除 `ClearToolUsesEdit.apply`、`SummarizationMiddleware._apply_event_to_messages` 及独立工作预算，不再执行任何上下文裁剪或摘要；只消费原生事件、转换 SSE、保存中间件已计算好的有效上下文快照。
+- `summary.py` 不再为摘要创建额外 Agent Graph：摘要直接是一次 `model.ainvoke`，usage 通过原生回调上报；仅保留官方工作预算适配与官方溢出恢复前的必要工具参数清理，均为上下文中间件内部行为。官方摘要事件经最小适配发布为有效上下文快照，供跨轮持久化直接使用。
+- `service.py` 不再在每次 `context` 事件（模型请求估算）时写库；新增 `checkpoint` 事件，仅在工具执行完成的真实检查点保存有效上下文。
+- `model.py` 完整校验流结束标记：接受 `stop/tool_calls/length/content_filter/function_call`，缺失结束帧或残缺工具 JSON 一律拒绝提交；超时与结束校验保留已知 usage 与分片数，不执行残缺工具。
+- 文件工具接受工作区相对路径（`script.py`、`output/report.html`），不再要求模型拼接用户与会话标识；绝对路径与穿越/越界检查仍保留。
+- Shell 透传 `NODE_PATH`；Prompt 允许并指导按需安装依赖，不再禁止安装或写死机器环境。
+- MCP 启动时输出发现工具数量与名称。
+
+真实日志根因：调用在 56–84 秒收到约 500–950 个分片且分片间隔仍为 0.0s，但未收到合法 `finish_reason`，属于供应商流未完整结束（早期同类错误为 `incomplete chunked read`），并非本地 600s 总时限或分片停滞超时。
+
+测试：代理环境下存在 macOS 系统代理 127.0.0.1:7897，httpx 默认 `trust_env=True` 会拦截本地测试服务并返回 502；使用 `NO_PROXY=127.0.0.1,localhost` 后全部通过。全量隔离测试 428 passed、1 skipped。
+
+## 1. 问题与根因
+
+原配置 context_window=1,048,576、max_output_tokens=131,072，裁剪与摘要触发依赖模型标称容量；文件工具又被排除裁剪且保留完整调用参数，造成代码长期占据 Assistant 历史。旧统计同时混用最近一次 usage 和 Trace 累计值，后续缺失 usage 会覆盖已有数值。流式工具参数解析还有自动补齐残缺 JSON 的行为。
+
+远端 incomplete chunked read 证明流未完整结束，不能据此断言上下文长度就是断连原因。
+
+核对的实际安装版本：DeepAgents 0.7.38、LangChain 1.5.0、LangGraph 1.2.22、langchain-core 1.8.0、langchain-openai 1.8.0。首次重构时 Context7 未连接；后续复审已取得官方中间件顺序及 python-docx 文档，并继续用当前 uv 环境源码核对版本相关行为。
+
+## 2. 删除与清理
+
+- 删除 middleware/context.py，包括上下文捕获、裁剪日志包装和裁剪装配函数；移除对旧实现的调用。
+- 以 TokenMiddleware 替换旧观测类，删除 Trace 中的 usage 累计逻辑。
+- 删除摘要调用中的 JSON 消息序列化、专用 Trace 实例、RunnableLambda 与额外 Runnable 重试。
+- 删除 agent/__init__.py 的纯转发导出，调用方直接导入 agent.tutor。
+- 后续复审删除 tools/search.py，搜索工具直接在 Tutor 初始化处按配置注册；移除附件状态透传函数、Token 未使用的身份参数、Trace 无用状态和透传闭包。
+- 更新文件工具描述、测试与本文中的旧接口说明；没有引入迁移层或新依赖。
+
+## 3. 核心文件
+
+| 文件 | 职责 |
+| --- | --- |
+| app/chat/agent/tutor.py、explorer.py、worker.py | 各自显式装配 Agent、权限与中间件 |
+| app/chat/context.py、messages.py | 外部输入准备、原生历史恢复与协议校验 |
+| app/chat/middleware/summary.py | 官方摘要装配及实际预算适配 |
+| app/chat/middleware/tokens.py | 唯一最终请求观测实现与共用估算函数 |
+| app/chat/model.py | 输出参数、供应商协议、严格流结束与 JSON 校验、连接时限 |
+| app/chat/stream.py | 图状态检查点、流式事件转换、usage 去重与累计 |
+| app/chat/service.py、repo.py、schemas.py | 业务生命周期、检查点和结果持久化、DTO |
+| app/chat/workspace.py、middleware/filesystem.py | 原子创建、显式覆盖、追加与既有路径权限 |
+| app/chat/middleware/trace.py | 模型/工具日志、分片进度及调用关联 |
+| app/config.py、config.yaml | 模型容量、工作预算、角色输出上限与并发配置 |
+| ../src/lib/sse.ts、hooks/useChat.ts、types/api.ts | SSE usage 消费、去重与累计值替换 |
+| ../src/components/chat/MessageList.tsx | 已知累计消耗及不完整标记 |
+
+## 4. 执行架构
+
+Service 校验身份与占用 → 加载唯一历史 → 准备用户输入/附件/记忆 → 创建本轮独立 Graph 与 Backend → Agent 执行 → 读取官方摘要事件及完整图状态 → 保存轨迹、回答、统计 → 发布终态。前端从 output/ 获取最终产物。
+
+Conversation.context_messages 是下一轮唯一历史来源；展示轨迹不参与模型恢复。Message.input_context 保留最后一个问题提交前的输入边界，供显式重新生成使用。
+
+## 5. 三个 Agent
+
+- Tutor：负责整体方案、核心主线、组织依赖、局部委派、跨模块整合及最终验收交付；拥有 Todo、Skills、Memory、工作区工具、检索、动态 MCP 和 task，可自行选择技能和直接调用工具。
+- Explorer：只读文件检索与联网研究；没有写入和 execute，返回简明结论与证据。
+- Worker：每次只负责一个边界明确的局部模块及其验证；拥有 Skills、工作区工具及动态 MCP 工具，不继承私人 Memory、不承接全部功能或整体交付。收到整体任务时按提示词报告需要拆分的边界。
+
+每个角色都显式装配额度、官方裁剪、官方摘要、单层模型重试、Trace、拒答检查、Token、工具错误处理和权限预检，没有共享中间件工厂。
+
+## 6. 真实执行顺序
+
+Tutor 的异步模型包装调用从外到内为：
 
 ```text
-app/chat/
-├── api.py / service.py / agent.py
-├── context.py / stream.py / messages.py
-├── model.py / prompt.py / repo.py / schemas.py
-├── workspace.py / tools.py
-├── middleware/
-│   ├── filesystem.py
-│   ├── tokens.py
-│   ├── trace.py
-│   ├── tool_guard.py
-│   └── tool_result.py
-├── prompts/       # 新增 todo.md、memory.md、skills.md
-└── attachments/   # 原件存储、提问期解析与检索
+SubAgent → Todo → Skills → Memory → WorkspaceFilesystem
+→ UnsupportedContent → model_request（输出预算）
+→ ContextEditing → WorkingSummarization
+→ ModelRetry → Trace → ModelRefusal → Token → 模型
 ```
 
-新增 `stream.py`、`messages.py`，删除自定义 `middleware/summary.py`。
-移除 `_StreamAccumulator`、`CompactionSnapshot`、`CompactionUpdate`、`SessionBackend`、
-`TurnRuntime`、自定义运行 ContextVar、摘要覆盖数量和数据库水位映射。
-移除旧消息恢复降级、空摘要兜底、旧工具事件协议和截断 JSON 解析。
-删除仅转发 ORM 操作的消息创建、附件创建和附件分析更新方法，以及仅加载 tutor.md 的提示词转发函数。
+响应沿相反方向返回。Explorer 没有 Todo、Skills、Memory 或子任务入口，使用只读 Filesystem；Worker 没有 Memory、Todo 或子任务入口，其余对应职责相同。
 
-## 执行与数据来源
+PatchToolCalls 使用 before_agent Hook；ModelCallLimit 使用 before_model/after_model Hook，不能把它们误写成模型包装链。工具执行由官方文件/技能处理和 Trace、ToolResult、guard_tool_call 分别处理。Token 是最内层模型包装，不处理工具或重试。
 
-请求身份与归属校验 → 请求作用域会话预留 → SSE → 保存问题及输入边界 →
-准备本轮附件 → 构建会话 Backend 和本轮 Graph → 框架执行 → 清理 →
-事务保存真实轨迹、完整回答和有效上下文 → done → 释放预留。
+## 7. 预算、裁剪和摘要
 
-模型客户端共享；主图、子图、中间件及 Backend 每轮创建。
-DeepAgents 0.7.38 的这些中间件接收 Backend 实例，因此没有假设存在 Backend Factory。
-单进程会话预留使用一个字典；清理超时但磁盘线程尚未结束时，该会话保持占用直到清理完成。
+输入容量仍按 context_window×0.95−max_output_tokens 计算，并与 working_budget 和可选 agent_budgets 取较小值。默认软目标 32,768、硬预算 65,536；旧工具裁剪在消息预算 40% 触发、保留最近 4 个工具结果；摘要在 min(软目标、预算×70%) 触发，保留约 15% 近期消息。
 
-普通模型 Wrap 链为：
+官方 ClearToolUsesEdit 清理完成的 ToolMessage 与对应工具参数。官方摘要负责选择合法消息边界、滚动摘要、原文归档和有限溢出恢复；trim_tokens_to_summarize=None，避免默认只取末尾 4K 而遗漏早期目标。
 
-```text
-文件与任务工具提示注入 / Skills / Memory
-→ 官方 SummarizationMiddleware
-→ 官方 ContextEditingMiddleware + ClearToolUsesEdit
-→ ContextTokenMiddleware
-→ 主代理 capture_context 装饰器
-→ 官方 ModelRetryMiddleware
-→ TraceMiddleware
-→ 官方 ModelRefusalMiddleware
-→ 模型
-```
+当前官方接口没有实际工作硬预算参数，因此保留 WorkingSummarizationMiddleware 的最小适配：覆盖 _input_budget；摘要后仍超预算时，允许官方裁剪进一步清理已完成的近期结果一次，再交回官方检查。它不实现新的摘要算法。不可约的 System、Schema 或当前用户输入导致明确 ContextOverflowError，不截断当前问题。这些私有 Hook 是升级时必须复核的版本耦合点。
 
-工具调用经过框架文件处理和 Skills 处理，再经过 `Trace → ToolResult → ToolGuard → 实际工具`。
-图 Node 仍由官方组件负责额度、Todo、Skills/Memory 初始化和工具配对修复。
-摘要通过公开 `summarizer` 入口增加必要的观测及明确的单层重试，不重写摘要选择、归档或预算算法。
-主/子代理分别应用配置的模型决策限额，递归步骤仅作保护；总运行时间不属于这些模型次数额度。
+预算使用本地估算，含 System、动态注入、完整 Tools Schema、消息、摘要和多模态估算；不代表供应商精确计费或精确多模态容量。
 
-`Conversation.context_messages` 是下一轮唯一模型历史。
-保存的是摘要、裁剪之后实际发送给模型的消息，再追加成功结束时的完整 AIMessage。
-原始 Graph State、展示轨迹和部分正文都不被冒充成有效上下文。
-`Message.input_context` 只保留最后一个问题提交前的快照，支持最后一轮重生成。
-历史展示仍保留完整原生调用轨迹和失败/取消记录；思考正文不跨轮持久化。
+## 8. 历史工具参数和 reasoning
 
-重新生成期间保留旧回答。仅成功结果在一个事务中替换旧轨迹、旧回答和上下文。
-失败、取消、事务错误均不删除旧回答。工作区文件和画像副作用不回滚。
-画像同步是独立事务，只在文件变化后执行；失败不会推翻已提交的对话。
+clear_tool_inputs=True，取消文件读写工具排除项；仅清理有完成回执的历史调用，ID、名称与配对关系保留。当前待执行参数不会被清理。已经落盘的源码按需重新读取，不持续随历史发送。
 
-SSE 使用 `message / thinking / progress / context / error / done`。
-`progress` 是唯一工具生命周期事件，参数为结构化对象；Agent、父任务和调用 ID共同关联。
-不同调用的状态均为 running、completed、failed、cancelled。
-只有确认提交后发送 done；保存失败只有错误事件。
-实际 usage 缺失为 null，不以估算上下文补齐。心跳与业务进度独立，传输队列具有背压。
+模型只由开发者在 config.yaml 中设置，所有账号与会话共用，不保存用户配置或用户模型密钥。思考字段与回传范围由 models.text.protocol 声明：不回传、当前轮或保留的历史；更换端点或模型后不发送旧来源的思考字段。内部有效上下文保留协议需要的思考字段，展示消息仍剥离思考正文；估算采用实际配置的回传范围，不把运行日志元数据当作输入重复统计。
 
-## 工作目录模式
+## 9. Token 与 SSE
 
-Shell 初始目录为配置的 `workspace/chat/{user_id}/{conversation_id}`。
-文件工具根为 `/`，另有只读 `/skills/` 和个人 `/memory/`。
-分段写入保留原子覆盖、原样追加和同路径锁；约 4000 字符只是生成引导。
-命令使用白名单环境变量、异步输出限额、执行超时及进程组清理。
-Bash 从 PATH 查找，Python、Node 和包目录由 Agent 按需查询。
+TokenMiddleware 单次分类遍历最终 ModelRequest；总数由分类求和。context 事件明确 estimated=true。usage 事件保留供应商 usage 原始细节；缺失保持未知。
 
-本模式使用服务账户权限，不是操作系统沙箱；不能保证 Shell 无法访问宿主机或其他用户目录，
-也不承诺 CPU/内存硬配额或阻止恶意脱离进程组的程序。文件锁和会话互斥均不是跨进程分布式锁。
-缺少 Bash 或进程组清理能力时明确拒绝执行，不存在无监管执行兜底。
+流式转换层按 call_id 去重累计 Tutor、Explorer、Worker 和摘要消耗；Trace 不再维护 Token 累计。请求关联 ID 与 Trace 共用，重试有独立 ID。失败后保留已有 usage；模型错误已获得的流式 usage 也通过同一中间件上报。
 
-文档提取、图片分析和检索进入提问期，上传只保存原件和尺寸。
-并发附件使用 TaskGroup 回收失败的兄弟协程；同步文档解析在线程执行，取消不能强杀已开始的解析线程。
+SSE 使用 message、thinking、progress、context、usage、error、done。前端按事件游标恢复订阅；usage 使用服务端累计值替换，重复投递不会重复相加。done 标明 usage_complete，历史回答通过原生消息元数据保存 run_usage，无需改表；缺失调用会显示“部分已知”。
 
-## 开发数据库
+## 10. 连接与重试
 
-当前处于开发阶段，表结构变更可直接重建本项目开发库，不保留旧表迁移脚本和启动兼容分支。
-`app/models.py` 是表结构唯一来源，`init_db()` 只创建缺失的表，不自动变更已有列或清空数据。
-使用旧表结构的开发库需要先重建；本次代码清理没有连接或清空现有 MySQL。
-上下文快照损坏或缺失仍明确拒绝续聊，不影响历史与文件查看。
+HTTP connect=10s、read=120s；现有 SDK stream_chunk_timeout=120s 负责首个解析分片和后续分片停滞，错误根据 chunks_received 区分；单次流式请求总时限=600s。SDK max_retries=0，仅官方 ModelRetryMiddleware 执行配置的有限重试。认证、非法参数、上下文超限及用户取消不进入网络重试。
 
-## 验证与规模
+模型流必须收到 finish_reason 并正常结束。工具参数按原始分片累计，在提交响应前严格 json.loads；禁止利用框架自动补齐把残缺 JSON 执行为工具。连接中断或 JSON 非法不会提交半截 AIMessage。重试仅重新发起当前模型请求，前端撤回失败 attempt 的临时正文与思考。
 
-Chat 下全部 Python 文件统计（含注释、空行、附件及新增模块，不含迁移脚本、测试和 Markdown）：
-5042 → 4578 行，减少 464 行，约 9.2%。没有以删除安全检查或压缩格式追求参考比例。
+模型全局输出上限由 131,072 收紧至 8,192；Tutor=4,096、Explorer=2,048、Worker=8,192、摘要=2,048，可配置。未新增未经验证的供应商推理强度参数。
 
-- agent.py：553 → 288；context.py：231 → 83。
-- repo.py：463 → 258；workspace.py：750 → 554。
-- schemas.py：197 → 150；prompt.py：333 → 151。
-- service.py：580 → 643；增加的是明确的请求预留、独立事务和有界清理责任。
+## 11. 委派和隔离
 
-上述重构完成时后端全量隔离测试 130 项通过，前端测试 17 项通过；TypeScript 检查、Vite 构建、Ruff 检查和差异空白检查通过。
+沿用官方 task 工具与子图隔离：子任务接收委派描述、必要公共规范、输入与目标路径、授权范围和验收条件，不复制主代理全部历史或私人 Memory。独立 task 可以在同一响应中并行，图内 max_concurrency 默认 3。共享文件按责任划分，返回路径、执行摘要及阻塞，不回传完整源码。
 
-隔离测试覆盖快照恢复、多次摘要、工具协议、完整消息、并行子代理、同 ID流重试、
-38 次工具调用和 40 次模型额度、重新生成事务回滚、准备超时、取消保存、画像故障、
-文件原子性、只读挂载、符号链接、Shell 输出限额和进程清理。
+MCP 工具同时注册给 Tutor 和 Worker，Explorer 继续只读。主代理已有完整工具 Schema，task 描述只保留角色和局部模块职责，不重复注入 MCP 工具目录。主代理与 Worker 提示词共同限定每次委派的模块边界；这是模型执行规范，不依赖关键词拦截推断任意任务的语义范围。
 
-保留的框架耦合是必要的协议适配：兼容端点思考字段、文件工具 Schema 扩展、
-CompositeBackend 缺失的 append 路由，以及官方私有状态字段收集。
-依赖保持锁定版本，升级时需要重新执行相关生产图测试。
+本次针对性验证：129 项通过、1 项真实 AntV 渲染集成默认跳过。新增主代理直接加载技能并调用真实进程内 MCP 的用例，保留 Worker 局部调用链路；并行模块用例改为主代理自行校验和发布。模型步骤由测试模型驱动，未重测真实模型的自主任务拆分；AntV 真实 stdio 折线图渲染已在前次验证通过。
 
-未进行真实模型、现有 MySQL 或浏览器联调；前端构建仍有大于 500 kB 的 chunk 警告。
+并行测试使用双方必须同时进入才能放行的屏障验证真实并行，并验证相同工具 ID 按父调用区分、权限、取消和失败汇报。并发配置是图内限额，不是跨用户的全局供应商限流器。
+
+## 12. 文件、Prompt 与 Skills
+
+write_file 默认创建；overwrite=true 使用临时文件和原子替换，发布失败保留原件。append_file 使用真实 UTF-8 文件大小校验 offset；位置来自回执或文件系统，无需永久保留历史回执。edit_file 继续负责局部修改。保留同文件锁、同响应冲突拒绝、路径/软链接/硬链接及只读挂载检查。
+
+官方 Filesystem 继续卸载大工具结果；Shell 输出有界，完整日志落盘且保留真实退出状态与 pipefail。动态 MCP 结果不需要逐个工具名称分支。
+
+Skills 继续使用官方渐进发现，当前步骤才读取对应参考，稳定脚本依据说明运行，复用项目 uv 环境。Prompt 明确简单操作直接执行、独立复杂任务委派、复用文件与验证证据；满足验收即交付，普通 warning 不阻塞，非阻塞美化最多两轮，文件不变不重复检查。
+
+## 13. 失败恢复与持久化
+
+图 values 事件只提交工具配对完整的检查点，摘要边界由官方事件恢复；失败分片不进入正式历史。普通运行在下一次模型请求边界持久化上一阶段完整上下文，因此后续长模型调用中服务中断也能保留此前完成阶段。最终保存仍由 Service 事务完成。
+
+显式重新生成继续保持成功才原子替换旧回答与历史的行为；失败或取消保留旧回答，文件副作用不回滚。恢复指令要求检查真实文件和日志，只继续未完成部分，不自动重放外部命令。工具副作用与数据库提交之间不具备跨系统 exactly-once 保证。
+
+## 14. 验证
+
+使用现有 uv 环境和隔离数据库测试；本地 HTTP 服务注入首包/总时限、停流、取消、半截 JSON、HTTP 正常结束但缺少模型完成标记等故障。补充失败 usage 的 SSE/历史持久化、执行中检查点落库、摘要 usage 累计、官方工具参数裁剪和原子覆盖失败等验证。
+
+受控模型决策驱动真实工具生成并检查多文件 Python、DOCX、PPTX 和 60 秒测试动画；代码实际运行，Office 文件实际解析，视频使用 ffprobe 检查时长。该测试证明工具和产物链路，不证明远端模型质量或真实教学视频性能。
+
+上一轮前端 npm run build 已通过；本次只修改后端，没有重复执行前端构建。git diff --check 已通过。后续复审后的后端全量结果：419 passed、1 skipped、8 warnings，44.74 秒。真实 npm/AntV 渲染集成需 RUN_MCP_INTEGRATION=1，默认跳过。
+
+## 15. 实际限制
+
+没有运行与原 TCP 教学视频相同任务、相同质量要求和相近服务条件的在线比较，因此没有可报告的加速倍数或实际供应商 Token 降幅。用户提供的 3334.43 秒、46 次模型调用、约 353 万已记录 Token 仍仅是历史参考基线。
+
+未连接现有 MySQL、未修改表结构，未进行本轮浏览器视觉验收；构建仍有现存大分包提示。上下文估算含图片近似值；供应商缺失 usage 的消耗不能补齐。文件锁仅协调当前单进程的工具操作，不能约束其他进程或 Shell 的任意写入；工作区后端也不是操作系统沙箱。
+
+## 16. 逐文件复审与修复
+
+通读当前 Chat 的全部 Python 源文件、10 份提示词及直接调用链；清理后保留 25 个 Python 文件。实际修复如下：
+
+| 位置 | 错误与修复 |
+| --- | --- |
+| workspace.py | output 根目录先 resolve 会丢失链接信息；改为先拒绝目录本身的链接，再检查下载路径。 |
+| workspace.py | 检查原始路径、下载时再去除空格，会让隐藏项和链接校验失效；两阶段统一使用同一份规范化路径。 |
+| attachments/pipeline.py | 非法附件路径被重复解析后仍抛错；合并状态检查与路径解析，标记附件不可读并继续本轮。读取原件放入线程，读取竞态不写成永久解析失败。 |
+| attachments/storage.py | DOCX 先段落后表格会改变章节顺序；使用官方 iter_inner_content 保留原始排列。 |
+| attachments/pipeline.py | DOC 转换的 TimeoutExpired 未处理；转为明确的附件超时提示，保留原件且允许后续重试。 |
+| messages.py | invalid_tool_calls 不参与普通工具配对，之前可能被接受为合法快照；恢复时现在明确拒绝。 |
+| middleware/tokens.py | reasoning 别名会被模型回传但未计入估算；与 reasoning_content 使用相同口径。 |
+
+关键注释补充在输入预算、中间件嵌套、摘要图、完整检查点、请求 ORM 脱离、事件批次提交和取消收尾处。没有新增公共工厂、管理器、兼容层或依赖；既有 API、Service、消息协议、文件权限和角色分工保留。
+
+新增 15 个回归用例，既有测试保持原有业务断言；仅移除依赖已删除搜索工厂的过时断言，替换为真实 Tutor 工具注册检查。对 25 个 Python 文件执行 AST 检查，未发现缺失函数参数/返回类型、缺失 docstring 或未使用导入。
+
+---
+
+# 历史记录（不代表当前实现）
 
 ## 2026-11-28 代码清理
 

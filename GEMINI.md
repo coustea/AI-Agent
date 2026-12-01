@@ -28,7 +28,7 @@ A comprehensive AI-powered learning platform leveraging Multi-Agent Systems (MAS
 ### Backend Setup (in `server/`)
 1. **Sync Dependencies**: `uv sync`
 2. **Configure**: Copy/edit `config.yaml` (Note: `config.yaml` is the authoritative source, not `.env`).
-3. **Run Dev Server**: `uv run fastapi dev app/main.py` (Port 9999)
+3. **Run Server**: `uv run python -m app.main` (single process, no auto-reload; host/port from `config.yaml`, default port 9999)
 4. **Test**: `uv run pytest`
 
 ### Frontend Setup (at root)
