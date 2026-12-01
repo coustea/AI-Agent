@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import openai
@@ -65,6 +67,62 @@ RETRY_ERRORS = (
     TimeoutError,
     StreamChunkTimeoutError,
 )
+
+
+_PROXY_ENV_KEYS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
+
+
+def _normalize_proxy_environment() -> None:
+    """规范化 HTTPX 可读取的代理环境变量。
+
+    HTTPX 使用 `socks5://` 表示 SOCKS5 代理，不识别部分客户端写入的
+    `socks://` 通用协议名。这里只修正协议名，不修改主机、端口、认证信息
+    或 HTTP/HTTPS 代理配置。
+    """
+    normalized_keys: list[str] = []
+    uses_socks5 = False
+
+    for key in _PROXY_ENV_KEYS:
+        value = os.environ.get(key)
+        if not value:
+            continue
+
+        try:
+            parsed = urlsplit(value.strip())
+        except ValueError as exc:
+            raise ValueError(f"代理环境变量 {key} 不是有效的 URL") from exc
+
+        if parsed.scheme.lower() == "socks":
+            value = urlunsplit(parsed._replace(scheme="socks5"))
+            os.environ[key] = value
+            parsed = urlsplit(value)
+            normalized_keys.append(key)
+
+        if parsed.scheme.lower() == "socks5":
+            uses_socks5 = True
+
+    if normalized_keys:
+        # 只记录变量名，不输出代理 URL，避免泄露代理认证信息。
+        logger.warning(
+            "检测到非标准 socks:// 代理协议，已规范化为 socks5://；环境变量：{}",
+            ", ".join(normalized_keys),
+        )
+
+    if uses_socks5:
+        try:
+            __import__("socksio")
+        except ImportError as exc:
+            raise RuntimeError(
+                "当前配置使用 SOCKS5 代理，但项目环境缺少 socksio。"
+                "请在 server 目录执行：uv add 'httpx[socks]'"
+            ) from exc
 
 
 def get_model_budget(cfg: AppSettings) -> tuple[int, int]:
@@ -385,6 +443,10 @@ def build_chat_model(
     config = (cfg or settings).agent.llm
     if not config.model:
         return None
+
+    # ChatOpenAI 初始化内部 HTTPX 客户端时会读取代理环境变量，必须先规范化。
+    _normalize_proxy_environment()
+
     # 每次构造独立的参数字典，开启思考只覆盖同名顶层键。
     extra_body = {**config.extra_body, **(config.thinking_extra_body if enable_thinking else {})}
     return ReasoningChatOpenAI(

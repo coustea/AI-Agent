@@ -14,6 +14,8 @@
     "@codemirror/language-data": "^6.5.2",
     "@embedpdf/viewer-react": "^3.4.0",
     "@file-viewer/react": "3.3.7",
+    "@file-viewer/renderer-ppt": "^3.3.7",
+    "@file-viewer/renderer-pptx": "^3.3.7",
     "@file-viewer/renderer-presentation": "3.3.7",
     "@file-viewer/renderer-spreadsheet": "3.3.7",
     "@file-viewer/renderer-word": "3.3.7",
