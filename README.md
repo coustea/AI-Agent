@@ -1,6 +1,6 @@
 # Mentorly · AI 学习辅导平台
 
-Mentorly 是一个 AI 学习辅导平台：前端为 **React 19 + TypeScript + Vite** 单页应用，后端为 **FastAPI + SQLModel (SQLAlchemy Async) + MySQL** 异步服务，围绕 AI 对话辅导（DeepAgents 多智能体）、附件解析（图片视觉理解与 PDF/Word/PPT 文档）、学习者画像与可产出文件的工作区构建完整学习闭环。
+Mentorly 是一个通用 AI 学习辅导系统：前端为 React 19 + TypeScript + Vite 单页应用，后端为 FastAPI + SQLModel + MySQL 异步服务。核心是 DeepAgents / LangGraph 驱动的 Tutor、Worker、Explorer 多智能体，支持 Skills、MCP、联网检索、文件与命令操作、视觉审核，并可把 PPT、文档、视频、图表等产物直接写入会话工作区。
 
 ---
 
@@ -8,13 +8,12 @@ Mentorly 是一个 AI 学习辅导平台：前端为 **React 19 + TypeScript + V
 
 - [技术栈](#技术栈)
 - [环境要求](#环境要求)
-- [安装依赖](#安装依赖)
-- [配置环境](#配置环境)
+- [安装与配置](#安装与配置)
 - [启动服务](#启动服务)
-- [运行测试](#运行测试)
+- [Agent 架构](#agent-架构)
 - [目录结构](#目录结构)
 - [API 概览](#api-概览)
-- [数据模型](#数据模型)
+- [运行测试](#运行测试)
 - [常见问题](#常见问题)
 
 ---
@@ -23,181 +22,109 @@ Mentorly 是一个 AI 学习辅导平台：前端为 **React 19 + TypeScript + V
 
 | 分类 | 选型 |
 |------|------|
-| **前端** | React 19 · TypeScript · Vite · Tailwind CSS · Radix UI / Sonner · CodeMirror / KaTeX / 文件预览组件 |
-| **后端核心** | Python ≥ 3.13 · FastAPI · SQLModel · SQLAlchemy 2.0 Async · `aiomysql` · Pydantic v2 · Loguru · Uvicorn |
-| **鉴权** | PyJWT（HS256）· Passlib / bcrypt · 全局 `JWTAuthMiddleware` |
-| **Agent 运行时** | DeepAgents · LangGraph · LangChain（OpenAI 兼容模型 · MCP · Tavily 联网搜索） |
-| **文档解析与视觉** | PyMuPDF · python-docx · python-pptx · Pillow · 视觉模型（`agent.vision`，图片理解） |
-| **数据库** | MySQL 8.0+（`server/docker-compose.yml` 提供 MySQL 8.4 容器） |
-| **技能运行时（可选）** | PptxGenJS · LibreOffice (`soffice`) · Poppler (`pdftoppm`) · Playwright · HyperFrames CLI · Kokoro (本地 TTS) · FFmpeg / `ffprobe` |
-| **工程化** | `uv`（后端依赖）· `npm` / `pnpm`（前端依赖）· `pytest` · Vitest |
+| 前端 | React 19 · TypeScript · Vite · Tailwind CSS · Radix UI · CodeMirror · KaTeX · 文件预览组件 |
+| 后端 | Python ≥ 3.13 · FastAPI · SQLModel · SQLAlchemy 2.0 Async · aiomysql · Pydantic v2 · Loguru |
+| 鉴权 | PyJWT（HS256）· Passlib/bcrypt · 全局 `JWTAuthMiddleware` |
+| Agent | DeepAgents 0.7 · LangGraph 1.2 · LangChain 1.8（OpenAI 兼容端点 · MCP · Tavily） |
+| 文件与视觉 | PyMuPDF · python-docx · python-pptx · Pillow · OpenAI 兼容视觉模型 |
+| 数据库 | MySQL 8.0+（`server/docker-compose.yml` 提供 8.4 容器） |
+| 技能工具链（可选） | LibreOffice · Poppler · Playwright · HyperFrames CLI · Kokoro 本地 TTS · FFmpeg |
+| 工程化 | `uv`（后端）· `pnpm`/`npm`（前端）· pytest · Vitest |
 
-> 后端 Python 库全部声明在 `server/pyproject.toml`，由 `uv.lock` 锁定，无需手工逐个安装。
+后端依赖与版本锁定在 `server/pyproject.toml` 和 `server/uv.lock`。
 
 ---
 
 ## 环境要求
 
-| 依赖 | 版本要求 | 用途 | 是否必须 |
-|------|----------|------|:--------:|
-| Python | ≥ 3.13 | 后端运行时 | **必须** |
-| uv | 最新版 | 后端依赖管理与虚拟环境（`uv sync` / `uv run`） | **必须** |
-| MySQL | ≥ 8.0 | 业务数据库（`server/docker-compose.yml` 默认提供 8.4） | **必须** |
-| Node.js | ≥ 22 | 前端构建与运行；MCP 服务（`npx @antv/mcp-server-chart`）依赖 Node | **必须** |
-| FFmpeg / `ffprobe` | ≥ 4.0 | 视频生成与音视频流校验 | 可选（视频技能） |
-| LibreOffice (`soffice`) + Poppler (`pdftoppm`) | 最新版 | PPTX 转 PDF 与逐页预览审查 | 可选（PPT 技能） |
-| 中文字体（如 Noto Sans CJK） | 任意 | 课件与动画视频中文渲染 | 可选（PPT/视频技能） |
-| espeak-ng + libsndfile | 最新版 | Kokoro 中文/英文 G2P 与音频后端 | 可选（语音技能） |
-| Playwright（Chromium） | 随 `uv sync` 安装 | PPT 技能的页面视觉审查 | 可选（PPT 技能） |
-| Kokoro-82M 模型 | 见下文下载命令 | 本地中文配音 | 可选（语音/视频技能） |
-
-macOS / Ubuntu 安装系统工具示例：
-
-```bash
-# macOS
-brew install uv ffmpeg poppler libreoffice espeak-ng libsndfile
-
-# Ubuntu / Debian
-sudo apt update
-sudo apt install -y uv ffmpeg poppler-utils libreoffice espeak-ng libsndfile1
-```
+| 依赖 | 版本 | 用途 | 必须 |
+|------|------|------|:----:|
+| Python | ≥ 3.13 | 后端运行时 | 是 |
+| uv | 最新版 | 后端依赖与虚拟环境 | 是 |
+| MySQL | ≥ 8.0 | 业务数据库 | 是 |
+| Node.js | ≥ 22 | 前端构建；MCP Server（`npx`）依赖 | 是 |
+| FFmpeg / ffprobe | ≥ 4.0 | 视频生成与音视频校验 | 可选 |
+| LibreOffice + Poppler | 最新版 | PPTX 转 PDF 与逐页预览 | 可选 |
+| 中文字体 | 任意 | 课件与视频中文渲染 | 可选 |
+| espeak-ng + libsndfile | 最新版 | Kokoro 语音合成 | 可选 |
 
 ---
 
-## 安装依赖
-
-### 1. 后端 Python 库
+## 安装与配置
 
 ```bash
-cd server
-uv sync
+# 后端依赖
+cd server && uv sync
+
+# 前端依赖（仓库根目录）
+cd .. && pnpm install     # 或 npm install
+
+# 数据库
+cd server && docker compose up -d mysql
 ```
 
-一次性安装 `pyproject.toml` 声明的全部运行库（FastAPI、SQLModel、aiomysql、PyJWT、LangChain/DeepAgents/LangGraph、PyMuPDF、python-docx/python-pptx、Pillow、Tavily、Loguru 等）与开发组测试库（`pytest`、`pytest-asyncio`、`aiosqlite`）。
+服务启动时 `init_db()` 用 `SQLModel.metadata.create_all` 创建缺失的表；它不会修改已有表结构，开发期改字段后需重建数据库。
 
-### 2. 前端 Node 依赖
-
-在仓库根目录执行（仓库已提供 `pnpm-lock.yaml`，`npm` 亦可）：
+后端唯一配置源是 `server/config.yaml`（已被 `.gitignore` 忽略），从模板复制：
 
 ```bash
-npm install
-# 或
-pnpm install
+cd server && cp config.example.yaml config.yaml
 ```
 
-### 3. 启动 MySQL
+主要配置项：
 
-```bash
-cd server
-docker compose up -d mysql
-```
+| 配置键 | 说明 |
+|--------|------|
+| `app.host` / `app.port` | 监听地址，默认 `127.0.0.1:9999` |
+| `database.url` | `mysql+aiomysql://user:password@127.0.0.1:3306/agent` |
+| `jwt.secret_key` | JWT 签名密钥，建议 ≥ 32 位随机字符 |
+| `agent.llm` | 文本模型：`base_url`、`api_key`、`model`、`context_window`、输出上限（按端点选 `max_tokens`）、超时、重试；`extra_body` / `thinking_extra_body` 控制供应商特有参数 |
+| `agent.vision` | 视觉模型；留空则视觉审核工具不注册，接口留空凭据时自动禁用 |
+| `agent.execution` | `max_steps`、`max_concurrency`（子任务并行上限）、`run_timeout`、`shell_timeout`、`shell_env_passthrough` |
+| `agent.context` | Tutor/Worker 共用工作预算、Explorer 独立预算、工具历史裁剪与摘要触发阈值 |
+| `search` | Tavily 联网搜索；`api_key` 留空自动禁用 |
+| `paths` | 工作区、技能目录、日志目录 |
+| `chat.heartbeat_seconds` | SSE 心跳间隔 |
+| `attachments` | 单附件大小、文档解析字符上限、单轮附件数 |
 
-或使用本地 MySQL 手动建库：
-
-```sql
-CREATE DATABASE agent CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs;
-```
-
-服务启动时 `init_db()` 通过 `SQLModel.metadata.create_all` **自动创建缺失的表**，无需手工执行迁移。注意：`create_all` 不会修改已有表结构，开发期变更列定义后需重建数据库再重启。
-
-### 4.（可选）下载 Kokoro 语音模型
-
-仅在需要本地语音/配音时执行，约 344 MiB：
-
-```bash
-cd server
-mkdir -p models/kokoro
-HF_ENDPOINT=https://hf-mirror.com \
-  uv run hf download hexgrad/Kokoro-82M-v1.1-zh \
-  --revision 01e7505bd6a7a2ac4975463114c3a7650a9f7218 \
-  --include "config.json" "kokoro-v1_1-zh.pth" "voices/*.pt" \
-  --local-dir models/kokoro
-```
-
----
-
-## 配置环境
-
-后端唯一权威配置源为 **`server/config.yaml`**（不使用 `.env`）。复制模板后填写：
-
-```bash
-cd server
-cp config.example.yaml config.yaml
-```
-
-`config.yaml` 已被 `.gitignore` 忽略，请勿提交真实密钥。核心配置项：
-
-| 配置键 | 必填 | 说明 |
-|--------|:----:|------|
-| `app.host` / `app.port` | 否 | 服务监听地址，默认 `127.0.0.1:9999` |
-| `database.url` | **是** | MySQL 异步连接串，必须以 `mysql+aiomysql://` 开头，如 `mysql+aiomysql://user:password@127.0.0.1:3306/agent` |
-| `database.pool_size` / `max_overflow` / `pool_recycle` | 否 | 连接池参数，默认 `20` / `30` / `1800` |
-| `jwt.secret_key` | **是** | JWT 签名密钥，建议 ≥ 32 位随机字符 |
-| `jwt.algorithm` / `jwt.expire_days` | 否 | 默认 `HS256` / 7 天 |
-| `agent.llm` | 对话必填 | 填写 `base_url`、`api_key`、`model`、`context_window` 和一个输出上限（`max_tokens` 或 `max_completion_tokens`）。重试、超时和流式用量也在此设置 |
-| `agent.llm.extra_body` / `thinking_extra_body` | 否 | 普通请求附加参数；开启思考时，以后者覆盖同名顶层键。两者默认均为空 |
-| `agent.context` | 否 | 主 Agent 与子 Agent 的工作预算、工具历史裁剪和摘要阈值 |
-| `agent.vision` | 否 | 视觉模型：用于图片理解与 PPT 逐页审查，如智谱 `glm-4.6v-flash`（OpenAI 兼容接口）。留空则视觉能力自动禁用 |
-| `search.provider` / `api_key` / `max_results` | 否 | 联网搜索（Tavily）。`api_key` 留空自动禁用 |
-| `paths.workspace` / `skills` / `logs` | 否 | 会话工作区、技能目录与日志目录，默认 `./workspace`、`./.agents/skills`、`./logs` |
-| `agent.execution` | 否 | 设置 Agent 最大步数、图并发数、Shell 与整轮运行的超时 |
-| `chat.heartbeat_seconds` | 否 | SSE 心跳间隔 |
-| `agent.execution.shell_env_passthrough` | 否 | 额外传递给 Agent Shell 的宿主环境变量名称列表，默认 `[]` |
-| `attachments.max_bytes` / `max_extract_chars` / `max_per_message` | 否 | 单附件大小（默认 10 MiB）、文档解析字符上限（默认 24000）、单轮附件数（默认 5） |
-
-### MCP 工具配置
-
-`server/config/mcp.json` 声明 MCP Server，应用启动时由 LangChain `MCPAdapter` 自动连接并注入 Agent 工具。默认固定 `@antv/mcp-server-chart@0.9.10`（通过 `npx` 启动，依赖 Node）。凭据通过启动环境注入，`${VAR}` 缺失会直接报错。
+`server/config/mcp.json` 声明 MCP Server。应用启动时由 `MCPAdapter` 建立连接并发现工具，工具在应用生命周期内复用；`${VAR}` 引用启动环境变量，缺失即报错。系统代码不预设任何固定 MCP 工具名。
 
 ---
 
 ## 启动服务
 
-### 1. 后端（端口 9999）
-
 ```bash
+# 后端：端口 9999
 cd server
 source .venv/bin/activate
 python -m app.main
+
+# 前端：端口 5173（仓库根目录）
+pnpm dev
 ```
 
-- 单进程启动，**不启用文件监听与自动重载**；修改代码后手动停止重启。
-- 健康检查：`GET /healthz`（存活）、`GET /readyz`（数据库就绪）。
-- Swagger UI：<http://127.0.0.1:9999/docs>
+Vite 把 `/api`、`/healthz`、`/readyz` 代理到 `http://127.0.0.1:9999`，可用 `VITE_API_TARGET` 覆盖。健康检查：`/healthz`、`/readyz`；Swagger UI：<http://127.0.0.1:9999/docs>。
 
-### 2. 前端（端口 5173）
-
-在仓库根目录执行：
-
-```bash
-npm run dev
-```
-
-浏览器访问 <http://localhost:5173>。Vite 将 `/api`、`/healthz`、`/readyz` 代理到后端，目标默认 `http://127.0.0.1:9999`，可用环境变量覆盖：
-
-```bash
-VITE_API_TARGET=http://127.0.0.1:9999 npm run dev
-```
-
-> 代理目标与后端实际端口不一致时前端会大量报 500，请先确认后端已启动。
+服务不监听源码变化，改代码后需手动重启。
 
 ---
 
-## 运行测试
+## Agent 架构
 
-```bash
-# 后端（测试用内存 SQLite，无需 MySQL）
-cd server
-uv run pytest            # 全量
-uv run pytest -x         # 首个失败即停
-uv run pytest tests/chat -q  # 指定模块
+| 角色 | 职责 | 主要工具 |
+|------|------|----------|
+| Tutor | 理解需求、判断复杂度、制定计划、委派独立任务、集成与最终验收；简单任务直接完成 | 文件/命令工具、Skills、MCP、联网检索、视觉审核、`task` 委派 |
+| Worker | 完成边界明确的局部模块：写代码、生成文件、局部构建与验证 | 文件/命令工具、Skills、MCP、视觉审核 |
+| Explorer | 只读检索：本地源码、文档、联网查证与信息归纳 | `ls` / `read_file` / `glob` / `grep`、联网检索 |
 
-# 前端（Vitest）
-npm run test
+- 三个 Agent 在独立文件装配（`server/app/chat/agent/`），Prompt 全部为 Markdown（`server/app/chat/prompts/`）。
+- 无依赖的子任务由 Tutor 在同一次响应中批量提交多个 `task` 调用，由 LangGraph 原生工具节点并行执行；`agent.execution.max_concurrency` 控制上限，不自建调度器。
+- 工具历史裁剪、摘要压缩与 Token 观测全部由中间件负责；`ToolHistoryEdit` 在清理大段工具结果时保留参数摘要，避免历史中出现空参数调用。
+- 模型流式工具分片按调用 id 归属，无法判断归属时报协议错误，不静默合并；错误参数不会执行工具，参数错误返回明确回执供模型有限修复。
+- 视觉审核有独立并发上限与有限重试；局部子任务或外部服务失败不会无条件取消其他独立任务，已生成产物保留并如实说明审核状态。
+- 每轮运行保存原生消息与有效上下文快照；继续任务时先检查工作区已有产物，只补做未完成部分。
 
-# 前端类型检查与生产构建（唯一前端校验入口）
-npm run build
-```
+产物统一写入会话工作区的 `output/` 目录，前端直接从产物列表接口读取，不做额外产物注册。
 
 ---
 
@@ -205,91 +132,80 @@ npm run build
 
 ```text
 .
-├── src/                              # React 19 + TypeScript 前端
-│   ├── components/                   # UI 组件（auth / chat / workspace / files / profile / layout / ui）
-│   ├── hooks/                        # useAuth、useChat、useTheme
-│   ├── lib/                          # API 封装、SSE 客户端、消息块渲染、文件工具
-│   ├── types/                        # 接口类型定义
-│   ├── App.tsx / main.tsx            # 应用入口与工作区主界面
-│   └── index.css
-├── server/                           # FastAPI 后端工程
+├── src/                         # React 前端
+│   ├── components/              # 组件（auth/chat/files/profile/workspace/ui）
+│   ├── hooks/                   # useAuth、useChat、useTheme
+│   ├── lib/                     # API、SSE、消息块、文件工具
+│   └── types/                   # 接口类型
+├── server/                      # FastAPI 后端
 │   ├── app/
-│   │   ├── auth/                     # 注册、登录、JWT 鉴权、个人资料
-│   │   ├── chat/                     # 对话主链路
-│   │   │   ├── agent/                # tutor / explorer / worker 多智能体装配
-│   │   │   ├── attachments/          # 附件落盘、文档解析、图片视觉理解
-│   │   │   ├── middleware/           # 文件、摘要、Token、工具守卫、追踪中间件
-│   │   │   ├── tools/                # MCP 等工具加载
-│   │   │   ├── api.py / service.py   # 路由与业务编排
-│   │   │   ├── model.py              # OpenAI 兼容模型客户端
-│   │   │   ├── workspace.py          # 会话工作区与路径防护
-│   │   │   └── prompt.py             # 提示词模板与消息构建
-│   │   ├── profile/                  # 学习者画像
-│   │   ├── middleware/               # 全局 JWT 认证中间件
-│   │   ├── config.py                 # config.yaml 解析与路径常量
-│   │   ├── db.py / models.py         # 数据库引擎与会话 / SQLModel 表定义
-│   │   ├── logger.py                 # Loguru 日志
-│   │   ├── response.py               # HttpResponse 统一响应信封
-│   │   └── main.py                   # 应用装配、生命周期与启动入口
-│   ├── .agents/skills/               # Agent 技能包（pptx / docx / pdf / xlsx / hyperframes / kokoro-tts 等）
-│   ├── config/                      # MCP 等子配置（mcp.json）
-│   ├── tests/                       # pytest 测试（镜像 app/ 结构，使用内存 SQLite）
-│   ├── models/kokoro/               # 本地 TTS 模型（gitignored，按需下载）
-│   ├── workspace/ / logs/           # 会话工作区与日志（运行时生成）
-│   ├── config.example.yaml           # 配置模板（复制为 config.yaml）
-│   ├── docker-compose.yml            # 本地开发 MySQL 8.4
-│   ├── pyproject.toml / uv.lock      # 后端依赖与锁定
-│   └── README.md                     # 后端运行与技能工具链详细说明
-├── public/                           # 静态公共资源
-├── package.json / pnpm-lock.yaml     # 前端依赖
-└── vite.config.ts                    # Vite 构建与开发代理配置
+│   │   ├── chat/
+│   │   │   ├── agent/           # tutor.py / worker.py / explorer.py
+│   │   │   ├── middleware/      # 上下文、文件、摘要、Token、工具守卫与追踪
+│   │   │   ├── tools/           # MCP、联网搜索、视觉审核
+│   │   │   ├── prompts/         # agents/、middleware/、tasks/、workspace.md
+│   │   │   ├── attachments/     # 附件落盘、解析与视觉理解
+│   │   │   └── api.py / service.py / stream.py / model.py / workspace.py
+│   │   ├── auth/ profile/       # 鉴权与学习者画像
+│   │   ├── config.py / main.py / models.py / db.py / logger.py / response.py
+│   ├── .agents/skills/          # Agent 技能包
+│   ├── config/mcp.json          # MCP Server 配置
+│   ├── tests/                   # pytest 测试（扁平组织）
+│   ├── config.example.yaml      # 配置模板
+│   └── pyproject.toml / uv.lock # 依赖与锁定
+├── public/                      # 静态资源（预览库运行时生成部分已忽略）
+└── package.json / pnpm-lock.yaml / vite.config.ts
 ```
 
 ---
 
 ## API 概览
 
-所有业务接口统一返回 `HttpResponse` 信封：`{ "code": 200, "message": "...", "data": ... }`。除注册/登录外均需 `Authorization: Bearer <JWT>`。
+业务接口统一返回 `{ "code": 200, "message": "...", "data": ... }`。除注册/登录外均需 `Authorization: Bearer <JWT>`。
 
-| 前缀 | 模块 | 核心端点 |
-|------|------|----------|
-| `/api/v1/auth` | auth | `POST /register`、`POST /login`、`GET /profile` |
-| `/api/v1` | profile | `GET /learner-profile`、`PUT /learner-profile` |
-| `/api/v1/conversations` | chat | `POST ""`、`GET ""`、`PATCH /{id}`、`DELETE /{id}`、`GET /{id}/messages` |
-| `/api/v1/conversations/{id}/runs` | chat | `POST ""`（启动提问，返回 202）、`GET /latest`、`GET /runs/{run_id}`、`POST /runs/{run_id}/cancel`、`GET /runs/{run_id}/events`（SSE，支持断线补发） |
-| `/api/v1/attachments` | chat | `POST /lookup`、`POST ""`（上传）、`GET /{id}/download` |
-| `/api/v1/executions` | chat | `GET /{id}/logs?offset=`（读取命令执行日志） |
-| `/api/v1/conversations/{id}/outputs` | chat | `GET ""`、`GET /{file_path}`（工作区产物列表与下载，支持视频 Range） |
-| `/healthz` `/readyz` | 系统 | 存活与数据库就绪探测 |
+| 前缀 | 核心端点 |
+|------|----------|
+| `/api/v1/auth` | `POST /register`、`POST /login`、`GET /profile` |
+| `/api/v1` | `GET /learner-profile`、`PUT /learner-profile` |
+| `/api/v1/conversations` | `POST ""`、`GET ""`、`PATCH /{id}`、`DELETE /{id}` |
+| `/api/v1/conversations/{id}` | `GET /messages`、`POST /runs`（202 启动）、`GET /runs/latest` |
+| `/api/v1/runs/{id}` | `GET ""`、`POST /cancel`、`GET /events`（SSE，支持断线补发） |
+| `/api/v1/attachments` | `POST /lookup`、`POST ""`、`GET /{id}/download` |
+| `/api/v1/executions/{id}/logs` | 按字节游标读取命令日志 |
+| `/api/v1/conversations/{id}/outputs` | 产物列表与鉴权下载（支持视频 Range） |
+| `/healthz` `/readyz` | 存活与数据库就绪探测 |
 
-聊天运行通过独立后台任务执行，SSE 断开不取消任务；停止操作调用显式取消接口。完整运行机制见 [server/README.md](server/README.md)。
+聊天在独立后台任务中执行：HTTP 断开不取消任务，停止需调用显式取消接口；SSE 事件持久化并可按 cursor 补发。
 
 ---
 
-## 数据模型
+## 运行测试
 
-数据库表集中定义于 `server/app/models.py`，启动时自动建表：
+```bash
+# 后端（测试使用内存 SQLite，无需 MySQL）
+cd server
+uv run pytest -q
 
-| 业务域 | 数据表 |
-|--------|--------|
-| **用户与画像** | `users`、`learner_profiles` |
-| **对话与消息** | `conversations`、`messages` |
-| **运行与执行** | `agent_runs`、`run_events`、`command_executions` |
-| **附件** | `attachments` |
+# 前端
+cd ..
+pnpm typecheck
+pnpm test
+pnpm build
+```
 
-时间列统一按 UTC 存取（MySQL `DATETIME(6)`）；UUID 主键为 `String(36)`；JSON 列不做索引。
+后端测试覆盖子 Agent 并发与取消、模型流协议、上下文裁剪、文件写入、SSE 与产物访问；前端测试覆盖消息块、附件、SSE 与文件工具。
 
 ---
 
 ## 常见问题
 
-| 现象 | 排查与解决方向 |
-|------|----------------|
-| 启动报错 `agent.llm 必须完整配置` | `config.yaml` 中 `agent.llm` 的 `api_key`、`base_url`、`model` 必须齐全，且 `context_window` 为正整数 |
-| 启动报错 `database.url` 为空 | 检查 `server/config.yaml` 存在且配置了 `mysql+aiomysql://` 连接串 |
-| 数据库报列不存在 / 表结构不匹配 | `create_all` 不迁移旧表；开发环境删除并重建 `agent` 数据库后重启 |
-| 前端大量 500 | Vite 代理目标与后端端口不一致，确认后端已在 9999 启动，必要时设置 `VITE_API_TARGET` |
-| 图片识别不生效 | 检查 `agent.vision` 三项配置；未配置时 `VisionClient.enabled=False`，视觉能力静默降级 |
-| PPT 生成失败或中文乱码 | 确认 `soffice`、`pdftoppm` 与中文字体已安装并在 `PATH` 中 |
-| 视频生成失败 | 确认根目录已安装依赖（`hyperframes` 可用）、Node ≥ 22、`ffmpeg` / `ffprobe` 可用 |
-| `pytest` 报 `httpx.InvalidURL: Invalid port ':1]'` | 本机 `NO_PROXY` / `no_proxy` 含 `[::1]` 格式时触发，`unset NO_PROXY no_proxy` 后重跑 |
+| 现象 | 处理 |
+|------|------|
+| 启动报模型配置错误 | 检查 `agent.llm` 的 `base_url`、`api_key`、`model` 是否齐全，`context_window` 是否为正整数 |
+| 数据库连接失败 | 确认 `database.url` 使用 `mysql+aiomysql://`，且 MySQL 已启动 |
+| 表结构不匹配 | `create_all` 不迁移旧表，开发环境重建数据库后重启 |
+| 前端大量 500 | 确认后端在 9999 端口运行；必要时设置 `VITE_API_TARGET` |
+| 图片审核不生效 | `agent.vision` 未配置时工具不会注册；检查三项凭据 |
+| 视觉审核 429 | 工具有限退避重试并转为可恢复错误；产物保留，可稍后重试 |
+| 任务中断后重复执行 | 继续任务时先检查工作区已有产物，只补做缺失部分 |
+| `pytest` 报 `httpx.InvalidURL` | 本机 `NO_PROXY` 含 `[::1]` 时会触发，`unset NO_PROXY no_proxy` 后重跑 |
