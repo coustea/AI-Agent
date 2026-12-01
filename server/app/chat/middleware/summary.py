@@ -24,20 +24,22 @@ from app.chat.workspace import WorkspaceBackend
 from app.config import AppSettings
 
 
-def get_context_budget(cfg: AppSettings, *, explorer: bool = False) -> tuple[int, int]:
-    """按角色计算工作输入预算与输出上限；Tutor 和 Worker 完全一致。"""
-    llm = cfg.agent.llm
-    context = cfg.agent.context
-    output_budget = llm.max_output_tokens
-    working_tokens = context.working_tokens
-    if explorer:
-        output_budget = min(output_budget, context.explorer_max_output_tokens)
-        working_tokens = min(working_tokens, context.explorer_working_tokens)
+def get_context_budget(cfg: AppSettings) -> int:
+    """计算所有 Agent 共用的输入预算。
 
-    input_budget = min(working_tokens, int(llm.context_window * 0.95) - output_budget)
-    if input_budget <= 0 or output_budget <= 0:
-        raise ValueError("模型输入或输出预算无效：请检查 context_window、working_tokens 和输出上限")
-    return input_budget, output_budget
+    总上下文窗口属于 Agent Harness 的容量约束；最大输出 Token 属于 LLM。
+    先为输出预留空间，再限制在 working_tokens 内。所有 Agent 使用同一预算。
+    """
+    context = cfg.agent.context
+    output_tokens = cfg.agent.llm.max_output_tokens
+    input_capacity = int(context.context_window * 0.95) - output_tokens
+    input_budget = min(context.working_tokens, input_capacity)
+    if input_budget <= 0:
+        raise ValueError(
+            "模型输入预算无效：请检查 agent.context.context_window、"
+            "agent.context.working_tokens 和 agent.llm.max_output_tokens"
+        )
+    return input_budget
 
 
 def effective_messages(state: dict[str, Any]) -> list[BaseMessage]:
@@ -62,15 +64,14 @@ class WorkingSummarizationMiddleware(SummarizationMiddleware):
     """把官方摘要限制在动态工作预算内，其余行为全部沿用官方实现。"""
 
     def __init__(self, *args: object, working_budget: int, keep_ratio: float, **kwargs: object) -> None:
-        """记录当前角色的有效输入预算与摘要后目标占用比例。"""
+        """记录当前 Agent 的共享输入预算与摘要后目标占用比例。"""
         super().__init__(*args, **kwargs)
         self.working_budget = working_budget
         self.keep_ratio = keep_ratio
 
     def _input_budget(self, request: ModelRequest) -> int:
-        """取官方容量与工作预算的较小值；无容量信息时直接使用工作预算。"""
-        capacity = super()._input_budget(request)
-        return min(capacity, self.working_budget) if capacity is not None else self.working_budget
+        """直接使用 Agent Harness 计算出的统一输入预算，不依赖模型 profile。"""
+        return self.working_budget
 
     def _determine_cutoff_index(self, messages: list[Any]) -> int:
         """按本次请求扣除固定开销后的剩余空间决定保留范围。
@@ -106,17 +107,16 @@ def build_summary_middleware(
     """装配官方摘要；摘要仅是一次带重试、观测与输出预算的模型调用。
 
     Args:
-        model: 三个智能体共享的非思考模型客户端，不在实例上保存本轮状态。
+        model: 三个智能体共享的非思考模型客户端，沿用 LLM 的统一输出上限。
         name: 当前角色名，用于区分主调用与摘要调用的统计标签。
         backend: 本轮工作区，用于官方历史归档及超大工具输出转存。
-        cfg: 模型重试、摘要触发比例与摘要输出上限。
-        budget: 当前角色预留输出空间后的实际输入上限。
+        cfg: Agent 统一的模型重试与上下文摘要策略。
+        budget: 由共享上下文窗口和 LLM 输出预算计算出的输入上限。
 
     Returns:
         使用官方摘要边界与溢出恢复能力的中间件。
     """
     summary_prompt = load_prompt("middleware/summary", variables=("messages",)).body
-    output_tokens = min(cfg.agent.context.summary_max_output_tokens, cfg.agent.llm.max_output_tokens)
     metrics = TokenMiddleware(name + "_summary")
 
     async def invoke_summary_once(messages: Sequence[BaseMessage]) -> str:
@@ -130,7 +130,6 @@ def build_summary_middleware(
             response = await model.ainvoke(
                 [prompt],
                 config={"metadata": {"model_call_id": call_id}},
-                max_tokens=output_tokens,
             )
         except Exception as exc:
             metrics.record_usage(getattr(exc, "usage_metadata", None), call_id=call_id)

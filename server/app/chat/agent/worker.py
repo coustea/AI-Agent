@@ -58,7 +58,7 @@ def build_worker_agent(
         含独立中间件实例的 Worker 定义，由 SubAgentMiddleware 编译。
     """
     # Worker 与 Tutor 使用完全相同的输入与输出预算。
-    budget, _ = get_context_budget(cfg)
+    budget = get_context_budget(cfg)
     prompt = load_prompt("agents/worker")
     worker_backend = backend.for_subagent(principal, readonly=False)
 

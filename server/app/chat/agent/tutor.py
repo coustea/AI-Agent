@@ -72,7 +72,7 @@ def build_tutor_agent(
     Raises:
         ValueError: 模型预算或 Todo 提示词配置无效。
     """
-    budget, _ = get_context_budget(cfg)
+    budget = get_context_budget(cfg)
     paths = build_execution_paths(principal, cfg)
     prompt = load_prompt("agents/tutor")
     todo_prompt = load_prompt("middleware/todo")
@@ -258,7 +258,7 @@ class TutorAgent:
             )
             async for event in stream_graph(
                 graph, prepared.messages, result, max_steps=cfg.agent.execution.max_steps,
-                context_window=cfg.agent.llm.context_window, principal=prepared.principal,
+                context_window=cfg.agent.context.context_window, principal=prepared.principal,
                 max_concurrency=cfg.agent.execution.max_concurrency,
             ):
                 yield event

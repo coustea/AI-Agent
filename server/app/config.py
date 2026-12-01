@@ -47,17 +47,25 @@ class AgentSection:
 
 @dataclass(frozen=True)
 class ModelSettings(AgentSection):
-    """主对话模型连接与模型自身限制；思考开关由每轮请求决定。"""
+    """主对话模型连接与生成参数；思考开关由前端逐轮传入。"""
 
+    # 模型供应商：目前仅支持 Spark、DeepSeek 和 llama.cpp。
     provider: ModelProvider = "llamacpp"
+    # OpenAI 兼容接口地址，不允许前端覆盖。
     base_url: str = ""
+    # 服务端保存的供应商凭据，不允许返回给前端。
     api_key: str = field(default="", repr=False)
+    # 服务端固定使用的模型 ID，不允许用户逐轮切换。
     model: str = ""
+    # 默认生成温度；DeepSeek 思考模式可能忽略该参数。
     temperature: Temperature = 0.2
-    context_window: PositiveInt = 65536
+    # 单次模型响应允许生成的最大 Token 数，主 Agent、子 Agent 和摘要共用。
     max_output_tokens: PositiveInt = 8192
+    # HTTP 请求的连接/读取等待上限。
     request_timeout: Seconds = 120
+    # 一次完整流式模型调用的总时限。
     total_timeout: Seconds = 900
+    # 流式响应相邻分片之间允许的最大空闲时间。
     stream_chunk_timeout: Seconds = 120
 
     @property
@@ -68,18 +76,10 @@ class ModelSettings(AgentSection):
 
     @model_validator(mode="after")
     def validate_model(self) -> Self:
-        """校验连接完整性、供应商与模型名称是否匹配，以及上下文预算。"""
+        """校验模型连接信息是否完整。"""
         connection = (self.base_url, self.api_key, self.model)
         if any(connection) and not all(connection):
             raise ValueError("主模型必须完整配置 base_url、api_key 和 model")
-        if self.model and self.max_output_tokens >= self.context_window:
-            raise ValueError("max_output_tokens 必须小于 context_window")
-
-        model_name = self.model.lower()
-        if self.provider == "spark" and not model_name.startswith("spark"):
-            raise ValueError("provider=spark 时，model 应使用 Spark 模型名称，例如 spark-x")
-        if self.provider == "deepseek" and not model_name.startswith("deepseek"):
-            raise ValueError("provider=deepseek 时，model 应使用 DeepSeek 模型名称")
         return self
 
 
@@ -87,12 +87,19 @@ class ModelSettings(AgentSection):
 class VisionSettings(AgentSection):
     """独立视觉模型连接与审核限制，不参与主模型思考模式切换。"""
 
+    # 视觉模型 OpenAI 兼容 API 地址。
     base_url: str = ""
+    # 视觉服务凭据，仅保存在后端。
     api_key: str = field(default="", repr=False)
+    # 视觉模型 ID。
     model: str = ""
+    # 单次图片审核允许生成的最大 Token 数。
     max_tokens: PositiveInt = 2048
+    # 单次视觉请求超时（秒）。
     timeout: Seconds = 60
+    # 视觉服务临时失败后的额外重试次数。
     max_retries: RetryCount = 1
+    # 当前进程允许同时执行的视觉请求数。
     max_concurrency: PositiveInt = 2
 
     @model_validator(mode="after")
@@ -108,25 +115,35 @@ class VisionSettings(AgentSection):
 class ExecutionSettings(AgentSection):
     """Agent 执行边界：调用次数、并发、超时与统一模型重试策略。"""
 
+    # 单次 Agent 图执行允许的最大步骤数。
     max_steps: PositiveInt = 200
+    # 单次图执行允许同时运行的工具/子任务数量上限。
     max_concurrency: PositiveInt = 3
+    # 可恢复模型异常的额外重试次数。
     model_retries: RetryCount = 1
+    # 单轮 Agent 执行的总时限（秒）。
     run_timeout: Seconds = 14400
+    # 单次 Shell 命令的默认超时时间（秒）。
     shell_timeout: PositiveInt = 7200
+    # 允许额外传递给 Shell 的宿主环境变量名称。
     shell_env_passthrough: list[EnvName] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
 class ContextSettings(AgentSection):
-    """主 Agent、Explorer 与摘要模型的上下文预算及历史压缩策略。"""
+    """Tutor、Explorer、Worker 共用的上下文容量、工作预算与历史压缩策略。"""
 
+    # 模型单次请求的总上下文容量；属于 Agent Harness 的输入预算管理。
+    context_window: PositiveInt = 65536
+    # Agent 实际使用的最大输入预算；还会受 context_window 和输出预算共同约束。
     working_tokens: PositiveInt = 65536
-    explorer_working_tokens: PositiveInt = 32768
-    explorer_max_output_tokens: PositiveInt = 4096
-    summary_max_output_tokens: PositiveInt = 4096
+    # 工具历史清理时，最近保留多少条工具结果。
     tool_results_keep: PositiveInt = 3
+    # 达到工作预算该比例时，开始清理较早的工具历史。
     tool_clear_ratio: Ratio = 0.55
+    # 达到工作预算该比例时，触发滚动摘要。
     summary_trigger_ratio: Ratio = 0.85
+    # 摘要完成后，历史消息目标保留到工作预算的该比例。
     summary_target_ratio: Ratio = 0.45
 
     @model_validator(mode="after")
@@ -141,39 +158,52 @@ class ContextSettings(AgentSection):
 
 @dataclass(frozen=True)
 class AgentSettings(AgentSection):
-    """Agent 的模型、执行、上下文与视觉审核配置。"""
+    """Agent Harness 的统一模型、执行、上下文与视觉审核配置。"""
 
     llm: ModelSettings = field(default_factory=ModelSettings)
     vision: VisionSettings = field(default_factory=VisionSettings)
     execution: ExecutionSettings = field(default_factory=ExecutionSettings)
     context: ContextSettings = field(default_factory=ContextSettings)
 
+    @model_validator(mode="after")
+    def validate_context_budget(self) -> Self:
+        """确保共享上下文窗口能够容纳输入预算和最大输出预算。"""
+        if self.llm.max_output_tokens >= self.context.context_window:
+            raise ValueError("agent.llm.max_output_tokens 必须小于 agent.context.context_window")
+
+        # 为协议字段、工具 Schema 和估算误差预留 5% 安全空间。
+        available_input = int(self.context.context_window * 0.95) - self.llm.max_output_tokens
+        if available_input <= 0:
+            raise ValueError("上下文窗口不足以容纳最大输出 Token，请调大 context_window 或调低 max_output_tokens")
+
+        return self
+
 
 @dataclass(frozen=True)
 class SearchSettings:
     """联网搜索配置；当前仅使用 Tavily。"""
 
-    api_key: str
-    max_results: int
+    api_key: str  # Tavily API Key；留空时禁用联网搜索。
+    max_results: int  # 单次搜索最多返回的结果数。
 
 
 @dataclass(frozen=True)
 class ChatSettings:
     """Chat 心跳与附件限制。"""
 
-    heartbeat_seconds: float
-    max_attachment_bytes: int
-    max_extract_chars: int
-    max_attachments_per_message: int
+    heartbeat_seconds: float  # SSE 心跳间隔（秒）。
+    max_attachment_bytes: int  # 单个附件最大字节数。
+    max_extract_chars: int  # 文档提取文本最大字符数。
+    max_attachments_per_message: int  # 单条消息允许关联的附件数量上限。
 
 
 @dataclass(frozen=True)
 class LoggingSettings:
     """Loguru 日志级别与文件轮转配置。"""
 
-    level: str
-    rotation: str
-    retention: str
+    level: str  # 日志级别。
+    rotation: str  # 日志文件轮转规则。
+    retention: str  # 日志保留周期。
 
 
 @dataclass(frozen=True)
