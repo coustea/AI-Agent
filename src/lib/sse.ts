@@ -6,16 +6,16 @@ import type {
   MessageEventData,
   ProgressEventData,
   ThinkingEventData,
-  CommandExecution,
+  UsageEventData,
 } from "@/types/api";
 
 export interface StreamHandlers {
   onOpen?: (runId: string) => void;
   onEnd?: (data: { status?: string; message?: string }) => void;
-  onExecution?: (data: CommandExecution) => void;
   onProgress?: (data: ProgressEventData) => void;
   onThinking?: (data: ThinkingEventData) => void;
   onMessage?: (data: MessageEventData) => void;
+  onUsage?: (data: UsageEventData) => void;
   onContext?: (data: ContextEventData) => void;
   onError?: (data: ErrorEventData) => void;
   onDone?: (data: DoneEventData) => void;
@@ -70,9 +70,6 @@ export function dispatchSseFrame(frame: ParsedSseFrame, handlers: StreamHandlers
   }
 
   switch (frame.event) {
-    case "execution":
-      handlers.onExecution?.(parsed as CommandExecution);
-      break;
     case "progress":
       handlers.onProgress?.(parsed as ProgressEventData);
       break;
@@ -81,6 +78,9 @@ export function dispatchSseFrame(frame: ParsedSseFrame, handlers: StreamHandlers
       break;
     case "message":
       handlers.onMessage?.(parsed as MessageEventData);
+      break;
+    case "usage":
+      handlers.onUsage?.(parsed as UsageEventData);
       break;
     case "context":
       handlers.onContext?.(parsed as ContextEventData);
@@ -112,7 +112,11 @@ async function consumeSseStream(
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+      try {
+        buffer += decoder.decode(value, { stream: true });
+      } catch (cause) {
+        throw new Error("服务端事件流包含非法 UTF-8", { cause });
+      }
       const parsed = extractSseFrames(buffer);
       buffer = parsed.remainder;
       for (const frame of parsed.frames) consume(frame);

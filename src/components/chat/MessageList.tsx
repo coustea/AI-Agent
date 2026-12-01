@@ -183,6 +183,11 @@ export function MessageList({
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-foreground">Mentorly</span>
                     <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums text-muted-foreground">
+                      {msg.usage?.total_tokens != null && (
+                        <span title="供应商已返回的累计消耗，包含主代理、子代理和摘要；缺失 usage 的调用未计入">
+                          {msg.usage.total_tokens.toLocaleString()} tokens{msg.usage.complete === false ? "（部分已知）" : ""}
+                        </span>
+                      )}
                       {msg.elapsedMs !== undefined && msg.elapsedMs > 0 && (
                         <span>{formatElapsed(msg.elapsedMs)}</span>
                       )}

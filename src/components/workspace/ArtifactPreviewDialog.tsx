@@ -60,7 +60,7 @@ export function ArtifactPreviewDialog({
   );
   const currentIndex = useMemo(() => {
     if (!file || previewableList.length <= 1) return -1;
-    return previewableList.findIndex((item) => item.download_url === file.download_url);
+    return previewableList.findIndex((item) => file.id ? item.id === file.id : item.download_url === file.download_url);
   }, [file, previewableList]);
 
   useEffect(() => {
@@ -195,6 +195,7 @@ export function ArtifactPreviewDialog({
         <div className="min-h-0 flex-1 overflow-hidden bg-background p-4">
           {file && (
             <FilePreview
+              key={file.id ?? file.download_url}
               file={file}
               dualView={dualView}
               onDownload={() => void handleDownload()}

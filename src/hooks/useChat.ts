@@ -14,11 +14,11 @@ import {
 } from "@/lib/messageBlocks";
 import { streamNewRun, streamRun, type StreamHandlers } from "@/lib/sse";
 import type {
+  WorkspaceFile,
   AttachmentBrief,
   ChatMessageItem,
   ContextEventData,
   Conversation,
-  CommandExecution,
   Message,
 } from "@/types/api";
 
@@ -39,7 +39,6 @@ function toClientMessages(rows: Message[]): ChatMessageItem[] {
   });
 }
 
-const WORKSPACE_MUTATING_TOOLS = new Set(["write_file", "edit_file", "execute", "task"]);
 const THINKING_STORAGE_KEY = "mentorly_enable_thinking";
 
 function readInitialThinking(): boolean {
@@ -57,9 +56,13 @@ export function useChat() {
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [streaming, setStreaming] = useState(false);
-  const [executions, setExecutions] = useState<CommandExecution[]>([]);
   const stopControlRef = useRef<{ id: string | null; requested: boolean } | null>(null);
-  const [workspaceVersion, setWorkspaceVersion] = useState(0);
+  const [outputs, setOutputs] = useState<WorkspaceFile[]>([]);
+  const [loadingOutputs, setLoadingOutputs] = useState(false);
+  const [newOutputPaths, setNewOutputPaths] = useState<Set<string>>(new Set());
+  const [outputError, setOutputError] = useState<string | null>(null);
+  const outputsRef = useRef<WorkspaceFile[]>([]);
+  const outputsAbortRef = useRef<AbortController | null>(null);
   const [enableThinking, setEnableThinkingState] = useState<boolean>(readInitialThinking);
 
   const streamAbortRef = useRef<AbortController | null>(null);
@@ -80,7 +83,7 @@ export function useChat() {
       try {
         localStorage.setItem(THINKING_STORAGE_KEY, String(resolved));
       } catch {
-        // 浏览器禁用本地存储时仅保持内存态
+        // 浏览器禁用本地存储时仅保持内存态。
       }
       return resolved;
     });
@@ -90,8 +93,37 @@ export function useChat() {
     streamAbortRef.current?.abort();
     streamAbortRef.current = null;
     stopControlRef.current = null;
-    setExecutions([]);
     setStreaming(false);
+  }, []);
+
+  const refreshOutputs = useCallback(async (
+    conversationId = activeIdRef.current,
+    markNew = false,
+  ): Promise<void> => {
+    if (!conversationId || activeIdRef.current !== conversationId) return;
+    outputsAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    outputsAbortRef.current = ctrl;
+    setLoadingOutputs(true);
+    setOutputError(null);
+    try {
+      const rows = (await api.listOutputs(conversationId, ctrl.signal)) ?? [];
+      if (!ctrl.signal.aborted && activeIdRef.current === conversationId) {
+        const known = new Set(outputsRef.current.map(item => item.path));
+        setOutputs(rows);
+        outputsRef.current = rows;
+        if (markNew) {
+          const added = rows.filter(item => !known.has(item.path)).map(item => item.path);
+          if (added.length) setNewOutputPaths(current => new Set([...current, ...added]));
+        }
+      }
+    } catch (err) {
+      if (!ctrl.signal.aborted && activeIdRef.current === conversationId) {
+        setOutputError(err instanceof Error ? err.message : "加载产物失败");
+      }
+    } finally {
+      if (outputsAbortRef.current === ctrl) setLoadingOutputs(false);
+    }
   }, []);
 
   const loadMessages = useCallback(async (conversationId: string) => {
@@ -118,6 +150,12 @@ export function useChat() {
   const activateConversation = useCallback(
     (id: string | null, shouldLoad: boolean) => {
       loadAbortRef.current?.abort();
+      outputsAbortRef.current?.abort();
+      setOutputs([]);
+      outputsRef.current = [];
+      setNewOutputPaths(new Set());
+      setOutputError(null);
+      setLoadingOutputs(false);
       activeIdRef.current = id;
       setActiveId(id);
       if (!id || !shouldLoad) {
@@ -126,8 +164,9 @@ export function useChat() {
         return;
       }
       void loadMessages(id);
+      void refreshOutputs(id);
     },
-    [loadMessages],
+    [loadMessages, refreshOutputs],
   );
 
   const loadConversations = useCallback(
@@ -151,6 +190,7 @@ export function useChat() {
     void loadConversations(true);
     return () => {
       loadAbortRef.current?.abort();
+      outputsAbortRef.current?.abort();
       streamAbortRef.current?.abort();
     };
   }, [loadConversations]);
@@ -231,7 +271,6 @@ export function useChat() {
       },
     ): Promise<boolean> => {
       setStreaming(true);
-      setExecutions([]);
       const control = { id: null as string | null, requested: false };
       stopControlRef.current = control;
       const ctrl = new AbortController();
@@ -271,18 +310,12 @@ export function useChat() {
                 toast.error(err instanceof Error ? err.message : "停止任务失败");
               });
               if (ctrl.signal.aborted || activeIdRef.current !== convId) return;
+              updateAssistant(m => ({ ...m, run_id: runId }));
               options.onOpen?.();
-            },
-            onExecution(data) {
-              if (ctrl.signal.aborted || activeIdRef.current !== convId) return;
-              setExecutions((prev) => [...prev.filter((item) => item.id !== data.id), data]);
             },
             onProgress(data) {
               updateAssistant((m) => ({ ...m, progress: updateProgress(m.progress, data),
                 blocks: updateTool(m.blocks ?? [], data) }));
-              if (data.phase === "tool" && data.state !== "running" && WORKSPACE_MUTATING_TOOLS.has(data.name)) {
-                setWorkspaceVersion(v => v + 1);
-              }
             },
             onThinking(data) {
               updateAssistant((m) => ({
@@ -299,6 +332,10 @@ export function useChat() {
                   content: extractCopyText(blocks),
                 };
               });
+            },
+            onUsage(data) {
+              // 服务端累计值可直接替换；重复 SSE 投递不会再次相加。
+              updateAssistant(m => ({ ...m, usage: data.cumulative_usage }));
             },
             onContext(data) {
               patchConversationContext(data);
@@ -329,6 +366,9 @@ export function useChat() {
                   id: data.message_id || m.id,
                   status: data.status || "completed",
                   elapsedMs: data.elapsed_ms,
+                  usage: { input_tokens: data.input_tokens ?? null,
+                    output_tokens: data.output_tokens ?? null, total_tokens: data.total_tokens ?? null,
+                    complete: data.usage_complete },
                   localOnly: false,
                   progress: undefined,
                   blocks,
@@ -344,7 +384,7 @@ export function useChat() {
         if (!receivedDone) throw new Error(streamError);
         await loadMessages(convId);
         await loadConversations(false);
-        setWorkspaceVersion((v) => v + 1);
+        await refreshOutputs(convId, true);
         return true;
       } catch (err) {
         if (ctrl.signal.aborted) return true;
@@ -352,7 +392,7 @@ export function useChat() {
         const errMsg =
           err instanceof ApiError
             ? err.status === 503
-              ? "服务端尚未配置模型凭据（503），请先在 server/config.yaml 中配置 models.text.api_key"
+              ? "对话服务暂时不可用，请联系管理员"
               : err.status === 409
                 ? err.message || "当前会话正在生成回答，请等待本轮完成后再发送"
                 : err.message
@@ -360,7 +400,7 @@ export function useChat() {
               ? err.message
               : options.fallbackError;
 
-        if (options.restoreOnPreOpenError) {
+        if (options.restoreOnPreOpenError && !control.id) {
           const snapshot = options.restoreOnPreOpenError;
           updateAssistant(() => snapshot);
         } else {
@@ -374,6 +414,7 @@ export function useChat() {
           }));
         }
         toast.error(errMsg);
+        void refreshOutputs(convId, true);
         return false;
       } finally {
         updateAssistant((m) => ({ ...m, progress: undefined }));
@@ -384,7 +425,7 @@ export function useChat() {
         }
       }
     },
-    [loadConversations, loadMessages],
+    [loadConversations, loadMessages, refreshOutputs],
   );
 
   useEffect(() => {
@@ -392,14 +433,7 @@ export function useChat() {
     const ctrl = new AbortController();
     void api.latestRun(activeId, ctrl.signal).then((run) => {
       if (ctrl.signal.aborted || !run || streamAbortRef.current) return;
-      if (!["queued", "running"].includes(run.status)) {
-        void streamRun(run.id, { onExecution(data) {
-          if (!ctrl.signal.aborted && activeIdRef.current === activeId) setExecutions((prev) => [...prev.filter((item) => item.id !== data.id), data]);
-        } }, ctrl.signal).catch((err: unknown) => {
-          if (!ctrl.signal.aborted) toast.error(err instanceof Error ? err.message : "读取执行记录失败");
-        });
-        return;
-      }
+      if (!["queued", "running"].includes(run.status)) return;
       const clientId = nextClientId("resumed");
       setMessages((prev) => [...prev, {
         id: 0, clientId, role: "assistant", content: "", status: "streaming", blocks: [],
@@ -558,8 +592,16 @@ export function useChat() {
     messages,
     loadingMessages,
     streaming,
-    executions,
-    workspaceVersion,
+    outputs,
+    loadingOutputs,
+    outputError,
+    refreshOutputs,
+    newOutputPaths,
+    clearOutputNewFlag: (path: string): void => setNewOutputPaths(current => {
+      const next = new Set(current);
+      next.delete(path);
+      return next;
+    }),
     enableThinking,
     setEnableThinking,
     selectConversation,

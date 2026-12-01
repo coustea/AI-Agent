@@ -189,9 +189,9 @@ export const api = {
     });
   },
 
-  listWorkspaceFiles(conversationId: string, signal?: AbortSignal) {
+  listOutputs(conversationId: string, signal?: AbortSignal) {
     return requestJson<WorkspaceFile[]>(
-      `/api/v1/workspaces/${encodeURIComponent(conversationId)}/files`,
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/outputs`,
       { signal },
     );
   },
@@ -208,11 +208,5 @@ export const api = {
 
   cancelRun(runId: string) {
     return requestJson<AgentRun>(`/api/v1/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
-  },
-
-  executionLogs(id: string, offset: number, signal?: AbortSignal, background = false) {
-    return requestJson<{ output: string; offset: number; status: string; elapsed_ms: number }>(
-      `/api/v1/executions/${encodeURIComponent(id)}/logs?offset=${offset}`, { signal, priority: background ? "low" : "auto" },
-    );
   },
 };
