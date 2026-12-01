@@ -1,99 +1,98 @@
-# 应用配置
+# =============================================================================
+# Mentorly 服务配置
+# 所有模型连接、模型名称、温度、最大输出 Token 和运行限制均由后端配置。
+# 前端每轮只能提交 enable_thinking，不能修改模型连接或生成参数。
+# =============================================================================
+
+# ------------------------------ 应用服务 -------------------------------------
 app:
-  name: "Mentorly"
-  host: "127.0.0.1"
-  port: 9999
+  name: "Mentorly"              # 应用名称，用于日志和 FastAPI 文档标题。
+  host: "127.0.0.1"              # HTTP 监听地址；生产环境按部署网络调整。
+  port: 9999                     # HTTP 监听端口。
 
-# MySQL 数据库配置
+# ------------------------------ MySQL ----------------------------------------
 database:
-  url: "mysql+aiomysql://USER:PASSWORD@127.0.0.1:3306/agent"
-  echo: false
-  pool_size: 20
-  max_overflow: 30
-  pool_recycle: 1800
-  pool_timeout: 30
+  url: "mysql+aiomysql://USER:PASSWORD@127.0.0.1:3306/agent"  # SQLAlchemy 异步连接 URL。
+  echo: false                    # 是否输出 SQLAlchemy 执行的 SQL。
+  pool_size: 20                  # 连接池常驻连接数。
+  max_overflow: 30               # 连接池允许临时超出的连接数。
+  pool_recycle: 1800             # 连接回收周期（秒），避免长期连接失效。
+  pool_timeout: 30               # 从连接池获取连接的最长等待时间（秒）。
 
-# JWT 认证配置
+# ------------------------------ JWT ------------------------------------------
 jwt:
-  secret_key: "REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES"
-  algorithm: "HS256"
-  expire_days: 7
+  secret_key: "REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES"  # JWT 签名密钥，必须使用随机强密钥。
+  algorithm: "HS256"             # JWT 签名算法。
+  expire_days: 7                 # 登录令牌有效期（天）。
 
-# Agent 配置
+# ------------------------------ Agent Harness -------------------------------
 agent:
-  # 主对话模型：provider 只支持 spark、deepseek、llamacpp。
-  # 除 enable_thinking 外，模型连接和生成参数全部由后端配置，前端不能修改。
+  # 主对话模型。模型供应商目前只支持 spark、deepseek、llamacpp。
+  # 除 enable_thinking 外，前端不能覆盖以下任何模型参数。
   llm:
-    # 当前使用本地 llama.cpp；切换云模型时只修改 provider、base_url、api_key、model。
-    provider: "llamacpp"
-    base_url: "http://127.0.0.1:18080/v1"
-    api_key: "local"
-    model: "qwen3-coder-30b"
-    temperature: 0.2
+    provider: "llamacpp"          # 模型供应商：spark / deepseek / llamacpp。
+    base_url: "http://127.0.0.1:18080/v1"  # OpenAI 兼容 API 地址。
+    api_key: "local"              # 服务端 API Key；不要返回给前端或提交到公开仓库。
+    model: "qwen3-coder-30b"       # 后端固定使用的模型 ID。
+    temperature: 0.2               # 默认采样温度；DeepSeek 思考模式可能忽略此参数。
+    max_output_tokens: 8192        # 单次模型响应最大输出 Token；Tutor/Explorer/Worker/摘要共用。
+    request_timeout: 120.0         # HTTP 请求连接和读取超时（秒）。
+    total_timeout: 900.0           # 一次完整流式模型调用的总时限（秒）。
+    stream_chunk_timeout: 120.0    # 流式响应相邻分片之间允许的最大等待时间（秒）。
 
-    # llama.cpp parallel=2、ctx-size=131072 时，单个 slot 的上下文预算为 65536。
-    context_window: 65536
-    max_output_tokens: 8192
-
-    # HTTP 单次读写等待、整次模型请求总时限、流分片等待时限。
-    request_timeout: 120.0
-    total_timeout: 900.0
-    stream_chunk_timeout: 120.0
-
-  # 独立视觉模型。当前仍使用 GLM 视觉接口，不受主对话思考开关影响。
-  vision:
-    base_url: "https://open.bigmodel.cn/api/paas/v4/"
-    api_key: "REPLACE_WITH_GLM_API_KEY"
-    model: "glm-4.6v-flash"
-    max_tokens: 2048
-    timeout: 60.0
-    max_retries: 1
-    max_concurrency: 2
-
-  # Agent 执行策略，不属于模型连接配置。
-  execution:
-    max_steps: 200
-    max_concurrency: 3
-    model_retries: 1
-    run_timeout: 14400.0
-    shell_timeout: 7200
-    shell_env_passthrough: []
-
-  # 上下文与历史压缩策略。
+  # 所有 Agent 共用的上下文与历史压缩配置。
+  # context_window 是 Agent Harness 管理的总上下文容量，不放在 llm 下。
+  # working_tokens 是实际输入工作预算；运行时会扣除输出预算并预留 5% 安全空间。
   context:
-    # Tutor 与 Worker 共用；Explorer 使用独立的小预算。
-    working_tokens: 65536
-    explorer_working_tokens: 32768
-    explorer_max_output_tokens: 4096
-    summary_max_output_tokens: 4096
+    context_window: 65536          # 模型单次请求总上下文容量；例如 llama.cpp 单个 slot 的 ctx-size。
+    working_tokens: 65536          # Agent 历史、提示词和工具定义可使用的输入 Token 预算上限。
+    tool_results_keep: 3           # 触发工具历史清理后，最近保留的工具结果数量。
+    tool_clear_ratio: 0.55         # 输入预算达到该比例时，清理较早的工具调用历史。
+    summary_trigger_ratio: 0.85    # 输入预算达到该比例时，触发滚动摘要。
+    summary_target_ratio: 0.45     # 摘要完成后，历史目标压缩到输入预算的该比例。
 
-    tool_results_keep: 3
-    tool_clear_ratio: 0.55
-    summary_trigger_ratio: 0.85
-    summary_target_ratio: 0.45
+  # Agent 执行与资源限制。Tutor、Explorer、Worker 使用相同的执行策略。
+  execution:
+    max_steps: 200                 # 单次 Agent 图执行允许的最大模型/工具步骤数。
+    max_concurrency: 3             # 单次图执行中允许的并发工具/子任务上限。
+    model_retries: 1               # 可恢复模型异常的额外重试次数；1 表示最多尝试 2 次。
+    run_timeout: 14400.0           # 单次 Agent 整轮执行的最长时间（秒）。
+    shell_timeout: 7200            # 单次 Bash 命令的默认超时时间（秒）。
+    shell_env_passthrough: []      # 允许额外传递给 Shell 的宿主环境变量名称列表。
 
-# 联网搜索配置：当前仅使用 Tavily；api_key 留空时不注册搜索工具。
+  # 独立视觉审核模型；不参与主对话模型思考开关。
+  vision:
+    base_url: "https://open.bigmodel.cn/api/paas/v4/"  # 视觉模型 OpenAI 兼容 API 地址。
+    api_key: "REPLACE_WITH_GLM_API_KEY"                 # 服务端视觉模型凭据。
+    model: "glm-4.6v-flash"                              # 视觉审核模型 ID。
+    max_tokens: 2048                                     # 单次图片审核最大输出 Token。
+    timeout: 60.0                                        # 单次视觉请求超时（秒）。
+    max_retries: 1                                       # 视觉请求失败后的额外重试次数。
+    max_concurrency: 2                                   # 进程内同时执行的视觉审核请求上限。
+
+# ------------------------------ 联网搜索 -------------------------------------
 search:
-  api_key: "REPLACE_WITH_TAVILY_API_KEY"
-  max_results: 5
+  api_key: "REPLACE_WITH_TAVILY_API_KEY"  # Tavily API Key；留空时不注册联网搜索工具。
+  max_results: 5                          # 单次搜索最多保留的结果条数。
 
-# 路径配置
+# ------------------------------ 路径 -----------------------------------------
 paths:
-  workspace: "workspace"
-  skills: ".agents/skills"
-  logs: "logs"
+  workspace: "workspace"          # 用户工作区和会话产物根目录。
+  skills: ".agents/skills"         # Agent Skills 目录。
+  logs: "logs"                     # 应用日志目录。
 
-# 日志配置
+# ------------------------------ 日志 -----------------------------------------
 logging:
-  level: "INFO"
-  rotation: "00:00"
-  retention: "7 days"
+  level: "INFO"                    # 日志级别：DEBUG / INFO / WARNING / ERROR。
+  rotation: "00:00"                # 日志轮转时间。
+  retention: "7 days"              # 日志保留周期。
 
+# ------------------------------ Chat -----------------------------------------
 chat:
-  heartbeat_seconds: 15
+  heartbeat_seconds: 15            # SSE 心跳间隔（秒），防止长任务连接被中间层关闭。
 
-# 附件配置
+# ------------------------------ 附件 ----------------------------------------
 attachments:
-  max_bytes: 10485760
-  max_extract_chars: 24000
-  max_per_message: 5
+  max_bytes: 10485760              # 单个附件最大字节数（10 MiB）。
+  max_extract_chars: 24000         # 文档预提取文本最大字符数。
+  max_per_message: 5               # 单条消息最多关联的附件数量。

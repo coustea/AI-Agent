@@ -313,10 +313,8 @@ def configure_model_thinking(
 
 def build_chat_model(
     cfg: AppSettings | None = None,
-    *,
-    enable_thinking: bool = False,
 ) -> ReasoningChatOpenAI | None:
-    """按后端配置构造模型客户端；思考参数由本轮 enable_thinking 决定。"""
+    """只按后端配置构造基础模型客户端；思考参数在每轮请求到达后再注入。"""
     config = (cfg or settings).agent.llm
     if not config.model:
         return None
@@ -334,11 +332,8 @@ def build_chat_model(
         stream_usage=True,
         use_responses_api=False,
         stream_chunk_timeout=config.stream_chunk_timeout,
-        extra_body=thinking_parameters(
-            config.provider,
-            config.model,
-            enable_thinking,
-        ),
+        # 基础客户端用于摘要/附件规划等内部任务，默认关闭思考；
+        # 每轮用户对话会在 configure_model_thinking 中按前端开关显式覆盖。
+        extra_body=thinking_parameters(config.provider, config.model, False),
         model_source=config.source_id,
-        profile={"max_input_tokens": config.context_window},
     )

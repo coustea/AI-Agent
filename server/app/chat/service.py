@@ -210,7 +210,7 @@ class ChatService:
         conversation = await repo.create_conversation(session, user_id, title)
         await session.commit()
         response = ConversationResp.model_validate(conversation, from_attributes=True)
-        response.context_window = settings.agent.llm.context_window
+        response.context_window = settings.agent.context.context_window
         return response
 
     async def list_conversations(
@@ -230,7 +230,7 @@ class ChatService:
         responses: list[ConversationResp] = []
         for conversation in rows:
             response = ConversationResp.model_validate(conversation, from_attributes=True)
-            response.context_window = settings.agent.llm.context_window
+            response.context_window = settings.agent.context.context_window
             responses.append(response)
         return responses
 
@@ -643,7 +643,7 @@ class ChatService:
                     pending.append(RunEvent(run_id=run_id, name="done", data={
                         "message_id": result.message_id, "status": result.status, "elapsed_ms": result.elapsed_ms,
                         "thinking_ms": result.thinking_ms, "context_tokens": result.context_tokens,
-                        "context_window": settings.agent.llm.context_window, "context_breakdown": result.context_breakdown,
+                        "context_window": settings.agent.context.context_window, "context_breakdown": result.context_breakdown,
                         "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
                         "total_tokens": result.total_tokens, "cached_tokens": result.cached_tokens,
                         "model_calls": result.model_calls, "peak_concurrency": result.peak_concurrency,

@@ -22,7 +22,7 @@ from app.chat.middleware.tokens import TokenMiddleware, count_context_tokens
 from app.chat.middleware.tool_guard import guard_tool_call
 from app.chat.middleware.tool_result import ToolResultMiddleware
 from app.chat.middleware.trace import TraceMiddleware
-from app.chat.model import RETRY_ERRORS, ReasoningChatOpenAI
+from app.chat.model import RETRY_ERRORS
 from app.chat.prompt import join_blocks, load_prompt
 from app.chat.schemas import RunResult
 from app.chat.tools.search import build_web_search
@@ -54,11 +54,8 @@ def build_explorer_agent(
     Returns:
         含独立中间件实例的 Explorer 定义，由 SubAgentMiddleware 编译。
     """
-    # Explorer 使用独立的小预算，避免检索任务占用主预算。
-    budget, max_output_tokens = get_context_budget(cfg, explorer=True)
-    if isinstance(model, ReasoningChatOpenAI):
-        # 仅在装配 Explorer 时配置输出上限；浅拷贝复用底层 HTTP 客户端，不修改共享模型。
-        model = model.model_copy(update={"max_tokens": max_output_tokens})
+    # Explorer 与 Tutor、Worker 共用同一模型输出上限和上下文工作预算。
+    budget = get_context_budget(cfg)
     prompt = load_prompt("agents/explorer")
     readonly_backend = backend.for_subagent(principal, readonly=True)
 
