@@ -9,6 +9,9 @@ wheels/
 # Virtual environments
 .venv
 
+# Local Kokoro model weights and voices
+models/kokoro/
+
 # Test / temp files
 test_async_db.py
 workspace/

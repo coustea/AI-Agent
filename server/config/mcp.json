@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "antv_chart": {
+      "command": "npx",
+      "args": ["-y", "@antv/mcp-server-chart@0.9.10"],
+      "transport": "stdio",
+      "timeout": 120000
+    }
+  }
+}

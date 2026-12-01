@@ -32,7 +32,6 @@ dependencies = [
     "mutagen>=1.47.0",
     "pypdf>=6.10.0",
     "pygments>=2.20.0",
-    "edge-tts>=7.2.8",
     "defusedxml>=0.7.1",
     "lxml>=6.0.4",
     "markitdown[pptx]>=0.1.9",
@@ -48,6 +47,14 @@ dependencies = [
     "wcmatch==12.0.1",
     "bracex==3.2.2",
     "langchain-tavily==0.2.18",
+    "pillow>=12.2.0",
+    "torch>=2.15.0",
+    "kokoro>=0.9.4",
+    "misaki[zh]>=0.9.4",
+    "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
+    "soundfile>=0.14.0",
+    "numpy>=2.4.4",
+    "huggingface-hub>=2.5.0",
 ]
 
 [dependency-groups]
