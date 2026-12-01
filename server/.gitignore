@@ -12,6 +12,12 @@ wheels/
 # Local Kokoro model weights and voices
 models/kokoro/
 
+# ppt-master bulky media assets (kept locally, not versioned)
+.agents/skills/ppt-master/**/*.svg
+.agents/skills/ppt-master/**/*.wav
+.agents/skills/ppt-master/**/*.png
+.agents/skills/ppt-master/**/*.webp
+
 # Test / temp files
 test_async_db.py
 workspace/
