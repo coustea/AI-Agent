@@ -1,5 +1,7 @@
 # Resolve — command, flags, reuse, adopt, inventory
 
+> Project override: `--type voice` must use `$SKILLS_DIR/kokoro-tts/scripts/kokoro_tts.py` through the `kokoro-tts` skill; do not resolve HeyGen or other TTS providers.
+
 ```bash
 npx hyperframes media-use resolve --type <type> --intent "<description>" --project <dir>
 ```

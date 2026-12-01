@@ -1,5 +1,7 @@
 # Audio engine — voiceover, music, SFX, captions, transcription
 
+> Project override: voiceover/TTS must use `$SKILLS_DIR/kokoro-tts/scripts/kokoro_tts.py` through the `kokoro-tts` skill. Do not use this engine's TTS providers, `npx hyperframes tts` or other TTS services.
+
 For a full audio pass (TTS voiceover + background music + sound effects in one
 shot), use the shared engine at `audio/scripts/audio.mjs`. It takes a neutral
 `audio_request.json` and writes `audio_meta.json` plus assets under

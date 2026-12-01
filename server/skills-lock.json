@@ -1,27 +1,6 @@
 {
   "version": 2,
   "skills": {
-    "antv-g2-chart": {
-      "source": "antvis/chart-visualization-skills",
-      "commit": "a105fa12a9fa41fccccc2eba7f4b34973628f5d3",
-      "sourceType": "github",
-      "skillPath": "skills/antv-g2-chart/SKILL.md",
-      "computedHash": "e5814e5d63171bdf6560aff75ab4568806f490505ca8ac55a2d2b61e1eb9b58f"
-    },
-    "antv-g6-graph": {
-      "source": "antvis/chart-visualization-skills",
-      "commit": "a105fa12a9fa41fccccc2eba7f4b34973628f5d3",
-      "sourceType": "github",
-      "skillPath": "skills/antv-g6-graph/SKILL.md",
-      "computedHash": "eb371705f0dc79765a5ff9ec80ce4f043072cad84c7cf2ab0ac9e9ec37db2857"
-    },
-    "antv-gpt-vis": {
-      "source": "antvis/chart-visualization-skills",
-      "commit": "a105fa12a9fa41fccccc2eba7f4b34973628f5d3",
-      "sourceType": "github",
-      "skillPath": "skills/antv-gpt-vis/SKILL.md",
-      "computedHash": "c9371ca7b6c292619ef82cd365dd8fddadfa502f23b4868ce7aac2c492783f36"
-    },
     "antv-infographic": {
       "source": "antvis/chart-visualization-skills",
       "commit": "a105fa12a9fa41fccccc2eba7f4b34973628f5d3",
@@ -36,33 +15,19 @@
       "skillPath": "skills/antv-t8-ntv/SKILL.md",
       "computedHash": "f649c6060f21473c245a907d9987a5ced7708fc8397788b0352b04d894e106b9"
     },
-    "antv-x6-editor": {
-      "source": "antvis/chart-visualization-skills",
-      "commit": "a105fa12a9fa41fccccc2eba7f4b34973628f5d3",
-      "sourceType": "github",
-      "skillPath": "skills/antv-x6-editor/SKILL.md",
-      "computedHash": "e5e5e74fda27344376dfed03752425d0a11fc390c382e429a6ba7dd0ccc548ff"
-    },
-    "chart-visualization": {
-      "source": "antvis/chart-visualization-skills",
-      "commit": "a105fa12a9fa41fccccc2eba7f4b34973628f5d3",
-      "sourceType": "github",
-      "skillPath": "skills/chart-visualization/SKILL.md",
-      "computedHash": "4f5e88d2df95a79552833f3ea6dfee6ca89305a35e11794303e0d165b32e4c49"
-    },
-    "gpt-vis": {
-      "source": "antvis/chart-visualization-skills",
-      "commit": "a105fa12a9fa41fccccc2eba7f4b34973628f5d3",
-      "sourceType": "github",
-      "skillPath": "skills/gpt-vis/SKILL.md",
-      "computedHash": "ca1699df7f803dd4a96d7cedf1a7f06e51ba8c0386d9416589b1a5b0f3f78af8"
-    },
     "icon-retrieval": {
       "source": "antvis/chart-visualization-skills",
       "commit": "a105fa12a9fa41fccccc2eba7f4b34973628f5d3",
       "sourceType": "github",
       "skillPath": "skills/icon-retrieval/SKILL.md",
       "computedHash": "d827c92c6f7073e08e21defbc7b39c27085d73c63d6f79941e1b3289ef4b1df7"
+    },
+    "ppt-master": {
+      "source": "hugohe3/ppt-master",
+      "commit": "ecc52633e52b010b42cc74264500d5b8aadf170b",
+      "sourceType": "github",
+      "skillPath": "skills/ppt-master/SKILL.md",
+      "computedHash": "63537e9921a9a81340a5322517737ff9f5de66ab85fac4a2e109931ed8342fb6"
     }
   }
 }
