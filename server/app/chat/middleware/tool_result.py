@@ -18,6 +18,7 @@ from langchain_core.exceptions import (
 )
 from langchain_core.messages import BaseMessage, ToolMessage, convert_to_messages
 from langchain_core.tools import ToolException
+from langchain_openai import StreamChunkTimeoutError
 from langgraph.types import Command
 from mcp import MCPError
 from pydantic import ValidationError
@@ -25,7 +26,6 @@ from pydantic import ValidationError
 from app.chat.model import (
     ModelOutputTruncatedError,
     ModelProtocolError,
-    StreamChunkTimeoutError,
 )
 from app.chat.workspace import UnsafePathError
 

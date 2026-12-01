@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from functools import partial
-
 from deepagents import SubAgent
 from deepagents.middleware.filesystem import FilesystemMiddleware
 from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
@@ -14,18 +12,17 @@ from langchain.agents.middleware import (
     ModelCallLimitMiddleware,
     ModelRefusalMiddleware,
     ModelRetryMiddleware,
-    wrap_model_call,
 )
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool
 
 from app.chat.middleware.context import ToolHistoryEdit
-from app.chat.middleware.summary import build_summary_middleware
+from app.chat.middleware.summary import build_summary_middleware, get_context_budget
 from app.chat.middleware.tokens import TokenMiddleware, count_context_tokens
 from app.chat.middleware.tool_guard import guard_tool_call
 from app.chat.middleware.tool_result import ToolResultMiddleware
 from app.chat.middleware.trace import TraceMiddleware
-from app.chat.model import RETRY_ERRORS, get_explorer_budget, prepare_model_request
+from app.chat.model import RETRY_ERRORS, ReasoningChatOpenAI
 from app.chat.prompt import join_blocks, load_prompt
 from app.chat.schemas import RunResult
 from app.chat.tools.search import build_web_search
@@ -58,7 +55,10 @@ def build_explorer_agent(
         含独立中间件实例的 Explorer 定义，由 SubAgentMiddleware 编译。
     """
     # Explorer 使用独立的小预算，避免检索任务占用主预算。
-    budget, max_output_tokens = get_explorer_budget(cfg)
+    budget, max_output_tokens = get_context_budget(cfg, explorer=True)
+    if isinstance(model, ReasoningChatOpenAI):
+        # 仅在装配 Explorer 时配置输出上限；浅拷贝复用底层 HTTP 客户端，不修改共享模型。
+        model = model.model_copy(update={"max_tokens": max_output_tokens})
     prompt = load_prompt("agents/explorer")
     readonly_backend = backend.for_subagent(principal, readonly=True)
 
@@ -78,10 +78,6 @@ def build_explorer_agent(
         ),
         PatchToolCallsMiddleware(),
         UnsupportedContentMiddleware(),
-        wrap_model_call(
-            partial(prepare_model_request, max_output_tokens=max_output_tokens),
-            name="model_request",
-        ),
         ContextEditingMiddleware(
             edits=[
                 ToolHistoryEdit(
@@ -102,7 +98,7 @@ def build_explorer_agent(
             budget=budget,
         ),
         ModelRetryMiddleware(
-            max_retries=cfg.agent.llm.max_retries,
+            max_retries=cfg.agent.execution.model_retries,
             retry_on=RETRY_ERRORS,
             on_failure="error",
         ),

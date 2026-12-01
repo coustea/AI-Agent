@@ -6,7 +6,7 @@ app:
 
 # MySQL 数据库配置
 database:
-  url: "mysql+aiomysql://coustea:Aa123456@127.0.0.1:3306/agent"
+  url: "mysql+aiomysql://USER:PASSWORD@127.0.0.1:3306/agent"
   echo: false
   pool_size: 20
   max_overflow: 30
@@ -15,69 +15,66 @@ database:
 
 # JWT 认证配置
 jwt:
-  secret_key: "agent-platform-secret-key-2024-min-32-bytes"
+  secret_key: "REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES"
   algorithm: "HS256"
   expire_days: 7
 
-# Agent 的模型连接、执行限制与上下文预算
+# Agent 配置
 agent:
+  # 主对话模型：provider 只支持 spark、deepseek、llamacpp。
+  # 除 enable_thinking 外，模型连接和生成参数全部由后端配置，前端不能修改。
   llm:
-    # 本地 llama.cpp OpenAI 兼容端点（由 ~/Models/llama-tuning/configs/mentorly.sh 启动）
+    # 当前使用本地 llama.cpp；切换云模型时只修改 provider、base_url、api_key、model。
+    provider: "llamacpp"
     base_url: "http://127.0.0.1:18080/v1"
     api_key: "local"
     model: "qwen3-coder-30b"
-    # 本地 Qwen3-Coder-30B-A3B；llama-server ctx=131072，parallel=2 时每槽位 65536。
-    context_window: 131072
-    # 输出预算下调到 8192：模型对代码任务自然在 2K-4.3K 收尾，8192 足够，
-    # 且避免 finish_reason=length 触发截断错误；同时保证输入预算仍为 65536。
-    max_tokens: 8192
-    max_retries: 1
-    # 每次流式请求尝试的总时限（秒）：55K 预填充~80s + 8K 输出~420s + 余量。
-    timeout: 900
-    connect_timeout: 10
-    read_timeout: 120
-    # 相邻模型流式分片之间允许的最长等待时间。
-    stream_chunk_timeout: 120
-    stream_usage: true
-    # 本地端点会忽略 thinking 字段（保留以兼容开关逻辑，llama.cpp 忽略未知字段）。
-    extra_body: {"thinking": {"type": "disabled"}}
-    # 本轮开启思考时覆盖 extra_body 的同名顶层键（本地同样被忽略）。
-    thinking_extra_body: {"thinking": {"type": "enabled"}}
+    temperature: 0.2
+
+    # llama.cpp parallel=2、ctx-size=131072 时，单个 slot 的上下文预算为 65536。
+    context_window: 65536
+    max_output_tokens: 8192
+
+    # HTTP 单次读写等待、整次模型请求总时限、流分片等待时限。
+    request_timeout: 120.0
+    total_timeout: 900.0
+    stream_chunk_timeout: 120.0
+
+  # 独立视觉模型。当前仍使用 GLM 视觉接口，不受主对话思考开关影响。
   vision:
     base_url: "https://open.bigmodel.cn/api/paas/v4/"
-    api_key: "a905a82165e24eaea6acbfc22a521872.5i9Hyi99pIEygWWC"
+    api_key: "REPLACE_WITH_GLM_API_KEY"
     model: "glm-4.6v-flash"
     max_tokens: 2048
-    timeout: 60
+    timeout: 60.0
     max_retries: 1
-    # 视觉审核工具的并发上限。
     max_concurrency: 2
+
+  # Agent 执行策略，不属于模型连接配置。
   execution:
     max_steps: 200
-    # 单次 Agent 图执行的并行上限。
     max_concurrency: 3
-    run_timeout: 14400
+    model_retries: 1
+    run_timeout: 14400.0
     shell_timeout: 7200
-    # 额外传给 Bash 的宿主环境变量名称；PATH、HOME 与区域设置默认保留。
     shell_env_passthrough: []
+
+  # 上下文与历史压缩策略。
   context:
-    # Tutor 与 Worker 共用；Explorer 与摘要各自独立。
-    # 实测：内建工具 Schema ≈4.2k Token，当前 MCP 的 27 个工具 ≈15.7k Token，
-    # 因此工作预算必须显著大于固定开销，否则摘要会被反复触发。
+    # Tutor 与 Worker 共用；Explorer 使用独立的小预算。
     working_tokens: 65536
     explorer_working_tokens: 32768
     explorer_max_output_tokens: 4096
     summary_max_output_tokens: 4096
+
     tool_results_keep: 3
-    # 工具历史裁剪、摘要触发与摘要后目标占用，均相对工作预算。
     tool_clear_ratio: 0.55
     summary_trigger_ratio: 0.85
     summary_target_ratio: 0.45
 
-# 联网搜索配置（Tavily，留空 api_key 自动禁用）
+# 联网搜索配置：当前仅使用 Tavily；api_key 留空时不注册搜索工具。
 search:
-  provider: "tavily"
-  api_key: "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"
+  api_key: "REPLACE_WITH_TAVILY_API_KEY"
   max_results: 5
 
 # 路径配置
@@ -86,7 +83,7 @@ paths:
   skills: ".agents/skills"
   logs: "logs"
 
-# 日志配置（输出目录复用 paths.logs）
+# 日志配置
 logging:
   level: "INFO"
   rotation: "00:00"
@@ -95,7 +92,7 @@ logging:
 chat:
   heartbeat_seconds: 15
 
-# 附件配置（文档 + 图片）
+# 附件配置
 attachments:
   max_bytes: 10485760
   max_extract_chars: 24000

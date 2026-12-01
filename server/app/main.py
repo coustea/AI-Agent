@@ -19,7 +19,6 @@ from app.chat.agent.tutor import TutorAgent
 from app.chat.api import router as chat_router
 from app.chat.attachments.storage import InvalidUploadError
 from app.chat.attachments.vision import VisionClient
-from app.chat.model import build_chat_model
 from app.chat.tools.mcp import load_mcp_tools
 from app.chat.service import (
     AgentUnavailableError,
@@ -117,7 +116,7 @@ def create_app(
         workspace_root=ws_root,
         memory_root=mem_root,
         vision=vision,
-        planner_model=build_chat_model(settings),
+        planner_model=tutor.model,
     )
 
     @asynccontextmanager

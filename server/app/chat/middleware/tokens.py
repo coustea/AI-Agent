@@ -132,49 +132,58 @@ class TokenMiddleware(AgentMiddleware):
         """保存统计标签；并行调用由框架 metadata 中的调用 ID 区分。"""
         self.agent_name = agent_name
 
+    def record_context(
+        self,
+        messages: Iterable[MessageLikeRepresentation],
+        *,
+        call_id: str,
+        system_message: SystemMessage | None = None,
+        tools: Sequence[BaseTool | dict[str, Any]] = (),
+    ) -> None:
+        """使用统一估算口径记录本次模型请求（包括直接调用的摘要模型）。"""
+        breakdown = estimate_context(messages, system_message=system_message, tools=tools)
+        metadata = get_config().get("metadata", {})
+        get_stream_writer()({
+            "type": "context",
+            "agent": self.agent_name,
+            "call_id": call_id,
+            "parent_call_id": metadata.get("lc_subagent_tool_call_id"),
+            "attempt": metadata.get("model_attempt"),
+            "estimated": True,
+            "context_tokens": sum(breakdown.values()),
+            "context_breakdown": breakdown,
+        })
+
+    def record_usage(self, usage: dict[str, Any] | None, *, call_id: str) -> None:
+        """原样上报供应商 usage；没有 usage 时不伪造实际消耗。"""
+        if usage is not None:
+            get_stream_writer()({
+                "type": "usage",
+                "agent": self.agent_name,
+                "call_id": call_id,
+                "usage": dict(usage),
+            })
+
     async def awrap_model_call(
         self,
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
-        """在调用前发送估算上下文，成功后补充原始 usage 并原样返回响应。
-
-        Args:
-            request: 即将发送给模型的有效请求。
-            handler: 框架归一化的模型调用入口。
-
-        Returns:
-            原始模型响应，其余中间件的 Command 由框架继续合并。
-        """
-        writer = get_stream_writer()
-        breakdown = estimate_context(
+        """在裁剪、摘要及动态注入后估算输入，并记录真实响应消耗。"""
+        metadata = get_config().get("metadata", {})
+        call_id = metadata.get("model_call_id") or uuid4().hex
+        self.record_context(
             request.messages,
+            call_id=call_id,
             system_message=request.system_message,
             tools=request.tools,
         )
-        metadata = get_config().get("metadata", {})
-        call_id = metadata.get("model_call_id") or uuid4().hex
-        metrics = {
-            "call_id": call_id,
-            "parent_call_id": metadata.get("lc_subagent_tool_call_id"),
-            "attempt": metadata.get("model_attempt"),
-            "estimated": True,
-            "type": "context",
-            "agent": self.agent_name,
-            "context_tokens": sum(breakdown.values()),
-            "context_breakdown": breakdown,
-        }
-        writer(metrics)
         try:
             response = await handler(request)
         except Exception as exc:
-            usage = getattr(exc, "usage_metadata", None)
-            if usage is not None:
-                writer({"type": "usage", "agent": self.agent_name,
-                        "call_id": call_id, "usage": dict(usage)})
+            self.record_usage(getattr(exc, "usage_metadata", None), call_id=call_id)
             raise
         for message in response.result:
-            if isinstance(message, AIMessage) and message.usage_metadata is not None:
-                writer({"type": "usage", "agent": self.agent_name,
-                        "call_id": call_id, "usage": dict(message.usage_metadata)})
+            if isinstance(message, AIMessage):
+                self.record_usage(message.usage_metadata, call_id=call_id)
         return response

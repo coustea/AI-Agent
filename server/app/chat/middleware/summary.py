@@ -15,14 +15,29 @@ from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, get_buffer_string
 from langchain_core.runnables import RunnableLambda
-from langgraph.config import get_stream_writer
 
 from app.chat.messages import extract_message_text
-from app.chat.middleware.tokens import count_context_tokens, estimate_text_tokens
+from app.chat.middleware.tokens import TokenMiddleware, count_context_tokens
 from app.chat.model import RETRY_ERRORS, ModelProtocolError, validate_model_response
 from app.chat.prompt import load_prompt
 from app.chat.workspace import WorkspaceBackend
 from app.config import AppSettings
+
+
+def get_context_budget(cfg: AppSettings, *, explorer: bool = False) -> tuple[int, int]:
+    """按角色计算工作输入预算与输出上限；Tutor 和 Worker 完全一致。"""
+    llm = cfg.agent.llm
+    context = cfg.agent.context
+    output_budget = llm.max_output_tokens
+    working_tokens = context.working_tokens
+    if explorer:
+        output_budget = min(output_budget, context.explorer_max_output_tokens)
+        working_tokens = min(working_tokens, context.explorer_working_tokens)
+
+    input_budget = min(working_tokens, int(llm.context_window * 0.95) - output_budget)
+    if input_budget <= 0 or output_budget <= 0:
+        raise ValueError("模型输入或输出预算无效：请检查 context_window、working_tokens 和输出上限")
+    return input_budget, output_budget
 
 
 def effective_messages(state: dict[str, Any]) -> list[BaseMessage]:
@@ -102,7 +117,7 @@ def build_summary_middleware(
     """
     summary_prompt = load_prompt("middleware/summary", variables=("messages",)).body
     output_tokens = min(cfg.agent.context.summary_max_output_tokens, cfg.agent.llm.max_output_tokens)
-    agent_name = name + "_summary"
+    metrics = TokenMiddleware(name + "_summary")
 
     async def invoke_summary_once(messages: Sequence[BaseMessage]) -> str:
         """发起一次物理摘要请求，并在本次尝试内完成观测与协议校验。"""
@@ -110,24 +125,20 @@ def build_summary_middleware(
         prompt = HumanMessage(content=summary_prompt.format(messages=rendered))
         # 每次物理尝试使用独立 call_id，重试不再共享同一个统计标识。
         call_id = uuid4().hex
-        writer = get_stream_writer()
-        writer({
-            "type": "context", "agent": agent_name, "call_id": call_id,
-            "estimated": True, "context_tokens": estimate_text_tokens(prompt.content),
-            "context_breakdown": {},
-        })
-        response = await model.ainvoke(
-            [prompt],
-            config={"metadata": {"model_call_id": call_id}},
-            max_tokens=output_tokens,
-        )
+        metrics.record_context([prompt], call_id=call_id)
+        try:
+            response = await model.ainvoke(
+                [prompt],
+                config={"metadata": {"model_call_id": call_id}},
+                max_tokens=output_tokens,
+            )
+        except Exception as exc:
+            metrics.record_usage(getattr(exc, "usage_metadata", None), call_id=call_id)
+            raise
         if isinstance(response, AIMessage):
+            # 已产生的实际 usage 即使响应被截断也应记录。
+            metrics.record_usage(response.usage_metadata, call_id=call_id)
             validate_model_response(response)
-            if response.usage_metadata is not None:
-                writer({
-                    "type": "usage", "agent": agent_name,
-                    "call_id": call_id, "usage": dict(response.usage_metadata),
-                })
         text = extract_message_text(response.content).strip()
         if not text:
             raise ModelProtocolError("摘要模型未返回有效摘要")
@@ -136,12 +147,8 @@ def build_summary_middleware(
     # 只重试明确可恢复的模型异常；截断与协议错误必须原样抛出，不能重放原请求。
     summary_runner = RunnableLambda(invoke_summary_once).with_retry(
         retry_if_exception_type=RETRY_ERRORS,
-        stop_after_attempt=cfg.agent.llm.max_retries + 1,
+        stop_after_attempt=cfg.agent.execution.model_retries + 1,
     )
-
-    async def summarize(messages: Sequence[BaseMessage]) -> str:
-        """把官方选中的历史交给带重试的摘要调用。"""
-        return await summary_runner.ainvoke(messages)
 
     return WorkingSummarizationMiddleware(
         working_budget=budget, keep_ratio=cfg.agent.context.summary_target_ratio,
@@ -150,5 +157,5 @@ def build_summary_middleware(
         keep=("tokens", int(budget * cfg.agent.context.summary_target_ratio)),
         token_counter=count_context_tokens,
         trim_tokens_to_summarize=None,
-        summarizer=summarize,
+        summarizer=summary_runner.ainvoke,
     )

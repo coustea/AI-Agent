@@ -1,78 +1,89 @@
-# 复制本文件为 config.yaml 后填写自己的凭据。
-# config.yaml 已被 .gitignore 忽略，请勿提交真实密钥。
-
+# 应用配置
 app:
   name: "Mentorly"
   host: "127.0.0.1"
   port: 9999
 
+# MySQL 数据库配置
 database:
-  url: "mysql+aiomysql://user:password@127.0.0.1:3306/agent"
+  url: "mysql+aiomysql://USER:PASSWORD@127.0.0.1:3306/agent"
   echo: false
   pool_size: 20
   max_overflow: 30
   pool_recycle: 1800
   pool_timeout: 30
 
+# JWT 认证配置
 jwt:
-  secret_key: "replace-with-a-random-32-byte-secret"
+  secret_key: "REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES"
   algorithm: "HS256"
   expire_days: 7
 
-# 端点、密钥和模型名均由开发者填写，三项留空时停用对应模型。
+# Agent 配置
 agent:
+  # 主对话模型：provider 只支持 spark、deepseek、llamacpp。
+  # 除 enable_thinking 外，模型连接和生成参数全部由后端配置，前端不能修改。
   llm:
-    base_url: ''
-    api_key: ''
-    model: ''
-    context_window: 128000
-    # 按端点要求填写 max_tokens 或 max_completion_tokens，只选一个。
-    max_tokens: 16384
-    max_retries: 1
-    timeout: 60  # 单次流式模型请求的总时限，以下超时均为秒。
-    connect_timeout: 10
-    read_timeout: 120
-    stream_chunk_timeout: 120
-    stream_usage: false
-    extra_body: {}
-    # 本轮开启思考时覆盖 extra_body 的同名顶层键。
-    thinking_extra_body: {}
+    # 当前使用本地 llama.cpp；切换云模型时只修改 provider、base_url、api_key、model。
+    provider: "llamacpp"
+    base_url: "http://127.0.0.1:18080/v1"
+    api_key: "local"
+    model: "qwen3-coder-30b"
+    temperature: 0.2
+
+    # llama.cpp parallel=2、ctx-size=131072 时，单个 slot 的上下文预算为 65536。
+    context_window: 65536
+    max_output_tokens: 8192
+
+    # HTTP 单次读写等待、整次模型请求总时限、流分片等待时限。
+    request_timeout: 120.0
+    total_timeout: 900.0
+    stream_chunk_timeout: 120.0
+
+  # 独立视觉模型。当前仍使用 GLM 视觉接口，不受主对话思考开关影响。
   vision:
-    base_url: ''
-    api_key: ''
-    model: ''
+    base_url: "https://open.bigmodel.cn/api/paas/v4/"
+    api_key: "REPLACE_WITH_GLM_API_KEY"
+    model: "glm-4.6v-flash"
     max_tokens: 2048
-    timeout: 60
+    timeout: 60.0
     max_retries: 1
     max_concurrency: 2
+
+  # Agent 执行策略，不属于模型连接配置。
   execution:
-    max_steps: 40
+    max_steps: 200
     max_concurrency: 3
-    run_timeout: 14400
+    model_retries: 1
+    run_timeout: 14400.0
     shell_timeout: 7200
     shell_env_passthrough: []
+
+  # 上下文与历史压缩策略。
   context:
-    # 工作预算需容纳系统提示词和工具 Schema，且受模型窗口约束。
+    # Tutor 与 Worker 共用；Explorer 使用独立的小预算。
     working_tokens: 65536
     explorer_working_tokens: 32768
     explorer_max_output_tokens: 4096
     summary_max_output_tokens: 4096
+
     tool_results_keep: 3
     tool_clear_ratio: 0.55
     summary_trigger_ratio: 0.85
     summary_target_ratio: 0.45
 
-# 联网搜索配置（Tavily，留空 api_key 自动禁用）
+# 联网搜索配置：当前仅使用 Tavily；api_key 留空时不注册搜索工具。
 search:
-  provider: "tavily"
-  api_key: ""
+  api_key: "REPLACE_WITH_TAVILY_API_KEY"
   max_results: 5
 
+# 路径配置
 paths:
   workspace: "workspace"
   skills: ".agents/skills"
   logs: "logs"
 
+# 日志配置
 logging:
   level: "INFO"
   rotation: "00:00"
@@ -81,6 +92,7 @@ logging:
 chat:
   heartbeat_seconds: 15
 
+# 附件配置
 attachments:
   max_bytes: 10485760
   max_extract_chars: 24000

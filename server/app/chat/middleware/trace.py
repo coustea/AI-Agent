@@ -42,7 +42,7 @@ from langgraph.types import Command
 from loguru import logger
 
 from app.chat.messages import extract_message_text, extract_reasoning_text, preview_args
-from app.chat.model import ReasoningChatOpenAI
+from app.chat.model import ReasoningChatOpenAI, validate_model_response
 from app.chat.schemas import RunResult
 from app.chat.workspace import ChatPrincipal
 from app.logger import error_reason
@@ -443,9 +443,10 @@ class TraceMiddleware(AgentMiddleware):
             ]
             parent_call_id = get_config().get("metadata", {}).get("lc_subagent_tool_call_id")
             for message in response.result:
-                # 协议校验在模型层完成；这里只记录真实响应。
                 if not isinstance(message, AIMessage):
                     continue
+                # TokenMiddleware 已采集 usage；在记录成功及执行工具之前拒绝残缺响应。
+                validate_model_response(message)
                 self.result.transcript.append(
                     message.model_copy(
                         update={
