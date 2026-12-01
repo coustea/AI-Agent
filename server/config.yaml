@@ -1,0 +1,99 @@
+# 应用配置
+app:
+  name: "Mentorly"
+  host: "127.0.0.1"
+  port: 9999
+
+# MySQL 数据库配置
+database:
+  url: "mysql+aiomysql://coustea:Aa123456@127.0.0.1:3306/agent"
+  echo: false
+  pool_size: 20
+  max_overflow: 30
+  pool_recycle: 1800
+  pool_timeout: 30
+
+# JWT 认证配置
+jwt:
+  secret_key: "agent-platform-secret-key-2024-min-32-bytes"
+  algorithm: "HS256"
+  expire_days: 7
+
+# Agent 的模型连接、执行限制与上下文预算
+agent:
+  llm:
+    base_url: "https://maas-api.cn-huabei-1.xf-yun.com/v2"
+    api_key: "ak-b9b6c6935fcc4f06b6a8472af909f383"
+    model: "spark-x2.6-4b"
+    # 实测该端点接受 33 万级输入；输出在 8192 处正常收尾，16384 会断连。
+    context_window: 393216
+    max_tokens: 8192
+    max_retries: 1
+    # 每次流式请求尝试的总时限（秒）。
+    timeout: 600
+    connect_timeout: 10
+    read_timeout: 120
+    # 相邻模型流式分片之间允许的最长等待时间。
+    stream_chunk_timeout: 120
+    stream_usage: true
+    # Spark 兼容端点：用 thinking 开关控制思考，按 max_tokens 限制输出，流式回传 usage。
+    extra_body: {"thinking": {"type": "disabled"}}
+    # 本轮开启思考时覆盖 extra_body 的同名顶层键。
+    thinking_extra_body: {"thinking": {"type": "enabled"}}
+  vision:
+    base_url: "https://open.bigmodel.cn/api/paas/v4/"
+    api_key: "a905a82165e24eaea6acbfc22a521872.5i9Hyi99pIEygWWC"
+    model: "glm-4.6v-flash"
+    max_tokens: 2048
+    timeout: 60
+    max_retries: 1
+    # 视觉审核工具的并发上限。
+    max_concurrency: 2
+  execution:
+    max_steps: 200
+    # 单次 Agent 图执行的并行上限。
+    max_concurrency: 3
+    run_timeout: 14400
+    shell_timeout: 7200
+    # 额外传给 Bash 的宿主环境变量名称；PATH、HOME 与区域设置默认保留。
+    shell_env_passthrough: []
+  context:
+    # Tutor 与 Worker 共用；Explorer 与摘要各自独立。
+    # 实测：内建工具 Schema ≈4.2k Token，当前 MCP 的 27 个工具 ≈15.7k Token，
+    # 因此工作预算必须显著大于固定开销，否则摘要会被反复触发。
+    working_tokens: 65536
+    explorer_working_tokens: 32768
+    explorer_max_output_tokens: 4096
+    summary_max_output_tokens: 4096
+    tool_results_keep: 3
+    # 工具历史裁剪、摘要触发与摘要后目标占用，均相对工作预算。
+    tool_clear_ratio: 0.55
+    summary_trigger_ratio: 0.85
+    summary_target_ratio: 0.45
+
+# 联网搜索配置（Tavily，留空 api_key 自动禁用）
+search:
+  provider: "tavily"
+  api_key: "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"
+  max_results: 5
+
+# 路径配置
+paths:
+  workspace: "workspace"
+  skills: ".agents/skills"
+  logs: "logs"
+
+# 日志配置（输出目录复用 paths.logs）
+logging:
+  level: "INFO"
+  rotation: "00:00"
+  retention: "7 days"
+
+chat:
+  heartbeat_seconds: 15
+
+# 附件配置（文档 + 图片）
+attachments:
+  max_bytes: 10485760
+  max_extract_chars: 24000
+  max_per_message: 5
