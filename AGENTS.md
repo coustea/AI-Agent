@@ -15,7 +15,7 @@ npm run dev      # Vite dev server on :5173
 ### Backend (`server/`)
 ```bash
 uv sync                                  # install Python deps (requires Python >=3.13)
-uv run fastapi dev app/main.py --host 127.0.0.1 --port 9999 --reload-dir app
+uv run python -m app.main                # 单进程启动，禁用文件监听与自动重载
 uv run pytest                            # all tests
 uv run pytest -x                         # stop on first failure
 uv run pytest tests/chat/ -q             # single module

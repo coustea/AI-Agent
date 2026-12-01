@@ -33,8 +33,7 @@ npm run preview
 
 ```bash
 uv sync
-uv run fastapi dev app/main.py --port 9999
-uv run python app/main.py
+uv run python -m app.main
 uv run pytest                                          # all tests
 uv run pytest tests/chat/test_history.py -q            # single file
 uv run pytest tests/chat/test_history.py -q -k summary # single test by keyword
