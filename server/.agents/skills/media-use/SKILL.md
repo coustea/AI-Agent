@@ -23,7 +23,7 @@ It prints one line, `resolved <id> → <path> (<type>, <metadata>)`. List reusab
 | Sound effects (`sfx`) | | Openverse; 21 bundled offline |
 | Images, icons | Asset search, 75k+ | Local FLUX (mflux), if installed |
 | Logos (`logo`) | | theSVG, GitHub avatar, favicon; never redrawn |
-| Voiceover (`voice`) | HeyGen voices, voice cloning | `npx hyperframes tts` (Kokoro on device; Python 3.10+ with `pip install kokoro-onnx soundfile`) |
+| Voiceover (`voice`) | HeyGen voices, voice cloning | Project `kokoro-tts` skill: `$SKILLS_DIR/kokoro-tts/scripts/kokoro_tts.py` (do not run `npx hyperframes tts` or other TTS) |
 | A presenter speaking | Avatar video (`--type video`) | Local LTX for generic clips, if installed |
 | Transcripts | | `npx hyperframes transcribe` (Parakeet or whisper) |
 | Cutouts | `heygen background-removal` | `npx hyperframes remove-background` |
