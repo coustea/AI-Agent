@@ -29,7 +29,7 @@ const BREAKDOWN_META: Array<{
   { key: "tool_results", label: "工具返回", barClass: "bg-foreground/20" },
 ];
 
-export function formatTokenCount(tokens: number): string {
+function formatTokenCount(tokens: number): string {
   const safe = Math.max(0, Math.round(tokens));
   if (safe < 1000) return String(safe);
   if (safe < 100_000) return `${(safe / 1000).toFixed(1).replace(/\.0$/, "")}K`;

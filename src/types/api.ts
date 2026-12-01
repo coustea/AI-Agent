@@ -73,7 +73,7 @@ export interface Attachment extends AttachmentBrief {
   extract_error?: string;
 }
 
-export type RunStatus = "running" | "completed" | "failed" | "cancelled";
+type RunStatus = "running" | "completed" | "failed" | "cancelled";
 
 export interface AgentRun {
   id: string;
@@ -83,7 +83,7 @@ export interface AgentRun {
   created_at: string;
 }
 
-export interface ApiToolStep {
+interface ApiToolStep {
   call_id: string;
   agent: string;
   parent_call_id?: string | null;
@@ -93,7 +93,7 @@ export interface ApiToolStep {
   status: RunStatus;
 }
 
-export interface ApiMessageBlock {
+interface ApiMessageBlock {
   type: "text" | "tools";
   text?: string | null;
   steps?: ApiToolStep[] | null;
