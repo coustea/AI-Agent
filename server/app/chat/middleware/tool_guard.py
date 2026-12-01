@@ -62,6 +62,26 @@ def check_command(command: str) -> str | None:
     return None
 
 
+def resolve_target(path: str, request: ToolCallRequest) -> Path | str:
+    """把文件工具参数解析成物理路径，相对路径以会话工作区为起点。
+
+    Args:
+        path: 工具收到的 file_path 参数。
+        request: 当前工具请求，用于读取会话工作区。
+
+    Returns:
+        解析后的物理路径；无法解析时返回原始参数，仅用于精确字符串比较。
+    """
+    workspace = getattr(getattr(request.runtime, "context", None), "workspace_dir", None)
+    try:
+        if Path(path).is_absolute():
+            return Path(path).resolve()
+        return (Path(workspace) / path).resolve() if workspace is not None else path
+    except OSError:
+        # 解析失败（权限、损坏链接）不能当成同一文件，保留原值继续比较。
+        return path
+
+
 @wrap_tool_call
 async def guard_tool_call(
     request: ToolCallRequest,
@@ -84,15 +104,14 @@ async def guard_tool_call(
         )
         calls = latest.tool_calls if latest is not None else []
         path = call["args"].get("file_path")
-        if isinstance(path, str) and Path(path).is_absolute():
-            # 官方检查同名路径，此处补上符号链接等同一物理文件的别名。
-            resolved = Path(path).resolve()
+        if isinstance(path, str):
+            # 相对路径与绝对路径统一解析到会话工作区，同一物理文件视为同一目标。
+            resolved = resolve_target(path, request)
             mutations = [
                 item for item in calls
                 if item["name"] in {"write_file", "append_file", "edit_file", "delete"}
                 and isinstance(item["args"].get("file_path"), str)
-                and Path(item["args"]["file_path"]).is_absolute()
-                and Path(item["args"]["file_path"]).resolve() == resolved
+                and resolve_target(item["args"]["file_path"], request) == resolved
             ]
             if len(mutations) > 1:
                 return ToolMessage(

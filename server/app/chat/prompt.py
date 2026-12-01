@@ -1,28 +1,33 @@
-"""Chat 域统一的静态与动态 XML 提示词加载和构建器。"""
+"""读取 Markdown 提示词及元数据，构建与指令分隔的动态上下文。"""
 
 from __future__ import annotations
 
+import os
+import platform
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from html import escape
 from pathlib import Path
+from string import Formatter
 
+import yaml
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 
-from app.chat.workspace import ChatPrincipal, WorkspaceBackend
+from app.chat.workspace import ChatPrincipal
 from app.config import AppSettings
 
 _PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 
 
-TODO_TOOL_DESCRIPTION = (
-    "创建或更新当前任务的进度清单，用于规划、追踪和动态调整复杂任务。"
-    "任务内容和数量根据实际需求决定。"
-    "每项包含 content 与 status，"
-    "status 支持 pending、in_progress、completed。"
-    "禁止并行调用此工具。"
-)
+@dataclass(frozen=True)
+class Prompt:
+    """模板正文及实际用于 Agent、工具装配的描述元数据。"""
+
+    name: str
+    description: str
+    body: str
+    tool_description: str | None = None
 
 
 @dataclass(frozen=True)
@@ -68,45 +73,82 @@ def build_xml_block(
 
 
 def join_blocks(*blocks: str) -> str:
-    """按空行顺序拼接多个非空 XML 语义块或文本段落。"""
+    """按空行顺序拼接非空的指令段落与动态数据块。"""
     return "\n\n".join(block.strip() for block in blocks if block and block.strip())
 
 
 @lru_cache(maxsize=None)
-def load_prompt(name: str) -> str:
-    """从 `chat/prompts/` 按名加载并缓存静态提示词模板，缺失时显式报错。"""
+def load_prompt(name: str, *, variables: tuple[str, ...] = ()) -> Prompt:
+    """读取 YAML 元数据与 Markdown 正文，并核对动态模板的完整变量集合。
+
+    Args:
+        name: prompts 下不含扩展名的相对路径。
+        variables: 需要通过 str.format 注入的准确变量名，静态正文无需指定。
+
+    Returns:
+        经过校验的名称、描述、正文及可选工具描述。
+
+    Raises:
+        FileNotFoundError: 模板不存在。
+        ValueError: 元数据、正文或模板变量不符合契约。
+    """
     path = _PROMPTS_DIR / f"{name}.md"
 
     if not path.is_file():
         raise FileNotFoundError(f"提示词模板不存在: {path}")
 
-    return path.read_text(encoding="utf-8").strip()
+    text = path.read_text(encoding="utf-8")
+    if not text.startswith("---\n") or "\n---\n" not in text[4:]:
+        raise ValueError(f"提示词缺少 YAML Frontmatter: {path}")
+    header, body = text[4:].split("\n---\n", 1)
+    try:
+        metadata = yaml.safe_load(header)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"提示词元数据无效: {path}") from exc
+    if not isinstance(metadata, dict) or any(
+        not isinstance(metadata.get(key), str) or not metadata[key].strip()
+        for key in ("name", "description")
+    ):
+        raise ValueError(f"提示词必须提供非空 name 和 description: {path}")
+    if metadata["name"] != Path(name).name or not body.strip():
+        raise ValueError(f"提示词名称与路径不一致或正文为空: {path}")
+    description = metadata.get("tool_description")
+    if description is not None and (not isinstance(description, str) or not description.strip()):
+        raise ValueError(f"提示词 tool_description 必须为非空字符串: {path}")
+    if variables:
+        try:
+            fields = {field for _, field, _, _ in Formatter().parse(body) if field is not None}
+        except ValueError as exc:
+            raise ValueError(f"提示词变量语法错误: {path}") from exc
+        if fields != set(variables):
+            raise ValueError(f"提示词变量不匹配: {path}; expected={variables}, actual={sorted(fields)}")
+    return Prompt(metadata["name"].strip(), metadata["description"].strip(), body.strip(), description)
 
 
 def build_execution_paths(
-    principal: ChatPrincipal,
-    backend: WorkspaceBackend,
-    cfg: AppSettings,
+    principal: ChatPrincipal, cfg: AppSettings, *, include_memory: bool = False,
 ) -> str:
-    """构造本轮真实绝对路径提示块，主代理与子代理共用同一份。
+    """按角色注入真实路径，长期记忆位置仅提供给 Tutor。
 
     Args:
         principal: 已认证身份和目录。
-        backend: 本轮会话的组合后端，用于取可读配置文件路径。
         cfg: 运行配置，用于定位系统技能目录。
+        include_memory: 仅为 Tutor 提供长期记忆位置。
 
     Returns:
         属性已转义的 `execution_paths` XML 块。
     """
     return build_xml_block(
         "execution_paths",
-        "文件工具使用以下真实绝对路径；Bash 从工作目录启动。配置文件可按需完整读取。",
         workspace=principal.workspace_dir.resolve(),
         attachments=(principal.workspace_dir / "attachments").resolve(),
         output=(principal.workspace_dir / "output").resolve(),
         skills=cfg.skills_dir.resolve(),
-        memory=(principal.memory_dir / "AGENTS.md").resolve(),
-        config=backend.default.config_file,
+        memory=(principal.memory_dir / "AGENTS.md").resolve() if include_memory else None,
+        project=Path(__file__).resolve().parents[2],
+        os=platform.system(),
+        arch=platform.machine(),
+        cpu_cores=os.cpu_count() or 0,
     )
 
 
@@ -158,7 +200,7 @@ def build_doc_planner_messages(
     )
 
     return [
-        SystemMessage(content=load_prompt("doc_planner")),
+        SystemMessage(content=load_prompt("tasks/doc_planner").body),
         HumanMessage(content=user_content),
     ]
 
@@ -179,5 +221,5 @@ def build_vision_prompt(
 
     return join_blocks(
         context_block,
-        load_prompt("vision"),
+        load_prompt("tasks/vision").body,
     )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextvars import ContextVar
 from typing import Any
 
 from langchain_core.messages import (
@@ -12,8 +13,37 @@ from langchain_core.messages import (
     message_to_dict,
     messages_from_dict,
 )
+from app.config import ModelProtocol
 
 _REASONING_BLOCK_TYPES = frozenset({"thinking", "reasoning", "reasoning_content"})
+REASONING_CONTEXT: ContextVar[tuple[str, ModelProtocol] | None] = ContextVar("reasoning_context", default=None)
+
+
+def project_reasoning(
+    messages: Sequence[BaseMessage], identity: str, protocol: ModelProtocol,
+) -> list[BaseMessage]:
+    """按当前模型身份和回传范围投影思考字段，不修改持久化原件。"""
+    last_user = max((i for i, msg in enumerate(messages) if msg.type == "human"
+                     and msg.additional_kwargs.get("lc_source") != "summarization"), default=-1)
+    projected: list[BaseMessage] = []
+    for i, msg in enumerate(messages):
+        if not isinstance(msg, AIMessage):
+            projected.append(msg)
+            continue
+        keep = (protocol.reasoning_replay != "never"
+                and (not identity or msg.response_metadata.get("model_source") == identity)
+                and (protocol.reasoning_replay == "history" or i > last_user))
+        if keep:
+            projected.append(msg)
+            continue
+        extras = {k: v for k, v in msg.additional_kwargs.items()
+                  if k not in {"reasoning", "reasoning_content", "protocol_reasoning"}}
+        content = msg.content if isinstance(msg.content, str) else [
+            block for block in msg.content if not (isinstance(block, dict)
+                and block.get("type") in _REASONING_BLOCK_TYPES | {"redacted_thinking"})
+        ]
+        projected.append(msg.model_copy(update={"additional_kwargs": extras, "content": content}))
+    return projected
 
 
 def extract_message_text(content: Any) -> str:
@@ -50,11 +80,12 @@ def extract_reasoning_text(msg: BaseMessage) -> str:
     return ""
 
 
-def dump_messages(messages: list[BaseMessage]) -> list[dict[str, Any]]:
-    """以框架格式保存消息，在序列化副本中剥离历史思考正文。
+def dump_messages(messages: list[BaseMessage], *, preserve_reasoning: bool = False) -> list[dict[str, Any]]:
+    """以框架格式保存消息；展示记录剥离思考，内部上下文可保留协议字段。
 
     Args:
         messages: 待持久化的原生消息，不修改实时流或同轮工具调用使用的原对象。
+        preserve_reasoning: 内部有效上下文启用，供全局模型协议选择回传范围。
 
     Returns:
         保留角色、ID、工具协议和元数据的框架消息字典。
@@ -62,11 +93,12 @@ def dump_messages(messages: list[BaseMessage]) -> list[dict[str, Any]]:
     serialized = []
     for message in messages:
         item = message_to_dict(message)
-        if isinstance(message, AIMessage):
+        if isinstance(message, AIMessage) and not preserve_reasoning:
             # 框架已创建独立字典，直接清理即可，不再复制整条消息对象。
             data = item["data"]
             data["additional_kwargs"].pop("reasoning", None)
             data["additional_kwargs"].pop("reasoning_content", None)
+            data["additional_kwargs"].pop("protocol_reasoning", None)
             if isinstance(data["content"], list):
                 data["content"] = [
                     block
@@ -107,6 +139,9 @@ def validate_messages(messages: Sequence[BaseMessage]) -> None:
             if pending:
                 raise ValueError("上下文的工具调用尚未完整返回")
             if isinstance(message, AIMessage):
+                # 解析失败的调用不在 tool_calls 中；只检查配对会把残缺参数当作合法普通回答。
+                if message.invalid_tool_calls:
+                    raise ValueError("上下文包含无法解析的工具调用")
                 for call in message.tool_calls:
                     call_id = call.get("id")
                     if not call_id or not call.get("name") or call_id in seen:

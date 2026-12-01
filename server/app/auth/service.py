@@ -69,7 +69,6 @@ async def register(session: AsyncSession, req: RegisterReq) -> LoginResp:
     )
     session.add(user)
     await session.commit()
-    await session.refresh(user)
     logger.info("用户注册成功 user_id={}", user.id)
     return LoginResp(token=create_token(user), user=_to_user_resp(user))
 

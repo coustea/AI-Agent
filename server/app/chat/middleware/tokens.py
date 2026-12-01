@@ -7,6 +7,7 @@ import math
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from itertools import chain
 from typing import Any
+from uuid import uuid4
 
 from langchain.agents.middleware.types import (
     AgentMiddleware,
@@ -23,7 +24,8 @@ from langchain_core.messages import (
 from langchain_core.messages.utils import MessageLikeRepresentation
 from langchain_core.tools import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
-from langgraph.config import get_stream_writer
+from langgraph.config import get_stream_writer, get_config
+from app.chat.messages import REASONING_CONTEXT, project_reasoning
 
 
 def estimate_text_tokens(text: str) -> int:
@@ -53,12 +55,18 @@ def estimate_context(
         ("system", "tools", "summary", "user", "assistant", "tool_results"), 0
     )
     native_messages = convert_to_messages(messages)
+    reasoning_context = REASONING_CONTEXT.get()
+    if reasoning_context is not None:
+        native_messages = project_reasoning(native_messages, *reasoning_context)
+    current_reasoning_tokens = 0
     for message in (
         chain((system_message,), native_messages) if system_message is not None else native_messages
     ):
         if isinstance(message, SystemMessage):
             category = "system"
         elif isinstance(message, HumanMessage):
+            if reasoning_context is None and message.additional_kwargs.get("lc_source") != "summarization":
+                current_reasoning_tokens = 0
             category = (
                 "summary"
                 if message.additional_kwargs.get("lc_source") == "summarization"
@@ -87,11 +95,21 @@ def estimate_context(
         extras = {
             key: value for key, value in message.additional_kwargs.items() if key != "tool_calls"
         }
+        if isinstance(message, AIMessage):
+            # 已按全局协议投影回传范围；只计协议思考字段，历史观测标签不发送。
+            reasoning = extras.get("protocol_reasoning") or extras.get("reasoning_content") or extras.get("reasoning")
+            if reasoning:
+                current_reasoning_tokens += estimate_text_tokens(str(reasoning))
+            extras = {key: value for key, value in extras.items()
+                      if key in {"function_call", "refusal"}}
+        else:
+            extras = {}
         if extras:
             tokens += estimate_text_tokens(json.dumps(extras, ensure_ascii=False))
         breakdown[category] += tokens
 
-    for tool in tools:
+    breakdown["assistant"] += current_reasoning_tokens
+    for tool in tools or ():
         schema = convert_to_openai_tool(tool)
         breakdown["tools"] += estimate_text_tokens(json.dumps(schema, ensure_ascii=False))
     return breakdown
@@ -107,11 +125,11 @@ def count_context_tokens(
     return sum(estimate_context(messages, system_message=system_message, tools=tools).values())
 
 
-class ContextTokenMiddleware(AgentMiddleware):
+class TokenMiddleware(AgentMiddleware):
     """只观测最终模型请求与真实消耗，不向 Agent State 写入展示数据。"""
 
     def __init__(self, agent_name: str) -> None:
-        """保存固定 Agent 名称，用于区分并行执行的统计事件。"""
+        """保存统计标签；并行调用由框架 metadata 中的调用 ID 区分。"""
         self.agent_name = agent_name
 
     async def awrap_model_call(
@@ -134,29 +152,29 @@ class ContextTokenMiddleware(AgentMiddleware):
             system_message=request.system_message,
             tools=request.tools,
         )
+        metadata = get_config().get("metadata", {})
+        call_id = metadata.get("model_call_id") or uuid4().hex
         metrics = {
+            "call_id": call_id,
+            "parent_call_id": metadata.get("lc_subagent_tool_call_id"),
+            "attempt": metadata.get("model_attempt"),
+            "estimated": True,
             "type": "context",
             "agent": self.agent_name,
             "context_tokens": sum(breakdown.values()),
             "context_breakdown": breakdown,
-            "input_tokens": None,
-            "output_tokens": None,
-            "total_tokens": None,
         }
         writer(metrics)
-        response = await handler(request)
-        message = next(
-            (msg for msg in reversed(response.result) if isinstance(msg, AIMessage)), None
-        )
-        usage = message.usage_metadata if message is not None else None
-        if usage is not None:
-            writer(
-                {
-                    **metrics,
-                    **{
-                        key: usage.get(key)
-                        for key in ("input_tokens", "output_tokens", "total_tokens")
-                    },
-                }
-            )
+        try:
+            response = await handler(request)
+        except Exception as exc:
+            usage = getattr(exc, "usage_metadata", None)
+            if usage is not None:
+                writer({"type": "usage", "agent": self.agent_name,
+                        "call_id": call_id, "usage": dict(usage)})
+            raise
+        for message in response.result:
+            if isinstance(message, AIMessage) and message.usage_metadata is not None:
+                writer({"type": "usage", "agent": self.agent_name,
+                        "call_id": call_id, "usage": dict(message.usage_metadata)})
         return response

@@ -15,7 +15,7 @@ import stat
 import sys
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -35,8 +35,6 @@ from deepagents.backends.protocol import (
 )
 from deepagents.backends.utils import perform_string_replacement
 
-from app.config import CONFIG_FILE
-
 
 def guess_mime(filename: str) -> str:
     """使用标准库识别文件类型，仅补充业务专用格式。"""
@@ -53,6 +51,13 @@ class ExecutionUnavailableError(RuntimeError):
     """缺少 Bash 或必要的进程清理能力。"""
 
 
+# 单个产物下载上限，避免把超大生成文件通过 HTTP 传输。
+MAX_OUTPUT_BYTES = 128 * 1024 * 1024
+
+# 挂载目录的旧虚拟写法，不能被当成工作区相对路径。
+_MOUNT_ALIASES = frozenset({"skills", "memory", "attachments"})
+
+
 @dataclass(frozen=True)
 class ChatPrincipal:
     """单轮 Agent 执行的用户身份及会话、记忆目录。"""
@@ -61,16 +66,6 @@ class ChatPrincipal:
     conversation_id: str
     workspace_dir: Path
     memory_dir: Path
-
-
-@dataclass(frozen=True)
-class WorkspaceFileEntry:
-    """会话 output 目录可下载常规文件的元数据快照。"""
-
-    name: str
-    path: str
-    size: int
-    modified_at: datetime
 
 
 @dataclass
@@ -102,22 +97,31 @@ def safe_join(root: Path, *segments: str) -> Path:
     return resolved
 
 
-def clean_shell_env(workspace_dir: Path, skills_dir: Path) -> dict[str, str]:
-    """仅向命令传递工具查找、区域设置和本轮目录，不继承服务凭据。"""
+def clean_shell_env(
+    workspace_dir: Path, skills_dir: Path, passthrough: Sequence[str] = (),
+) -> dict[str, str]:
+    """复用服务账户的工具查找、用户目录与 NODE_PATH，并透传配置指定变量。
+
+    Args:
+        workspace_dir: 当前会话的工作目录和临时目录根路径。
+        skills_dir: 只读技能目录。
+        passthrough: 部署者明确允许传给命令的环境变量名称。
+
+    Returns:
+        保留 PATH 顺序及真实 HOME、覆盖会话路径的命令环境。
+    """
     env = {
         key: os.environ[key]
-        for key in ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
+        for key in ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "NODE_PATH", *passthrough)
         if key in os.environ
     }
-    service_bin = Path(sys.prefix) / "bin"
-    env["PATH"] = os.pathsep.join(
-        entry for entry in os.get_exec_path(env)
-        if entry and (sys.prefix == sys.base_prefix or Path(entry).resolve() != service_bin.resolve())
-    )
+    env.setdefault("PATH", os.defpath)
     env.update(
         WORKSPACE=str(workspace_dir.resolve()),
         SKILLS_DIR=str(skills_dir.resolve()),
-        HOME=str(workspace_dir / ".home"),
+        SERVER_DIR=str(Path(__file__).resolve().parents[2]),
+        SERVER_PYTHON=str(sys.executable),
+        HOME=str(Path.home()),
         TMPDIR=str(workspace_dir / ".tmp"),
         GIT_CEILING_DIRECTORIES=str(workspace_dir),
     )
@@ -149,23 +153,22 @@ class _FileBackend(FilesystemBackend):
         *,
         pending: set[asyncio.Task[Any]],
         readonly_roots: tuple[Path, ...] = (),
-        config_file: Path | None = None,
         **kwargs: Any,
     ) -> None:
         """共享本轮磁盘任务集合，取消后由运行清理等待实际写入结束。"""
         super().__init__(**kwargs)
         self.pending = pending
         self.readonly_roots = tuple(root.resolve() for root in readonly_roots)
-        self.config_file = config_file.resolve() if config_file is not None else None
+        # 工作区本身与只读挂载都可能被直接引用为真实绝对路径。
+        self.authorized_roots = (self.cwd.resolve(), *self.readonly_roots)
 
     async def run_file(self, operation: Callable[..., Any], *args: Any) -> Any:
         """在线程执行文件操作，协程取消不丢失实际任务的生命周期。"""
         task = asyncio.create_task(asyncio.to_thread(operation, *args))
         self.pending.add(task)
         try:
+            # 取消只中断等待；线程仍可能提交文件，保留在 pending 中交由 close 等待。
             result = await asyncio.shield(task)
-        except asyncio.CancelledError:
-            raise  # 实际线程仍在执行，由 close 继续监督。
         except Exception:
             self.pending.remove(task)
             raise
@@ -173,9 +176,9 @@ class _FileBackend(FilesystemBackend):
             self.pending.remove(task)
             return result
 
-    async def awrite(self, file_path: str, content: str) -> FileWriteResult:
-        """执行可追踪的原子创建。"""
-        return await self.run_file(self.write, file_path, content)
+    async def awrite(self, file_path: str, content: str, overwrite: bool = False) -> FileWriteResult:
+        """执行可追踪的原子创建或显式覆盖。"""
+        return await self.run_file(self.write, file_path, content, overwrite)
 
     async def aappend(self, file_path: str, content: str, offset: int) -> FileWriteResult:
         """执行带字节位置校验的原子追加。"""
@@ -195,34 +198,65 @@ class _FileBackend(FilesystemBackend):
         """跟踪框架归档文件的写入任务。"""
         return await self.run_file(self.upload_files, files)
 
-    def _resolve_path(self, key: str) -> Path:
-        """解析真实绝对路径，仅允许当前后端目录及明确授权的配置文件。
+    def _raw_target(self, key: str) -> Path:
+        """把工具参数还原成未解析的目标路径，统一相对路径与前导斜杠虚拟路径。
+
+        框架的文件工具会先用 `validate_path` 把 `output/a.py` 规范成 `/output/a.py`。
+        在虚拟模式下该前导斜杠始终表示挂载根，直接交给官方解析即可；
+        在工作区后端里，它可能只是相对路径的虚拟形式，也可能是授权范围内的真实路径。
 
         Args:
-            key: 真实绝对路径；组合后端内部的路由后缀由框架解析。
+            key: 工具收到的路径参数。
+
+        Returns:
+            尚未解析符号链接的目标路径。
+
+        Raises:
+            UnsafePathError: 路径是挂载别名的旧虚拟写法，不能绕过真实权限边界。
+        """
+        if self.virtual_mode:
+            return Path(key)
+        path = Path(key)
+        if path.is_absolute():
+            resolved = path.resolve()
+            if any(resolved.is_relative_to(root) for root in self.authorized_roots):
+                return path
+            # 宿主机上真实存在的绝对路径保持原语义，越界时由边界检查拒绝。
+            if resolved.exists():
+                return path
+            if str(key).lstrip("/").split("/", 1)[0] in _MOUNT_ALIASES:
+                # `/skills/...`、`/memory/...` 之类的旧虚拟写法不能当成工作区相对路径，
+                # 否则会静默改到工作区里的同名文件，掩盖真实的权限边界。
+                raise UnsafePathError(f"请使用真实路径访问挂载目录：{key}")
+            if str(key).startswith("/workspace/"):
+                # 宿主机根目录下的绝对路径不可能是会话相对路径，直接拒绝而不是重定向。
+                raise UnsafePathError(f"路径不在授权目录内：{key}")
+        # 其余前导斜杠路径是框架规范化后的虚拟路径，按会话工作区相对路径解析。
+        return self.cwd / str(key).lstrip("/")
+
+    def _resolve_path(self, key: str) -> Path:
+        """解析工作区相对路径或授权范围内的真实绝对路径，禁止越界访问。
+
+        Args:
+            key: 相对当前工作区的路径，或授权范围内的真实绝对路径。
 
         Returns:
             通过物理目录边界检查的路径。
 
         Raises:
-            UnsafePathError: 路径不符合约定或解析后越界。
+            UnsafePathError: 路径包含穿越片段或解析后越界。
         """
-        if not self.virtual_mode and not Path(key).is_absolute():
-            raise UnsafePathError(f"文件工具请使用真实绝对路径，当前工作目录：{self.cwd}")
         try:
-            # 真实路径模式也要解析符号链接，才能检查实际访问位置是否越界。
-            path = super()._resolve_path(key).resolve()
+            path = super()._resolve_path(str(self._raw_target(key))).resolve()
         except ValueError as exc:
             raise UnsafePathError(str(exc)) from exc
-        if not path.is_relative_to(self.cwd) and path != self.config_file:
+        if not path.is_relative_to(self.cwd):
             raise UnsafePathError(f"路径不在授权目录内：{path}；当前工作目录：{self.cwd}")
         return path
 
     def write_path(self, file_path: str) -> Path:
         """在写入前校验物理路径及保护目录祖先，阻止挂载别名和递归删除绕过只读边界。"""
         path = self._resolve_path(file_path)
-        if not path.is_relative_to(self.cwd):
-            raise PermissionError("配置文件只读，文件写入须位于会话工作区或个人记忆目录")
         for root in self.readonly_roots:
             if path.is_relative_to(root) or root.is_relative_to(path):
                 raise PermissionError("附件与技能目录只读，请先复制到工作区再修改")
@@ -233,10 +267,11 @@ class _FileBackend(FilesystemBackend):
     def delete(self, file_path: str) -> DeleteResult:
         """删除前检查只读目录及其祖先，其余删除行为沿用框架。"""
         try:
-            self.write_path(file_path)
+            path = self.write_path(file_path)
         except PermissionError as exc:
             return DeleteResult(error=str(exc))
-        return super().delete(file_path)
+        with _lock_file(path):
+            return super().delete(file_path)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         """逐文件校验物理写入位置，保留批量上传的顺序与错误结果。"""
@@ -247,7 +282,8 @@ class _FileBackend(FilesystemBackend):
             except PermissionError:
                 responses.append(FileUploadResponse(path=path, error="permission_denied"))
             else:
-                responses.extend(super().upload_files([(path, content)]))
+                with _lock_file(self._resolve_path(path)):
+                    responses.extend(super().upload_files([(path, content)]))
         return responses
 
     def _commit_file(
@@ -288,15 +324,15 @@ class _FileBackend(FilesystemBackend):
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
-    def write(self, file_path: str, content: str) -> FileWriteResult:
-        """原子创建新文件，目标已存在时拒绝，绝不覆盖已有内容。"""
+    def write(self, file_path: str, content: str, overwrite: bool = False) -> FileWriteResult:
+        """默认原子创建新文件，显式 overwrite 时在文件锁内原子替换。"""
         path = self.write_path(file_path)
         data = content.encode("utf-8")
         with _lock_file(path):
-            if path.exists():
-                return FileWriteResult(error="文件已存在；续写请使用 append_file，修改请使用 edit_file。")
+            if path.exists() and not overwrite:
+                return FileWriteResult(error="文件已存在；完整替换请显式 overwrite=True，局部修改用 edit_file。")
             try:
-                size = self._commit_file(path, data, create=True)
+                size = self._commit_file(path, data, create=not path.exists())
             except FileExistsError:
                 return FileWriteResult(error="文件已存在，未覆盖；请读取文件确认进度。")
         return FileWriteResult(path=file_path, written_bytes=len(data), size_bytes=size)
@@ -307,13 +343,13 @@ class _FileBackend(FilesystemBackend):
         Args:
             file_path: 已存在的常规文件路径。
             content: 原样追加的文本，换行由调用方提供。
-            offset: 上次回执中的文件字节长度。
+            offset: 回执或文件系统确认的预期文件字节长度。
 
         Returns:
             新长度回执，或不产生写入的明确冲突错误。
         """
         path = self.write_path(file_path)
-        original = self.cwd / file_path.lstrip("/") if self.virtual_mode else Path(file_path)
+        original = self._raw_target(file_path)
         if original.is_symlink():
             return FileWriteResult(error=f"禁止通过符号链接追加写入: '{file_path}'")
         with _lock_file(path):
@@ -512,9 +548,9 @@ class _ShellBackend(_FileBackend, LocalShellBackend):
 class _ReadOnlyBackend(_FileBackend):
     """附件与技能共用的只读文件后端，保留全部读取和检索能力。"""
 
-    _DENY_MSG = "附件与技能目录只读，禁止修改；如需修改请先复制到当前工作区。"
+    _DENY_MSG = "当前后端只读，禁止修改；附件与技能原件如需修改，请先复制到当前工作区。"
 
-    def write(self, file_path: str, content: str) -> FileWriteResult:
+    def write(self, file_path: str, content: str, overwrite: bool = False) -> FileWriteResult:
         """拒绝在只读目录下新建或覆写文件。"""
         return FileWriteResult(error=self._DENY_MSG)
 
@@ -544,7 +580,39 @@ class _ReadOnlyBackend(_FileBackend):
 class WorkspaceBackend(CompositeBackend):
     """仅扩展官方组合后端缺失的追加入口和本轮磁盘任务清理。"""
 
-    default: _ShellBackend
+    default: _FileBackend
+
+    def for_subagent(self, principal: ChatPrincipal, *, readonly: bool) -> WorkspaceBackend:
+        """派生不含长期记忆挂载的子代理视图，复用本轮磁盘任务监管。
+
+        Args:
+            principal: 当前会话的身份和目录。
+            readonly: Explorer 使用只读默认后端；Worker 共享命令执行后端。
+
+        Returns:
+            独立路由视图；文件工具不能访问记忆，Shell 仍使用服务账户权限。
+        """
+        memory_route = str(principal.memory_dir.resolve()) + "/"
+        return WorkspaceBackend(
+            default=(
+                _ReadOnlyBackend(
+                    root_dir=principal.workspace_dir, virtual_mode=False,
+                    pending=self.default.pending,
+                )
+                if readonly else self.default
+            ),
+            routes={path: backend for path, backend in self.routes.items() if path != memory_route},
+            artifacts_root=str(principal.workspace_dir.resolve()),
+        )
+
+    async def awrite(self, file_path: str, content: str, overwrite: bool = False) -> FileWriteResult:
+        """路由明确的创建或原子覆盖写入，保留物理路径权限与文件锁。"""
+        backend, path = self._get_backend_and_key(file_path)
+        assert isinstance(backend, _FileBackend)
+        result = await backend.awrite(path, content, overwrite)
+        if result.path is not None:
+            result.path = file_path
+        return result
 
     def append(self, file_path: str, content: str, offset: int) -> FileWriteResult:
         """按框架挂载规则路由追加，不另建一套路径规则。"""
@@ -566,7 +634,7 @@ class WorkspaceBackend(CompositeBackend):
 
     async def close(self) -> None:
         """等候本轮已开始的磁盘任务，不能让取消后的线程失去监管。"""
-        executions = tuple(self.default.executions)
+        executions = tuple(self.default.executions) if isinstance(self.default, _ShellBackend) else ()
         for task in executions:
             if not task.cancelling():
                 task.cancel()
@@ -585,7 +653,7 @@ def build_backend(
     *,
     skills_dir: Path,
     shell_timeout: int,
-    config_file: Path | None = None,
+    shell_env_passthrough: Sequence[str] = (),
     record_execution: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
 ) -> WorkspaceBackend:
     """直接创建当前会话工作区、只读附件、只读技能和个人记忆挂载。
@@ -594,7 +662,7 @@ def build_backend(
         principal: 已认证身份与本轮目录。
         skills_dir: 系统技能目录。
         shell_timeout: 默认命令超时。
-        config_file: 允许完整读取的项目配置文件，测试可替换为临时文件。
+        shell_env_passthrough: 当前部署允许额外传给命令的环境变量名称。
         record_execution: 应用的执行记录回调；独立文件工具测试无需连接数据库。
 
     Returns:
@@ -603,7 +671,7 @@ def build_backend(
     pending: set[asyncio.Task[Any]] = set()
     for directory in (principal.workspace_dir, principal.memory_dir):
         directory.mkdir(parents=True, exist_ok=True)
-    for name in ("attachments", "output", ".home", ".tmp"):
+    for name in ("attachments", "output", ".tmp"):
         (principal.workspace_dir / name).mkdir(exist_ok=True)
     return WorkspaceBackend(
         default=_ShellBackend(
@@ -611,10 +679,9 @@ def build_backend(
             root_dir=principal.workspace_dir,
             virtual_mode=False,
             timeout=shell_timeout,
-            env=clean_shell_env(principal.workspace_dir, skills_dir),
+            env=clean_shell_env(principal.workspace_dir, skills_dir, shell_env_passthrough),
             inherit_env=False,
             readonly_roots=(principal.workspace_dir / "attachments", skills_dir),
-            config_file=config_file or CONFIG_FILE,
             pending=pending,
         ),
         routes={
@@ -634,15 +701,25 @@ def build_backend(
     )
 
 
-def list_workspace_files(
+@dataclass(frozen=True)
+class OutputFileEntry:
+    """会话 output 目录内可下载常规文件的元数据快照。"""
+
+    name: str
+    path: str
+    size: int
+    modified_at: datetime
+
+
+def list_output_files(
     workspace_root: Path, user_id: str, conversation_id: str
-) -> list[WorkspaceFileEntry]:
-    """递归列出 output 内的文件，跳过隐藏项和符号链接目录，路径相对于 output。"""
-    session_dir = safe_join(workspace_root, user_id, conversation_id)
-    output = session_dir / "output"
+) -> list[OutputFileEntry]:
+    """递归列出 output 内非隐藏、非链接的常规文件，路径相对于 output。"""
+    # 先保留 output 这一层的原始路径，resolve 后再判断会丢失符号链接信息。
+    output = safe_join(workspace_root, user_id, conversation_id) / "output"
     if not output.exists() or output.is_symlink():
         return []
-    entries: list[WorkspaceFileEntry] = []
+    entries: list[OutputFileEntry] = []
     for directory, dirs, files in os.walk(output, followlinks=False):
         base = Path(directory)
         dirs[:] = [
@@ -653,8 +730,10 @@ def list_workspace_files(
             if name.startswith(".") or child.is_symlink() or not child.is_file():
                 continue
             info = child.stat()
+            if not 0 < info.st_size <= MAX_OUTPUT_BYTES:
+                continue
             entries.append(
-                WorkspaceFileEntry(
+                OutputFileEntry(
                     name=name,
                     path=child.relative_to(output).as_posix(),
                     size=info.st_size,
@@ -665,23 +744,23 @@ def list_workspace_files(
     return entries
 
 
-def resolve_workspace_file(
-    workspace_root: Path,
-    user_id: str,
-    conversation_id: str,
-    filename: str,
+def resolve_output_file(
+    workspace_root: Path, user_id: str, conversation_id: str, file_path: str
 ) -> Path:
-    """仅允许下载 output 内非隐藏且无符号链接的文件，路径相对于 output。"""
-    session_dir = safe_join(workspace_root, user_id, conversation_id)
-    output = session_dir / "output"
-    file_path = safe_join(output, filename)
-    current = output
+    """仅允许下载 output 内非隐藏、逐段无符号链接且不超限的常规文件。"""
+    output = safe_join(workspace_root, user_id, conversation_id) / "output"
     if output.is_symlink():
         raise UnsafePathError("产物目录不允许符号链接")
-    for part in Path(filename.replace("\\", "/")).parts:
+    # 必须与 safe_join 使用同一份路径文本，避免前导空格绕过隐藏项和链接检查。
+    file_path = file_path.strip().replace("\\", "/")
+    current = output
+    for part in Path(file_path).parts:
         current /= part
         if part.startswith(".") or current.is_symlink():
             raise UnsafePathError("产物路径不允许隐藏项或符号链接")
-    if not file_path.is_file():
-        raise FileNotFoundError("文件不存在")
-    return file_path
+    resolved = safe_join(output, file_path)
+    if not resolved.is_file():
+        raise FileNotFoundError("产物不存在或文件已丢失")
+    if not 0 < resolved.stat().st_size <= MAX_OUTPUT_BYTES:
+        raise UnsafePathError("产物为空或超过大小上限")
+    return resolved

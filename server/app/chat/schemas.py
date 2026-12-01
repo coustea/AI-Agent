@@ -117,10 +117,11 @@ class MessageResp(BaseModel):
     attachment_ids: list[str] | None = None
     attachments: list[AttachmentBrief] | None = None
     blocks: list[MessageBlockResp] | None = None
+    usage: dict[str, Any] | None = None
     created_at: datetime
 
 
-class WorkspaceFileResp(BaseModel):
+class OutputFileResp(BaseModel):
     """会话 output 目录内可下载产物的元数据。"""
 
     name: str
@@ -130,15 +131,18 @@ class WorkspaceFileResp(BaseModel):
     download_url: str
 
 
+
 @dataclass
 class RunResult:
-    """本轮回答、执行轨迹与有效上下文；原生消息持久化时剥离思考正文。"""
+    """本轮回答、执行轨迹与有效上下文；展示记录剥离思考，内部快照保留协议字段。"""
 
     final_message: BaseMessage | None = None
     thinking_ms: int = 0
     status: RunStatus = "running"
     message_id: int = 0
     tool_calls: list[str] = field(default_factory=list)
+    model_calls: int = 0
+    model_usage: dict[str, dict[str, int]] = field(default_factory=dict)
     transcript: list[BaseMessage] = field(default_factory=list)
     context_messages: list[BaseMessage] | None = None
     partial_text: str = ""
@@ -148,4 +152,8 @@ class RunResult:
     input_tokens: int | None = None
     output_tokens: int | None = None
     total_tokens: int | None = None
+    # 供应商支持的提示缓存命中量，用于判断重复上下文是否真的被复用。
+    cached_tokens: int = 0
+    # 实际同时执行的最大工具调用数，用于验证并发委派是否真的生效。
+    peak_concurrency: int = 0
     elapsed_ms: int = 0
