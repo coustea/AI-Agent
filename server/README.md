@@ -18,7 +18,7 @@ Mentorly 后端基于 **Python 3.13+ · FastAPI · SQLModel (SQLAlchemy 2.0 Asyn
 | **Web 框架与 ORM** | FastAPI · SQLModel · SQLAlchemy 2.0 Async · Pydantic v2 |
 | **数据库与驱动** | MySQL 8.0+ · `aiomysql`（测试环境支持 `aiosqlite`） |
 | **鉴权与安全** | PyJWT（HS256）· Passlib (`bcrypt`) · 全局 `JWTMiddleware` |
-| **大模型接入** | LangChain ChatOpenAI（`app/chat/model.py` 读取 `models.text` 配置） |
+| **大模型接入** | LangChain ChatOpenAI（`app/chat/model.py` 读取 `agent.llm` 配置） |
 | **Agent 核心** | DeepAgents · LangGraph · Tutor/Explorer/Worker · SkillsMiddleware · TraceMiddleware |
 | **课件与视频生产** | PptxGenJS · LibreOffice (`soffice`) · Poppler (`pdftoppm`) · HyperFrames CLI · Kokoro (本地 TTS) · FFmpeg / `ffprobe` · LangGraph |
 | **测试工具** | `pytest` · `pytest-asyncio` |
@@ -75,7 +75,7 @@ uv sync
 
 # 2. 复制并编辑配置文件
 cp config.example.yaml config.yaml
-# 必填项：database.url、jwt.secret_key、models.text
+# 必填项：database.url、jwt.secret_key、agent.llm
 
 # 3. 下载本地 Kokoro 模型与音色（仅启用语音/视频时需要）
 mkdir -p models/kokoro
@@ -95,7 +95,7 @@ python -m app.main
 
 服务不会监听源码或工作区文件变化；修改代码后请手动停止并重启。Agent 在工作区内写文件或使用后端共享解释器不会影响服务进程。Agent 优先复用系统已有依赖、模型和工具；缺少时按实际环境处理并说明变更。
 
-模型仅由开发者在 `config.yaml` 的 `models.text` / `models.vision` 中配置，修改后重启生效。所有账号与会话共用该配置，不保存用户模型密钥、不提供用户模型管理或切换接口。文本模型的思考开关请求体、思考响应字段和回传范围、输出 Token 字段及流式 usage 通过 `models.text.protocol` 声明，不按供应商名称判断；界面的深度思考按钮只选择已配置的开启/关闭参数。
+模型仅由开发者在 `config.yaml` 的 `agent.llm` / `agent.vision` 中配置，修改后重启生效。所有账号与会话共用该配置，不保存用户模型密钥、不提供用户模型管理或切换接口。普通请求使用 `agent.llm.extra_body`，开启思考时用 `thinking_extra_body` 覆盖同名顶层键。文本输出字段填写 `max_tokens` 或 `max_completion_tokens`，只选一个。
 
 ### 通用 Agent 运行与产物生成
 
@@ -107,7 +107,7 @@ python -m app.main
 - `POST /api/v1/runs/{id}/cancel` 显式停止，并等待进程组清理和结果保存。
 - `GET /api/v1/executions/{id}/logs?offset=字节位置` 读取最多 64 KiB 的日志；返回下一次读取位置。完整日志保存在会话 `.executions/`，模型仅接收有界摘要。
 
-`chat.shell_timeout` 默认 7200 秒，`chat.run_timeout` 默认 14400 秒。`models.text.timeout` 限制每次模型请求尝试从建连到流结束的总时间，同时用于 HTTP 超时；`models.text.stream_chunk_timeout` 单独限制等待下一个流式分片的时间（默认 120 秒）。当前模型请求总时限为 300 秒，失败后最多自动重试一次，SDK 不再叠加重试。一次 Bash 调用异步等待最终结果，等待期间不会调用模型轮询。前端记录连接恢复游标，刷新后通过最近运行重建展示。
+`agent.execution.shell_timeout` 默认 7200 秒，`agent.execution.run_timeout` 默认 14400 秒。`agent.llm.timeout` 限制每次模型请求尝试从建连到流结束的总时间，HTTP 连接和读写等待时限单独配置；`agent.llm.stream_chunk_timeout` 单独限制等待下一个流式分片的时间（默认 120 秒）。模型请求失败后的最大重试次数由 `agent.llm.max_retries` 指定，SDK 不再叠加重试。一次 Bash 调用异步等待最终结果，等待期间不会调用模型轮询。前端记录连接恢复游标，刷新后通过最近运行重建展示。
 
 部署使用单个应用进程。正常停止和优雅关闭会清理进程组；服务重启将遗留记录标记为 `interrupted`，不自动重放命令。不提供跨重启续跑、分布式调度或服务被强制杀死后的孤儿进程回收。中断后应先检查文件与日志，再继续任务。
 
@@ -127,8 +127,9 @@ Agent 保留后端启动进程的完整 PATH 顺序，使用服务账户真实 H
 PATH、HOME 与区域设置默认传递；其他工具链变量按名称在 `config.yaml` 中显式允许，值取自服务启动环境。例如：
 
 ```yaml
-chat:
-  shell_env_passthrough: [TOOLCHAIN_ROOT, CMAKE_PREFIX_PATH]
+agent:
+  execution:
+    shell_env_passthrough: [TOOLCHAIN_ROOT, CMAKE_PREFIX_PATH]
 ```
 
 该列表默认 `[]`，未定义的变量不传递；会话工作目录和临时目录变量始终由后端设置。只列出确实需要的变量，不放入服务凭据或启动脚本变量。PATH 只解决命令查找，包、头文件和库仍遵循相应工具的加载规则；例如全局 npm 包不一定能从会话脚本直接导入，CommonJS 的 `NODE_PATH` 也不适用于 ESM。查找失败时先检查已有依赖位置，不自动切换版本、下载运行时或新建环境。
@@ -322,7 +323,7 @@ ffmpeg -encoders | grep -E 'nvenc|videotoolbox|vaapi|qsv'
 ### 12. 安全边界
 
 - Agent 的 Shell 使用后端服务账户权限运行，**没有操作系统级沙箱**；文件工具会限制在会话工作区，但 Shell 命令防护不是完整沙箱。
-- 命令环境默认只传递 PATH、真实 HOME、区域设置和会话路径，额外变量由 `chat.shell_env_passthrough` 按名称允许，不整包继承服务环境。真实 HOME 使命令能访问服务账户的用户配置与缓存；这适用于个人 Agent，不提供用户目录隔离，也不应透传数据库密码、API Key 等服务凭据。
+- 命令环境默认只传递 PATH、真实 HOME、区域设置和会话路径，额外变量由 `agent.execution.shell_env_passthrough` 按名称允许，不整包继承服务环境。真实 HOME 使命令能访问服务账户的用户配置与缓存；这适用于个人 Agent，不提供用户目录隔离，也不应透传数据库密码、API Key 等服务凭据。
 - `execute` 只严格拒绝明显高危命令（如提权、根目录删除/搜索、设备写入）；普通命令（包括依赖安装、环境调整、模型下载等）可以执行。Agent 应先检查系统已有能力并优先复用，避免重复安装或多套环境。
 - 普通任务仍应避免无必要地修改 `app/`、`.venv/`、`pyproject.toml`、`uv.lock`、`models/`、`scripts/` 和其他用户会话；这是行为约定，不是内核隔离。服务账户对 `.venv` 仍可写，部署时应使用专用低权限账户。
 - 路径穿越、符号链接越界和只读附件/技能由现有文件后端校验；不要声称已实现跨用户安全隔离。

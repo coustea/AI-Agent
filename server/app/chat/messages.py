@@ -13,16 +13,17 @@ from langchain_core.messages import (
     message_to_dict,
     messages_from_dict,
 )
-from app.config import ModelProtocol
 
+
+REASONING_FIELDS = ("reasoning_content", "reasoning")
 _REASONING_BLOCK_TYPES = frozenset({"thinking", "reasoning", "reasoning_content"})
-REASONING_CONTEXT: ContextVar[tuple[str, ModelProtocol] | None] = ContextVar("reasoning_context", default=None)
+REASONING_CONTEXT: ContextVar[str | None] = ContextVar("reasoning_context", default=None)
 
 
 def project_reasoning(
-    messages: Sequence[BaseMessage], identity: str, protocol: ModelProtocol,
+    messages: Sequence[BaseMessage], identity: str,
 ) -> list[BaseMessage]:
-    """按当前模型身份和回传范围投影思考字段，不修改持久化原件。"""
+    """保留最近用户消息之后、同源工具调用的思考，不修改历史原件。"""
     last_user = max((i for i, msg in enumerate(messages) if msg.type == "human"
                      and msg.additional_kwargs.get("lc_source") != "summarization"), default=-1)
     projected: list[BaseMessage] = []
@@ -30,10 +31,8 @@ def project_reasoning(
         if not isinstance(msg, AIMessage):
             projected.append(msg)
             continue
-        keep = (protocol.reasoning_replay != "never"
-                and (not identity or msg.response_metadata.get("model_source") == identity)
-                and (protocol.reasoning_replay == "history" or i > last_user))
-        if keep:
+        if (identity and last_user >= 0 and i > last_user and msg.tool_calls
+                and msg.response_metadata.get("model_source") == identity):
             projected.append(msg)
             continue
         extras = {k: v for k, v in msg.additional_kwargs.items()
@@ -65,7 +64,7 @@ def extract_message_text(content: Any) -> str:
 def extract_reasoning_text(msg: BaseMessage) -> str:
     """从消息或分片的 `additional_kwargs` / 内容块中提取思考过程文本。"""
     # 扩展字段与内容块可能同时出现，优先使用扩展字段并直接返回，避免重复拼接思考。
-    for key in ("reasoning_content", "reasoning"):
+    for key in REASONING_FIELDS:
         val = msg.additional_kwargs.get(key)
         if isinstance(val, str) and val:
             return val
@@ -85,7 +84,7 @@ def dump_messages(messages: list[BaseMessage], *, preserve_reasoning: bool = Fal
 
     Args:
         messages: 待持久化的原生消息，不修改实时流或同轮工具调用使用的原对象。
-        preserve_reasoning: 内部有效上下文启用，供全局模型协议选择回传范围。
+        preserve_reasoning: 内部有效上下文启用，供同轮工具调用续写。
 
     Returns:
         保留角色、ID、工具协议和元数据的框架消息字典。

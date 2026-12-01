@@ -58,15 +58,15 @@ def build_vision_review(cfg: AppSettings) -> BaseTool | None:
     Returns:
         视觉审核工具；缺少视觉模型凭据时返回 None。
     """
-    vision = cfg.vision_model
-    if not (vision.api_key and vision.base_url and vision.model_name):
+    vision = cfg.agent.vision
+    if not (vision.api_key and vision.base_url and vision.model):
         return None
 
     # 独立客户端：审核与主对话模型分离，避免思考开关和输出预算互相影响。
     from langchain_openai import ChatOpenAI
 
     client = ChatOpenAI(
-        model=vision.model_name,
+        model=vision.model,
         api_key=vision.api_key,
         base_url=vision.base_url.rstrip("/"),
         temperature=0.2,

@@ -48,7 +48,7 @@ from app.chat.middleware.tool_guard import guard_tool_call
 from app.chat.middleware.tool_result import ToolResultMiddleware
 from app.chat.model import ReasoningChatOpenAI, build_chat_model
 from app.chat.workspace import ChatPrincipal, build_backend
-from app.config import ModelProtocol, settings
+from app.config import settings
 
 
 class BoundModel(GenericFakeChatModel):
@@ -406,37 +406,11 @@ async def test_token_stream_preserves_other_middleware_commands(tmp_path: Path) 
     assert "context_tokens" not in output
 
 
-@pytest.mark.parametrize("provider", ["spark", "deepseek", "llamacpp", "openai", ""])
-@pytest.mark.parametrize("protocol", [
-    ModelProtocol(),
-    ModelProtocol(thinking_mode="toggle", thinking_on={"thinking": {"type": "enabled"}},
-                  thinking_off={"thinking": {"type": "disabled"}}, stream_usage=True),
-    ModelProtocol(thinking_mode="toggle", thinking_on={"reasoning_effort": "high"},
-                  thinking_off={"reasoning_effort": "none"}),
-    ModelProtocol(thinking_mode="always", thinking_on={"chat_template_kwargs": {"enable_thinking": True}}),
-])
-def test_build_chat_model_uses_global_protocol(provider: str, protocol: ModelProtocol) -> None:
-    """全局协议声明决定请求体；供应商标签不能改变模型调用行为。"""
-    cfg = replace(settings, text_model=replace(settings.text_model, provider=provider,
-        protocol=protocol, base_url="http://127.0.0.1:9999/v1", api_key="test-key", model_name="demo-model"))
-    for thinking in (False, True):
-        model = build_chat_model(cfg, enable_thinking=thinking)
-        assert model is not None
-        payload = model._get_request_payload([HumanMessage(content="测试")])
-        expected = None if protocol.thinking_mode == "unmanaged" else (
-            protocol.thinking_on if thinking or protocol.thinking_mode == "always" else protocol.thinking_off)
-        assert payload.get("extra_body") == expected
-        assert model.stream_usage == protocol.stream_usage
-        assert model.use_responses_api is False
-        assert model.max_retries == 0
-        assert model.total_timeout == cfg.text_model.timeout
-
-
 def test_reasoning_chat_openai_extraction_and_current_turn_roundtrip() -> None:
     """验证 ReasoningChatOpenAI 提取流式/非流式思考文本，且仅在当前轮回传 reasoning_content。"""
     client = ReasoningChatOpenAI(
         model="demo-model", api_key="test-key", base_url="http://127.0.0.1:9999/v1",
-        protocol=ModelProtocol(reasoning_replay="current_turn"),
+        model_source="current",
     )
 
     chunk1 = client._convert_chunk_to_generation_chunk(
@@ -455,7 +429,8 @@ def test_reasoning_chat_openai_extraction_and_current_turn_roundtrip() -> None:
     )
     assert chunk1 is not None and chunk2 is not None
     merged = chunk1.message + chunk2.message
-    assert merged.additional_kwargs["reasoning_content"] == "先分析再总结"
+    assert merged.additional_kwargs["reasoning_content"] == "先分析"
+    assert merged.additional_kwargs["reasoning"] == "再总结"
 
     non_stream = client._create_chat_result(
         {
@@ -477,7 +452,7 @@ def test_reasoning_chat_openai_extraction_and_current_turn_roundtrip() -> None:
     cur_tool_ai = AIMessage(
         content="",
         tool_calls=[{"id": "t1", "name": "web_search", "args": {"query": "gdp"}}],
-        additional_kwargs={"reasoning_content": "当前轮推理"},
+        additional_kwargs={"reasoning_content": "当前轮推理"}, response_metadata={"model_source": "current"},
     )
     payload = client._get_request_payload(
         [
@@ -648,7 +623,7 @@ async def test_production_graph_model_quota_and_chunked_files(
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "mem")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
     (principal.memory_dir / "AGENTS.md").write_text("学习者")
-    cfg = replace(settings, skills_dir=skills, chat=replace(settings.chat, max_steps=40))
+    cfg = replace(settings, skills_dir=skills, agent=replace(settings.agent, execution=replace(settings.agent.execution, max_steps=40)))
     responses = []
     offset = 0
     for i in range(tool_count):
@@ -1051,7 +1026,7 @@ async def test_real_stream_retry_uses_lifecycle_even_with_same_message_id(
     model = Retrying(messages=iter([]))
     result = RunResult()
     cfg = replace(
-        settings, skills_dir=skills, text_model=replace(settings.text_model, max_retries=1)
+        settings, skills_dir=skills, agent=replace(settings.agent, llm=replace(settings.agent.llm, max_retries=1))
     )
     agent = TutorAgent(model=model, cfg=cfg)
     events = []
@@ -1124,7 +1099,10 @@ async def test_invalid_model_results_never_become_success(tmp_path: Path, failur
     if failure == "empty_summary":
         history = [HumanMessage(content="旧历史" * 1000) for _ in range(8)] + history
         cfg = replace(
-            cfg, text_model=replace(cfg.text_model, context_window=16000, max_output_tokens=512)
+            cfg, agent=replace(
+                cfg.agent,
+                llm=replace(cfg.agent.llm, context_window=16000, max_tokens=512, max_completion_tokens=None),
+            )
         )
     graph = build_tutor_agent(
         model, summary, backend=backend, principal=principal, result=result, cfg=cfg
@@ -1137,7 +1115,7 @@ async def test_invalid_model_results_never_become_success(tmp_path: Path, failur
             history,
             result,
             max_steps=40,
-            context_window=cfg.text_model.context_window,
+            context_window=cfg.agent.llm.context_window,
             principal=principal,
         ):
             events.append(event)

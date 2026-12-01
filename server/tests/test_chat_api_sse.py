@@ -504,7 +504,10 @@ async def test_run_timeout_includes_attachment_preparation(
     monkeypatch.setattr(
         module,
         "settings",
-        replace(module.settings, chat=replace(module.settings.chat, run_timeout=0.2)),
+        replace(module.settings, agent=replace(
+            module.settings.agent,
+            execution=replace(module.settings.agent.execution, run_timeout=0.2),
+        )),
     )
     async with make_test_client(
         agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]
@@ -661,7 +664,10 @@ async def test_turn_timeout_reason_distinguishes_scope(
         "settings",
         replace(
             module.settings,
-            chat=replace(module.settings.chat, run_timeout=0.1 if outer_timeout else 10),
+            agent=replace(
+                module.settings.agent,
+                execution=replace(module.settings.agent.execution, run_timeout=0.1 if outer_timeout else 10),
+            ),
         ),
     )
     async with make_test_client(

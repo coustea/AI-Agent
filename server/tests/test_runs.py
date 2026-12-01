@@ -55,7 +55,7 @@ async def test_run_deadline_reports_task_timeout_and_keeps_completed_files(
 ) -> None:
     """整轮达到时限时发布准确终态，并保留超时前已提交的文件。"""
     cfg = service_module.settings
-    monkeypatch.setattr(service_module, "settings", replace(cfg, chat=replace(cfg.chat, run_timeout=0.3)))
+    monkeypatch.setattr(service_module, "settings", replace(cfg, agent=replace(cfg.agent, execution=replace(cfg.agent.execution, run_timeout=0.3))))
     agent = ScriptAgent()
     agent.release = asyncio.Event()
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
@@ -85,7 +85,10 @@ async def test_run_passes_configured_environment_to_shell(
     monkeypatch.setenv("SERVICE_ONLY_SECRET", "do-not-leak")
     cfg = service_module.settings
     monkeypatch.setattr(service_module, "settings", replace(
-        cfg, chat=replace(cfg.chat, shell_env_passthrough=["TOOLCHAIN_ROOT"]),
+        cfg, agent=replace(
+            cfg.agent,
+            execution=replace(cfg.agent.execution, shell_env_passthrough=["TOOLCHAIN_ROOT"]),
+        ),
     ))
     agent = CommandAgent(
         'test "$TOOLCHAIN_ROOT" = /deployed/toolchain && '

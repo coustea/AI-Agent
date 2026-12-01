@@ -145,7 +145,11 @@ async def test_official_summary_snapshot_is_actual_request_not_raw_graph_state(
     cfg = replace(
         settings,
         skills_dir=tmp_path / "skills",
-        text_model=replace(settings.text_model, working_budget=24000, max_output_tokens=8192),
+        agent=replace(
+            settings.agent,
+            context=replace(settings.agent.context, working_tokens=24000),
+            llm=replace(settings.agent.llm, max_tokens=8192, max_completion_tokens=None),
+        ),
     )
     history = [HumanMessage(content="最初约束")]
     for i in range(4):
@@ -178,7 +182,7 @@ async def test_official_summary_snapshot_is_actual_request_not_raw_graph_state(
             model, summary, backend=backend, principal=principal, result=result, cfg=cfg
         )
         async for _ in stream_graph(graph, history, result, max_steps=40,
-                                    context_window=cfg.text_model.context_window, principal=principal):
+                                    context_window=cfg.agent.llm.context_window, principal=principal):
             pass
         assert result.context_messages[0].additional_kwargs.get("lc_source") == "summarization"
         assert len(result.context_messages) <= len(history) + 1
@@ -223,7 +227,7 @@ async def test_large_tool_result_is_saved_at_real_workspace_path(tmp_path: Path)
         mcp_tools=[long_output],
     )
     async for _ in stream_graph(graph, [HumanMessage(content="读取工具结果")], result,
-                                max_steps=40, context_window=settings.text_model.context_window,
+                                max_steps=40, context_window=settings.agent.llm.context_window,
                                 principal=principal):
         pass
     files = list((principal.workspace_dir / "large_tool_results").rglob("*"))

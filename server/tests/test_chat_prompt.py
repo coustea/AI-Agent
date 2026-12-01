@@ -231,14 +231,14 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(tmp_path: Pat
 
 
 def test_config_requires_explicit_context_window(monkeypatch: pytest.MonkeyPatch) -> None:
-    """验证主文本模型启用时必须显式配置正整数 models.text.context_window，禁止隐式硬编码 128000。"""
+    """验证主文本模型启用时必须显式配置正整数 agent.llm.context_window，禁止隐式硬编码 128000。"""
     base_raw: dict[str, Any] = {
-        "models": {
-            "text": {
-                "provider": "spark",
+        "agent": {
+            "llm": {
+                "max_tokens": 8192,
                 "base_url": "https://example.com/v2",
                 "api_key": "sk-test",
-                "model_name": "spark-x2.6",
+                "model": "test-model",
             }
         }
     }
@@ -249,7 +249,7 @@ def test_config_requires_explicit_context_window(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(
         config_mod,
         "_RAW",
-        {"models": {"text": {**base_raw["models"]["text"], "context_window": 0}}},
+        {"agent": {"llm": {**base_raw["agent"]["llm"], "context_window": 0}}},
     )
     with pytest.raises(ValueError, match="context_window"):
         config_mod.load_settings()
@@ -257,23 +257,23 @@ def test_config_requires_explicit_context_window(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(
         config_mod,
         "_RAW",
-        {"models": {"text": {**base_raw["models"]["text"], "context_window": 1048576}}},
+        {"agent": {"llm": {**base_raw["agent"]["llm"], "context_window": 1048576}}},
     )
     loaded = config_mod.load_settings()
-    assert loaded.text_model.context_window == 1048576
+    assert loaded.agent.llm.context_window == 1048576
 
-    monkeypatch.setattr(config_mod, "_RAW", {"models": {"text": {}}})
+    monkeypatch.setattr(config_mod, "_RAW", {"agent": {"llm": {}}})
     disabled = config_mod.load_settings()
-    assert disabled.text_model.context_window == 0
+    assert disabled.agent.llm.context_window == 0
 
 
 def test_config_loads_shell_environment_names(monkeypatch: pytest.MonkeyPatch) -> None:
     """环境透传配置默认关闭，显式列表仅保存变量名称。"""
     monkeypatch.setattr(config_mod, "_RAW", {})
-    assert config_mod.load_settings().chat.shell_env_passthrough == []
+    assert config_mod.load_settings().agent.execution.shell_env_passthrough == []
     names = ["TOOLCHAIN_ROOT", "SDK_PATH"]
-    monkeypatch.setattr(config_mod, "_RAW", {"chat": {"shell_env_passthrough": names}})
-    assert config_mod.load_settings().chat.shell_env_passthrough == names
+    monkeypatch.setattr(config_mod, "_RAW", {"agent": {"execution": {"shell_env_passthrough": names}}})
+    assert config_mod.load_settings().agent.execution.shell_env_passthrough == names
 
 
 @pytest.mark.parametrize("names", [None, "PATH", {"PATH": "/bin"}, [1], [""], ["A=B"], ["bad name"]])
@@ -281,6 +281,21 @@ def test_config_rejects_invalid_environment_names(
     monkeypatch: pytest.MonkeyPatch, names: Any,
 ) -> None:
     """错误的环境名称配置在启动时直接报错，不退化成整包继承环境。"""
-    monkeypatch.setattr(config_mod, "_RAW", {"chat": {"shell_env_passthrough": names}})
+    monkeypatch.setattr(config_mod, "_RAW", {"agent": {"execution": {"shell_env_passthrough": names}}})
     with pytest.raises(ValueError, match="shell_env_passthrough"):
+        config_mod.load_settings()
+
+
+@pytest.mark.parametrize("override,match", [
+    ({"max_tokens": 16, "max_completion_tokens": 16}, "只能填写一个"),
+    ({"extra_body": {"tools": []}}, "额外参数"),
+    ({"thinking_extra_body": {"max_tokens": 1}}, "额外参数"),
+    ({"protocol": {}}, "protocol"),
+])
+def test_agent_llm_rejects_conflicting_request_fields(
+    monkeypatch: pytest.MonkeyPatch, override: dict[str, Any], match: str,
+) -> None:
+    """在构造客户端前拒绝冲突预算、旧协议段和覆盖受保护字段的参数。"""
+    monkeypatch.setattr(config_mod, "_RAW", {"agent": {"llm": override}})
+    with pytest.raises(ValueError, match=match):
         config_mod.load_settings()

@@ -25,7 +25,7 @@ from langchain_core.messages.utils import MessageLikeRepresentation
 from langchain_core.tools import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.config import get_stream_writer, get_config
-from app.chat.messages import REASONING_CONTEXT, project_reasoning
+from app.chat.messages import REASONING_CONTEXT, REASONING_FIELDS, project_reasoning
 
 
 def estimate_text_tokens(text: str) -> int:
@@ -57,7 +57,7 @@ def estimate_context(
     native_messages = convert_to_messages(messages)
     reasoning_context = REASONING_CONTEXT.get()
     if reasoning_context is not None:
-        native_messages = project_reasoning(native_messages, *reasoning_context)
+        native_messages = project_reasoning(native_messages, reasoning_context)
     current_reasoning_tokens = 0
     for message in (
         chain((system_message,), native_messages) if system_message is not None else native_messages
@@ -96,10 +96,10 @@ def estimate_context(
             key: value for key, value in message.additional_kwargs.items() if key != "tool_calls"
         }
         if isinstance(message, AIMessage):
-            # 已按全局协议投影回传范围；只计协议思考字段，历史观测标签不发送。
-            reasoning = extras.get("protocol_reasoning") or extras.get("reasoning_content") or extras.get("reasoning")
-            if reasoning:
-                current_reasoning_tokens += estimate_text_tokens(str(reasoning))
+            # 仅同轮同源工具调用会回传思考；只计协议思考字段，历史观测标签不发送。
+            for key in REASONING_FIELDS:
+                if extras.get(key):
+                    current_reasoning_tokens += estimate_text_tokens(str(extras[key]))
             extras = {key: value for key, value in extras.items()
                       if key in {"function_call", "refusal"}}
         else:

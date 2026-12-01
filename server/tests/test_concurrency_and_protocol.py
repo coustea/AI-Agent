@@ -198,18 +198,18 @@ async def test_worker_and_tutor_share_the_same_budget() -> None:
 
     budget, output = get_model_budget(settings)
     assert budget == min(
-        settings.text_model.working_budget,
-        int(settings.text_model.context_window * 0.95) - settings.text_model.max_output_tokens,
+        settings.agent.context.working_tokens,
+        int(settings.agent.llm.context_window * 0.95) - settings.agent.llm.max_output_tokens,
     )
-    assert output == settings.text_model.max_output_tokens
+    assert output == settings.agent.llm.max_output_tokens
     # Explorer 有独立的较小预算，且同样受上下文窗口约束。
     explorer_budget, explorer_output = get_explorer_budget(settings)
     assert explorer_budget <= budget and explorer_output <= output
     assert explorer_budget == min(
-        settings.text_model.explorer_working_budget,
-        int(settings.text_model.context_window * 0.95) - explorer_output,
+        settings.agent.context.explorer_working_tokens,
+        int(settings.agent.llm.context_window * 0.95) - explorer_output,
     )
-    assert settings.text_model.summary_max_output_tokens <= output
+    assert settings.agent.context.summary_max_output_tokens <= output
     assert build_explorer_agent  # 导入即证明装配入口未改动签名
 
 
@@ -392,9 +392,7 @@ async def test_snapshot_keeps_messages_created_after_summarization(tmp_path: Pat
     (principal.memory_dir / "AGENTS.md").write_text("")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5)
     # 工作预算压到历史长度以下，强制本轮先摘要再继续。
-    cfg = replace(settings, skills_dir=skills, text_model=replace(
-        settings.text_model, working_budget=24000,
-    ))
+    cfg = replace(settings, skills_dir=skills, agent=replace(settings.agent, context=replace(settings.agent.context, working_tokens=24000)))
     history: list[BaseMessage] = [HumanMessage(content="最初约束：必须保留")]
     for index in range(4):
         history += [
@@ -417,7 +415,7 @@ async def test_snapshot_keeps_messages_created_after_summarization(tmp_path: Pat
                               result=result, cfg=cfg)
     try:
         async for _ in stream_graph(graph, history, result, max_steps=20,
-                                    context_window=cfg.text_model.context_window,
+                                    context_window=cfg.agent.llm.context_window,
                                     principal=principal):
             pass
         snapshot = result.context_messages

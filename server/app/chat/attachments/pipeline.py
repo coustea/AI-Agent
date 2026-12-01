@@ -326,7 +326,7 @@ async def _prepare_attachment(
             # 已保存的解析结果直接复用，避免同一附件随追问重复调用视觉模型。
             return replace(block, body=attachment.text), None
         if vision is None or not vision.enabled:
-            error = "视觉模型未启用，无法解析图片（请检查 config.yaml 中 models.vision）"
+            error = "视觉模型未启用，无法解析图片（请检查 config.yaml 中 agent.vision）"
             return replace(block, status="vision_unavailable", body=error), (
                 "",
                 error,

@@ -95,7 +95,7 @@ PatchToolCalls 使用 before_agent Hook；ModelCallLimit 使用 before_model/aft
 
 clear_tool_inputs=True，取消文件读写工具排除项；仅清理有完成回执的历史调用，ID、名称与配对关系保留。当前待执行参数不会被清理。已经落盘的源码按需重新读取，不持续随历史发送。
 
-模型只由开发者在 config.yaml 中设置，所有账号与会话共用，不保存用户配置或用户模型密钥。思考字段与回传范围由 models.text.protocol 声明：不回传、当前轮或保留的历史；更换端点或模型后不发送旧来源的思考字段。内部有效上下文保留协议需要的思考字段，展示消息仍剥离思考正文；估算采用实际配置的回传范围，不把运行日志元数据当作输入重复统计。
+模型只由开发者在 config.yaml 中设置，所有账号与会话共用，不保存用户配置或用户模型密钥。当前轮次的工具调用只向同一端点、同一模型回传实际返回的 reasoning_content 或 reasoning 字段，估算输入时使用相同范围。
 
 ## 9. Token 与 SSE
 

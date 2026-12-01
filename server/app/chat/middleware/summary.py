@@ -101,7 +101,7 @@ def build_summary_middleware(
         使用官方摘要边界与溢出恢复能力的中间件。
     """
     summary_prompt = load_prompt("middleware/summary", variables=("messages",)).body
-    output_tokens = min(cfg.text_model.summary_max_output_tokens, cfg.text_model.max_output_tokens)
+    output_tokens = min(cfg.agent.context.summary_max_output_tokens, cfg.agent.llm.max_output_tokens)
     agent_name = name + "_summary"
 
     async def invoke_summary_once(messages: Sequence[BaseMessage]) -> str:
@@ -136,7 +136,7 @@ def build_summary_middleware(
     # 只重试明确可恢复的模型异常；截断与协议错误必须原样抛出，不能重放原请求。
     summary_runner = RunnableLambda(invoke_summary_once).with_retry(
         retry_if_exception_type=RETRY_ERRORS,
-        stop_after_attempt=cfg.text_model.max_retries + 1,
+        stop_after_attempt=cfg.agent.llm.max_retries + 1,
     )
 
     async def summarize(messages: Sequence[BaseMessage]) -> str:
@@ -144,10 +144,10 @@ def build_summary_middleware(
         return await summary_runner.ainvoke(messages)
 
     return WorkingSummarizationMiddleware(
-        working_budget=budget, keep_ratio=cfg.text_model.summary_target_ratio,
+        working_budget=budget, keep_ratio=cfg.agent.context.summary_target_ratio,
         model=model, backend=backend,
-        trigger=("tokens", int(budget * cfg.text_model.summary_trigger_ratio)),
-        keep=("tokens", int(budget * cfg.text_model.summary_target_ratio)),
+        trigger=("tokens", int(budget * cfg.agent.context.summary_trigger_ratio)),
+        keep=("tokens", int(budget * cfg.agent.context.summary_target_ratio)),
         token_counter=count_context_tokens,
         trim_tokens_to_summarize=None,
         summarizer=summarize,
