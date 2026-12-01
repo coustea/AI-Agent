@@ -2,7 +2,6 @@ import { useState } from "react";
 import { FolderOpen, RefreshCw, X } from "lucide-react";
 import { toast } from "sonner";
 
-import { ExecutionLog } from "@/components/workspace/ExecutionLog";
 import { FileCard } from "@/components/files/FileCard";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -14,7 +13,7 @@ import {
   type FileCategory,
 } from "@/lib/files";
 import { cn } from "@/lib/utils";
-import type { CommandExecution, WorkspaceFile } from "@/types/api";
+import type { WorkspaceFile } from "@/types/api";
 
 interface WorkspacePanelProps {
   hasConversation: boolean;
@@ -22,7 +21,6 @@ interface WorkspacePanelProps {
   loading: boolean;
   error: string | null;
   newPaths: Set<string>;
-  executions: CommandExecution[];
   onRefresh: () => void;
   onPreview: (file: WorkspaceFile) => void;
   onCloseMobile?: () => void;
@@ -55,7 +53,6 @@ export function WorkspacePanel({
   loading,
   error,
   newPaths,
-  executions,
   onRefresh,
   onPreview,
   onCloseMobile,
@@ -142,7 +139,6 @@ export function WorkspacePanel({
 
       <ScrollArea className="min-h-0 flex-1">
         <div className="p-3">
-          <ExecutionLog executions={executions} />
           {!hasConversation ? (
             <div className="rounded-2xl border border-dashed border-border px-4 py-10 text-center text-xs leading-relaxed text-muted-foreground">
               开始对话后，Agent 在当前会话工作区下生成的文档、课件、图解和视频会同步到这里。

@@ -18,24 +18,31 @@ export default function MediaPreview({
     if (!container.current) return;
     let disposed = false;
     setError(null);
-    // shortcut: WASM 解码器使用库默认的版本化 CDN，离线部署时需自托管资源。
-    const player = new AVPlayer({
-      container: container.current,
-      ui: { hasFolder: false, hasHeader: false },
-    });
-    const showError = (reason: unknown) => {
+    let player: AVPlayer | null = null;
+    const showError = (reason: unknown): void => {
       if (!disposed) setError(reason instanceof Error ? reason.message : String(reason));
     };
-    player.on("error", showError);
-    // 只向文件接口发送登录凭据；解码器由库按锁定版本加载。
-    void player.load(new URL(file.download_url, window.location.href).href, {
-      ext: getExtension(file.name).slice(1),
-      http: { headers: authHeaders() },
-    }).catch(showError);
+    // StrictMode 会立即清理首次 effect；避免创建后立刻异步销毁 UI，导致库的 afterMount 访问已销毁状态。
+    queueMicrotask(() => {
+      if (disposed || !container.current) return;
+      try {
+        // shortcut: WASM 解码器使用库默认的版本化 CDN，离线部署时需自托管资源。
+        player = new AVPlayer({
+          container: container.current,
+          ui: { hasFolder: false, hasHeader: false },
+        });
+        player.on("error", showError);
+        // 只向文件接口发送登录凭据；保留 Range 请求，避免下载完整媒体。
+        void player.load(new URL(file.download_url, window.location.href).href, {
+          ext: getExtension(file.name).slice(1),
+          http: { headers: authHeaders() },
+        }).catch(showError);
+      } catch (err) { showError(err); }
+    });
 
     return () => {
       disposed = true;
-      void player.destroy();
+      void player?.destroy().catch(() => undefined);
     };
   }, [file.download_url, file.name]);
 

@@ -15,7 +15,6 @@ import { WorkspacePanel } from "@/components/workspace/WorkspacePanel";
 import { AuthProvider, useAuth } from "@/hooks/useAuth";
 import { useChat } from "@/hooks/useChat";
 import { useTheme } from "@/hooks/useTheme";
-import { useWorkspace } from "@/hooks/useWorkspace";
 import type { Attachment, PreviewableFile, WorkspaceFile } from "@/types/api";
 
 const TOAST_CLASS_NAMES = {
@@ -51,7 +50,6 @@ function WorkspaceApp() {
   }, []);
 
   const chat = useChat();
-  const workspace = useWorkspace(chat.activeId, chat.workspaceVersion);
   const { activeId, createConversation } = chat;
 
   const ensureConversationId = useCallback(async () => {
@@ -74,7 +72,7 @@ function WorkspaceApp() {
   };
 
   const handleOpenPreview = (file: WorkspaceFile) => {
-    workspace.clearNewFlag(file.path);
+    chat.clearOutputNewFlag(file.path);
     setPreviewState({ file, fromWorkspace: true });
   };
 
@@ -118,12 +116,11 @@ function WorkspaceApp() {
   const renderWorkspace = (mobile: boolean) => (
     <WorkspacePanel
       hasConversation={Boolean(chat.activeId)}
-      files={workspace.files}
-      loading={workspace.loading}
-      error={workspace.error}
-      newPaths={workspace.newPaths}
-      executions={chat.executions}
-      onRefresh={() => void workspace.refresh(false)}
+      files={chat.outputs}
+      loading={chat.loadingOutputs}
+      error={chat.outputError}
+      newPaths={chat.newOutputPaths}
+      onRefresh={() => void chat.refreshOutputs()}
       onPreview={handleOpenPreview}
       onCloseMobile={mobile ? () => setMobileWorkspaceOpen(false) : undefined}
     />
@@ -139,7 +136,7 @@ function WorkspaceApp() {
       centered={isEmpty}
       enableThinking={chat.enableThinking}
       onToggleThinking={() => chat.setEnableThinking((v) => !v)}
-      workspaceCount={workspace.files.length}
+      workspaceCount={chat.outputs.length}
       onOpenWorkspace={handleToggleWorkspace}
       ensureConversationId={ensureConversationId}
       onSend={chat.sendMessage}
@@ -170,8 +167,8 @@ function WorkspaceApp() {
           contextTokens={chat.activeConversation?.context_tokens ?? 0}
           contextWindow={chat.activeConversation?.context_window ?? 0}
           contextBreakdown={chat.activeConversation?.context_breakdown ?? null}
-          workspaceCount={workspace.files.length}
-          hasNewFiles={workspace.newPaths.size > 0}
+          workspaceCount={chat.outputs.length}
+          hasNewFiles={chat.newOutputPaths.size > 0}
           sidebarOpen={desktopSidebarOpen}
           workspaceOpen={isDesktopXl ? desktopWorkspaceOpen : mobileWorkspaceOpen}
           onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
@@ -220,9 +217,9 @@ function WorkspaceApp() {
 
       <ArtifactPreviewDialog
         file={previewState?.file ?? null}
-        files={previewState?.fromWorkspace ? workspace.files : undefined}
+        files={previewState?.fromWorkspace ? chat.outputs : undefined}
         onSelectFile={(next) => {
-          if (next.path) workspace.clearNewFlag(next.path);
+          if (next.path) chat.clearOutputNewFlag(next.path);
           setPreviewState({ file: next, fromWorkspace: true });
         }}
         onClose={() => setPreviewState(null)}

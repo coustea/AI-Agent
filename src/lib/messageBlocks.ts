@@ -49,7 +49,7 @@ export function blocksFromApiMessage(msg: Message): MessageBlock[] {
     }
     if (out.length > 0) return out;
   }
-  return msg.content ? [{ type: "text", text: msg.content }] : [];
+  return msg.content ? [{ type: "text" as const, text: msg.content }] : [];
 }
 
 /**

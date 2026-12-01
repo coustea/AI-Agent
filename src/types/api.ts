@@ -83,14 +83,6 @@ export interface AgentRun {
   created_at: string;
 }
 
-export interface CommandExecution {
-  id: string;
-  command: string;
-  status: "running" | "completed" | "failed" | "cancelled" | "timed_out" | "interrupted";
-  elapsed_ms?: number;
-  exit_code?: number | null;
-}
-
 export interface ApiToolStep {
   call_id: string;
   agent: string;
@@ -113,9 +105,11 @@ export interface Message {
   content: string;
   status: RunStatus;
   tokens?: number;
+  usage?: UsageEventData["cumulative_usage"];
   attachment_ids?: string[];
   attachments?: AttachmentBrief[];
   blocks?: ApiMessageBlock[] | null;
+  run_id?: string | null;
   created_at: string;
 }
 
@@ -128,6 +122,7 @@ export interface WorkspaceFile {
 }
 
 export interface PreviewableFile {
+  id?: string;
   name: string;
   path?: string;
   size: number;
@@ -174,6 +169,18 @@ export interface ContextEventData {
   total_tokens?: number | null;
 }
 
+export interface UsageEventData {
+  call_id: string;
+  agent: string;
+  usage: Record<string, unknown>;
+  cumulative_usage: {
+    input_tokens: number | null;
+    output_tokens: number | null;
+    total_tokens: number | null;
+    complete?: boolean;
+  };
+}
+
 export interface DoneEventData {
   message_id: number;
   status: RunStatus;
@@ -184,6 +191,7 @@ export interface DoneEventData {
   input_tokens?: number | null;
   output_tokens?: number | null;
   total_tokens?: number | null;
+  usage_complete?: boolean;
   thinking_ms?: number;
   tool_calls?: string[];
 }
@@ -218,6 +226,7 @@ export interface ChatMessageItem extends Omit<Message, "blocks" | "status"> {
   errorMessage?: string;
   retryable?: boolean;
   elapsedMs?: number;
+  usage?: UsageEventData["cumulative_usage"];
   localOnly?: boolean;
   progress?: Record<string, ProgressEventData>;
 }
