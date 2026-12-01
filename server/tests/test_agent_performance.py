@@ -149,7 +149,7 @@ async def test_vision_rate_limit_is_retried_then_reported_as_tool_error(
     fake_vision: type[FakeVisionClient],
 ) -> None:
     """限流在工具内有限重试；重试耗尽后以可恢复的工具错误返回，不终止整轮任务。"""
-    cfg = replace(settings, vision_model=replace(settings.vision_model, max_retries=2))
+    cfg = replace(settings, agent=replace(settings.agent, vision=replace(settings.agent.vision, max_retries=2)))
     fake_vision.failures = 2
     review = build_vision_review(cfg)
     assert review is not None
@@ -158,7 +158,7 @@ async def test_vision_rate_limit_is_retried_then_reported_as_tool_error(
 
     fake_vision.calls = 0
     fake_vision.failures = 99
-    exhausted = build_vision_review(replace(cfg, vision_model=replace(cfg.vision_model, max_retries=0)))
+    exhausted = build_vision_review(replace(cfg, agent=replace(cfg.agent, vision=replace(cfg.agent.vision, max_retries=0))))
     assert exhausted is not None
     with pytest.raises(ToolException, match="视觉模型暂时不可用"):
         await exhausted.ainvoke({"image_url": "https://example.com/a.png", "prompt": "检查版式"})
@@ -166,7 +166,10 @@ async def test_vision_rate_limit_is_retried_then_reported_as_tool_error(
 
 async def test_vision_concurrency_is_bounded(fake_vision: type[FakeVisionClient]) -> None:
     """多个并发审核请求受独立并发上限约束，不无限压满视觉接口。"""
-    cfg = replace(settings, vision_model=replace(settings.vision_model, max_concurrency=1, max_retries=0))
+    cfg = replace(settings, agent=replace(
+        settings.agent,
+        vision=replace(settings.agent.vision, max_concurrency=1, max_retries=0),
+    ))
     review = build_vision_review(cfg)
     assert review is not None
     running = 0
@@ -226,8 +229,8 @@ def test_vision_settings_are_configurable() -> None:
     """视觉并发上限可配置且有合法下限。"""
     from app.config import load_settings
 
-    assert load_settings().vision_model.max_concurrency >= 1
-    assert settings.text_model.working_budget > 0
+    assert load_settings().agent.vision.max_concurrency >= 1
+    assert settings.agent.context.working_tokens > 0
 
 
 def test_tool_history_edit_keeps_arguments_instead_of_empty_object() -> None:

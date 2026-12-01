@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import math
-import re
 import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Self
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError, model_validator
 
 SERVER_DIR = Path(__file__).resolve().parents[1]
 CONFIG_FILE = SERVER_DIR / "config.yaml"
@@ -30,75 +28,126 @@ def get_cfg(path: str, default: Any = None) -> Any:
     return cur
 
 
-class ModelProtocol(BaseModel):
-    """声明兼容端点的请求差异，不根据供应商或模型名称猜测能力。"""
+# Agent 配置按 YAML 原有类型检查，字段拼错或越界时在启动阶段定位。
+PositiveInt = Annotated[int, Field(strict=True, gt=0)]
+RetryCount = Annotated[int, Field(strict=True, ge=0)]
+Seconds = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
+Ratio = Annotated[float, Field(strict=True, gt=0, lt=1)]
+EnvName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    thinking_mode: Literal["unmanaged", "toggle", "always"] = "unmanaged"
-    thinking_on: dict[str, Any] = Field(default_factory=dict)
-    thinking_off: dict[str, Any] = Field(default_factory=dict)
-    reasoning_field: str = Field(default="reasoning_content", pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
-    reasoning_replay: Literal["never", "current_turn", "history"] = "never"
-    output_token_field: Literal["max_tokens", "max_completion_tokens"] = "max_completion_tokens"
-    stream_usage: bool = False
+
+class AgentSection:
+    """拒绝 Agent 分组中未声明的键，避免拼写错误静默失效。"""
+
+    __pydantic_config__ = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+@dataclass(frozen=True)
+class EndpointSettings(AgentSection):
+    """文本和视觉模型都通过开发者指定的端点与模型名建立连接。"""
+
+    base_url: str = ""
+    api_key: str = field(default="", repr=False)
+    model: str = ""
+    max_retries: RetryCount = 1
+    timeout: Seconds = 60
 
     @model_validator(mode="after")
-    def validate_parameters(self) -> ModelProtocol:
-        """阻止高级参数覆盖身份、工具协议及运行预算。"""
-        reserved = {"model", "messages", "tools", "tool_choice", "stream", "stream_options",
-                    "max_tokens", "max_completion_tokens", "extra_body", "api_key", "base_url"}
-        if reserved.intersection(self.thinking_on) or reserved.intersection(self.thinking_off):
-            raise ValueError("思考参数不能覆盖模型、消息、工具、流式开关或输出预算")
-        if self.reasoning_field in {"content", "role", "tool_calls", "function_call", "refusal"}:
-            raise ValueError("思考响应字段不能覆盖标准消息字段")
+    def validate_connection(self) -> Self:
+        """校验连接三项全部填写或全部留空。"""
+        values = (self.base_url, self.api_key, self.model)
+        if any(values) and not all(values):
+            raise ValueError("必须完整配置 base_url、api_key 和 model")
         return self
 
 
 @dataclass(frozen=True)
-class ModelSettings:
-    """主文本模型配置。"""
+class ModelSettings(EndpointSettings):
+    """声明文本模型连接、实际请求字段和本轮思考的附加参数。"""
 
-    provider: str
-    base_url: str
-    api_key: str
-    model_name: str
-    context_window: int
-    max_output_tokens: int
-    timeout: float
-    stream_chunk_timeout: float
-    max_retries: int
-    connect_timeout: float = 10
-    read_timeout: float = 120
-    # Tutor 与 Worker 共用同一预算；Explorer 与摘要各自独立。
-    working_budget: int = 65536
-    tool_results_keep: int = 4
-    max_concurrency: int = 3
-    tool_clear_ratio: float = 0.65
-    summary_trigger_ratio: float = 0.85
-    summary_target_ratio: float = 0.45
-    explorer_working_budget: int = 32768
-    explorer_max_output_tokens: int = 4096
-    summary_max_output_tokens: int = 4096
-    protocol: ModelProtocol = field(default_factory=ModelProtocol)
+    context_window: Annotated[int, Field(strict=True, ge=0)] = 0
+    max_tokens: PositiveInt | None = None
+    max_completion_tokens: PositiveInt | None = None
+    connect_timeout: Seconds = 10
+    read_timeout: Seconds = 120
+    stream_chunk_timeout: Seconds = 120
+    stream_usage: bool = False
+    extra_body: dict[str, Any] = field(default_factory=dict)
+    thinking_extra_body: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def max_output_tokens(self) -> int:
+        """返回两个互斥请求字段中选定的输出预算。"""
+        return self.max_tokens or self.max_completion_tokens or 0
 
     @property
     def source_id(self) -> str:
-        """根据端点、模型和思考字段标记协议来源，避免开发者更换模型后串用历史思考。"""
-        return hashlib.sha256(f"{self.base_url}:{self.model_name}:{self.protocol.reasoning_field}".encode()).hexdigest()
+        """标记端点与模型，防止工具续写混入其他模型的思考。"""
+        return hashlib.sha256(f"{self.base_url.rstrip('/')}:{self.model}".encode()).hexdigest()
+
+    @model_validator(mode="after")
+    def validate_request(self) -> Self:
+        """检查输出预算与附加参数，保护 Agent 管理的消息及工具字段。"""
+        if self.max_tokens is not None and self.max_completion_tokens is not None:
+            raise ValueError("max_tokens 和 max_completion_tokens 只能填写一个")
+        if self.model and not 0 < self.max_output_tokens < int(self.context_window * 0.95):
+            raise ValueError("必须配置 context_window 和一个输出上限，并为模型输入保留空间")
+        reserved = {"model", "messages", "tools", "tool_choice", "parallel_tool_calls", "functions",
+                    "function_call", "stream", "stream_options", "max_tokens", "max_completion_tokens",
+                    "extra_body", "api_key", "base_url"}
+        if reserved.intersection(self.extra_body) or reserved.intersection(self.thinking_extra_body):
+            raise ValueError("额外参数不能覆盖模型、消息、工具、流式开关或输出预算")
+        return self
 
 
 @dataclass(frozen=True)
-class VisionSettings:
-    """视觉模型配置（glm-4.6v-flash）。"""
+class VisionSettings(EndpointSettings):
+    """视觉模型的输出与审核并发限制。"""
 
-    base_url: str
-    api_key: str
-    model_name: str
-    max_tokens: int
-    timeout: float
-    max_retries: int
-    # 视觉审核与文本模型并发独立配置，避免多个 Worker 同时压满视觉接口。
-    max_concurrency: int = 2
+    max_tokens: PositiveInt = 2048
+    max_concurrency: PositiveInt = 2
+
+
+@dataclass(frozen=True)
+class ExecutionSettings(AgentSection):
+    """单轮 Agent 执行和 Shell 的资源限制。"""
+
+    max_steps: PositiveInt = 40
+    max_concurrency: PositiveInt = 3
+    run_timeout: Seconds = 14400
+    shell_timeout: PositiveInt = 7200
+    shell_env_passthrough: list[EnvName] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ContextSettings(AgentSection):
+    """控制 Agent 工作预算以及工具裁剪、摘要的触发时机。"""
+
+    working_tokens: PositiveInt = 65536
+    explorer_working_tokens: PositiveInt = 32768
+    explorer_max_output_tokens: PositiveInt = 4096
+    tool_results_keep: PositiveInt = 4
+    tool_clear_ratio: Ratio = 0.65
+    summary_trigger_ratio: Ratio = 0.85
+    summary_target_ratio: Ratio = 0.45
+    summary_max_output_tokens: PositiveInt = 4096
+
+    @model_validator(mode="after")
+    def validate_ratios(self) -> Self:
+        """确保工具裁剪阈值和摘要目标均低于摘要触发阈值。"""
+        if max(self.tool_clear_ratio, self.summary_target_ratio) >= self.summary_trigger_ratio:
+            raise ValueError("tool_clear_ratio、summary_target_ratio 必须小于 summary_trigger_ratio")
+        return self
+
+
+@dataclass(frozen=True)
+class AgentSettings(AgentSection):
+    """按模型、执行与上下文三个职责组织 Agent 配置。"""
+
+    llm: ModelSettings = field(default_factory=ModelSettings)
+    vision: VisionSettings = field(default_factory=VisionSettings)
+    execution: ExecutionSettings = field(default_factory=ExecutionSettings)
+    context: ContextSettings = field(default_factory=ContextSettings)
 
 
 @dataclass(frozen=True)
@@ -114,10 +163,6 @@ class SearchSettings:
 class ChatSettings:
     """Chat 运行控制与附件限制配置。"""
 
-    max_steps: int
-    shell_timeout: int
-    shell_env_passthrough: list[str]
-    run_timeout: int
     heartbeat_seconds: float
     max_attachment_bytes: int
     max_extract_chars: int
@@ -155,72 +200,23 @@ class AppSettings:
     skills_dir: Path
     logs_dir: Path
     logging: LoggingSettings
-    text_model: ModelSettings
-    vision_model: VisionSettings
+    agent: AgentSettings
     search: SearchSettings
     chat: ChatSettings
 
 
-def _parse_context_window(raw: Any, *, model_enabled: bool) -> int:
-    """校验主模型上下文窗口配置；启用主模型时必须显式提供正整数，禁止隐式硬编码兜底。"""
-    if raw is None or raw == "":
-        if model_enabled:
-            raise ValueError("config.yaml 必须显式配置正整数 models.text.context_window")
-        return 0
-    if isinstance(raw, bool):
-        raise ValueError("config.yaml 中 models.text.context_window 必须为正整数")
-    try:
-        value = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("config.yaml 中 models.text.context_window 必须为正整数") from exc
-    if value <= 0:
-        raise ValueError("config.yaml 中 models.text.context_window 必须为正整数")
-    return value
-
-
 def load_settings() -> AppSettings:
     """从 config.yaml 构建强类型配置对象。"""
-    shell_env_passthrough = get_cfg("chat.shell_env_passthrough", [])
-    if not isinstance(shell_env_passthrough, list) or any(
-        not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
-        for name in shell_env_passthrough
-    ):
-        raise ValueError("chat.shell_env_passthrough 必须是环境变量名称列表")
+    try:
+        agent = TypeAdapter(AgentSettings).validate_python(get_cfg("agent", {}))
+    except ValidationError as exc:
+        # Pydantic 的默认错误包含整个输入；日志只允许出现字段路径与原因。
+        errors = ["agent." + ".".join(map(str, err["loc"])) + ": " + err["msg"]
+                  for err in exc.errors(include_input=False)]
+        raise ValueError("；".join(errors)) from None
     workspace_root = (SERVER_DIR / str(get_cfg("paths.workspace", "workspace"))).resolve()
     skills_dir = (SERVER_DIR / str(get_cfg("paths.skills", ".agents/skills"))).resolve()
     logs_dir = (SERVER_DIR / str(get_cfg("paths.logs", "logs"))).resolve()
-    text_base_url = str(get_cfg("models.text.base_url", "")).strip()
-    text_api_key = str(get_cfg("models.text.api_key", "")).strip()
-    text_model_name = str(get_cfg("models.text.model_name", "")).strip()
-    text_enabled = bool(text_base_url and text_api_key and text_model_name)
-    model_timeout = float(get_cfg("models.text.timeout", 60))
-    stream_chunk_timeout = float(get_cfg("models.text.stream_chunk_timeout", 120))
-    for name, value in (("timeout", model_timeout), ("stream_chunk_timeout", stream_chunk_timeout)):
-        if not math.isfinite(value) or value <= 0:
-            raise ValueError(f"models.text.{name} 必须为有限正数")
-    for name, default in (
-        ("connect_timeout", 10), ("read_timeout", 120), ("working_budget", 65536),
-        ("tool_results_keep", 4), ("max_concurrency", 3), ("explorer_working_budget", 32768),
-        ("explorer_max_output_tokens", 4096), ("summary_max_output_tokens", 4096),
-    ):
-        value = get_cfg("models.text." + name, default)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
-            raise ValueError(f"models.text.{name} 必须为有限正数")
-    ratios = {
-        name: float(get_cfg("models.text." + name, default))
-        for name, default in (
-            ("tool_clear_ratio", 0.65),
-            ("summary_trigger_ratio", 0.85),
-            ("summary_target_ratio", 0.45),
-        )
-    }
-    for name, value in ratios.items():
-        if not math.isfinite(value) or not 0 < value < 1:
-            raise ValueError(f"models.text.{name} 必须是 0 到 1 之间的比例")
-    if not ratios["tool_clear_ratio"] < ratios["summary_trigger_ratio"]:
-        raise ValueError("models.text.tool_clear_ratio 必须小于 summary_trigger_ratio")
-    if not ratios["summary_target_ratio"] < ratios["summary_trigger_ratio"]:
-        raise ValueError("models.text.summary_target_ratio 必须小于 summary_trigger_ratio")
     return AppSettings(
         app_name=str(get_cfg("app.name", "Mentorly")),
         host=str(get_cfg("app.host", "127.0.0.1")),
@@ -244,51 +240,13 @@ def load_settings() -> AppSettings:
             rotation=str(get_cfg("logging.rotation", "00:00")).strip() or "00:00",
             retention=str(get_cfg("logging.retention", "7 days")).strip() or "7 days",
         ),
-        text_model=ModelSettings(
-            provider=str(get_cfg("models.text.provider", "")).strip().lower(),
-            base_url=text_base_url,
-            api_key=text_api_key,
-            model_name=text_model_name,
-            context_window=_parse_context_window(
-                get_cfg("models.text.context_window"),
-                model_enabled=text_enabled,
-            ),
-            max_output_tokens=max(512, int(get_cfg("models.text.max_output_tokens", 8192))),
-            connect_timeout=float(get_cfg("models.text.connect_timeout", 10)),
-            read_timeout=float(get_cfg("models.text.read_timeout", 120)),
-            working_budget=int(get_cfg("models.text.working_budget", 65536)),
-            tool_results_keep=int(get_cfg("models.text.tool_results_keep", 4)),
-            max_concurrency=int(get_cfg("models.text.max_concurrency", 3)),
-            tool_clear_ratio=ratios["tool_clear_ratio"],
-            summary_trigger_ratio=ratios["summary_trigger_ratio"],
-            summary_target_ratio=ratios["summary_target_ratio"],
-            explorer_working_budget=int(get_cfg("models.text.explorer_working_budget", 32768)),
-            explorer_max_output_tokens=int(get_cfg("models.text.explorer_max_output_tokens", 4096)),
-            summary_max_output_tokens=int(get_cfg("models.text.summary_max_output_tokens", 4096)),
-            timeout=model_timeout,
-            stream_chunk_timeout=stream_chunk_timeout,
-            max_retries=max(0, int(get_cfg("models.text.max_retries", 1))),
-            protocol=ModelProtocol.model_validate(get_cfg("models.text.protocol", {})),
-        ),
-        vision_model=VisionSettings(
-            base_url=str(get_cfg("models.vision.base_url", "")).strip(),
-            api_key=str(get_cfg("models.vision.api_key", "")).strip(),
-            model_name=str(get_cfg("models.vision.model_name", "glm-4.6v-flash")).strip(),
-            max_tokens=max(256, int(get_cfg("models.vision.max_tokens", 2048))),
-            timeout=float(get_cfg("models.vision.timeout", 60)),
-            max_retries=max(0, int(get_cfg("models.vision.max_retries", 1))),
-            max_concurrency=max(1, int(get_cfg("models.vision.max_concurrency", 2))),
-        ),
+        agent=agent,
         search=SearchSettings(
             provider=str(get_cfg("search.provider", "tavily")).strip().lower(),
             api_key=str(get_cfg("search.api_key", "")).strip(),
             max_results=max(1, min(10, int(get_cfg("search.max_results", 5)))),
         ),
         chat=ChatSettings(
-            max_steps=max(1, int(get_cfg("chat.max_steps", 40))),
-            shell_timeout=max(5, int(get_cfg("chat.shell_timeout", 7200))),
-            shell_env_passthrough=shell_env_passthrough,
-            run_timeout=max(30, int(get_cfg("chat.run_timeout", 14400))),
             heartbeat_seconds=max(5.0, float(get_cfg("chat.heartbeat_seconds", 15))),
             max_attachment_bytes=max(1024, int(get_cfg("attachments.max_bytes", 10 * 1024 * 1024))),
             max_extract_chars=max(1000, int(get_cfg("attachments.max_extract_chars", 24000))),

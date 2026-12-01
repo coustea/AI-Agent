@@ -27,7 +27,7 @@ Mentorly 是一个 AI 学习辅导平台：前端为 **React 19 + TypeScript + V
 | **后端核心** | Python ≥ 3.13 · FastAPI · SQLModel · SQLAlchemy 2.0 Async · `aiomysql` · Pydantic v2 · Loguru · Uvicorn |
 | **鉴权** | PyJWT（HS256）· Passlib / bcrypt · 全局 `JWTAuthMiddleware` |
 | **Agent 运行时** | DeepAgents · LangGraph · LangChain（OpenAI 兼容模型 · MCP · Tavily 联网搜索） |
-| **文档解析与视觉** | PyMuPDF · python-docx · python-pptx · Pillow · 视觉模型（`models.vision`，图片理解） |
+| **文档解析与视觉** | PyMuPDF · python-docx · python-pptx · Pillow · 视觉模型（`agent.vision`，图片理解） |
 | **数据库** | MySQL 8.0+（`server/docker-compose.yml` 提供 MySQL 8.4 容器） |
 | **技能运行时（可选）** | PptxGenJS · LibreOffice (`soffice`) · Poppler (`pdftoppm`) · Playwright · HyperFrames CLI · Kokoro (本地 TTS) · FFmpeg / `ffprobe` |
 | **工程化** | `uv`（后端依赖）· `npm` / `pnpm`（前端依赖）· `pytest` · Vitest |
@@ -134,13 +134,15 @@ cp config.example.yaml config.yaml
 | `database.pool_size` / `max_overflow` / `pool_recycle` | 否 | 连接池参数，默认 `20` / `30` / `1800` |
 | `jwt.secret_key` | **是** | JWT 签名密钥，建议 ≥ 32 位随机字符 |
 | `jwt.algorithm` / `jwt.expire_days` | 否 | 默认 `HS256` / 7 天 |
-| `models.text` | **是** | 开发者配置的全局文本模型：`base_url`、`api_key`、`model_name`，以及 `context_window`、`max_output_tokens`、`timeout`、`connect_timeout`、`read_timeout`、`max_retries`、`max_concurrency`、`stream_chunk_timeout` 等运行参数。三项凭据缺一不可，`context_window` 必须显式配置正整数；`provider` 仅作展示，不决定请求协议 |
-| `models.text.protocol` | 否 | 思考开启/关闭参数、思考字段与回传范围、输出 Token 字段及流式 usage；只从后端配置读取，不提供用户模型管理或会话模型切换接口 |
-| `models.vision` | 否 | 视觉模型：用于图片理解与 PPT 逐页审查，如智谱 `glm-4.6v-flash`（OpenAI 兼容接口）。留空则视觉能力自动禁用 |
+| `agent.llm` | 对话必填 | 填写 `base_url`、`api_key`、`model`、`context_window` 和一个输出上限（`max_tokens` 或 `max_completion_tokens`）。重试、超时和流式用量也在此设置 |
+| `agent.llm.extra_body` / `thinking_extra_body` | 否 | 普通请求附加参数；开启思考时，以后者覆盖同名顶层键。两者默认均为空 |
+| `agent.context` | 否 | 主 Agent 与子 Agent 的工作预算、工具历史裁剪和摘要阈值 |
+| `agent.vision` | 否 | 视觉模型：用于图片理解与 PPT 逐页审查，如智谱 `glm-4.6v-flash`（OpenAI 兼容接口）。留空则视觉能力自动禁用 |
 | `search.provider` / `api_key` / `max_results` | 否 | 联网搜索（Tavily）。`api_key` 留空自动禁用 |
 | `paths.workspace` / `skills` / `logs` | 否 | 会话工作区、技能目录与日志目录，默认 `./workspace`、`./.agents/skills`、`./logs` |
-| `chat.max_steps` / `shell_timeout` / `run_timeout` / `heartbeat_seconds` | 否 | Agent 步数上限、单次 Shell 超时（默认 7200s）、单轮运行超时（默认 14400s）、SSE 心跳间隔 |
-| `chat.shell_env_passthrough` | 否 | 额外传递给 Agent Shell 的宿主环境变量名称列表，默认 `[]` |
+| `agent.execution` | 否 | 设置 Agent 最大步数、图并发数、Shell 与整轮运行的超时 |
+| `chat.heartbeat_seconds` | 否 | SSE 心跳间隔 |
+| `agent.execution.shell_env_passthrough` | 否 | 额外传递给 Agent Shell 的宿主环境变量名称列表，默认 `[]` |
 | `attachments.max_bytes` / `max_extract_chars` / `max_per_message` | 否 | 单附件大小（默认 10 MiB）、文档解析字符上限（默认 24000）、单轮附件数（默认 5） |
 
 ### MCP 工具配置
@@ -283,11 +285,11 @@ npm run build
 
 | 现象 | 排查与解决方向 |
 |------|----------------|
-| 启动报错 `models.text 必须完整配置` | `config.yaml` 中 `models.text` 的 `api_key`、`base_url`、`model_name` 必须齐全，且 `context_window` 为正整数 |
+| 启动报错 `agent.llm 必须完整配置` | `config.yaml` 中 `agent.llm` 的 `api_key`、`base_url`、`model` 必须齐全，且 `context_window` 为正整数 |
 | 启动报错 `database.url` 为空 | 检查 `server/config.yaml` 存在且配置了 `mysql+aiomysql://` 连接串 |
 | 数据库报列不存在 / 表结构不匹配 | `create_all` 不迁移旧表；开发环境删除并重建 `agent` 数据库后重启 |
 | 前端大量 500 | Vite 代理目标与后端端口不一致，确认后端已在 9999 启动，必要时设置 `VITE_API_TARGET` |
-| 图片识别不生效 | 检查 `models.vision` 三项配置；未配置时 `VisionClient.enabled=False`，视觉能力静默降级 |
+| 图片识别不生效 | 检查 `agent.vision` 三项配置；未配置时 `VisionClient.enabled=False`，视觉能力静默降级 |
 | PPT 生成失败或中文乱码 | 确认 `soffice`、`pdftoppm` 与中文字体已安装并在 `PATH` 中 |
 | 视频生成失败 | 确认根目录已安装依赖（`hyperframes` 可用）、Node ≥ 22、`ffmpeg` / `ffprobe` 可用 |
 | `pytest` 报 `httpx.InvalidURL: Invalid port ':1]'` | 本机 `NO_PROXY` / `no_proxy` 含 `[::1]` 格式时触发，`unset NO_PROXY no_proxy` 后重跑 |

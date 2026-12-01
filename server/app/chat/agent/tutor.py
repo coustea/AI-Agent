@@ -127,12 +127,12 @@ def build_tutor_agent(
             add_cache_control=True,
         ),
         ModelCallLimitMiddleware(
-            run_limit=cfg.chat.max_steps,
+            run_limit=cfg.agent.execution.max_steps,
             exit_behavior="error",
         ),
         WorkspaceFilesystemMiddleware(
             backend=backend,
-            max_execute_timeout=cfg.chat.run_timeout,
+            max_execute_timeout=cfg.agent.execution.run_timeout,
         ),
         PatchToolCallsMiddleware(),
         UnsupportedContentMiddleware(),
@@ -145,8 +145,8 @@ def build_tutor_agent(
         ContextEditingMiddleware(
             edits=[
                 ToolHistoryEdit(
-                    trigger=int(budget * cfg.text_model.tool_clear_ratio),
-                    keep=cfg.text_model.tool_results_keep,
+                    trigger=int(budget * cfg.agent.context.tool_clear_ratio),
+                    keep=cfg.agent.context.tool_results_keep,
                     clear_tool_inputs=True,
                 )
             ],
@@ -160,7 +160,7 @@ def build_tutor_agent(
             budget=budget,
         ),
         ModelRetryMiddleware(
-            max_retries=cfg.text_model.max_retries,
+            max_retries=cfg.agent.llm.max_retries,
             retry_on=RETRY_ERRORS,
             on_failure="error",
         ),
@@ -246,7 +246,7 @@ class TutorAgent:
         cfg = self.cfg
         model = self.thinking_model if prepared.enable_thinking else self.model
         summary_model = self.model
-        token = REASONING_CONTEXT.set((cfg.text_model.source_id, cfg.text_model.protocol))
+        token = REASONING_CONTEXT.set(cfg.agent.llm.source_id)
         try:
             if model is None or summary_model is None:
                 raise RuntimeError("对话能力未启用")
@@ -256,9 +256,9 @@ class TutorAgent:
                 result=result, cfg=cfg, mcp_tools=self.mcp_tools,
             )
             async for event in stream_graph(
-                graph, prepared.messages, result, max_steps=cfg.chat.max_steps,
-                context_window=cfg.text_model.context_window, principal=prepared.principal,
-                max_concurrency=cfg.text_model.max_concurrency,
+                graph, prepared.messages, result, max_steps=cfg.agent.execution.max_steps,
+                context_window=cfg.agent.llm.context_window, principal=prepared.principal,
+                max_concurrency=cfg.agent.execution.max_concurrency,
             ):
                 yield event
         finally:

@@ -345,7 +345,7 @@ async def test_vision_error_keeps_actual_client_configuration() -> None:
             """模拟上游请求超时。"""
             raise ModelTimeoutError("视觉响应读取超时")
 
-    client = VisionClient(replace(settings.vision_model, model_name="isolated-vision", timeout=0.3))
+    client = VisionClient(replace(settings.agent.vision, model="isolated-vision", timeout=0.3))
     client._model = FailedVision()
     with pytest.raises(ModelTimeoutError) as raised:
         await client.analyze_image(b"image", "image/png", "测试.png", "识别图片")

@@ -210,7 +210,7 @@ class ChatService:
         conversation = await repo.create_conversation(session, user_id, title)
         await session.commit()
         response = ConversationResp.model_validate(conversation, from_attributes=True)
-        response.context_window = settings.text_model.context_window
+        response.context_window = settings.agent.llm.context_window
         return response
 
     async def list_conversations(
@@ -230,7 +230,7 @@ class ChatService:
         responses: list[ConversationResp] = []
         for conversation in rows:
             response = ConversationResp.model_validate(conversation, from_attributes=True)
-            response.context_window = settings.text_model.context_window
+            response.context_window = settings.agent.llm.context_window
             responses.append(response)
         return responses
 
@@ -522,7 +522,7 @@ class ChatService:
         memory_path = None
         memory_before = None
         stage, stage_started = "会话初始化", started
-        deadline = asyncio.timeout(settings.chat.run_timeout)
+        deadline = asyncio.timeout(settings.agent.execution.run_timeout)
         run_log = logger.bind(user_id=conversation.user_id, conversation_id=conversation.id)
         run_log.info("对话开始 run_id={} 问题长度={}", run_id, len(user_message.content))
 
@@ -559,8 +559,8 @@ class ChatService:
                     safe_join(self._workspace_root, conversation.user_id, conversation.id), memory_path.parent,
                 )
                 backend = build_backend(
-                    principal, skills_dir=settings.skills_dir, shell_timeout=settings.chat.shell_timeout,
-                    shell_env_passthrough=settings.chat.shell_env_passthrough,
+                    principal, skills_dir=settings.skills_dir, shell_timeout=settings.agent.execution.shell_timeout,
+                    shell_env_passthrough=settings.agent.execution.shell_env_passthrough,
                     record_execution=partial(self.record_execution, run_id),
                 )
                 stage, stage_started = "附件准备", time.monotonic()
@@ -604,9 +604,9 @@ class ChatService:
             result.status = STATUS_FAILED
             result.error, retryable = format_run_error(exc)
             if deadline.expired():
-                result.error = f"本轮任务超过 {settings.chat.run_timeout:g} 秒时限，已有文件保留，可发送新指令继续"
+                result.error = f"本轮任务超过 {settings.agent.execution.run_timeout:g} 秒时限，已有文件保留，可发送新指令继续"
                 retryable = True
-            reason = f"整轮执行达到 {settings.chat.run_timeout:g} 秒上限" if deadline.expired() else error_reason(exc)
+            reason = f"整轮执行达到 {settings.agent.execution.run_timeout:g} 秒上限" if deadline.expired() else error_reason(exc)
             run_log.opt(exception=exc).error(
                 "对话执行终止\n    原因：{}\n    发生阶段：{}\n    整轮耗时：{:.2f} 秒\n    阶段耗时：{:.2f} 秒\n    异常类型：{}",
                 reason, stage, time.monotonic() - started, time.monotonic() - stage_started, type(exc).__name__,
@@ -643,7 +643,7 @@ class ChatService:
                     pending.append(RunEvent(run_id=run_id, name="done", data={
                         "message_id": result.message_id, "status": result.status, "elapsed_ms": result.elapsed_ms,
                         "thinking_ms": result.thinking_ms, "context_tokens": result.context_tokens,
-                        "context_window": settings.text_model.context_window, "context_breakdown": result.context_breakdown,
+                        "context_window": settings.agent.llm.context_window, "context_breakdown": result.context_breakdown,
                         "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
                         "total_tokens": result.total_tokens, "cached_tokens": result.cached_tokens,
                         "model_calls": result.model_calls, "peak_concurrency": result.peak_concurrency,

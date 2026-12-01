@@ -19,44 +19,48 @@ jwt:
   algorithm: "HS256"
   expire_days: 7
 
-# OpenAI Chat Completions 兼容模型配置；协议由能力参数声明。
-models:
-  text:
-    provider: ""  # 仅作展示，不参与协议判断
-    base_url: "https://maas-api.cn-huabei-1.xf-yun.com/v2"
-    api_key: "your-api-key"
-    model_name: "spark-x2.6"
-    protocol:
-      thinking_mode: "toggle"
-      thinking_on: {thinking: {type: "enabled"}}
-      thinking_off: {thinking: {type: "disabled"}}
-      reasoning_field: "reasoning_content"
-      reasoning_replay: "current_turn"
-      output_token_field: "max_completion_tokens"
-      stream_usage: true
+# 端点、密钥和模型名均由开发者填写，三项留空时停用对应模型。
+agent:
+  llm:
+    base_url: ''
+    api_key: ''
+    model: ''
     context_window: 128000
-    max_output_tokens: 16384
-    timeout: 60
+    # 按端点要求填写 max_tokens 或 max_completion_tokens，只选一个。
+    max_tokens: 16384
     max_retries: 1
-    # Tutor 与 Worker 共用的工作预算；需明显大于系统提示词与工具 Schema 的固定开销。
-    working_budget: 65536
-    explorer_working_budget: 32768
-    explorer_max_output_tokens: 4096
-    summary_max_output_tokens: 4096
-    tool_results_keep: 3
-    max_concurrency: 3
-    tool_clear_ratio: 0.55
-    summary_trigger_ratio: 0.85
-    summary_target_ratio: 0.45
+    timeout: 60  # 单次流式模型请求的总时限，以下超时均为秒。
+    connect_timeout: 10
+    read_timeout: 120
+    stream_chunk_timeout: 120
+    stream_usage: false
+    extra_body: {}
+    # 本轮开启思考时覆盖 extra_body 的同名顶层键。
+    thinking_extra_body: {}
   vision:
-    base_url: "https://open.bigmodel.cn/api/paas/v4/"
-    api_key: "your-vision-api-key"
-    model_name: "glm-4.6v-flash"
+    base_url: ''
+    api_key: ''
+    model: ''
     max_tokens: 2048
     timeout: 60
     max_retries: 1
-    # 视觉审核独立并发上限。
     max_concurrency: 2
+  execution:
+    max_steps: 40
+    max_concurrency: 3
+    run_timeout: 14400
+    shell_timeout: 7200
+    shell_env_passthrough: []
+  context:
+    # 工作预算需容纳系统提示词和工具 Schema，且受模型窗口约束。
+    working_tokens: 65536
+    explorer_working_tokens: 32768
+    explorer_max_output_tokens: 4096
+    summary_max_output_tokens: 4096
+    tool_results_keep: 3
+    tool_clear_ratio: 0.55
+    summary_trigger_ratio: 0.85
+    summary_target_ratio: 0.45
 
 # 联网搜索配置（Tavily，留空 api_key 自动禁用）
 search:
@@ -75,9 +79,6 @@ logging:
   retention: "7 days"
 
 chat:
-  max_steps: 40
-  shell_timeout: 7200
-  run_timeout: 14400
   heartbeat_seconds: 15
 
 attachments:

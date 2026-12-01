@@ -1,4 +1,4 @@
-"""使用 models.vision 配置的多模态图片视觉解析客户端。
+"""使用 agent.vision 配置的多模态图片视觉解析客户端。
 
 架构角色说明：
 - 附件上传阶段（`storage.py`）仅做字节落盘与图片宽高读取，零网络阻塞；
@@ -23,11 +23,11 @@ class VisionClient:
 
     def __init__(self, cfg: VisionSettings | None = None) -> None:
         """按视觉模型配置初始化底层 OpenAI 兼容客户端。"""
-        self._cfg = cfg or settings.vision_model
+        self._cfg = cfg or settings.agent.vision
         self._model: ChatOpenAI | None = None
-        if self._cfg.api_key and self._cfg.base_url and self._cfg.model_name:
+        if self._cfg.api_key and self._cfg.base_url and self._cfg.model:
             self._model = ChatOpenAI(
-                model=self._cfg.model_name,
+                model=self._cfg.model,
                 api_key=self._cfg.api_key,
                 base_url=self._cfg.base_url.rstrip("/"),
                 temperature=0.2,
@@ -44,7 +44,7 @@ class VisionClient:
     async def analyze_image(self, data: bytes, mime: str, filename: str, question: str) -> str:
         """将图片编码为内联 Data URL，结合当轮问题提取全量文字与关键视觉观察。"""
         if self._model is None:
-            raise RuntimeError("视觉模型未配置（请检查 config.yaml 中 models.vision）")
+            raise RuntimeError("视觉模型未配置（请检查 config.yaml 中 agent.vision）")
         encoded = base64.b64encode(data).decode("ascii")
         data_url = f"data:{mime};base64,{encoded}"
         prompt = build_vision_prompt(filename=filename, question=question)
@@ -60,7 +60,7 @@ class VisionClient:
         except Exception as exc:
             # 只补充实际请求配置，异常仍由附件流程统一记录并决定降级行为。
             exc.add_note(
-                f"图片模型：{self._cfg.model_name}；请求超时配置：{self._cfg.timeout:g} 秒；文件：{filename}"
+                f"图片模型：{self._cfg.model}；请求超时配置：{self._cfg.timeout:g} 秒；文件：{filename}"
             )
             raise
         return extract_message_text(response.content).strip()

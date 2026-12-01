@@ -74,7 +74,7 @@ async def test_failure_keeps_known_usage_and_complete_tool_checkpoint(tmp_path: 
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
-    cfg = replace(settings, skills_dir=skills, text_model=replace(settings.text_model, max_retries=0))
+    cfg = replace(settings, skills_dir=skills, agent=replace(settings.agent, llm=replace(settings.agent.llm, max_retries=0)))
     agent = TutorAgent(model=Model(messages=responses()), cfg=cfg)
     result = RunResult()
     try:
@@ -96,8 +96,9 @@ async def test_irreducible_current_user_is_rejected_without_truncation(tmp_path:
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
-    cfg = replace(settings, skills_dir=skills, text_model=replace(
-        settings.text_model, working_budget=12000, summary_trigger_ratio=0.5, summary_target_ratio=0.3,
+    cfg = replace(settings, skills_dir=skills, agent=replace(
+        settings.agent,
+        context=replace(settings.agent.context, working_tokens=12000, summary_trigger_ratio=0.5, summary_target_ratio=0.3),
     ))
     current = HumanMessage(content="不可删除的用户条件" * 10000)
     agent = TutorAgent(model=BoundModel(responses=[AIMessage(content="摘要")]), cfg=cfg)
@@ -237,9 +238,7 @@ async def test_summary_usage_is_counted_with_main_usage(tmp_path: Path) -> None:
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
     # 工作预算压到历史长度以下，确保本轮真实触发一次官方摘要。
-    cfg = replace(settings, skills_dir=skills, text_model=replace(
-        settings.text_model, working_budget=20000,
-    ))
+    cfg = replace(settings, skills_dir=skills, agent=replace(settings.agent, context=replace(settings.agent.context, working_tokens=20000)))
     main = BoundModel(responses=[AIMessage(content="完成", usage_metadata={"input_tokens": 10, "output_tokens": 2, "total_tokens": 12})])
     summary = BoundModel(responses=[AIMessage(content="保留用户目标与约束", usage_metadata={"input_tokens": 101, "output_tokens": 10, "total_tokens": 111})])
     history = [HumanMessage(content="重要旧约束" * 2000), AIMessage(content="已确认"),
@@ -248,7 +247,7 @@ async def test_summary_usage_is_counted_with_main_usage(tmp_path: Path) -> None:
     graph = build_tutor_agent(main, summary, backend=backend, principal=principal, result=result, cfg=cfg)
     try:
         async for _ in stream_graph(graph, history, result, max_steps=40,
-                                    context_window=cfg.text_model.context_window, principal=principal):
+                                    context_window=cfg.agent.llm.context_window, principal=principal):
             pass
         assert result.total_tokens == 123 and result.model_calls == 2
         assert result.model_usage["tutor_summary"]["total_tokens"] == 111

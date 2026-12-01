@@ -111,7 +111,7 @@ def create_app(
     ws_root = (workspace_root or settings.chat_workspace_dir).resolve()
     mem_root = (memory_root or settings.memory_dir).resolve()
     tutor = agent if agent is not None else TutorAgent(cfg=settings)
-    vision = VisionClient(settings.vision_model)
+    vision = VisionClient(settings.agent.vision)
     chat_service = ChatService(
         agent=tutor,
         workspace_root=ws_root,
@@ -137,10 +137,9 @@ def create_app(
                 )
             await chat_service.start()
             logger.info(
-                "服务启动完成 app={} model={}/{} agent_enabled={} vision_enabled={} log_file={}",
+                "服务启动完成 app={} model={} agent_enabled={} vision_enabled={} log_file={}",
                 settings.app_name,
-                settings.text_model.provider or "default",
-                settings.text_model.model_name or "unconfigured",
+                settings.agent.llm.model or "unconfigured",
                 tutor.enabled,
                 vision.enabled,
                 log_file,

@@ -81,12 +81,12 @@ def build_worker_agent(
             ).body,
         ),
         ModelCallLimitMiddleware(
-            run_limit=cfg.chat.max_steps,
+            run_limit=cfg.agent.execution.max_steps,
             exit_behavior="error",
         ),
         WorkspaceFilesystemMiddleware(
             backend=worker_backend,
-            max_execute_timeout=cfg.chat.run_timeout,
+            max_execute_timeout=cfg.agent.execution.run_timeout,
         ),
         PatchToolCallsMiddleware(),
         UnsupportedContentMiddleware(),
@@ -97,8 +97,8 @@ def build_worker_agent(
         ContextEditingMiddleware(
             edits=[
                 ToolHistoryEdit(
-                    trigger=int(budget * cfg.text_model.tool_clear_ratio),
-                    keep=cfg.text_model.tool_results_keep,
+                    trigger=int(budget * cfg.agent.context.tool_clear_ratio),
+                    keep=cfg.agent.context.tool_results_keep,
                     clear_tool_inputs=True,
                 )
             ],
@@ -113,7 +113,7 @@ def build_worker_agent(
             budget=budget,
         ),
         ModelRetryMiddleware(
-            max_retries=cfg.text_model.max_retries,
+            max_retries=cfg.agent.llm.max_retries,
             retry_on=RETRY_ERRORS,
             on_failure="error",
         ),

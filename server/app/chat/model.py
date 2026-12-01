@@ -27,8 +27,8 @@ from langchain_openai import ChatOpenAI, StreamChunkTimeoutError
 from loguru import logger
 from pydantic import Field
 
-from app.chat.messages import extract_reasoning_text, project_reasoning
-from app.config import AppSettings, ModelProtocol, settings
+from app.chat.messages import REASONING_FIELDS, project_reasoning
+from app.config import AppSettings, settings
 
 
 @dataclass
@@ -79,10 +79,10 @@ def get_model_budget(cfg: AppSettings) -> tuple[int, int]:
     Raises:
         ValueError: 配置无法为输出预留空间。
     """
-    config = cfg.text_model
+    config = cfg.agent.llm
     output_budget = config.max_output_tokens
     input_budget = min(
-        config.working_budget,
+        cfg.agent.context.working_tokens,
         int(config.context_window * 0.95) - output_budget,
     )
     if input_budget <= 0 or output_budget <= 0:
@@ -102,11 +102,11 @@ def get_explorer_budget(cfg: AppSettings) -> tuple[int, int]:
     Raises:
         ValueError: 配置无法为输出预留空间。
     """
-    config = cfg.text_model
-    output_budget = min(config.explorer_max_output_tokens, config.max_output_tokens)
+    config = cfg.agent.llm
+    output_budget = min(cfg.agent.context.explorer_max_output_tokens, config.max_output_tokens)
     input_budget = min(
-        config.explorer_working_budget,
-        config.working_budget,
+        cfg.agent.context.explorer_working_tokens,
+        cfg.agent.context.working_tokens,
         int(config.context_window * 0.95) - output_budget,
     )
     if input_budget <= 0 or output_budget <= 0:
@@ -138,10 +138,10 @@ def validate_model_response(message: AIMessage) -> None:
 
 
 class ReasoningChatOpenAI(ChatOpenAI):
-    """按全局协议配置提取思考字段并控制回传的 OpenAI 兼容客户端。"""
+    """保留同一轮工具续写所需的原始思考字段的 OpenAI 兼容客户端。"""
 
     total_timeout: float = Field(default=300.0, gt=0, allow_inf_nan=False, exclude=True)
-    protocol: ModelProtocol = Field(default_factory=ModelProtocol, exclude=True)
+    use_max_tokens: bool = Field(default=False, exclude=True)
     model_source: str = Field(default="", exclude=True)
 
     async def _astream(
@@ -294,13 +294,9 @@ class ReasoningChatOpenAI(ChatOpenAI):
             return None
         if choices:
             delta = choices[0].get("delta") or {}
-            rc = delta.get(self.protocol.reasoning_field)
-            if rc is None:
-                rc = delta.get("reasoning_content") or delta.get("reasoning")
-            if isinstance(rc, str) and rc:
-                gen.message.additional_kwargs["reasoning_content"] = rc
-            if rc is not None:
-                gen.message.additional_kwargs["protocol_reasoning"] = rc
+            for key in REASONING_FIELDS:
+                if delta.get(key) is not None:
+                    gen.message.additional_kwargs[key] = delta[key]
             if choices[0].get("finish_reason"):
                 gen.message.response_metadata["model_source"] = self.model_source
         return gen
@@ -315,13 +311,9 @@ class ReasoningChatOpenAI(ChatOpenAI):
         raw = response if isinstance(response, dict) else response.model_dump(warnings=False)
         for choice, gen in zip(raw.get("choices") or [], result.generations, strict=True):
             msg = choice.get("message") or {}
-            rc = msg.get(self.protocol.reasoning_field)
-            if rc is None:
-                rc = msg.get("reasoning_content") or msg.get("reasoning")
-            if isinstance(rc, str) and rc:
-                gen.message.additional_kwargs["reasoning_content"] = rc
-            if rc is not None:
-                gen.message.additional_kwargs["protocol_reasoning"] = rc
+            for key in REASONING_FIELDS:
+                if msg.get(key) is not None:
+                    gen.message.additional_kwargs[key] = msg[key]
             gen.message.response_metadata["model_source"] = self.model_source
         return result
 
@@ -332,26 +324,19 @@ class ReasoningChatOpenAI(ChatOpenAI):
         stop: list[str] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """按全局协议配置投影思考内容、回传字段和输出预算。"""
-        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
-        raw_msgs = payload.get("messages")
-        if not isinstance(raw_msgs, list):
-            raise TypeError("模型请求缺少 messages 数组")
-        lc_msgs = project_reasoning(self._convert_input(input_).to_messages(), self.model_source, self.protocol)
-        if len(raw_msgs) != len(lc_msgs):
-            raise ValueError("模型请求消息与原生消息数量不一致")
+        """仅回传同轮工具思考，并使用配置中选定的输出字段。"""
+        messages = project_reasoning(self._convert_input(input_).to_messages(), self.model_source)
+        # 先剥离历史思考，再让 SDK 转换图片、工具结果及正文块，以保留其标准编码。
+        payload = super()._get_request_payload(messages, stop=stop, **kwargs)
         # SDK 会重命名输出参数；最终请求按端点配置统一纠正，只保留一个预算字段。
         limit = payload.pop("max_completion_tokens", payload.pop("max_tokens", None))
         if limit is not None:
-            payload[self.protocol.output_token_field] = limit
-        for idx, msg in enumerate(lc_msgs):
-            raw_msgs[idx].pop("reasoning_content", None)
-            raw_msgs[idx].pop("reasoning", None)
-            raw_msgs[idx]["content"] = msg.content or None
+            payload["max_tokens" if self.use_max_tokens else "max_completion_tokens"] = limit
+        for raw, msg in zip(payload["messages"], messages, strict=True):
             if isinstance(msg, AIMessage):
-                rc = msg.additional_kwargs.get("protocol_reasoning", extract_reasoning_text(msg))
-                if rc:
-                    raw_msgs[idx][self.protocol.reasoning_field] = rc
+                for key in REASONING_FIELDS:
+                    if key in msg.additional_kwargs:
+                        raw[key] = msg.additional_kwargs[key]
         return payload
 
 
@@ -388,7 +373,7 @@ def build_chat_model(
     *,
     enable_thinking: bool = False,
 ) -> ReasoningChatOpenAI | None:
-    """按 config.yaml 的协议声明构造模型客户端，不根据供应商名称分支。
+    """按 agent.llm 配置构造客户端，并合并本轮思考的额外参数。
 
     Args:
         cfg: 应用配置，省略时使用全局配置。
@@ -397,19 +382,13 @@ def build_chat_model(
     Returns:
         模型客户端；凭据或模型地址未配置时返回 None。
     """
-    config = (cfg or settings).text_model
-    configured = (bool(config.api_key), bool(config.base_url), bool(config.model_name))
-    if not any(configured):
+    config = (cfg or settings).agent.llm
+    if not config.model:
         return None
-    if not all(configured):
-        raise ValueError("models.text 必须完整配置 api_key、base_url 和 model_name")
-    extra_body: dict[str, Any] | None = None
-    protocol = config.protocol
-    if protocol.thinking_mode != "unmanaged":
-        extra_body = dict(protocol.thinking_on if enable_thinking or protocol.thinking_mode == "always"
-                          else protocol.thinking_off)
+    # 每次构造独立的参数字典，开启思考只覆盖同名顶层键。
+    extra_body = {**config.extra_body, **(config.thinking_extra_body if enable_thinking else {})}
     return ReasoningChatOpenAI(
-        model=config.model_name,
+        model=config.model,
         api_key=config.api_key,
         base_url=config.base_url.rstrip("/"),
         max_tokens=config.max_output_tokens,
@@ -418,11 +397,11 @@ def build_chat_model(
         total_timeout=config.timeout,
         max_retries=0,
         streaming=True,
-        stream_usage=protocol.stream_usage,
+        stream_usage=config.stream_usage,
         use_responses_api=False,
         stream_chunk_timeout=config.stream_chunk_timeout,
-        extra_body=extra_body,
-        protocol=protocol,
+        extra_body=extra_body or None,
+        use_max_tokens=config.max_tokens is not None,
         model_source=config.source_id,
         profile={"max_input_tokens": config.context_window},
     )

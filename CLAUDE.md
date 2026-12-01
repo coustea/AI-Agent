@@ -192,7 +192,7 @@ When changing personalization behavior, inspect `chat`, `profile`, and `evaluati
 ### Configuration
 
 Backend runtime configuration comes from `server/config.yaml`, not `.env`.
-Important groups: `app`, `database`, `jwt`, `models` (incl. `models.vision`), `spark`, `search`, `paths`, `knowledge`, `memory`, `chat`, `evaluation`, `paths_config`, `resource`, `quiz`, `video`.
+Important groups: `app`, `database`, `jwt`, `agent` (`llm`, `vision`, `execution`, `context`), `search`, `paths`, `knowledge`, `memory`, `chat`, `evaluation`, `paths_config`, `resource`, `quiz`, `video`.
 
 ### Database and schema source of truth
 
