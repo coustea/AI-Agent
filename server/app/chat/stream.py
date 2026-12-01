@@ -1,4 +1,4 @@
-"""将原生图流转换成前端事件，只缓存当前未完成的正文。"""
+"""将 LangGraph 原生流转换为前端事件。"""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ from app.chat.workspace import ChatPrincipal, ExecutionUnavailableError
 
 
 def format_run_error(exc: BaseException) -> tuple[str, bool]:
-    """将底层模型或网络异常转换为面向用户的脱敏中文提示及 `retryable` 重试建议标志。"""
+    """将底层异常转换为面向用户的脱敏提示及重试建议。"""
     if isinstance(exc, ContextDataError):
         return str(exc), False
     if isinstance(exc, ModelCallLimitExceededError):
@@ -67,14 +67,7 @@ def format_run_error(exc: BaseException) -> tuple[str, bool]:
 
 
 def cached_tokens(usage: dict[str, object]) -> int:
-    """读取供应商返回的提示缓存命中量，缺失时返回 0。
-
-    Args:
-        usage: 供应商原始 usage 字典。
-
-    Returns:
-        缓存命中的输入 Token 数。
-    """
+    """读取供应商返回的提示缓存命中量。"""
     details = usage.get("input_token_details")
     if not isinstance(details, dict):
         return 0
@@ -95,168 +88,150 @@ async def stream_graph(
     principal: ChatPrincipal,
     max_concurrency: int = 3,
 ) -> AsyncIterator[AgentEvent]:
-    """转发调用观测，过滤子图与摘要正文，按显式调用边界处理未完成分片。
-
-    Args:
-        graph: 本轮独占的已编译图。
-        messages: 从有效快照准备的输入。
-        result: 捕获完整消息、有效输入及失败时的部分正文。
-        max_steps: 当前 Agent 决策预算。
-        context_window: 前端展示使用的模型窗口。
-        principal: 传入框架运行上下文的会话身份与目录。
-        max_concurrency: 当前图内并行任务上限。
-
-    Yields:
-        正文、思考、进度和上下文事件；终态由 Service 保存后发送。
-    """
-    current_call = None
-    step = None
+    """读取 messages/custom/values，更新本轮统计并产出前端事件。"""
+    config = {
+        "recursion_limit": (max_steps + 1) * len(graph.get_graph().nodes),
+        "max_concurrency": max_concurrency,
+    }
+    current_call: str | None = None
+    current_step = None
     streamed_thinking = False
     thinking_start: float | None = None
-    config = {"recursion_limit": (max_steps + 1) * len(graph.get_graph().nodes),
-              "max_concurrency": max_concurrency}
-    seen_usage: set[str] = set()
-    # 实际并发的工具调用集合：进度事件重复上报同一 call_id 时按幂等处理。
     active_tools: set[str] = set()
+    seen_usage: set[str] = set()
+
     try:
-        async with aclosing(
-            graph.astream(
-                {"messages": messages},
-                config=config,
-                context=principal,
-                stream_mode=["messages", "custom", "values"],
-                subgraphs=True,
-            )
-        ) as stream:
-            async for namespace, mode, payload in stream:
+        async with aclosing(graph.astream(
+            {"messages": messages},
+            config=config,
+            context=principal,
+            stream_mode=["messages", "custom", "values"],
+            subgraphs=True,
+        )) as events:
+            async for namespace, mode, payload in events:
                 if mode == "values":
-                    if not namespace:
-                        # 用官方摘要事件投影有效上下文，只保存配对完整的检查点。
-                        effective = effective_messages(payload)
-                        try:
-                            validate_messages(effective)
-                        except ValueError:
-                            pass  # 工具节点尚未全部返回，继续使用上一份完整检查点。
-                        else:
-                            # 每次完整检查点都更新快照，摘要后产生的新消息同样进入持久化。
-                            result.context_messages = effective
-                            last = effective[-1] if effective else None
-                            if isinstance(last, AIMessage) and not last.tool_calls:
-                                result.final_message = last
+                    if namespace:
+                        continue
+                    effective = effective_messages(payload)
+                    try:
+                        validate_messages(effective)
+                    except ValueError:
+                        continue
+                    result.context_messages = effective
+                    if effective and isinstance(effective[-1], AIMessage) and not effective[-1].tool_calls:
+                        result.final_message = effective[-1]
                     continue
-                if mode == "custom":
-                    kind = payload.get("type")
-                    if kind == "progress" and payload.get("phase") == "tool":
-                        # 工具进度是并发是否真实的唯一实测来源：running 多次上报保持幂等。
-                        if payload.get("state") == "running":
-                            active_tools.add(payload["call_id"])
+
+                if mode == "messages":
+                    chunk, metadata = payload
+                    if (
+                        namespace or metadata.get("langgraph_node") != "model"
+                        or metadata.get("lc_source") == "summarization"
+                        or not isinstance(chunk, AIMessageChunk) or current_call is None
+                    ):
+                        continue
+                    reasoning = extract_reasoning_text(chunk)
+                    if reasoning:
+                        streamed_thinking = True
+                        if thinking_start is None:
+                            thinking_start = time.monotonic()
+                        yield "thinking", {"text": reasoning, "call_id": current_call}
+                    text = extract_message_text(chunk.content)
+                    if text:
+                        if thinking_start is not None:
+                            result.thinking_ms += int((time.monotonic() - thinking_start) * 1000)
+                            thinking_start = None
+                        result.partial_text += text
+                        yield "message", {"text": text, "call_id": current_call}
+                    continue
+
+                if mode != "custom" or not isinstance(payload, dict):
+                    continue
+
+                event_type = payload.get("type")
+                if event_type == "progress":
+                    phase, state, call_id = (
+                        payload.get("phase"), payload.get("state"), payload.get("call_id")
+                    )
+
+                    if phase == "tool" and isinstance(call_id, str):
+                        if state == "running":
+                            active_tools.add(call_id)
                             result.peak_concurrency = max(result.peak_concurrency, len(active_tools))
                         else:
-                            active_tools.discard(payload["call_id"])
-                    if kind == "context":
-                        result.model_calls += 1
-                        totals = result.model_usage.setdefault(payload["agent"], {})
-                        totals["calls"] = totals.get("calls", 0) + 1
-                    if kind == "usage":
-                        call_id = payload["call_id"]
-                        if call_id not in seen_usage:
-                            seen_usage.add(call_id)
-                            usage = payload["usage"]
-                            agent = payload["agent"]
-                            totals = result.model_usage.setdefault(agent, {})
-                            totals["usage_calls"] = totals.get("usage_calls", 0) + 1
-                            for key in ("input_tokens", "output_tokens", "total_tokens"):
-                                if usage.get(key) is not None:
-                                    totals[key] = totals.get(key, 0) + usage[key]
-                                    setattr(result, key, (getattr(result, key) or 0) + usage[key])
-                            cached = cached_tokens(usage)
-                            if cached:
-                                totals["cached_tokens"] = totals.get("cached_tokens", 0) + cached
-                                result.cached_tokens += cached
-                            yield "usage", {**payload, "cumulative_usage": {
-                                key: getattr(result, key) for key in
-                                ("input_tokens", "output_tokens", "total_tokens")}}
-                        continue
-                    if kind == "progress":
-                        if (
-                            not namespace
-                            and payload["agent"] == "tutor"
-                            and payload["phase"] == "model"
-                        ):
-                            if payload["state"] == "running" and payload["elapsed_ms"] == 0:
-                                if step == payload["step"] and current_call is not None:
-                                    yield (
-                                        "message",
-                                        {"text": "", "call_id": current_call, "reset": True},
-                                    )
-                                    yield (
-                                        "thinking",
-                                        {"text": "", "call_id": current_call, "reset": True},
-                                    )
-                                # 新调用或重试只保留本次分片，失败保存不能带上已撤回的正文。
-                                result.partial_text = ""
-                                streamed_thinking = False
-                                thinking_start = None
-                                step, current_call = payload["step"], payload["call_id"]
-                            elif payload["state"] == "completed":
-                                # 完整消息是权威内容，补齐非流式模型，并纠正分片与最终正文差异。
-                                message = next(
-                                    (
-                                        m
-                                        for m in reversed(result.transcript)
-                                        if isinstance(m, AIMessage)
-                                        and m.additional_kwargs.get("agent") == "tutor"
-                                    ),
-                                    None,
-                                )
-                                if message is not None:
-                                    full = extract_message_text(message.content)
-                                    if full != result.partial_text:
-                                        yield (
-                                            "message",
-                                            {"text": full, "call_id": current_call, "reset": True},
-                                        )
-                                    reasoning = extract_reasoning_text(message)
-                                    if reasoning and not streamed_thinking:
-                                        yield (
-                                            "thinking",
-                                            {"text": reasoning, "call_id": current_call},
-                                        )
-                                result.partial_text = ""
-                        if (
-                            payload.get("state") == "completed"
-                            and payload.get("phase") == "tool"
-                            and result.context_messages is not None
-                        ):
+                            active_tools.discard(call_id)
+                        if state == "completed" and result.context_messages is not None:
                             yield "checkpoint", {}
-                        yield "progress", payload
-                    elif kind == "context" and not namespace and payload["agent"] == "tutor":
-                        for key in ("context_tokens", "context_breakdown"):
-                            setattr(result, key, payload[key])
+
+                    if not namespace and payload.get("agent") == "tutor" and phase == "model":
+                        if state == "running" and payload.get("elapsed_ms") == 0:
+                            step = payload.get("step")
+                            if current_step == step and current_call is not None:
+                                yield "message", {"text": "", "call_id": current_call, "reset": True}
+                                yield "thinking", {"text": "", "call_id": current_call, "reset": True}
+                            result.partial_text = ""
+                            streamed_thinking = False
+                            thinking_start = None
+                            current_step, current_call = step, call_id
+
+                        elif state == "completed":
+                            message = next((
+                                item for item in reversed(result.transcript)
+                                if isinstance(item, AIMessage)
+                                and item.additional_kwargs.get("agent") == "tutor"
+                            ), None)
+                            if message is not None:
+                                full_text = extract_message_text(message.content)
+                                if full_text != result.partial_text:
+                                    yield "message", {
+                                        "text": full_text, "call_id": current_call, "reset": True
+                                    }
+                                reasoning = extract_reasoning_text(message)
+                                if reasoning and not streamed_thinking:
+                                    yield "thinking", {"text": reasoning, "call_id": current_call}
+                            result.partial_text = ""
+
+                    yield "progress", payload
+                    continue
+
+                if event_type == "context":
+                    agent = str(payload.get("agent") or "unknown")
+                    totals = result.model_usage.setdefault(agent, {})
+                    totals["calls"] = totals.get("calls", 0) + 1
+                    result.model_calls += 1
+                    if not namespace and agent == "tutor":
+                        result.context_tokens = payload.get("context_tokens", result.context_tokens)
+                        result.context_breakdown = payload.get("context_breakdown", result.context_breakdown)
                         yield "context", {**payload, "context_window": context_window}
                     continue
-                chunk, metadata = payload
-                if (
-                    namespace
-                    or metadata.get("langgraph_node") != "model"
-                    or metadata.get("lc_source") == "summarization"
-                ):
-                    continue
-                if not isinstance(chunk, AIMessageChunk) or current_call is None:
-                    continue
-                reasoning = extract_reasoning_text(chunk)
-                if reasoning:
-                    streamed_thinking = True
-                    if thinking_start is None:
-                        thinking_start = time.monotonic()
-                    yield "thinking", {"text": reasoning, "call_id": current_call}
-                text = extract_message_text(chunk.content)
-                if text:
-                    if thinking_start is not None:
-                        result.thinking_ms += int((time.monotonic() - thinking_start) * 1000)
-                        thinking_start = None
-                    result.partial_text += text
-                    yield "message", {"text": text, "call_id": current_call}
+
+                if event_type == "usage":
+                    call_id = payload.get("call_id")
+                    if not isinstance(call_id, str) or call_id in seen_usage:
+                        continue
+                    seen_usage.add(call_id)
+                    agent = str(payload.get("agent") or "unknown")
+                    usage = payload.get("usage")
+                    if not isinstance(usage, dict):
+                        usage = {}
+                    totals = result.model_usage.setdefault(agent, {})
+                    totals["usage_calls"] = totals.get("usage_calls", 0) + 1
+                    for key in ("input_tokens", "output_tokens", "total_tokens"):
+                        value = usage.get(key)
+                        if value is not None:
+                            totals[key] = totals.get(key, 0) + value
+                            setattr(result, key, (getattr(result, key) or 0) + value)
+                    cached = cached_tokens(usage)
+                    if cached:
+                        totals["cached_tokens"] = totals.get("cached_tokens", 0) + cached
+                        result.cached_tokens += cached
+                    yield "usage", {
+                        **payload,
+                        "cumulative_usage": {
+                            key: getattr(result, key)
+                            for key in ("input_tokens", "output_tokens", "total_tokens")
+                        },
+                    }
     finally:
         if thinking_start is not None:
             result.thinking_ms += int((time.monotonic() - thinking_start) * 1000)
