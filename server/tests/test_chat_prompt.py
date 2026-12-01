@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import platform
 from pathlib import Path
 from typing import Any
 
@@ -10,11 +12,10 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 import app.config as config_mod
-from app.chat.agent import TutorAgent
+from app.chat.agent.tutor import TutorAgent
 from app.chat.context import PreparedTurn
 from app.chat.middleware.filesystem import WORKSPACE_EXECUTE_DESCRIPTION
 from app.chat.prompt import (
-    TODO_TOOL_DESCRIPTION,
     AttachmentBlockInput,
     build_doc_planner_messages,
     build_user_message,
@@ -57,48 +58,60 @@ def test_xml_block_and_compose_blocks() -> None:
 
 
 def test_static_prompt_loading_and_tutor_environment() -> None:
-    """验证 6 份静态模板均可加载、缺失报错，以及主助教提示词环境块拼装。"""
-    for name in ("tutor", "explorer", "worker", "summary", "doc_planner", "vision"):
-        assert load_prompt(name)
-
+    """校验角色元数据、精简指令与明确报错，不接受旧路径或旧 XML 模板。"""
+    for name in ("agents/tutor", "agents/explorer", "agents/worker", "workspace",
+                 "middleware/summary", "middleware/todo", "middleware/skills",
+                 "middleware/memory", "tasks/doc_planner", "tasks/vision"):
+        prompt = load_prompt(name)
+        assert prompt.name == Path(name).name and prompt.description and prompt.body
+        assert "<identity>" not in prompt.body
     with pytest.raises(FileNotFoundError):
-        load_prompt("non_existent_prompt_template")
-
-    assert "<identity>" in load_prompt("explorer") and "<rules>" in load_prompt("explorer")
-    assert "<identity>" in load_prompt("worker") and "<rules>" in load_prompt("worker")
-
-    prompt = load_prompt("tutor")
-    assert "<identity>" in prompt
-    assert "<action_policy>" in prompt
-    assert "直接文字回答（禁止调用任何工具）" in prompt
-    assert "Incremental File Writing" in prompt
-    assert 'append_file(file_path, content, offset)' in load_prompt("writing")
-    assert "$WORKSPACE" in prompt
-    assert "不提供宿主机沙箱隔离" in prompt
-    assert "Incremental File Writing" in load_prompt("worker")
-    for text in (prompt, load_prompt("worker"), WORKSPACE_EXECUTE_DESCRIPTION):
-        assert "不得自动安装依赖" not in text and "不自动安装依赖" not in text
-        assert "自行下载、安装、配置并验证" in text
-        assert "非特权的用户级或现有包管理器安装" in text
-        assert "作为工作区写入约定的例外" in text
-        assert "仅在确认必须使用 sudo、root、管理员权限或输入密码时" in text
-        assert "未执行成功的检查不得标为完成" in text
-    assert "严格只读，不修改任何文件" in load_prompt("explorer")
+        load_prompt("tutor")
+    tutor = load_prompt("agents/tutor").body
+    assert "同一次模型响应" in tutor and "逐文件制作前用 task 委派" in tutor
+    assert "禁止调用任何工具" not in tutor and "<action_policy>" not in tutor
+    assert "直接调用 MCP、检索、文件和命令工具" in tutor
+    assert "禁止把用户的完整需求或全部功能整体交给 Worker" in tutor
+    worker = load_prompt("agents/worker")
+    assert "只负责一个边界明确的局部模块" in worker.description
+    assert "不接管整体任务" in worker.body
+    workspace = load_prompt("workspace").body
+    assert "小文件一次完成" in workspace and "1000" not in workspace
+    assert "--no-sync --project" in workspace and "不提供宿主机沙箱隔离" in workspace
+    assert "1000" not in load_prompt("middleware/skills").body
+    for text in (tutor, workspace, load_prompt("agents/worker").body):
+        assert "Kokoro" not in text and "HyperFrames" not in text
 
 
 def test_summary_prompt_supports_deepagents_format() -> None:
-    """验证滚动摘要模板可直接被 SummarizationMiddleware 的 .format(messages=...) 安全渲染。"""
-    rendered = load_prompt("summary").format(messages="用户：你好\n助手：你好")
+    """摘要模板保留动态消息分隔及后续执行所需信息。"""
+    prompt = load_prompt("middleware/summary", variables=("messages",))
+    rendered = prompt.body.format(messages="用户：你好\n助手：你好")
     assert "<messages>\n用户：你好\n助手：你好\n</messages>" in rendered
-    for section in (
-        "## 当前目标",
-        "## 用户约束",
-        "## 已确认事实",
-        "## 执行进度",
-        "## 文件附件",
-        "## 下一步",
-    ):
-        assert section in rendered
+    assert "真实写入进度" in rendered and "子任务" in rendered
+
+
+@pytest.mark.parametrize("text,variables", [
+    ("# 没有元数据", ()),
+    ("---\nname: sample\ndescription: []\n---\n正文", ()),
+    ("---\nname: wrong\ndescription: 描述\n---\n正文", ()),
+    ("---\nname: sample\ndescription: 描述\n---\n{unknown}", ("messages",)),
+    ("---\nname: sample\ndescription: 描述\n---\n{messages}", ("messages", "extra")),
+])
+def test_prompt_rejects_invalid_metadata_and_template_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str, variables: tuple[str, ...],
+) -> None:
+    """错误模板在装配时明确失败，不返回空提示词或使用旧格式。"""
+    from app.chat import prompt as module
+
+    (tmp_path / "sample.md").write_text(text)
+    monkeypatch.setattr(module, "_PROMPTS_DIR", tmp_path)
+    load_prompt.cache_clear()
+    try:
+        with pytest.raises(ValueError):
+            load_prompt("sample", variables=variables)
+    finally:
+        load_prompt.cache_clear()
 
 
 def test_dynamic_turn_history_planner_and_vision_prompts() -> None:
@@ -129,7 +142,7 @@ def test_dynamic_turn_history_planner_and_vision_prompts() -> None:
         doc_map="[C1] 银行家算法 — 安全性检查",
     )
     assert len(planner_msgs) == 2
-    assert isinstance(planner_msgs[0], SystemMessage) and "<output_contract>" in str(
+    assert isinstance(planner_msgs[0], SystemMessage) and "文档检索规划" in str(
         planner_msgs[0].content
     )
     assert isinstance(planner_msgs[1], HumanMessage)
@@ -139,7 +152,7 @@ def test_dynamic_turn_history_planner_and_vision_prompts() -> None:
     vision_prompt = build_vision_prompt(filename="code.png", question="  ")
     assert '<image_context filename="code.png">' in vision_prompt
     assert "请解析图片内容" in vision_prompt
-    assert "### 图片完整信息" in vision_prompt
+    assert "无法辨识" in vision_prompt
 
     empty_ws_msg = build_user_message(today="2026-11-27", question="什么是闭包？")
     assert "工作区目前为空" not in str(empty_ws_msg.content)
@@ -186,29 +199,35 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(tmp_path: Pat
     sys_msgs = [m for m in captured["messages"] if isinstance(m, SystemMessage)]
     assert len(sys_msgs) == 1
     sys_text = str(sys_msgs[0].content)
-    assert "<action_policy>" in sys_text
-    assert "<todo_policy>" in sys_text
-    assert "<memory_policy>" in sys_text
-    assert "<skills_policy>" in sys_text
+    assert "# 协调子任务" in sys_text
+    assert "# 任务进度" in sys_text
+    assert "# 长期记忆" in sys_text
+    assert "# 技能" in sys_text
     assert f'workspace="{ws}"' in sys_text
     assert f'memory="{mem / "AGENTS.md"}"' in sys_text
     assert f'skills="{agent.cfg.skills_dir}"' in sys_text
+    assert f'os="{platform.system()}"' in sys_text
+    assert f'arch="{platform.machine()}"' in sys_text
+    assert f'cpu_cores="{os.cpu_count() or 0}"' in sys_text
+    for field in ("python", "python_executable", "kokoro_script", "kokoro_models"):
+        assert f'{field}="' not in sys_text
     assert str(agent.cfg.skills_dir / "pptx/SKILL.md") in sys_text
+    assert str(agent.cfg.skills_dir / "kokoro-tts/SKILL.md") in sys_text
     assert "掌握 Go 并发" in sys_text
     # 确认默认冗长英文样板已被完全替换
     assert "<memory_guidelines>" not in sys_text
     assert "When in doubt, check if a skill exists" not in sys_text
     assert "Important To-Do List Usage Notes" not in sys_text
-    assert "{agent_memory}" in load_prompt("memory")
-    assert "{skills_list}" in load_prompt("skills")
-    assert "write_todos" in load_prompt("todo")
+    assert "{agent_memory}" in load_prompt("middleware/memory").body
+    assert "{skills_list}" in load_prompt("middleware/skills").body
+    assert load_prompt("middleware/todo").tool_description
 
     todo_tools = [t for t in captured["tools"] if getattr(t, "name", None) == "write_todos"]
     assert len(todo_tools) == 1
-    assert todo_tools[0].description == TODO_TOOL_DESCRIPTION
+    assert todo_tools[0].description == load_prompt("middleware/todo").tool_description
     execute = next(t for t in captured["tools"] if t.name == "execute")
     assert execute.description == WORKSPACE_EXECUTE_DESCRIPTION
-    assert "按需配置运行环境" in sys_text
+    assert "# 复用运行环境" in sys_text
 
 
 def test_config_requires_explicit_context_window(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -246,3 +265,22 @@ def test_config_requires_explicit_context_window(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(config_mod, "_RAW", {"models": {"text": {}}})
     disabled = config_mod.load_settings()
     assert disabled.text_model.context_window == 0
+
+
+def test_config_loads_shell_environment_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """环境透传配置默认关闭，显式列表仅保存变量名称。"""
+    monkeypatch.setattr(config_mod, "_RAW", {})
+    assert config_mod.load_settings().chat.shell_env_passthrough == []
+    names = ["TOOLCHAIN_ROOT", "SDK_PATH"]
+    monkeypatch.setattr(config_mod, "_RAW", {"chat": {"shell_env_passthrough": names}})
+    assert config_mod.load_settings().chat.shell_env_passthrough == names
+
+
+@pytest.mark.parametrize("names", [None, "PATH", {"PATH": "/bin"}, [1], [""], ["A=B"], ["bad name"]])
+def test_config_rejects_invalid_environment_names(
+    monkeypatch: pytest.MonkeyPatch, names: Any,
+) -> None:
+    """错误的环境名称配置在启动时直接报错，不退化成整包继承环境。"""
+    monkeypatch.setattr(config_mod, "_RAW", {"chat": {"shell_env_passthrough": names}})
+    with pytest.raises(ValueError, match="shell_env_passthrough"):
+        config_mod.load_settings()

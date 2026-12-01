@@ -1,0 +1,471 @@
+"""并发委派、预算一致性、异常隔离与工具注册的回归测试。"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+from langchain_core.callbacks import CallbackManagerForLLMRun
+from langchain_core.exceptions import ModelConnectionError
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.tools import ToolException
+from pydantic import Field
+
+from app.chat.agent.tutor import TutorAgent, build_tutor_agent
+from app.chat.context import PreparedTurn
+from app.chat.middleware.tool_result import format_tool_error
+from app.chat.model import (
+    ModelOutputTruncatedError,
+    ModelProtocolError,
+    get_explorer_budget,
+    get_model_budget,
+    validate_model_response,
+)
+from app.chat.schemas import RunResult
+from app.chat.workspace import ChatPrincipal, build_backend
+from app.config import settings
+
+
+class ConcurrentModel(BaseChatModel):
+    """只决定步骤；并发、状态与文件操作全部使用生产实现。"""
+
+    root: Path
+    started: set[str] = Field(default_factory=set)
+    both_started: Any = None
+    release: Any = None
+    captured: list[list[BaseMessage]] = Field(default_factory=list)
+
+    @property
+    def _llm_type(self) -> str:
+        """声明独立测试模型类型。"""
+        return "concurrent-test"
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> BaseChatModel:
+        """允许框架绑定生产工具。"""
+        return self
+
+    def _generate(
+        self, messages: list[BaseMessage], stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None, **kwargs: Any,
+    ) -> ChatResult:
+        """主代理一次响应发出两个 task，Worker 通过屏障证明真实并发。"""
+        self.captured.append(messages)
+        system = str(messages[0].content)
+        replies = [m for m in messages if isinstance(m, ToolMessage)]
+        description = str(next(m.content for m in messages if isinstance(m, HumanMessage)))
+        calls: list[dict[str, Any]] = []
+        content = ""
+        if "Mentorly 学习助手" in system:
+            tasks = [m for m in replies if m.name == "task"]
+            if not tasks:
+                # 同一次模型响应内发起三个独立 task 调用。
+                calls = [
+                    {"name": "task", "id": f"task-{name}",
+                     "args": {"subagent_type": "worker", "description": name}}
+                    for name in ("A", "B", "C")
+                ]
+            else:
+                content = "主代理汇总：" + " / ".join(sorted(str(m.content) for m in tasks))
+        elif any(m.status == "error" for m in replies):
+            # 工具失败后 Worker 如实报告阻塞，不假装成功。
+            content = f"阻塞 {description}"
+        elif not any(m.name == "rendezvous" for m in replies):
+            # Worker 在写入文件前先进入屏障，串行执行会超时。
+            calls = [{"name": "rendezvous", "id": f"rz-{description}", "args": {"name": description}}]
+        elif not any(m.name == "write_file" for m in replies):
+            calls = [{"name": "write_file", "id": f"w-{description}", "args": {
+                "file_path": str(self.root / "work" / f"{description}.md"),
+                "content": f"# {description}\n已完成",
+            }}]
+        else:
+            content = f"完成 {description}"
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(
+            content=content, tool_calls=calls,
+            usage_metadata={"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+        ))])
+
+
+def prepare(tmp_path: Path) -> tuple[ChatPrincipal, Path]:
+    """创建最小技能目录与隔离工作区。"""
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    (tmp_path / "work").mkdir()
+    return ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory"), skills
+
+
+async def test_tutor_issues_multiple_tasks_and_workers_overlap(tmp_path: Path) -> None:
+    """主模型一次响应包含三个 task，三个同名 Worker 的执行时间真实重叠。"""
+    principal, skills = prepare(tmp_path)
+    arrived: set[str] = set()
+    both = asyncio.Event()
+
+    from langchain_core.tools import tool
+
+    @tool
+    async def rendezvous(name: str) -> str:
+        """三个 Worker 都进入后才放行；串行执行会等到超时。"""
+        arrived.add(name)
+        if len(arrived) == 3:
+            both.set()
+        await asyncio.wait_for(both.wait(), 5)
+        return f"{name} 已并行执行"
+
+    cfg = replace(settings, skills_dir=skills)
+    agent = TutorAgent(model=ConcurrentModel(root=tmp_path), cfg=cfg)
+    agent.mcp_tools = [rendezvous]
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=5)
+    result = RunResult()
+    try:
+        events = [event async for event in agent.stream_run(
+            PreparedTurn(principal, [HumanMessage(content="并行完成两个模块")]), result, backend,
+        )]
+    finally:
+        await backend.close()
+
+    # 三个 Worker 都真实启动并完成，说明 task 调用是并发执行的。
+    assert arrived == {"A", "B", "C"}
+    # 并发度来自实际工具进度事件，而不是配置声明。
+    assert result.peak_concurrency >= 3
+    task_progress = [
+        data for kind, data in events
+        if kind == "progress" and data["name"] == "task" and data["state"] == "completed"
+    ]
+    assert {data["parent_call_id"] for data in task_progress} == {None}
+    assert len(task_progress) == 3
+    assert result.final_message is not None and "主代理汇总" in str(result.final_message.content)
+    assert {path.name for path in (principal.workspace_dir).glob("*.md")} == {"A.md", "B.md", "C.md"}
+    # 主代理只调用一次模型来发出三个 task，而不是串行三次。
+    tutor_inputs = [m for m in agent.model.captured if "Mentorly 学习助手" in str(m[0].content)]
+    assert len(tutor_inputs) == 2
+
+
+async def test_cancelling_the_run_cancels_every_subtask(tmp_path: Path) -> None:
+    """用户取消整轮时，所有并发子任务同步收到取消，不留下失去监管的协程。"""
+    principal, skills = prepare(tmp_path)
+    started: set[str] = set()
+    cancelled: set[str] = set()
+    entered = asyncio.Event()
+
+    from langchain_core.tools import tool
+
+    @tool
+    async def rendezvous(name: str) -> str:
+        """进入后一直等待，直到外层取消。"""
+        started.add(name)
+        if len(started) == 3:
+            entered.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.add(name)
+            raise
+        return f"{name} 未被取消"
+
+    cfg = replace(settings, skills_dir=skills)
+    agent = TutorAgent(model=ConcurrentModel(root=tmp_path), cfg=cfg)
+    agent.mcp_tools = [rendezvous]
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=5)
+
+    async def run() -> None:
+        """消费整轮事件，直到被外层取消。"""
+        async for _event in agent.stream_run(
+            PreparedTurn(principal, [HumanMessage(content="并行完成两个模块")]), RunResult(), backend,
+        ):
+            pass
+
+    task = asyncio.create_task(run())
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        await backend.close()
+
+    assert started == {"A", "B", "C"}
+    # 取消沿图传播到每个正在执行的子任务，而不是只停止主循环。
+    assert cancelled == {"A", "B", "C"}
+
+
+async def test_worker_and_tutor_share_the_same_budget() -> None:
+    """Tutor 与 Worker 使用完全相同的输入与输出预算，Explorer 与摘要独立。"""
+    from app.chat.agent.explorer import build_explorer_agent
+
+    budget, output = get_model_budget(settings)
+    assert budget == min(
+        settings.text_model.working_budget,
+        int(settings.text_model.context_window * 0.95) - settings.text_model.max_output_tokens,
+    )
+    assert output == settings.text_model.max_output_tokens
+    # Explorer 有独立的较小预算，且同样受上下文窗口约束。
+    explorer_budget, explorer_output = get_explorer_budget(settings)
+    assert explorer_budget <= budget and explorer_output <= output
+    assert explorer_budget == min(
+        settings.text_model.explorer_working_budget,
+        int(settings.text_model.context_window * 0.95) - explorer_output,
+    )
+    assert settings.text_model.summary_max_output_tokens <= output
+    assert build_explorer_agent  # 导入即证明装配入口未改动签名
+
+
+@pytest.mark.parametrize("truncated", [True, False])
+def test_model_response_validation_distinguishes_truncation_and_protocol(
+    truncated: bool,
+) -> None:
+    """输出截断与残缺工具调用分别报明确异常，正常响应通过校验。"""
+    if truncated:
+        message = AIMessage(
+            content="未完成正文", response_metadata={"finish_reason": "length"},
+        )
+        with pytest.raises(ModelOutputTruncatedError, match="最大长度"):
+            validate_model_response(message)
+        return
+    message = AIMessage(
+        content="",
+        response_metadata={"finish_reason": "tool_calls"},
+        invalid_tool_calls=[{"id": "bad", "name": "write_file", "args": "{", "error": "parse"}],
+    )
+    # 只有 invalid_tool_calls 时框架会直接结束图，必须在此给出明确的协议错误，
+    # 而不是让任务以“未返回有效回答”失败。
+    with pytest.raises(ModelProtocolError, match="无法解析"):
+        validate_model_response(message)
+    validate_model_response(
+        AIMessage(content="完成", response_metadata={"finish_reason": "stop"})
+    )
+
+
+def test_subagent_model_failure_is_converted_at_task_boundary() -> None:
+    """子智能体模型连接异常在 task 边界转换为可恢复结果，其他工具错误仍原样传播。"""
+    from langchain.agents.middleware.types import ToolCallRequest
+
+    def request(name: str) -> ToolCallRequest:
+        """构造只带工具名称的最小请求。"""
+        return ToolCallRequest(
+            tool_call={"name": name, "args": {}, "id": "call"}, tool=None, state={}, runtime=None,
+        )
+
+    converted = format_tool_error(ModelConnectionError("断连"), request("task"))
+    assert converted is not None and "子任务执行失败" in converted
+    assert "已经生成的文件保留" in converted
+    # 非 task 工具的同名异常不被吞掉。
+    assert format_tool_error(ModelConnectionError("断连"), request("execute")) is None
+    # 未列入可恢复分类的异常继续传播。
+    assert format_tool_error(RuntimeError("未知错误"), request("task")) is None
+
+
+async def test_one_worker_failure_does_not_cancel_the_other(tmp_path: Path) -> None:
+    """一个 Worker 失败后，另一个 Worker 的结果与文件仍然保留并交给 Tutor。"""
+    from langchain_core.tools import tool
+
+    principal, skills = prepare(tmp_path)
+    started: set[str] = set()
+    both = asyncio.Event()
+
+    @tool
+    async def rendezvous(name: str) -> str:
+        """B 制造业务失败，A 与 C 正常完成；三者都必须真实并发启动。"""
+        started.add(name)
+        if len(started) == 3:
+            both.set()
+        await asyncio.wait_for(both.wait(), 5)
+        if name == "B":
+            raise ToolException("测试依赖不可用")
+        return "完成"
+
+    cfg = replace(settings, skills_dir=skills)
+    agent = TutorAgent(model=ConcurrentModel(root=tmp_path), cfg=cfg)
+    agent.mcp_tools = [rendezvous]
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=5)
+    result = RunResult()
+    try:
+        events = [event async for event in agent.stream_run(
+            PreparedTurn(principal, [HumanMessage(content="并行执行")]), result, backend,
+        )]
+    finally:
+        await backend.close()
+
+    assert started == {"A", "B", "C"}
+    assert result.final_message is not None
+    # Tutor 同时收到成功与失败结果。
+    summary = str(result.final_message.content)
+    assert "阻塞" in summary and "完成" in summary
+    assert (principal.workspace_dir / "A.md").is_file()
+    assert (principal.workspace_dir / "C.md").is_file()
+    assert not (principal.workspace_dir / "B.md").exists()
+    failed = [data for kind, data in events
+              if kind == "progress" and data["name"] == "rendezvous" and data["state"] == "failed"]
+    assert failed and failed[0]["parent_call_id"] == "task-B"
+
+
+async def test_build_tutor_agent_registers_tools_explicitly(tmp_path: Path) -> None:
+    """Tutor 图内可见的工具来自显式注册与框架中间件，不存在隐式通用工具链路。"""
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+
+    class Model(FakeMessagesListChatModel):
+        """允许绑定工具的离线模型。"""
+
+        def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+            """复用既定响应。"""
+            return self
+
+    principal, skills = prepare(tmp_path)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    model = Model(responses=[AIMessage(content="完成")])
+    graph = build_tutor_agent(
+        model, model, backend=backend, principal=principal, result=RunResult(),
+        cfg=replace(settings, skills_dir=skills),
+    )
+    try:
+        names = {tool.name for tool in graph.nodes["tools"].bound.tools_by_name.values()}
+        # 项目内置工具：联网检索与视觉审核按配置显式注册。
+        assert {"web_search", "review"} <= names
+        # 框架中间件提供的工具，不能重复注册。
+        assert {"task", "write_todos", "ls", "read_file", "write_file", "edit_file",
+                "append_file", "glob", "grep", "execute"} <= names
+    finally:
+        await backend.close()
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "blocked"),
+    [
+        ("src/main.py", "ABS", True),
+        ("src/main.py", "./src/main.py", True),
+        ("src/a.py", "src/b.py", False),
+        ("src/main.py", "OUTSIDE", False),
+    ],
+)
+async def test_relative_and_absolute_paths_resolve_to_the_same_file(
+    tmp_path: Path, first: str, second: str, blocked: bool,
+) -> None:
+    """同一响应对同一物理文件的两次修改被拒绝，相对路径不以进程 cwd 解析。"""
+    from types import SimpleNamespace
+
+    from langchain.agents.middleware.types import ToolCallRequest
+
+    from app.chat.middleware.tool_guard import guard_tool_call
+
+    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
+    principal.workspace_dir.mkdir(parents=True)
+    other = {
+        "ABS": str(principal.workspace_dir / first),
+        "OUTSIDE": str(tmp_path / "outside" / first),
+    }.get(second, second)
+    state = {"messages": [AIMessage(content="", tool_calls=[
+        {"id": "a", "name": "write_file", "args": {"file_path": first, "content": "x"}},
+        {"id": "b", "name": "write_file", "args": {"file_path": other, "content": "y"}},
+    ])]}
+    request = ToolCallRequest(
+        tool_call={"id": "b", "name": "write_file", "args": {"file_path": other, "content": "y"}},
+        tool=None, state=state, runtime=SimpleNamespace(context=principal),
+    )
+
+    async def handler(_request: ToolCallRequest) -> AIMessage:
+        """模拟真实写入，只观察是否被预检拦截。"""
+        return AIMessage(content="executed")
+
+    result = await guard_tool_call.awrap_tool_call(request, handler)
+    assert (getattr(result, "status", None) == "error") is blocked
+
+
+async def test_snapshot_keeps_messages_created_after_summarization(tmp_path: Path) -> None:
+    """摘要后产生的新工具结果与最终回答持续进入有效快照，不被摘要事件永久锁定。"""
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+
+    from app.chat.messages import dump_messages, load_messages, validate_messages
+    from app.chat.stream import stream_graph
+
+    class Model(FakeMessagesListChatModel):
+        """允许绑定工具的离线模型。"""
+
+        def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+            """复用既定响应。"""
+            return self
+
+    principal, skills = prepare(tmp_path)
+    (principal.memory_dir).mkdir(parents=True, exist_ok=True)
+    (principal.memory_dir / "AGENTS.md").write_text("")
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=5)
+    # 工作预算压到历史长度以下，强制本轮先摘要再继续。
+    cfg = replace(settings, skills_dir=skills, text_model=replace(
+        settings.text_model, working_budget=24000,
+    ))
+    history: list[BaseMessage] = [HumanMessage(content="最初约束：必须保留")]
+    for index in range(4):
+        history += [
+            AIMessage(content="", tool_calls=[{"id": f"old{index}", "name": "write_file", "args": {
+                "file_path": str(principal.workspace_dir / f"old{index}.md"),
+                "content": "旧正文" * 900,
+            }}]),
+            ToolMessage(content="ok", tool_call_id=f"old{index}", name="write_file"),
+        ]
+    history.append(HumanMessage(content="现在写新文件"))
+    model = Model(responses=[
+        AIMessage(content="", tool_calls=[{"id": "new", "name": "write_file", "args": {
+            "file_path": str(principal.workspace_dir / "new.md"), "content": "新内容",
+        }}]),
+        AIMessage(content="最终回答：已完成"),
+    ])
+    summary = Model(responses=[AIMessage(content="摘要：保留最初约束")])
+    result = RunResult()
+    graph = build_tutor_agent(model, summary, backend=backend, principal=principal,
+                              result=result, cfg=cfg)
+    try:
+        async for _ in stream_graph(graph, history, result, max_steps=20,
+                                    context_window=cfg.text_model.context_window,
+                                    principal=principal):
+            pass
+        snapshot = result.context_messages
+        assert snapshot[0].additional_kwargs.get("lc_source") == "summarization"
+        # 摘要之后产生的工具结果与最终回答都必须在有效快照里。
+        assert any(isinstance(m, ToolMessage) and m.tool_call_id == "new" for m in snapshot)
+        assert result.final_message is not None and "最终回答" in str(result.final_message.content)
+        assert any("最终回答" in str(m.content) for m in snapshot)
+        validate_messages(load_messages(dump_messages(snapshot)))
+    finally:
+        await backend.close()
+
+
+@pytest.mark.parametrize(
+    "written",
+    ["/output/report.md", "output/report.md", "ABS"],
+)
+async def test_framework_normalized_virtual_path_writes_real_workspace_file(
+    tmp_path: Path, written: str,
+) -> None:
+    """框架规范化出的前导斜杠虚拟路径、相对路径与授权绝对路径写入同一真实文件。"""
+    principal, skills = prepare(tmp_path)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    target = principal.workspace_dir / "output/report.md"
+    (principal.workspace_dir / "output").mkdir(exist_ok=True)
+    path = str(target) if written == "ABS" else written
+    try:
+        result = await backend.awrite(path, "正文")
+        assert not result.error
+        assert target.read_text() == "正文"
+    finally:
+        await backend.close()
+
+
+@pytest.mark.parametrize("path", ["/etc/passwd", "/workspace/chat/u/c/x.cjs", "/skills/note.md"])
+async def test_virtual_alias_never_escapes_or_redirects_silently(
+    tmp_path: Path, path: str,
+) -> None:
+    """越界绝对路径与挂载别名既不改宿主机文件，也不静默重定向到工作区同名路径。"""
+    from app.chat.workspace import UnsafePathError
+
+    principal, skills = prepare(tmp_path)
+    (skills / "note.md").write_text("技能资料")
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    try:
+        with pytest.raises(UnsafePathError):
+            backend.write(path, "changed")
+        assert (skills / "note.md").read_text() == "技能资料"
+        assert "root" in Path("/etc/passwd").read_text()
+    finally:
+        await backend.close()

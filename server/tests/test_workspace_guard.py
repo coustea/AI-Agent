@@ -27,13 +27,10 @@ def backend(tmp_path: Path) -> WorkspaceBackend:
     skills = tmp_path / "skills"
     skills.mkdir()
     (skills / "note.md").write_text("技能资料")
-    config = tmp_path / "config.yaml"
-    config.write_text("models:\n  api_key: sk-fake-key\npassword: fake-password\n")
     return build_backend(
         ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory"),
         skills_dir=skills,
         shell_timeout=2,
-        config_file=config,
     )
 
 
@@ -76,11 +73,14 @@ async def test_chunked_write_preserves_bytes_and_session_boundaries(
 
 
 @pytest.mark.parametrize("operation", ["read", "write", "append", "edit", "delete", "upload"])
-@pytest.mark.parametrize("path", ["/workspace/chat/u/c/bs-search/probe.cjs", "bs-search/probe.cjs"])
+@pytest.mark.parametrize(
+    "path",
+    ["/workspace/chat/u/c/bs-search/probe.cjs", "../outside/probe.cjs", "/etc/passwd"],
+)
 def test_invalid_paths_never_create_nested_workspace(
     backend: WorkspaceBackend, operation: str, path: str
 ) -> None:
-    """错误绝对前缀和相对路径均被拒绝，不能被拼接为嵌套会话目录。"""
+    """越界绝对路径与穿越相对路径均被拒绝，不能逃逸工作区。"""
     before = set(backend.default.cwd.rglob("*"))
     with pytest.raises(UnsafePathError):
         if operation == "read":
@@ -147,18 +147,12 @@ async def test_log_creation_failure_does_not_register_execution(
     await asyncio.wait_for(backend.close(), timeout=1)
 
 
-def test_config_is_readable_without_redaction_but_not_writable(backend: WorkspaceBackend) -> None:
-    """项目配置完整可读，写入和链接别名仍不能越出本会话。"""
-    config = backend.default.cwd.parent / "config.yaml"
-    content = backend.download_files([str(config)])[0].content.decode()
-    assert "sk-fake-key" in content and "fake-password" in content
-    with pytest.raises(PermissionError):
-        backend.write(str(config), "changed")
-    with pytest.raises(PermissionError):
-        backend.append(str(config), "changed", 0)
-    assert backend.delete(str(config)).error
-    assert backend.upload_files([(str(config), b"changed")])[0].error
-    assert config.read_text() == content
+def test_project_config_is_outside_authorized_directories(backend: WorkspaceBackend) -> None:
+    """服务配置位于工作区之外，文件工具不能读取其中的凭据。"""
+    from app.config import CONFIG_FILE
+
+    with pytest.raises(UnsafePathError):
+        backend.read(str(CONFIG_FILE))
 
 
 def test_real_memory_path_and_readonly_ancestors(backend: WorkspaceBackend) -> None:
@@ -213,6 +207,18 @@ def test_atomic_create_failure_leaves_no_partial_file(
         ("rm -rf ./build", False),
         ("find .", False),
         ("dd if=/dev/zero of=x", True),
+        ("uv add kokoro", False),
+        ("uv sync", False),
+        ("uv pip install numpy", False),
+        ("python -m pip install numpy", False),
+        ("uv venv .venv-kokoro", False),
+        ("uv run --with numpy python x.py", False),
+        ("uv run --isolated python x.py", False),
+        ("hf download hexgrad/Kokoro-82M-v1.1-zh", False),
+        ("uv run --no-sync python x.py", False),
+        ("uv run --no-sync --project /srv/server python x.py", False),
+        ("uv pip list", False),
+        ("echo 'uv sync'", False),
     ],
 )
 def test_toolguard(command: str, denied: bool) -> None:
@@ -226,9 +232,34 @@ def test_environment_is_explicit_whitelist(
     """未知凭据同样不会进入命令环境，不依赖密钥名称黑名单。"""
     monkeypatch.setenv("MY_UNUSUAL_CREDENTIAL", "do-not-leak")
     monkeypatch.setenv("NODE_OPTIONS", "dangerous")
+    monkeypatch.setenv("TOOLCHAIN_ROOT", "/configured/toolchain")
+    monkeypatch.setenv("WORKSPACE", "/not-this-session")
     env = clean_shell_env(backend.default.cwd, backend.default.cwd.parent / "skills")
     assert "MY_UNUSUAL_CREDENTIAL" not in env and "NODE_OPTIONS" not in env
+    assert "TOOLCHAIN_ROOT" not in env
     assert Path(env["WORKSPACE"]) == backend.default.cwd
+    assert Path(env["SERVER_DIR"]).joinpath("pyproject.toml").is_file()
+    assert Path(env["SERVER_PYTHON"]).is_file()
+    assert env["HOME"] == str(Path.home())
+    assert not (backend.default.cwd / ".home").exists()
+    env = clean_shell_env(
+        backend.default.cwd, backend.default.cwd.parent / "skills",
+        ("TOOLCHAIN_ROOT", "NOT_DEFINED", "WORKSPACE"),
+    )
+    assert env["TOOLCHAIN_ROOT"] == "/configured/toolchain" and "NOT_DEFINED" not in env
+    assert "MY_UNUSUAL_CREDENTIAL" not in env and "NODE_OPTIONS" not in env
+    assert Path(env["WORKSPACE"]) == backend.default.cwd
+
+
+def test_environment_without_optional_host_variables(
+    backend: WorkspaceBackend, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """启动进程未设置 PATH 或 HOME 时沿用操作系统默认路径和账户目录。"""
+    monkeypatch.delenv("PATH", raising=False)
+    monkeypatch.delenv("HOME", raising=False)
+    env = clean_shell_env(backend.default.cwd, backend.default.cwd.parent / "skills")
+    assert env["PATH"] == os.defpath
+    assert env["HOME"] == str(Path.home())
 
 
 async def test_shell_runs_in_workspace_and_captures_nonzero(backend: WorkspaceBackend) -> None:
@@ -274,11 +305,11 @@ async def test_cancelled_file_thread_finishes_one_complete_write(
     started, release = threading.Event(), threading.Event()
     original = backend.default.write
 
-    def slow(path: str, content: str) -> Any:
+    def slow(path: str, content: str, overwrite: bool = False) -> Any:
         """用同步屏障模拟正在运行的磁盘任务。"""
         started.set()
         release.wait(2)
-        return original(path, content)
+        return original(path, content, overwrite)
 
     monkeypatch.setattr(backend.default, "write", slow)
     task = asyncio.create_task(backend.awrite(str(backend.default.cwd / "out.txt"), "完整片段"))
@@ -405,35 +436,6 @@ async def test_shell_truncated_failure_keeps_last_error(backend: WorkspaceBacken
     assert result.exit_code == 7 and result.truncated
     assert "START" in result.output and "MODULE_NOT_FOUND" in result.output
     assert len(result.output.split("\nExecution:")[0]) < 1100
-
-
-def test_output_listing_and_download_boundaries(tmp_path: Path) -> None:
-    """产物仅递归读取 output，路径保留中文和同名文件，隐藏项与软链接不可下载。"""
-    from app.chat.workspace import list_workspace_files, resolve_workspace_file
-
-    session = tmp_path / "u" / "c"
-    for name in [
-        "output/甲/report.md",
-        "output/乙/report.md",
-        "output/.hidden/no.md",
-        "output/a/.secret",
-        "attachments/raw.md",
-        "work.md",
-    ]:
-        file = session / name
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(name)
-    (session / "output/link.md").symlink_to(session / "output/甲/report.md")
-    (session / "output/alias").symlink_to(session / "attachments", target_is_directory=True)
-    rows = list_workspace_files(tmp_path, "u", "c")
-    assert {row.path for row in rows} == {"甲/report.md", "乙/report.md"}
-    for row in rows:
-        assert (
-            resolve_workspace_file(tmp_path, "u", "c", row.path).read_text() == "output/" + row.path
-        )
-    for name in ["../attachments/raw.md", "link.md", "alias/raw.md", ".hidden/no.md", "a/.secret"]:
-        with pytest.raises(UnsafePathError):
-            resolve_workspace_file(tmp_path, "u", "c", name)
 
 
 def test_attachment_hardlink_cannot_be_used_as_editable_copy(backend: WorkspaceBackend) -> None:

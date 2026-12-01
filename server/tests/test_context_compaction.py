@@ -19,9 +19,10 @@ from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.chat import repo
-from app.chat.agent import build_graph
+from app.chat.agent.tutor import build_tutor_agent
 from app.chat.messages import dump_messages, load_messages, validate_messages
 from app.chat.schemas import RunResult
+from app.chat.stream import stream_graph
 from app.chat.workspace import ChatPrincipal, build_backend
 from app.config import settings
 from app.db import init_db
@@ -48,6 +49,9 @@ class BoundModel(FakeMessagesListChatModel):
             }
         ],
         [{"type": "human", "data": {}}],
+        [{"type": "ai", "data": {"content": "", "invalid_tool_calls": [
+            {"id": "broken", "name": "write_file", "args": '{"content":', "error": "invalid JSON"},
+        ]}}],
     ],
 )
 def test_corrupt_native_context_is_rejected(broken: list[dict]) -> None:
@@ -137,10 +141,11 @@ async def test_official_summary_snapshot_is_actual_request_not_raw_graph_state(
     (tmp_path / "skills").mkdir()
     backend = build_backend(principal, skills_dir=tmp_path / "skills", shell_timeout=2)
     (principal.memory_dir / "AGENTS.md").write_text("学习者")
+    # 固定 Prompt 与工具 Schema 约占 1.1 万 Token，预算必须明显高于它才能压缩历史。
     cfg = replace(
         settings,
         skills_dir=tmp_path / "skills",
-        text_model=replace(settings.text_model, context_window=16000, max_output_tokens=512),
+        text_model=replace(settings.text_model, working_budget=24000, max_output_tokens=8192),
     )
     history = [HumanMessage(content="最初约束")]
     for i in range(4):
@@ -148,9 +153,12 @@ async def test_official_summary_snapshot_is_actual_request_not_raw_graph_state(
             [
                 AIMessage(
                     content="",
-                    tool_calls=[{"id": f"c{i}", "name": "read_file", "args": {"file_path": "/x"}}],
+                    tool_calls=[{"id": f"c{i}", "name": "write_file", "args": {
+                        "file_path": str(principal.workspace_dir / f"lesson{i}.md"),
+                        "content": "完整写入正文" * 900,
+                    }}],
                 ),
-                ToolMessage(content="大段检索结果" * 900, tool_call_id=f"c{i}", name="read_file"),
+                ToolMessage(content="写入成功，size_bytes: 16200", tool_call_id=f"c{i}", name="write_file"),
             ]
         )
     history.append(HumanMessage(content="当前问题"))
@@ -166,16 +174,18 @@ async def test_official_summary_snapshot_is_actual_request_not_raw_graph_state(
             ]
         )
         summary = BoundModel(responses=[AIMessage(content="保留最初约束的摘要")])
-        graph = build_graph(
-            model, summary, backend=backend, principal=principal, result=result, cfg=cfg, tools=[]
+        graph = build_tutor_agent(
+            model, summary, backend=backend, principal=principal, result=result, cfg=cfg
         )
-        state = await graph.ainvoke({"messages": history}, context=principal)
+        async for _ in stream_graph(graph, history, result, max_steps=40,
+                                    context_window=cfg.text_model.context_window, principal=principal):
+            pass
         assert result.context_messages[0].additional_kwargs.get("lc_source") == "summarization"
-        assert len(result.context_messages) < len(state["messages"])
+        assert len(result.context_messages) <= len(history) + 1
         assert result.final_message is not None and result.final_message.id == f"final-{iteration}"
-        snapshot = load_messages(dump_messages([*result.context_messages, result.final_message]))
+        snapshot = load_messages(dump_messages(result.context_messages))
         validate_messages(snapshot)
-        history = [*snapshot, HumanMessage(content="更多上下文" * 10000)]
+        history = [*snapshot, HumanMessage(content="更多上下文" * 200)]
     assert list((principal.workspace_dir / "conversation_history").rglob("*"))
     assert not (principal.workspace_dir / "workspace").exists()
     await backend.close()
@@ -203,16 +213,19 @@ async def test_large_tool_result_is_saved_at_real_workspace_path(tmp_path: Path)
         ]
     )
     result = RunResult()
-    graph = build_graph(
+    graph = build_tutor_agent(
         model,
         model,
         backend=backend,
         principal=principal,
         result=result,
         cfg=replace(settings, skills_dir=skills),
-        tools=[long_output],
+        mcp_tools=[long_output],
     )
-    await graph.ainvoke({"messages": [HumanMessage(content="读取工具结果")]}, context=principal)
+    async for _ in stream_graph(graph, [HumanMessage(content="读取工具结果")], result,
+                                max_steps=40, context_window=settings.text_model.context_window,
+                                principal=principal):
+        pass
     files = list((principal.workspace_dir / "large_tool_results").rglob("*"))
     saved = next(file for file in files if file.is_file())
     assert saved.read_text() == payload

@@ -128,8 +128,8 @@ def test_agent_layout_and_file_only_traceback(
     )
     with logger.contextualize(user_id="user-1", conversation_id="conv-1"):
         log(
-            "进行中",
-            '    参数：\n      command: echo {"中文": 1}',
+            "开始",
+            '参数：command=echo {"中文": 1}',
             agent_name="tutor",
             phase="tool",
             name="execute",
@@ -146,7 +146,7 @@ def test_agent_layout_and_file_only_traceback(
     file_text = path.read_text()
     for text in (terminal, file_text):
         assert (
-            "[userid=user-1] [conversationid=conv-1] [agent_name=tutor] [工具=运行命令 execute] 进行中"
+            '[tutor] [execute] 开始 · 参数：command=echo {"中文": 1} · u=user-1 · c=conv-1'
             in text
         )
         assert 'echo {"中文": 1}' in text
@@ -219,20 +219,28 @@ async def test_concurrent_trace_logs_keep_session_identity(
     finally:
         logger.remove(sink)
     text = path.read_text()
-    assert text.count("[userid=u1] [conversationid=c1]") == 2
-    assert text.count("[userid=u2] [conversationid=c2]") == 2
-    assert "[userid=u1] [conversationid=c2]" not in text
-    assert "call_c1" not in text and "call_c2" not in text
+    assert text.count("u=u1 · c=c1") == 2
+    assert text.count("u=u2 · c=c2") == 2
+    assert "u=u1 · c=c2" not in text
+    assert "call=call_c1 parent=-" in text and "call=call_c2 parent=-" in text
     assert "password=private" in text
     for conv in ("c1", "c2"):
         start, end = [frame for frame in frames if frame["call_id"] == "call_" + conv]
+        start_record = next(
+            record["message"]
+            for record in records
+            if record["extra"]["conversation_id"] == conv
+            and record["extra"]["action"] == "开始"
+        )
         terminal = next(
             record["message"]
             for record in records
             if record["extra"]["conversation_id"] == conv
-            and record["extra"]["action"].startswith("已完成")
+            and record["extra"]["action"].startswith("完成")
         )
-        assert "[工具=运行命令 execute]" in terminal
-        assert start["args"]["command"] in terminal
+        assert "[execute]" in terminal
+        assert "参数：" in start_record
+        assert "结果：" in terminal
+        assert start["args"]["command"] in start_record
         assert end["result"] in terminal and module.duration(end["elapsed_ms"]) in terminal
         assert ("c2" if conv == "c1" else "c1") not in terminal
