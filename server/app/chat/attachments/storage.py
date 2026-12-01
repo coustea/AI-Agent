@@ -14,9 +14,10 @@ from pathlib import Path
 
 import fitz
 from docx import Document as DocxDocument
+from docx.table import Table
 from PIL import Image, UnidentifiedImageError
 
-from app.chat.workspace import UnsafePathError, safe_join
+from app.chat.workspace import safe_join
 from app.config import settings
 from app.models import Attachment
 
@@ -60,27 +61,9 @@ def sanitize_filename(name: str) -> str:
     return cleaned[:120]
 
 
-def get_attachment_path(attachment: Attachment, workspace_root: Path | None = None) -> Path:
+def get_attachment_path(attachment: Attachment, workspace_root: Path) -> Path:
     """通过零信任 `safe_join` 将附件相对存储路径解析为受控宿主机物理路径。"""
-    root = (workspace_root or settings.chat_workspace_dir).resolve()
-    return safe_join(root, attachment.stored)
-
-
-def attachment_status(attachment: Attachment, workspace_root: Path | None = None) -> str:
-    """实时核查附件原件存在性与文本解析状态，供提示词如实标注附件健康度。"""
-    if attachment.ext.lower() not in SUPPORTED_EXTS:
-        return "unsupported"
-    try:
-        path = get_attachment_path(attachment, workspace_root)
-    except UnsafePathError:
-        return "read_failed"
-    if not path.exists():
-        return "original_missing"
-    if not path.is_file():
-        return "read_failed"
-    if attachment.extract_error:
-        return "extraction_failed"
-    return "available"
+    return safe_join(workspace_root, attachment.stored)
 
 
 def extract_document_text(ext: str, data: bytes) -> str:
@@ -102,11 +85,18 @@ def extract_document_text(ext: str, data: bytes) -> str:
     if low == ".docx":
         doc = DocxDocument(BytesIO(data))
         lines: list[str] = []
-        for p in doc.paragraphs:
-            text = p.text.strip()
+        # 段落与表格按原始顺序读取，否则表格会被移到文末并归入错误章节。
+        for block in doc.iter_inner_content():
+            if isinstance(block, Table):
+                for row in block.rows:
+                    cells = [cell.text.strip() for cell in row.cells]
+                    if any(cells):
+                        lines.append(" | ".join(cells))
+                continue
+            text = block.text.strip()
             if not text:
                 continue
-            style_name = (p.style.name or "").lower() if p.style else ""
+            style_name = (block.style.name or "").lower() if block.style else ""
             if style_name.startswith("heading "):
                 # DOCX 标题样式转换为相同层级的 Markdown 标题，保留长文档的章节边界。
                 tail = style_name.split()[-1]
@@ -114,11 +104,6 @@ def extract_document_text(ext: str, data: bytes) -> str:
                 lines.append(f"{'#' * level} {text}")
             else:
                 lines.append(text)
-        for table in doc.tables:
-            for row in table.rows:
-                cells = [c.text.strip() for c in row.cells]
-                if any(cells):
-                    lines.append(" | ".join(cells))
         return "\n".join(lines).strip()
 
     if low == ".doc":

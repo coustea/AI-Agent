@@ -18,14 +18,13 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import math
 import re
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from subprocess import TimeoutExpired
 
 from langchain_core.exceptions import (
     ModelAPIError,
@@ -35,20 +34,20 @@ from langchain_core.exceptions import (
 )
 from langchain_core.language_models import BaseChatModel
 from loguru import logger
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.chat.attachments import storage
 from app.chat.attachments.storage import InvalidUploadError
 from app.chat.attachments.vision import VisionClient
-from app.chat.messages import extract_message_text
-from app.chat.prompt import build_doc_planner_messages
+from app.chat.prompt import AttachmentBlockInput, build_doc_planner_messages
+from app.chat.workspace import UnsafePathError
 from app.config import settings
 from app.logger import error_reason
 from app.models import Attachment
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 _TOKEN_RE = re.compile(r"[a-z0-9_+#.-]+|[\u4e00-\u9fff]+", re.IGNORECASE)
-_JSON_OBJ_RE = re.compile(r"\{.*\}", re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -60,21 +59,18 @@ class DocumentChunk:
     body: str
 
 
-@dataclass(frozen=True)
-class SearchPlan:
-    """Stage 1 AI 检索规划器产出的专业术语关键词与优先片段编号。"""
+class SearchPlan(BaseModel):
+    """通过工具调用 Schema 校验的文档关键词与候选片段。"""
 
-    keywords: tuple[str, ...]
-    chunk_ids: tuple[int, ...]
+    model_config = ConfigDict(extra="forbid")
+    keywords: tuple[str, ...] = Field(max_length=8, description="来自文档的检索关键词")
+    chunk_ids: tuple[StrictInt, ...] = Field(max_length=6, description="当前目录地图中的片段编号")
 
-
-@dataclass(frozen=True)
-class PreparedAttachment:
-    """附件注入载荷；content 同时承载解析正文或状态说明。"""
-
-    attachment: Attachment
-    status: str
-    content: str
+    @field_validator("keywords")
+    @classmethod
+    def normalize_keywords(_cls: type[SearchPlan], value: tuple[str, ...]) -> tuple[str, ...]:
+        """去掉空关键词和重复术语，保留实际检索顺序。"""
+        return tuple(dict.fromkeys(word.strip() for word in value if word.strip()))
 
 
 def _tokenize(text: str) -> list[str]:
@@ -165,42 +161,6 @@ def build_document_map(chunks: list[DocumentChunk], max_chars: int = 3200) -> st
     return "\n".join(lines)
 
 
-def _parse_search_plan(raw_text: str, max_chunk_id: int) -> SearchPlan | None:
-    """读取规划 JSON，只接受字符串关键词数组和有效整数片段编号。"""
-    match = _JSON_OBJ_RE.search(raw_text)
-    if not match:
-        return None
-    try:
-        data: Any = json.loads(match.group(0))
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(data, dict):
-        return None
-
-    raw_keywords = data.get("keywords", [])
-    raw_chunk_ids = data.get("chunk_ids", [])
-    if not isinstance(raw_keywords, list) or not isinstance(raw_chunk_ids, list):
-        return None
-
-    keywords: list[str] = []
-    for item in raw_keywords:
-        if not isinstance(item, str):
-            continue
-        keyword = item.strip()
-        if keyword and keyword not in keywords:
-            keywords.append(keyword)
-
-    chunk_ids: list[int] = []
-    for chunk_id in raw_chunk_ids:
-        if type(chunk_id) is int and 1 <= chunk_id <= max_chunk_id and chunk_id not in chunk_ids:
-            # 仅采信真实存在的片段编号，忽略规划器越界或重复返回的章节引用。
-            chunk_ids.append(chunk_id)
-
-    if not keywords and not chunk_ids:
-        return None
-    return SearchPlan(keywords=tuple(keywords[:10]), chunk_ids=tuple(chunk_ids[:6]))
-
-
 async def plan_document_search(
     planner_model: BaseChatModel | None,
     *,
@@ -209,18 +169,24 @@ async def plan_document_search(
     doc_map: str,
     max_chunk_id: int,
 ) -> SearchPlan:
-    """Stage 1：调用 15 秒限时的轻量 AI 规划器生成检索词与目标片段；异常或未启用时平滑降级到词元+首尾片段。"""
+    """以已有工具调用能力生成类型化检索规划，失败时记录原因并使用本地检索。"""
     if planner_model is not None:
         messages = build_doc_planner_messages(filename=filename, question=question, doc_map=doc_map)
         deadline = asyncio.timeout(15)
         started = time.monotonic()
         try:
             async with deadline:
-                response = await planner_model.ainvoke(messages)
-            parsed = _parse_search_plan(extract_message_text(response.content), max_chunk_id)
-            if parsed is not None:
-                return parsed
+                plan = await planner_model.with_structured_output(
+                    SearchPlan, method="function_calling",
+                ).ainvoke(messages)
+            valid_ids = {int(value) for value in re.findall(r"^\[C(\d+)\]", doc_map, re.MULTILINE)}
+            if any(chunk_id not in valid_ids for chunk_id in plan.chunk_ids):
+                raise ValueError("检索规划引用了输入地图中不存在的片段")
+            if not plan.keywords and not plan.chunk_ids:
+                raise ValueError("检索规划没有有效关键词或片段")
+            return plan
         except (
+            ValueError,
             TimeoutError,
             ModelAPIError,
             ModelConnectionError,
@@ -322,7 +288,7 @@ async def _prepare_attachment(
     vision: VisionClient | None,
     planner_model: BaseChatModel | None,
     text_budget: int,
-) -> tuple[PreparedAttachment, tuple[str, str] | None]:
+) -> tuple[AttachmentBlockInput, tuple[str, str] | None]:
     """预处理单个附件但不修改 ORM，返回注入载荷及可选的待回写缓存。
 
     Args:
@@ -336,44 +302,51 @@ async def _prepare_attachment(
     Returns:
         注入载荷，以及需要回写时的 (text, extract_error)。
     """
-    status = storage.attachment_status(attachment, workspace_root)
-    if status in {"unsupported", "original_missing", "read_failed"}:
-        return (
-            PreparedAttachment(
-                attachment=attachment,
-                status=status,
-                content="附件原件缺失或不可读取，请勿假设其内容。",
-            ),
-            None,
-        )
+    block = AttachmentBlockInput(
+        filename=attachment.filename,
+        kind=attachment.kind,
+        path="",
+        status="available",
+        body="",
+    )
+    if attachment.ext.lower() not in storage.SUPPORTED_EXTS:
+        return replace(block, status="unsupported", body="附件格式不受支持。"), None
+    try:
+        # 只解析一次路径；非法路径不能在已降级为 read_failed 后又被重新解析并抛错。
+        path = storage.get_attachment_path(attachment, workspace_root)
+        block = replace(block, path=str(path))
+        if not path.is_file():
+            status = "read_failed" if path.exists() else "original_missing"
+            return replace(block, status=status, body="附件原件缺失或不可读取，请勿假设其内容。"), None
+    except (UnsafePathError, OSError):
+        return replace(block, status="read_failed", body="附件原件路径无效或不可读取。"), None
 
     if attachment.kind == storage.KIND_IMAGE:
         if attachment.text:
             # 已保存的解析结果直接复用，避免同一附件随追问重复调用视觉模型。
-            return PreparedAttachment(attachment=attachment, status="available", content=attachment.text), None
+            return replace(block, body=attachment.text), None
         if vision is None or not vision.enabled:
             error = "视觉模型未启用，无法解析图片（请检查 config.yaml 中 models.vision）"
-            return PreparedAttachment(attachment=attachment, status="vision_unavailable", content=error), (
+            return replace(block, status="vision_unavailable", body=error), (
                 "",
                 error,
             )
         try:
-            image_path = storage.get_attachment_path(attachment, workspace_root)
+            data = await asyncio.to_thread(path.read_bytes)
             analyzed = await vision.analyze_image(
-                image_path.read_bytes(), attachment.mime, attachment.filename, question
+                data, attachment.mime, attachment.filename, question
             )
             if not analyzed:
                 error = "视觉模型未返回有效内容"
-                return PreparedAttachment(
-                    attachment=attachment, status="extraction_failed", content=error
+                return replace(
+                    block, status="extraction_failed", body=error
                 ), ("", error)
-            return PreparedAttachment(attachment=attachment, status="available", content=analyzed), (
+            return replace(block, body=analyzed), (
                 analyzed,
                 "",
             )
         except (
-            FileNotFoundError,
-            PermissionError,
+            OSError,
             TimeoutError,
             ModelAPIError,
             ModelConnectionError,
@@ -387,7 +360,7 @@ async def _prepare_attachment(
                 attachment.filename,
                 error_reason(exc),
             )
-            return PreparedAttachment(attachment=attachment, status="extraction_failed", content=error), (
+            return replace(block, status="extraction_failed", body=error), (
                 "",
                 error,
             )
@@ -403,7 +376,11 @@ async def _prepare_attachment(
         from lxml.etree import XMLSyntaxError
 
         try:
-            data = storage.get_attachment_path(attachment, workspace_root).read_bytes()
+            data = await asyncio.to_thread(path.read_bytes)
+        except OSError:
+            # 读取与存在性检查之间文件仍可能被移走；瞬时 I/O 错误不写成永久解析缓存。
+            return replace(block, status="read_failed", body="附件原件已丢失或暂不可读取。"), None
+        try:
             text = await asyncio.to_thread(storage.extract_document_text, attachment.ext, data)
             update = (text, "")
         except (
@@ -414,6 +391,7 @@ async def _prepare_attachment(
             XMLSyntaxError,
             UnicodeError,
             InvalidUploadError,
+            TimeoutExpired,
         ) as exc:
             logger.opt(exception=exc).warning(
                 "文档文本提取未完成 att_id={} filename={}；原因：{}；影响：保留原件并标记解析失败",
@@ -421,29 +399,34 @@ async def _prepare_attachment(
                 attachment.filename,
                 error_reason(exc),
             )
-            extract_error = f"文档格式无法解析（{type(exc).__name__}）"
-            update = ("", extract_error)
+            # 转换超时不代表文件损坏，不缓存为永久格式错误，后续提问仍允许重试。
+            extract_error = (
+                "文档转换超时，请稍后重试"
+                if isinstance(exc, TimeoutExpired)
+                else f"文档格式无法解析（{type(exc).__name__}）"
+            )
+            update = None if isinstance(exc, TimeoutExpired) else ("", extract_error)
 
     if extract_error:
         return (
-            PreparedAttachment(
-                attachment=attachment,
+            replace(
+                block,
                 status="extraction_failed",
-                content=f"文档文本提取失败：{extract_error}",
+                body=f"文档文本提取失败：{extract_error}",
             ),
             update,
         )
     if not text:
         return (
-            PreparedAttachment(
-                attachment=attachment,
+            replace(
+                block,
                 status="empty",
-                content="文档无可提取文本（可能为纯扫描图片 PDF）。",
+                body="文档无可提取文本（可能为纯扫描图片 PDF）。",
             ),
             update,
         )
     if len(text) <= text_budget:
-        return PreparedAttachment(attachment=attachment, status="available", content=text), update
+        return replace(block, body=text), update
 
     chunks = split_document(text)
     doc_map = build_document_map(chunks)
@@ -465,7 +448,7 @@ async def _prepare_attachment(
         f"#### 文档目录概览\n{doc_map}\n\n"
         f"#### 召回正文片段\n" + "\n\n".join(section_blocks)
     )
-    return PreparedAttachment(attachment=attachment, status="available", content=composed), update
+    return replace(block, body=composed), update
 
 
 async def prepare_attachments(
@@ -476,8 +459,8 @@ async def prepare_attachments(
     workspace_root: Path,
     vision: VisionClient | None = None,
     planner_model: BaseChatModel | None = None,
-) -> list[PreparedAttachment]:
-    """并发预处理当轮全部附件，随后在单个 `AsyncSession` 上顺序写入文档提取和图片分析结果。"""
+) -> list[AttachmentBlockInput]:
+    """并发解析附件、顺序回写缓存，直接返回本轮提示词所需的附件块。"""
     if not attachments:
         return []
     text_budget = max(4000, settings.chat.max_extract_chars // len(attachments))
@@ -497,15 +480,13 @@ async def prepare_attachments(
             )
             for attachment in attachments
         ]
-    prepared: list[PreparedAttachment] = []
+    prepared: list[AttachmentBlockInput] = []
     # 按输入顺序在主协程回写；任一任务失败时 TaskGroup 会先取消并回收兄弟协程。
-    for task in tasks:
+    for attachment, task in zip(attachments, tasks, strict=True):
         item, db_update = task.result()
         if db_update is not None:
-            new_text, new_error = db_update
-            item.attachment.text = new_text
-            item.attachment.extract_error = new_error
-            session.add(item.attachment)
+            attachment.text, attachment.extract_error = db_update
+            session.add(attachment)
         prepared.append(item)
     await session.flush()
     return prepared

@@ -24,7 +24,7 @@ CONSOLE_FORMAT = (
 FILE_FORMAT = "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level:<8} | {name}:{function}:{line} - {message}"
 
 _UVICORN_LOGGERS: tuple[str, ...] = ("uvicorn", "uvicorn.error", "uvicorn.access", "fastapi")
-_NOISY_LOGGERS: tuple[str, ...] = ("httpx", "httpcore", "urllib3", "openai", "watchfiles")
+_NOISY_LOGGERS: tuple[str, ...] = ("httpx", "httpcore", "urllib3", "openai")
 
 
 def error_reason(exc: BaseException) -> str:
@@ -54,23 +54,19 @@ def error_reason(exc: BaseException) -> str:
 
 
 def _format_trace(record: dict[str, Any]) -> None:
-    """补齐 Agent 前缀，保留原始消息及不含局部变量的完整异常链。"""
+    """为 Agent 日志组装单行事件，补齐会话身份并保留完整异常链。"""
     extra = record["extra"]
     if extra.get("agent_trace"):
-        name = extra.get("call_name", "")
-        kind = extra.get("phase", "")
-        if name == "summary":
-            label = "摘要"
-        elif kind == "model":
-            label = "模型"
-        else:
-            label = f"工具={name}" if name else "输入"
-        record["message"] = (
-            f"[userid={extra.get('user_id', '-')}] "
-            f"[conversationid={extra.get('conversation_id', '-')}] "
-            f"[agent_name={extra.get('agent_name', '-')}] "
-            f"[{label}] {extra.get('action', '')}" + record["message"]
-        ).rstrip()
+        agent = str(extra.get("agent_name") or "-").removesuffix("_summary")
+        label = extra.get("call_label") or ""
+        head = f"[{agent}]" + (f" [{label}]" if label else "")
+        body = str(record["message"]).strip()
+        line = f"{head} {extra.get('action', '')}" + (f" · {body}" if body else "")
+        user_id = str(extra.get("user_id") or "")
+        conversation_id = str(extra.get("conversation_id") or "")
+        if user_id or conversation_id:
+            line += f" · u={user_id[:8] or '-'} · c={conversation_id[:8] or '-'}"
+        record["message"] = line.rstrip()
     elif extra.get("user_id") or extra.get("conversation_id"):
         record["message"] = (
             f"[userid={extra.get('user_id', '-')}] "
@@ -86,9 +82,9 @@ def _log_format(record: dict[str, Any], *, console: bool) -> str:
     template = CONSOLE_FORMAT if console else FILE_FORMAT
     if record["extra"].get("agent_trace"):
         template = (
-            "<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> | <level>{level:<8}</level> | {message}"
+            "<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green>  <level>{level:<7}</level>  {message}"
             if console
-            else "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level:<8} | {message}"
+            else "{time:YYYY-MM-DD HH:mm:ss.SSS}  {level:<7}  {message}"
         )
     return template + ("\n" if console else "\n{extra[exception_text]}")
 

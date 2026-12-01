@@ -9,7 +9,6 @@ from loguru import logger
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.chat.workspace import safe_join
-from app.config import settings
 from app.db import utcnow
 from app.models import LearnerProfile
 from app.profile.schemas import LearnerProfileResp, LearnerProfileUpdateReq
@@ -32,9 +31,9 @@ _STYLE_LABELS: dict[str, str] = {
 }
 
 
-def user_agents_md_path(user_id: str, memory_root: Path | None = None) -> Path:
+def user_agents_md_path(user_id: str, memory_root: Path) -> Path:
     """返回用户专属 AGENTS.md 物理路径（供 DeepAgents MemoryMiddleware 加载）。"""
-    return safe_join(memory_root or settings.memory_dir, user_id) / "AGENTS.md"
+    return safe_join(memory_root, user_id) / "AGENTS.md"
 
 
 def _clean_tags(items: list[str], limit: int) -> list[str]:
@@ -121,7 +120,6 @@ async def _get_or_create(session: AsyncSession, user_id: str) -> LearnerProfile:
     profile = LearnerProfile(user_id=user_id, updated_at=utcnow())
     session.add(profile)
     await session.commit()
-    await session.refresh(profile)
     return profile
 
 
@@ -138,7 +136,7 @@ async def ensure_memory(session: AsyncSession, user_id: str, memory_root: Path) 
 async def sync_memory_from_disk(
     session: AsyncSession,
     user_id: str,
-    memory_root: Path | None = None,
+    memory_root: Path,
 ) -> tuple[LearnerProfile, Path]:
     """确保用户 `AGENTS.md` 存在，并将运行期通过 `edit_file` 修改的记忆段落回写至 MySQL。"""
     profile = await _get_or_create(session, user_id)
@@ -155,7 +153,6 @@ async def sync_memory_from_disk(
         profile.updated_at = utcnow()
         session.add(profile)
         await session.commit()
-        await session.refresh(profile)
         logger.info("同步长期记忆至数据库 user_id={} chars={}", user_id, len(notes))
     return profile, path
 
@@ -163,7 +160,7 @@ async def sync_memory_from_disk(
 async def get_learner_profile(
     session: AsyncSession,
     user_id: str,
-    memory_root: Path | None = None,
+    memory_root: Path,
 ) -> LearnerProfileResp:
     """同步磁盘最新记忆后返回完整学习者画像。"""
     profile, _ = await sync_memory_from_disk(session, user_id, memory_root)
@@ -174,7 +171,7 @@ async def update_learner_profile(
     session: AsyncSession,
     user_id: str,
     req: LearnerProfileUpdateReq,
-    memory_root: Path | None = None,
+    memory_root: Path,
 ) -> LearnerProfileResp:
     """更新学习者画像并即时覆写 /memory/AGENTS.md 供下一轮 Agent 生效。"""
     profile = await _get_or_create(session, user_id)
@@ -188,7 +185,6 @@ async def update_learner_profile(
     profile.updated_at = utcnow()
     session.add(profile)
     await session.commit()
-    await session.refresh(profile)
 
     path = user_agents_md_path(user_id, memory_root)
     path.parent.mkdir(parents=True, exist_ok=True)

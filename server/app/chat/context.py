@@ -11,9 +11,8 @@ from langchain_core.messages import BaseMessage
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.chat.attachments.pipeline import prepare_attachments
-from app.chat.attachments.storage import get_attachment_path
 from app.chat.attachments.vision import VisionClient
-from app.chat.prompt import AttachmentBlockInput, build_user_message
+from app.chat.prompt import build_user_message
 from app.chat.workspace import ChatPrincipal
 from app.models import Attachment
 
@@ -66,15 +65,6 @@ async def prepare_turn(
     current = build_user_message(
         today=datetime.now().strftime("%Y-%m-%d"),
         question=question,
-        attachments=[
-            AttachmentBlockInput(
-                filename=item.attachment.filename,
-                kind=item.attachment.kind,
-                path=str(get_attachment_path(item.attachment, workspace_root)),
-                status=item.status,
-                body=item.content,
-            )
-            for item in prepared
-        ],
+        attachments=prepared,
     )
     return PreparedTurn(principal, [*history, current], enable_thinking)

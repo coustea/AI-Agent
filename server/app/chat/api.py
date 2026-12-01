@@ -18,7 +18,7 @@ from app.chat.schemas import (
     StartRunReq,
 )
 from app.chat.service import ChatService
-from app.chat.workspace import UnsafePathError, guess_mime
+from app.chat.workspace import UnsafePathError
 from app.config import settings
 from app.db import get_session
 from app.response import SSE_HEADERS, fail, ok, sse_with_heartbeat
@@ -234,48 +234,36 @@ async def download_attachment(
     )
 
 
-@router.get("/workspaces/{conversation_id}/files")
-async def list_workspace(
+@router.get("/conversations/{conversation_id}/outputs")
+async def list_outputs(
     conversation_id: str,
     session: AsyncSession = Depends(get_session),
     service: ChatService = Depends(get_chat_service),
 ) -> JSONResponse:
-    """递归列出指定会话 output 目录内的产物文件。"""
-    identity = get_current_user()
-    try:
-        files = await service.list_workspace(
-            session, user_id=identity.user_id, conversation_id=conversation_id
-        )
-    except UnsafePathError:
-        return fail(400, "会话 ID 不合法")
-    return ok(files)
+    """读取当前会话 output 目录内的产物列表。"""
+    return ok(await service.list_outputs(
+        session, user_id=get_current_user().user_id, conversation_id=conversation_id,
+    ))
 
 
-@router.get("/workspaces/{conversation_id}/files/{filename:path}", response_model=None)
-async def download_workspace(
+@router.get("/conversations/{conversation_id}/outputs/{file_path:path}", response_model=None)
+async def output_content(
     conversation_id: str,
-    filename: str,
+    file_path: str,
     session: AsyncSession = Depends(get_session),
     service: ChatService = Depends(get_chat_service),
 ) -> FileResponse | JSONResponse:
-    """校验归属与路径安全后下载或预览工作区产物文件。"""
-    identity = get_current_user()
+    """鉴权后按路径传输 output 成品，复用 FileResponse 的 MIME、Range 和下载支持。"""
     try:
-        path = await service.get_workspace_file(
-            session,
-            user_id=identity.user_id,
-            conversation_id=conversation_id,
-            filename=filename,
+        path, mime = await service.get_output_file(
+            session, user_id=get_current_user().user_id,
+            conversation_id=conversation_id, file_path=file_path,
         )
     except UnsafePathError:
-        return fail(400, "文件名不合法")
+        return fail(400, "产物路径不合法")
     except FileNotFoundError:
-        return fail(404, "文件不存在")
+        return fail(404, "产物不存在或文件已丢失")
     return FileResponse(
-        path=path,
-        media_type=guess_mime(filename),
-        filename=path.name,
-        headers={
-            "X-Content-Type-Options": "nosniff",
-        },
+        path, media_type=mime, filename=path.name,
+        headers={"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox"},
     )

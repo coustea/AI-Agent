@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
@@ -15,11 +15,12 @@ from loguru import logger
 from app.auth.api import router as auth_router
 from app.auth.security import AuthError
 from app.chat import repo as chat_repo
-from app.chat.agent import TutorAgent
+from app.chat.agent.tutor import TutorAgent
 from app.chat.api import router as chat_router
 from app.chat.attachments.storage import InvalidUploadError
 from app.chat.attachments.vision import VisionClient
 from app.chat.model import build_chat_model
+from app.chat.tools.mcp import load_mcp_tools
 from app.chat.service import (
     AgentUnavailableError,
     ChatService,
@@ -121,28 +122,35 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        """应用启动期初始化日志、建表并确保工作区与记忆目录存在，退出时冲洗日志队列。"""
+        """初始化数据库、目录与 MCP 连接，退出时先清理任务再释放连接和日志。"""
         log_file = setup_logger()
         ws_root.mkdir(parents=True, exist_ok=True)
         mem_root.mkdir(parents=True, exist_ok=True)
         if init_database:
             await init_db()
-        await chat_service.start()
-        logger.info(
-            "服务启动完成 app={} model={}/{} agent_enabled={} vision_enabled={} log_file={}",
-            settings.app_name,
-            settings.text_model.provider or "default",
-            settings.text_model.model_name or "unconfigured",
-            tutor.enabled,
-            vision.enabled,
-            log_file,
-        )
-        try:
-            yield
-        finally:
-            await chat_service.close()
-            logger.info("服务正在关闭 app={}", settings.app_name)
-            await logger.complete()
+        async with AsyncExitStack() as stack:
+            if agent is None:
+                tutor.mcp_tools = await stack.enter_async_context(load_mcp_tools())
+                logger.info(
+                    "MCP 工具已注册 count={} tools={}",
+                    len(tutor.mcp_tools), [tool.name for tool in tutor.mcp_tools],
+                )
+            await chat_service.start()
+            logger.info(
+                "服务启动完成 app={} model={}/{} agent_enabled={} vision_enabled={} log_file={}",
+                settings.app_name,
+                settings.text_model.provider or "default",
+                settings.text_model.model_name or "unconfigured",
+                tutor.enabled,
+                vision.enabled,
+                log_file,
+            )
+            try:
+                yield
+            finally:
+                await chat_service.close()
+        logger.info("服务正在关闭 app={}", settings.app_name)
+        await logger.complete()
 
     application = FastAPI(title=settings.app_name, lifespan=_lifespan)
     application.state.memory_root = mem_root
@@ -181,11 +189,17 @@ app = create_app()
 
 
 def main() -> None:
-    """命令行入口：使用 Uvicorn 启动服务并交由 Loguru 统一输出日志。"""
+    """以单进程启动后端服务，禁用文件监听、自动重载与多 Worker。"""
     import uvicorn
 
+    # 直接传应用实例：避免 Uvicorn 按导入字符串再次导入模块并重复构建应用。
     uvicorn.run(
-        "app.main:app", host=settings.host, port=settings.port, reload=False, log_config=None
+        app,
+        host=settings.host,
+        port=settings.port,
+        reload=False,
+        workers=1,
+        log_config=None,
     )
 
 
