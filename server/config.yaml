@@ -12,7 +12,7 @@ app:
 
 # ------------------------------ MySQL ----------------------------------------
 database:
-  url: "mysql+aiomysql://USER:PASSWORD@127.0.0.1:3306/agent"  # SQLAlchemy 异步连接 URL。
+  url: "mysql+aiomysql://root:Aa123456@127.0.0.1:3306/agent"  # SQLAlchemy 异步连接 URL。
   echo: false                    # 是否输出 SQLAlchemy 执行的 SQL。
   pool_size: 20                  # 连接池常驻连接数。
   max_overflow: 30               # 连接池允许临时超出的连接数。
@@ -33,8 +33,8 @@ agent:
     provider: "llamacpp"          # 模型供应商：spark / deepseek / llamacpp。
     base_url: "http://127.0.0.1:18080/v1"  # OpenAI 兼容 API 地址。
     api_key: "local"              # 服务端 API Key；不要返回给前端或提交到公开仓库。
-    model: "qwen3-coder-30b"       # 后端固定使用的模型 ID。
-    input_modalities: ["text"]     # 模型输入能力；视觉模型改为 ["text", "image"]，必须与实际模型能力一致。
+    model: "gemma-4"       # 后端固定使用的模型 ID。
+    input_modalities: ["text","image"]     # 模型输入能力；视觉模型改为 ["text", "image"]，必须与实际模型能力一致。
     temperature: 0.2               # 默认采样温度；DeepSeek 思考模式可能忽略此参数。
     max_output_tokens: 8192        # 单次模型响应最大输出 Token；Tutor/Explorer/Worker/摘要共用。
     request_timeout: 120.0         # HTTP 请求连接和读取超时（秒）。
@@ -60,7 +60,6 @@ agent:
     model_retries: 1               # 可恢复模型异常的额外重试次数；1 表示最多尝试 2 次。
     run_timeout: 14400.0           # 单次 Agent 整轮执行的最长时间（秒）。
     shell_timeout: 7200            # 单次 Bash 命令的默认超时时间（秒）。
-    shell_env_passthrough: []      # 允许额外传递给 Shell 的宿主环境变量名称列表。
 
   # 独立视觉审核模型；不参与主对话模型思考开关。
   vision:

@@ -1,3 +1,4 @@
+
 """装配只读文件检索与联网搜索的 Explorer 子智能体。"""
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from langchain_core.tools import BaseTool
 from app.chat.middleware.context import RequestContextEditingMiddleware, ToolHistoryEdit
 from app.chat.middleware.multimodal import MultimodalInputMiddleware
 from app.chat.middleware.summary import build_summary_middleware, get_context_budget
-from app.chat.middleware.tokens import TokenMiddleware, count_context_tokens
+from app.chat.middleware.tokens import TokenMiddleware
 from app.chat.middleware.tool_guard import guard_tool_call
 from app.chat.middleware.tool_result import ToolResultMiddleware
 from app.chat.middleware.trace import TraceMiddleware
@@ -28,7 +29,6 @@ from app.chat.schemas import RunResult
 from app.chat.tools.search import build_web_search
 from app.chat.workspace import ChatPrincipal, WorkspaceBackend
 from app.config import AppSettings
-
 
 def build_explorer_agent(
     model: BaseChatModel,
@@ -40,27 +40,21 @@ def build_explorer_agent(
     cfg: AppSettings,
     paths: str,
 ) -> SubAgent:
-    """创建只读检索智能体，负责文件检索、联网搜索与信息归纳。
+    """创建只读检索智能体，负责文件检索、联网搜索与信息归纳。"""
 
-    Args:
-        model: 本轮选定的共享模型客户端。
-        summary_model: 滚动摘要使用的共享模型客户端。
-        backend: 当前会话的工作区后端。
-        principal: 运行身份及授权目录。
-        result: 本轮观测结果，不由子代理捕获主上下文。
-        cfg: 模型调用限额、重试及上下文配置。
-        paths: 本轮工作区路径提示块。
-
-    Returns:
-        含独立中间件实例的 Explorer 定义，由 SubAgentMiddleware 编译。
-    """
-    # Explorer 与 Tutor、Worker 共用同一模型输出上限和上下文工作预算。
     budget = get_context_budget(cfg)
     prompt = load_prompt("agents/explorer")
+
+    # Explorer 的文件操作只读。
     readonly_backend = backend.for_subagent(principal, readonly=True)
 
+    # 摘要归档需要写入会话工作区，但不允许访问长期记忆。
+    summary_backend = backend.for_subagent(principal, readonly=False)
+
     tools: list[BaseTool] = [
-        *(tool for tool in (build_web_search(cfg),) if tool is not None),
+        tool
+        for tool in (build_web_search(cfg),)
+        if tool is not None
     ]
 
     middleware: list[AgentMiddleware] = [
@@ -68,43 +62,57 @@ def build_explorer_agent(
             run_limit=cfg.agent.execution.max_steps,
             exit_behavior="error",
         ),
-        # 仅允许读取和检索文件，不提供写入与命令执行工具。
+
+        # 只提供读取和检索工具，不提供写入和 Shell。
         FilesystemMiddleware(
             backend=readonly_backend,
             tools=["ls", "read_file", "glob", "grep"],
         ),
+
         PatchToolCallsMiddleware(),
         UnsupportedContentMiddleware(),
+
+        # 先清理历史工具结果，再执行滚动摘要。
         RequestContextEditingMiddleware(
             edits=[
                 ToolHistoryEdit(
-                    trigger=int(budget * cfg.agent.context.tool_clear_ratio),
+                    trigger=max(
+                        1,
+                        int(budget * cfg.agent.context.tool_clear_ratio),
+                    ),
                     keep=cfg.agent.context.tool_results_keep,
                     clear_tool_inputs=True,
                 )
             ],
-            token_counter=count_context_tokens,
         ),
+
         build_summary_middleware(
             summary_model,
             name="explorer",
-            # Explorer 工具只读，但摘要归档需要写入；用工作区权限视图而不是 Tutor 的完整后端，
-            # 这样归档落在会话工作区，不获得长期记忆访问权。
-            backend=backend.for_subagent(principal, readonly=False),
+            backend=summary_backend,
             cfg=cfg,
         ),
+
         ModelRetryMiddleware(
             max_retries=cfg.agent.execution.model_retries,
             retry_on=RETRY_ERRORS,
             on_failure="error",
         ),
-        TraceMiddleware("explorer", result=result, principal=principal),
+
+        TraceMiddleware(
+            "explorer",
+            result=result,
+            principal=principal,
+        ),
+
         ModelRefusalMiddleware(),
+
         MultimodalInputMiddleware(
             workspace_root=principal.workspace_dir,
             max_image_bytes=cfg.chat.max_attachment_bytes,
             enabled=cfg.agent.llm.supports_images,
         ),
+
         TokenMiddleware("explorer"),
         ToolResultMiddleware(),
         guard_tool_call,

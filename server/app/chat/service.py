@@ -63,7 +63,7 @@ from app.chat.workspace import (
     resolve_output_file,
     safe_join,
 )
-from app.config import settings
+from app.config import AppSettings, settings
 from app.db import session_scope, utcnow
 from app.logger import error_reason
 from app.models import AgentRun, Attachment, CommandExecution, Conversation, Message, RunEvent
@@ -183,14 +183,20 @@ class ChatService:
         vision: VisionClient | None = None,
         planner_model: BaseChatModel | None = None,
         max_attachments_per_message: int | None = None,
+        cfg: AppSettings | None = None,
     ) -> None:
         """保存业务依赖、配置及当前进程负责的后台任务；会话占用由数据库约束保证。"""
         self._agent = agent
-        self._workspace_root = (workspace_root or settings.chat_workspace_dir).resolve()
-        self._memory_root = (memory_root or settings.memory_dir).resolve()
+        self.cfg = cfg or agent.cfg or settings
+        self._workspace_root = (workspace_root or self.cfg.chat_workspace_dir).resolve()
+        self._memory_root = (memory_root or self.cfg.memory_dir).resolve()
         self._vision = vision
         self._planner_model = planner_model
-        self._max_attachments = max_attachments_per_message or settings.chat.max_attachments_per_message
+        self._max_attachments = (
+            self.cfg.chat.max_attachments_per_message
+            if max_attachments_per_message is None
+            else max_attachments_per_message
+        )
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._closing = False
 
@@ -210,7 +216,7 @@ class ChatService:
         conversation = await repo.create_conversation(session, user_id, title)
         await session.commit()
         response = ConversationResp.model_validate(conversation, from_attributes=True)
-        response.context_window = settings.agent.context.context_window
+        response.context_window = self.cfg.agent.context.context_window
         return response
 
     async def list_conversations(
@@ -230,7 +236,7 @@ class ChatService:
         responses: list[ConversationResp] = []
         for conversation in rows:
             response = ConversationResp.model_validate(conversation, from_attributes=True)
-            response.context_window = settings.agent.context.context_window
+            response.context_window = self.cfg.agent.context.context_window
             responses.append(response)
         return responses
 
@@ -525,7 +531,7 @@ class ChatService:
         memory_path = None
         memory_before = None
         stage, stage_started = "会话初始化", started
-        deadline = asyncio.timeout(settings.agent.execution.run_timeout)
+        deadline = asyncio.timeout(self.cfg.agent.execution.run_timeout)
         run_log = logger.bind(user_id=conversation.user_id, conversation_id=conversation.id)
         run_log.info("对话开始 run_id={} 问题长度={}", run_id, len(user_message.content))
 
@@ -562,8 +568,9 @@ class ChatService:
                     safe_join(self._workspace_root, conversation.user_id, conversation.id), memory_path.parent,
                 )
                 backend = build_backend(
-                    principal, skills_dir=settings.skills_dir, shell_timeout=settings.agent.execution.shell_timeout,
-                    shell_env_passthrough=settings.agent.execution.shell_env_passthrough,
+                    principal,
+                    skills_dir=self.cfg.skills_dir,
+                    shell_timeout=self.cfg.agent.execution.shell_timeout,
                     record_execution=partial(self.record_execution, run_id),
                 )
                 stage, stage_started = "附件准备", time.monotonic()
@@ -572,7 +579,7 @@ class ChatService:
                         session, principal=principal, history=history, question=user_message.content,
                         attachments=attachments, workspace_root=self._workspace_root,
                         vision=self._vision, planner_model=self._planner_model,
-                        supports_images=(self._agent.cfg if isinstance(self._agent, TutorAgent) else settings).agent.llm.supports_images,
+                        supports_images=self.cfg.agent.llm.supports_images,
                         enable_thinking=enable_thinking,
                     )
                 await emit("progress", {
@@ -609,9 +616,9 @@ class ChatService:
             result.status = STATUS_FAILED
             result.error, retryable = format_run_error(exc)
             if deadline.expired():
-                result.error = f"本轮任务超过 {settings.agent.execution.run_timeout:g} 秒时限，已有文件保留，可发送新指令继续"
+                result.error = f"本轮任务超过 {self.cfg.agent.execution.run_timeout:g} 秒时限，已有文件保留，可发送新指令继续"
                 retryable = True
-            reason = f"整轮执行达到 {settings.agent.execution.run_timeout:g} 秒上限" if deadline.expired() else error_reason(exc)
+            reason = f"整轮执行达到 {self.cfg.agent.execution.run_timeout:g} 秒上限" if deadline.expired() else error_reason(exc)
             run_log.opt(exception=exc).error(
                 "对话执行终止\n    原因：{}\n    发生阶段：{}\n    整轮耗时：{:.2f} 秒\n    阶段耗时：{:.2f} 秒\n    异常类型：{}",
                 reason, stage, time.monotonic() - started, time.monotonic() - stage_started, type(exc).__name__,
@@ -620,19 +627,36 @@ class ChatService:
         finally:
             async def finalize() -> None:
                 """等待实际资源释放与回答保存，再原子发布终态。"""
-                phase = "资源清理"
-                save_deadline = None
-                try:
-                    if backend is not None:
+                if backend is not None:
+                    try:
                         await backend.close()
-                    phase = "结果保存"
-                    save_deadline = asyncio.timeout(10)
+                    except Exception as exc:
+                        # 清理失败不能阻止已有回答和上下文快照落库。
+                        run_log.opt(exception=exc).error(
+                            "工作区资源清理未完成；原因：{}", error_reason(exc)
+                        )
+
+                save_deadline = asyncio.timeout(10)
+                try:
                     async with save_deadline:
-                        await self.save_result(conversation, result, user_message_id=user_message.id, regenerate=regenerate)
+                        await self.save_result(
+                            conversation,
+                            result,
+                            user_message_id=user_message.id,
+                            regenerate=regenerate,
+                        )
                 except Exception as exc:
-                    reason = f"{phase}达到 10 秒等待上限" if save_deadline is not None and save_deadline.expired() else error_reason(exc)
-                    run_log.opt(exception=exc).error("{}未完成；原因：{}", phase, reason)
-                    result.status, result.message_id, result.error = STATUS_FAILED, 0, "保存或清理对话结果失败"
+                    reason = (
+                        "结果保存达到 10 秒等待上限"
+                        if save_deadline.expired()
+                        else error_reason(exc)
+                    )
+                    run_log.opt(exception=exc).error("结果保存未完成；原因：{}", reason)
+                    result.status, result.message_id, result.error = (
+                        STATUS_FAILED,
+                        0,
+                        "保存对话结果失败",
+                    )
                 if memory_path is not None and memory_before is not None:
                     profile_deadline = asyncio.timeout(5)
                     try:
@@ -651,12 +675,18 @@ class ChatService:
                     pending.append(RunEvent(run_id=run_id, name="done", data={
                         "message_id": result.message_id, "status": result.status, "elapsed_ms": result.elapsed_ms,
                         "thinking_ms": result.thinking_ms, "context_tokens": result.context_tokens,
-                        "context_window": settings.agent.context.context_window, "context_breakdown": result.context_breakdown,
+                        "context_window": self.cfg.agent.context.context_window, "context_breakdown": result.context_breakdown,
                         "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
                         "total_tokens": result.total_tokens, "cached_tokens": result.cached_tokens,
                         "model_calls": result.model_calls, "peak_concurrency": result.peak_concurrency,
                         "tool_calls": result.tool_calls or None,
-                        "usage_complete": sum(item.get("usage_calls", 0) for item in result.model_usage.values()) == result.model_calls,
+                        "usage_complete": (
+                            result.model_calls > 0
+                            and sum(
+                                item.get("usage_calls", 0)
+                                for item in result.model_usage.values()
+                            ) == result.model_calls
+                        ),
                     }))
                 elif result.error:
                     pending.append(RunEvent(run_id=run_id, name="error", data={"message": result.error, "retryable": False}))

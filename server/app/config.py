@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
 import yaml
-from pydantic import ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError, model_validator
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 SERVER_DIR = Path(__file__).resolve().parents[1]
 CONFIG_FILE = SERVER_DIR / "config.yaml"
@@ -35,7 +35,6 @@ RetryCount = Annotated[int, Field(strict=True, ge=0)]
 Seconds = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
 Ratio = Annotated[float, Field(strict=True, gt=0, lt=1)]
 Temperature = Annotated[float, Field(strict=True, ge=0, le=2, allow_inf_nan=False)]
-EnvName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 ModelProvider = Literal["spark", "deepseek", "llamacpp"]
 
 
@@ -137,8 +136,6 @@ class ExecutionSettings(AgentSection):
     run_timeout: Seconds = 14400
     # 单次 Shell 命令的默认超时时间（秒）。
     shell_timeout: PositiveInt = 7200
-    # 允许额外传递给 Shell 的宿主环境变量名称。
-    shell_env_passthrough: list[EnvName] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

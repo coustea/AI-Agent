@@ -96,6 +96,11 @@ async def init_db() -> None:
     logger.info("数据库连通性校验与表结构初始化完成")
 
 
+async def close_db() -> None:
+    """释放应用生命周期持有的数据库连接池。"""
+    await engine.dispose()
+
+
 async def check_db_ready() -> None:
     """执行轻量级 SELECT 1 探活查询。"""
     async with engine.connect() as conn:
