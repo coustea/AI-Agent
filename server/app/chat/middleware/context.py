@@ -1,38 +1,47 @@
-"""上下文编辑策略：清理历史工具结果时保留可辨识的调用参数摘要。"""
+"""上下文编辑策略：按完整请求预算清理工具历史，并保留必要调用摘要。"""
 
 from __future__ import annotations
 
-from langchain.agents.middleware import ClearToolUsesEdit
-from langchain_core.messages import AIMessage
+from collections.abc import Sequence
+
+from langchain.agents.middleware import ClearToolUsesEdit, ContextEditingMiddleware
+from langchain.agents.middleware.context_editing import TokenCounter
+from langchain.agents.middleware.types import ModelRequest
+from langchain_core.messages import AIMessage, BaseMessage
 
 from app.chat.messages import preview_args
+from app.chat.middleware.summary import effective_messages
+from app.chat.middleware.tokens import count_context_tokens
+
+
+class RequestContextEditingMiddleware(ContextEditingMiddleware):
+    """让官方工具历史清理策略按当前模型请求的完整输入计算阈值。
+
+    官方 token_counter 不接收 ModelRequest，因此这里仅覆写请求计数器解析入口，
+    其余清理、配对和保留策略全部沿用 ContextEditingMiddleware。
+    """
+
+    def _resolve_token_counter(self, request: ModelRequest) -> TokenCounter:
+        def count(messages: Sequence[BaseMessage]) -> int:
+            history = effective_messages({**request.state, "messages": list(messages)})
+            return count_context_tokens(
+                history,
+                system_message=request.system_message,
+                tools=request.tools,
+            )
+
+        return count
 
 
 class ToolHistoryEdit(ClearToolUsesEdit):
-    """官方工具历史清理策略，但把参数替换为摘要而不是空对象。
-
-    官方实现把已清理调用的参数置为 `{}`。历史消息里出现大量空参数调用后，模型会模仿
-    这种形式，实际发起 `write_todos()`、`execute()`、`read_file()` 等空参数调用；同时
-    文件路径、命令与检索词一并丢失，模型无法据此判断哪些工作已经完成。这里沿用官方
-    的触发与保留策略，只把参数压缩成保留键名与短值的摘要。
-    """
+    """清理旧工具结果时保留工具名和短参数，避免留下空参数调用样例。"""
 
     def _build_cleared_tool_input_message(
         self,
         message: AIMessage,
         tool_call_id: str,
     ) -> AIMessage:
-        """清理目标调用的长参数，保留工具名、键名与路径等短值。
-
-        Args:
-            message: 包含被清理工具调用的助手消息。
-            tool_call_id: 正在清理结果对应的工具调用标识。
-
-        Returns:
-            参数已压缩为摘要、并带上清理标记的助手消息。
-        """
         cleared = super()._build_cleared_tool_input_message(message, tool_call_id)
-        # 从原始消息取回参数：父类已经把它们替换成空对象。
         calls = [
             {**call, "args": preview_args(call["name"], call["args"])}
             if call.get("id") == tool_call_id

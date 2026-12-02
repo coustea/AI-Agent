@@ -8,7 +8,6 @@ from deepagents.middleware.skills import SkillsMiddleware
 from deepagents.middleware.unsupported_content import UnsupportedContentMiddleware
 from langchain.agents.middleware import (
     AgentMiddleware,
-    ContextEditingMiddleware,
     ModelCallLimitMiddleware,
     ModelRefusalMiddleware,
     ModelRetryMiddleware,
@@ -16,7 +15,7 @@ from langchain.agents.middleware import (
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool
 
-from app.chat.middleware.context import ToolHistoryEdit
+from app.chat.middleware.context import RequestContextEditingMiddleware, ToolHistoryEdit
 from app.chat.middleware.filesystem import WorkspaceFilesystemMiddleware
 from app.chat.middleware.multimodal import MultimodalInputMiddleware
 from app.chat.middleware.summary import build_summary_middleware, get_context_budget
@@ -84,11 +83,11 @@ def build_worker_agent(
         ),
         WorkspaceFilesystemMiddleware(
             backend=worker_backend,
-            max_execute_timeout=cfg.agent.execution.run_timeout,
+            max_execute_timeout=cfg.agent.execution.shell_timeout,
         ),
         PatchToolCallsMiddleware(),
         UnsupportedContentMiddleware(),
-        ContextEditingMiddleware(
+        RequestContextEditingMiddleware(
             edits=[
                 ToolHistoryEdit(
                     trigger=int(budget * cfg.agent.context.tool_clear_ratio),
@@ -104,7 +103,6 @@ def build_worker_agent(
             # 使用 Worker 自己的权限视图归档摘要，不借用 Tutor 的完整后端。
             backend=worker_backend,
             cfg=cfg,
-            budget=budget,
         ),
         ModelRetryMiddleware(
             max_retries=cfg.agent.execution.model_retries,

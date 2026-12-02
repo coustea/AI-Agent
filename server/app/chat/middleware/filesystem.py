@@ -17,6 +17,7 @@ from langchain_core.tools import BaseTool, InjectedToolArg, StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.chat.workspace import FileWriteResult, WorkspaceBackend
+from app.config import settings
 
 WORKSPACE_EXECUTE_DESCRIPTION = (
     "在当前会话工作区执行非交互 Bash，一次等待最终结果；timeout 为本次命令秒数。"
@@ -75,7 +76,10 @@ class WorkspaceFilesystemMiddleware(FilesystemMiddleware):
 
     backend: WorkspaceBackend
 
-    def __init__(self, *, backend: WorkspaceBackend, max_execute_timeout: int = 14400) -> None:
+    def __init__(
+        self, *, backend: WorkspaceBackend,
+        max_execute_timeout: int = settings.agent.execution.shell_timeout,
+    ) -> None:
         """复用官方工具集，增加独立的追加入口与工作区执行说明。"""
         super().__init__(
             backend=backend,

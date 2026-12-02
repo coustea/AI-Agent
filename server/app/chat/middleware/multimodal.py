@@ -11,12 +11,13 @@ from pathlib import Path
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from app.chat.workspace import safe_join
 
 
 def _read_image(path: Path, mime: str, sha256: str, max_bytes: int) -> str:
+    """校验图片原件并生成供应商可识别的内联数据。"""
     data = path.read_bytes()
     if not data or len(data) > max_bytes:
         raise ValueError("图片为空或超过配置的大小限制")
@@ -36,6 +37,7 @@ class MultimodalInputMiddleware(AgentMiddleware):
         *,
         enabled: bool,
     ) -> None:
+        """限定本轮可读目录、图片大小和模型能力。"""
         self.workspace_root = workspace_root.resolve()
         self.max_image_bytes = max_image_bytes
         self.enabled = enabled
@@ -46,10 +48,24 @@ class MultimodalInputMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
+        """仅在需要视觉信息时展开原图，历史分析可通过后续助手消息复用。"""
+        last_answer = next(
+            (i for i, msg in reversed(list(enumerate(request.messages)))
+             if isinstance(msg, AIMessage) and msg.text.strip()), -1,
+        )
         messages = []
         changed = False
 
-        for message in request.messages:
+        for index, message in enumerate(request.messages):
+            old_file_read = isinstance(message, ToolMessage) and message.name == "read_file" and index < last_answer
+            if isinstance(message.content, list) and (not self.enabled or old_file_read):
+                blocks = [
+                    block for block in message.content
+                    if not isinstance(block, dict) or block.get("type") not in {"image_url", "image"}
+                ]
+                if len(blocks) != len(message.content):
+                    message = message.model_copy(update={"content": blocks or "原图请按文件路径重新读取或审核。"})
+                    changed = True
             refs = message.additional_kwargs.get("attachment_refs")
             if not isinstance(message, HumanMessage) or not isinstance(refs, list) or not refs:
                 messages.append(message)
@@ -61,10 +77,10 @@ class MultimodalInputMiddleware(AgentMiddleware):
                 else list(message.content)
             )
 
-            if not self.enabled:
+            if not self.enabled or index < last_answer:
                 content.append({
                     "type": "text",
-                    "text": "当前模型不支持图片输入；请使用支持视觉输入的模型重新提问。",
+                    "text": "需要复核原图时，使用附件路径和可用的视觉审核工具。",
                 })
             else:
                 for ref in refs:

@@ -149,6 +149,8 @@ class ContextSettings(AgentSection):
     context_window: PositiveInt = 65536
     # Agent 实际使用的最大输入预算；还会受 context_window 和输出预算共同约束。
     working_tokens: PositiveInt = 65536
+    # 为协议字段、工具 Schema 和 Token 估算误差预留的上下文比例。
+    safety_ratio: Ratio = 0.05
     # 工具历史清理时，最近保留多少条工具结果。
     tool_results_keep: PositiveInt = 3
     # 达到工作预算该比例时，开始清理较早的工具历史。
@@ -183,8 +185,11 @@ class AgentSettings(AgentSection):
         if self.llm.max_output_tokens >= self.context.context_window:
             raise ValueError("agent.llm.max_output_tokens 必须小于 agent.context.context_window")
 
-        # 为协议字段、工具 Schema 和估算误差预留 5% 安全空间。
-        available_input = int(self.context.context_window * 0.95) - self.llm.max_output_tokens
+        # 输入预算先扣除配置的安全空间，再预留模型最大输出 Token。
+        available_input = (
+            int(self.context.context_window * (1 - self.context.safety_ratio))
+            - self.llm.max_output_tokens
+        )
         if available_input <= 0:
             raise ValueError("上下文窗口不足以容纳最大输出 Token，请调大 context_window 或调低 max_output_tokens")
 

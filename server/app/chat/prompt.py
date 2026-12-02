@@ -188,10 +188,13 @@ def build_user_message(
                     "sha256": item.sha256,
                 })
 
-    return HumanMessage(
-        content=join_blocks(*blocks),
-        additional_kwargs={"attachment_refs": image_refs} if image_refs else {},
-    )
+    extra: dict[str, object] = {}
+    if attachments:
+        # 跳过“附件仅作数据”说明，从第一条 attachment 块开始统计附件估算。
+        extra["attachment_start"] = len(join_blocks(*blocks[:3])) + 2
+    if image_refs:
+        extra["attachment_refs"] = image_refs
+    return HumanMessage(content=join_blocks(*blocks), additional_kwargs=extra)
 
 
 def build_doc_planner_messages(

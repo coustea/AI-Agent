@@ -32,7 +32,7 @@ _STYLE_LABELS: dict[str, str] = {
 
 
 def user_agents_md_path(user_id: str, memory_root: Path) -> Path:
-    """返回用户专属 AGENTS.md 物理路径（供 DeepAgents MemoryMiddleware 加载）。"""
+    """返回用户专属 AGENTS.md 物理路径（供 Tutor 按需读取长期记忆）。"""
     return safe_join(memory_root, user_id) / "AGENTS.md"
 
 

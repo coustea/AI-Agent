@@ -74,7 +74,7 @@ async def test_failure_keeps_known_usage_and_complete_tool_checkpoint(tmp_path: 
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
-    cfg = replace(settings, skills_dir=skills, agent=replace(settings.agent, llm=replace(settings.agent.llm, max_retries=0)))
+    cfg = replace(settings, skills_dir=skills, agent=replace(settings.agent, execution=replace(settings.agent.execution, model_retries=0)))
     agent = TutorAgent(model=Model(messages=responses()), cfg=cfg)
     result = RunResult()
     try:
@@ -247,7 +247,7 @@ async def test_summary_usage_is_counted_with_main_usage(tmp_path: Path) -> None:
     graph = build_tutor_agent(main, summary, backend=backend, principal=principal, result=result, cfg=cfg)
     try:
         async for _ in stream_graph(graph, history, result, max_steps=40,
-                                    context_window=cfg.agent.llm.context_window, principal=principal):
+                                    context_window=cfg.agent.context.context_window, principal=principal):
             pass
         assert result.total_tokens == 123 and result.model_calls == 2
         assert result.model_usage["tutor_summary"]["total_tokens"] == 111

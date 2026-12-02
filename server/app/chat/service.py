@@ -556,7 +556,7 @@ class ChatService:
                     )
                 stage, stage_started = "上下文恢复", time.monotonic()
                 history = load_messages(user_message.input_context)
-                memory_before = memory_path.read_bytes()
+                memory_before = memory_path.stat()
                 principal = ChatPrincipal(
                     conversation.user_id, conversation.id,
                     safe_join(self._workspace_root, conversation.user_id, conversation.id), memory_path.parent,
@@ -572,7 +572,7 @@ class ChatService:
                         session, principal=principal, history=history, question=user_message.content,
                         attachments=attachments, workspace_root=self._workspace_root,
                         vision=self._vision, planner_model=self._planner_model,
-                        supports_images=self._agent.cfg.agent.llm.supports_images,
+                        supports_images=(self._agent.cfg if isinstance(self._agent, TutorAgent) else settings).agent.llm.supports_images,
                         enable_thinking=enable_thinking,
                     )
                 await emit("progress", {
@@ -633,10 +633,13 @@ class ChatService:
                     reason = f"{phase}达到 10 秒等待上限" if save_deadline is not None and save_deadline.expired() else error_reason(exc)
                     run_log.opt(exception=exc).error("{}未完成；原因：{}", phase, reason)
                     result.status, result.message_id, result.error = STATUS_FAILED, 0, "保存或清理对话结果失败"
-                if memory_path is not None:
+                if memory_path is not None and memory_before is not None:
                     profile_deadline = asyncio.timeout(5)
                     try:
-                        if memory_path.read_bytes() != memory_before:
+                        current = memory_path.stat()
+                        if (current.st_ino, current.st_mtime_ns, current.st_size) != (
+                            memory_before.st_ino, memory_before.st_mtime_ns, memory_before.st_size
+                        ):
                             async with profile_deadline, session_scope() as session:
                                 await profile_service.sync_memory_from_disk(session, conversation.user_id, self._memory_root)
                     except Exception as exc:

@@ -27,6 +27,8 @@ jwt:
 
 # ------------------------------ Agent Harness -------------------------------
 agent:
+  tutor_mcp_tools: []               # Tutor 可直接调用的 MCP 工具名；留空表示 Tutor 不直接调用 MCP。
+  worker_mcp_tools: []              # Worker 可注册的 MCP 工具名；留空表示允许全部，非空时仅注册白名单。
   # 主对话模型。模型供应商目前只支持 spark、deepseek、llamacpp。
   # 除 enable_thinking 外，前端不能覆盖以下任何模型参数。
   llm:
@@ -46,6 +48,8 @@ agent:
   context:
     context_window: 65536          # 模型单次请求总上下文容量；例如 llama.cpp 单个 slot 的 ctx-size。
     working_tokens: 65536          # Agent 历史、提示词和工具定义可使用的输入 Token 预算上限。
+    safety_ratio: 0.05             # 给模型协议和估算误差预留的窗口比例。
+    tool_result_tokens: 4096        # 可归档工具输出超过该估算阈值时转存文件。
     tool_results_keep: 3           # 触发工具历史清理后，最近保留的工具结果数量。
     tool_clear_ratio: 0.55         # 输入预算达到该比例时，清理较早的工具调用历史。
     summary_trigger_ratio: 0.85    # 输入预算达到该比例时，触发滚动摘要。
@@ -94,5 +98,5 @@ chat:
 # ------------------------------ 附件 ----------------------------------------
 attachments:
   max_bytes: 10485760              # 单个附件最大字节数（10 MiB）。
-  max_extract_chars: 24000         # 文档预提取文本最大字符数。
+  max_extract_chars: 2400         # 每轮附件正文预览共享的字符上限，完整文档可按需读取。
   max_per_message: 5               # 单条消息最多关联的附件数量。

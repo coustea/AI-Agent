@@ -22,8 +22,6 @@ from app.chat.middleware.tool_result import format_tool_error
 from app.chat.model import (
     ModelOutputTruncatedError,
     ModelProtocolError,
-    get_explorer_budget,
-    get_model_budget,
     validate_model_response,
 )
 from app.chat.schemas import RunResult
@@ -193,24 +191,10 @@ async def test_cancelling_the_run_cancels_every_subtask(tmp_path: Path) -> None:
 
 
 async def test_worker_and_tutor_share_the_same_budget() -> None:
-    """Tutor 与 Worker 使用完全相同的输入与输出预算，Explorer 与摘要独立。"""
-    from app.chat.agent.explorer import build_explorer_agent
-
-    budget, output = get_model_budget(settings)
-    assert budget == min(
-        settings.agent.context.working_tokens,
-        int(settings.agent.llm.context_window * 0.95) - settings.agent.llm.max_output_tokens,
-    )
-    assert output == settings.agent.llm.max_output_tokens
-    # Explorer 有独立的较小预算，且同样受上下文窗口约束。
-    explorer_budget, explorer_output = get_explorer_budget(settings)
-    assert explorer_budget <= budget and explorer_output <= output
-    assert explorer_budget == min(
-        settings.agent.context.explorer_working_tokens,
-        int(settings.agent.llm.context_window * 0.95) - explorer_output,
-    )
-    assert settings.agent.context.summary_max_output_tokens <= output
-    assert build_explorer_agent  # 导入即证明装配入口未改动签名
+    """检查统一输入预算同时受工作上限、输出预留和安全比例约束。"""
+    cfg = settings.agent
+    assert cfg.input_budget == min(cfg.context.working_tokens,
+        int(cfg.context.context_window * (1 - cfg.context.safety_ratio)) - cfg.llm.max_output_tokens)
 
 
 @pytest.mark.parametrize("truncated", [True, False])
@@ -415,7 +399,7 @@ async def test_snapshot_keeps_messages_created_after_summarization(tmp_path: Pat
                               result=result, cfg=cfg)
     try:
         async for _ in stream_graph(graph, history, result, max_steps=20,
-                                    context_window=cfg.agent.llm.context_window,
+                                    context_window=cfg.agent.context.context_window,
                                     principal=principal):
             pass
         snapshot = result.context_messages

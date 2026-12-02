@@ -116,7 +116,7 @@ def create_app(
         workspace_root=ws_root,
         memory_root=mem_root,
         vision=vision,
-        planner_model=tutor.model,
+        planner_model=tutor.model if isinstance(tutor, TutorAgent) else None,
     )
 
     @asynccontextmanager
