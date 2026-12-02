@@ -36,6 +36,7 @@ class _ToolIndex:
 
     open: int | None = None
     by_id: dict[str, int] = field(default_factory=dict)
+    indices: set[int] = field(default_factory=set)
     ambiguous: bool = False
 
 
@@ -195,19 +196,43 @@ class ReasoningChatOpenAI(ChatOpenAI):
                     continue
                 if index is not None:
                     current.open = index
+                    current.indices.add(index)
                     if call_id:
+                        previous = current.by_id.get(call_id)
+                        other_ids = {
+                            known_id
+                            for known_id, known_index in current.by_id.items()
+                            if known_index == index and known_id != call_id
+                        }
+                        if (previous is not None and previous != index) or other_ids:
+                            current.ambiguous = True
                         current.by_id[call_id] = index
                     continue
+
                 if call_id and call_id in current.by_id:
                     raw_call["index"] = current.by_id[call_id]
                 elif call_id:
-                    # 首帧只带新 id：沿用最近序号并登记，后续分片按 id 归属。
-                    raw_call["index"] = current.open if current.open is not None else 0
-                    current.by_id[call_id] = raw_call["index"]
-                elif len(current.by_id) <= 1 and current.open is not None:
-                    raw_call["index"] = current.open
+                    # 缺少 index 时，只有唯一尚未绑定 ID 的显式序号才可安全归属。
+                    unmatched = current.indices.difference(current.by_id.values())
+                    if len(unmatched) == 1:
+                        resolved = next(iter(unmatched))
+                    elif not unmatched:
+                        # 没有未绑定序号，说明这是一个新调用；分配未使用的序号。
+                        resolved = max(current.indices, default=-1) + 1
+                    else:
+                        current.ambiguous = True
+                        continue
+                    raw_call["index"] = resolved
+                    current.indices.add(resolved)
+                    current.by_id[call_id] = resolved
+                    current.open = resolved
+                elif len(current.indices) == 1:
+                    # 没有 id/index 的续片仅在本次请求只有一个调用时可安全归属。
+                    resolved = next(iter(current.indices))
+                    raw_call["index"] = resolved
+                    current.open = resolved
                 else:
-                    # 多个调用并行且分片既无 index 也无 id，不能猜归属。
+                    # 多个调用可能在途，缺少 id/index 的分片无法可靠归属。
                     current.ambiguous = True
         gen = super()._convert_chunk_to_generation_chunk(
             chunk, default_chunk_class, base_generation_info

@@ -1,4 +1,4 @@
-"""基于 DeepAgents 官方 SummarizationMiddleware 的滚动摘要装配。"""
+"""官方滚动摘要装配；单次物理摘要请求自带重试、观测与协议校验。"""
 
 from __future__ import annotations
 
@@ -6,9 +6,13 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 from uuid import uuid4
 
-from deepagents.middleware.summarization import SUMMARIZATION_EVENT_KEY, SummarizationMiddleware
+from deepagents.middleware.summarization import (
+    SUMMARIZATION_EVENT_KEY,
+    SummarizationMiddleware,
+)
 from langchain.agents.middleware import AgentMiddleware, wrap_model_call
 from langchain.agents.middleware.types import ExtendedModelResponse, ModelRequest, ModelResponse
+from langchain_core.exceptions import ContextOverflowError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, get_buffer_string
 from langchain_core.runnables import RunnableLambda
@@ -22,23 +26,28 @@ from app.config import AppSettings
 
 
 def get_context_budget(cfg: AppSettings) -> int:
-    """计算 Tutor、Explorer、Worker 共用的输入预算。"""
+    """计算 Tutor、Explorer、Worker 共用的实际输入预算。
+
+    上下文窗口和历史预算属于 Agent Harness；最大输出 Token 属于 LLM。
+    先按 safety_ratio 预留空间，再扣除最大输出，最后限制在 working_tokens 内。
+    """
     context = cfg.agent.context
-    available = (
+    input_capacity = (
         int(context.context_window * (1 - context.safety_ratio))
         - cfg.agent.llm.max_output_tokens
     )
-    budget = min(context.working_tokens, available)
+    budget = min(context.working_tokens, input_capacity)
     if budget <= 0:
         raise ValueError(
-            "模型输入预算无效，请检查 context_window、working_tokens、"
-            "safety_ratio 和 max_output_tokens"
+            "模型输入预算无效：请检查 agent.context.context_window、"
+            "agent.context.working_tokens、agent.context.safety_ratio "
+            "和 agent.llm.max_output_tokens"
         )
     return budget
 
 
 def effective_messages(state: dict[str, Any]) -> list[BaseMessage]:
-    """按 DeepAgents 摘要事件还原模型当前实际可见的消息序列。"""
+    """按官方摘要事件投影当前有效上下文，不按消息数量猜测覆盖范围。"""
     return SummarizationMiddleware._apply_event_to_messages(
         list(state.get("messages") or []),
         state.get(SUMMARIZATION_EVENT_KEY),
@@ -46,15 +55,15 @@ def effective_messages(state: dict[str, Any]) -> list[BaseMessage]:
 
 
 class BudgetedSummary(SummarizationMiddleware):
-    """使用当前请求扣除固定开销后的历史预算，其他行为沿用官方实现。"""
+    """使用 Harness 配置的硬上限执行官方压缩后的溢出检查。"""
 
-    def __init__(self, *, history_budget: int, **kwargs: Any) -> None:
+    def __init__(self, *, budget: int, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self.history_budget = history_budget
+        self.budget = budget
 
     def _input_budget(self, request: ModelRequest) -> int:
-        # 本地 OpenAI 兼容模型可能没有 model profile，不能依赖框架推断窗口。
-        return self.history_budget
+        """返回配置中的输入预算，兼容没有模型 profile 的本地供应商。"""
+        return self.budget
 
 
 def build_summary_middleware(
@@ -64,17 +73,18 @@ def build_summary_middleware(
     backend: WorkspaceBackend,
     cfg: AppSettings,
 ) -> AgentMiddleware:
-    """装配官方摘要；只为项目特有的预算、重试和 usage 观测增加薄封装。"""
+    """装配官方摘要；预算统一从配置计算，不由 Agent 重复传参。"""
     budget = get_context_budget(cfg)
-    context_cfg = cfg.agent.context
     summary_prompt = load_prompt("middleware/summary", variables=("messages",)).body
-    metrics = TokenMiddleware(f"{name}_summary")
+    metrics = TokenMiddleware(name + "_summary")
 
     async def invoke_summary_once(messages: Sequence[BaseMessage]) -> str:
+        """发起一次物理摘要请求，并在本次尝试内完成观测与协议校验。"""
         rendered = get_buffer_string(messages)
         prompt = HumanMessage(content=summary_prompt.format(messages=rendered))
         call_id = uuid4().hex
         metrics.record_context([prompt], call_id=call_id)
+
         try:
             response = await model.ainvoke(
                 [prompt],
@@ -84,10 +94,10 @@ def build_summary_middleware(
             metrics.record_usage(getattr(exc, "usage_metadata", None), call_id=call_id)
             raise
 
-        if not isinstance(response, AIMessage):
-            raise ModelProtocolError("摘要模型返回了非 AIMessage 响应")
-        metrics.record_usage(response.usage_metadata, call_id=call_id)
-        validate_model_response(response)
+        if isinstance(response, AIMessage):
+            metrics.record_usage(response.usage_metadata, call_id=call_id)
+            validate_model_response(response)
+
         text = extract_message_text(response.content).strip()
         if not text:
             raise ModelProtocolError("摘要模型未返回有效摘要")
@@ -106,26 +116,31 @@ def build_summary_middleware(
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
-        # System Prompt 和工具 Schema 不会被摘要压缩，必须先从输入预算扣除。
+        """按当前请求的固定开销动态设置保留量，避免并发请求共享可变策略。"""
         fixed_tokens = count_context_tokens(
             [],
             system_message=request.system_message,
             tools=request.tools,
         )
-        history_budget = budget - fixed_tokens
-        if history_budget <= 0:
-            raise ValueError(
-                f"System Prompt 与工具定义已超过输入预算：fixed={fixed_tokens}, budget={budget}"
+        available_history = budget - fixed_tokens
+        if available_history <= 0:
+            raise ContextOverflowError(
+                "System Prompt 与工具定义已超过 Agent 输入预算，无法通过历史摘要解决"
             )
 
-        trigger = max(1, int(history_budget * context_cfg.summary_trigger_ratio))
-        keep = max(1, int(history_budget * context_cfg.summary_target_ratio))
+        keep_tokens = max(
+            1,
+            int(available_history * cfg.agent.context.summary_target_ratio),
+        )
         middleware = BudgetedSummary(
-            history_budget=history_budget,
             model=model,
             backend=backend,
-            trigger=("tokens", trigger),
-            keep=("tokens", keep),
+            budget=budget,
+            trigger=(
+                "tokens",
+                max(1, int(budget * cfg.agent.context.summary_trigger_ratio)),
+            ),
+            keep=("tokens", keep_tokens),
             token_counter=count_context_tokens,
             trim_tokens_to_summarize=None,
             summarizer=summary_runner.ainvoke,

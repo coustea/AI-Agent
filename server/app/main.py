@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
@@ -19,7 +19,6 @@ from app.chat.agent.tutor import TutorAgent
 from app.chat.api import router as chat_router
 from app.chat.attachments.storage import InvalidUploadError
 from app.chat.attachments.vision import VisionClient
-from app.chat.tools.mcp import load_mcp_tools
 from app.chat.service import (
     AgentUnavailableError,
     ChatService,
@@ -28,7 +27,7 @@ from app.chat.service import (
     RegenerateUnavailableError,
 )
 from app.config import settings
-from app.db import check_db_ready, init_db
+from app.db import check_db_ready, close_db, init_db
 from app.logger import error_reason, setup_logger
 from app.middleware.jwt import JWTAuthMiddleware
 from app.profile.api import router as profile_router
@@ -107,50 +106,51 @@ def create_app(
     init_database: bool = True,
 ) -> FastAPI:
     """构造并装配 FastAPI 应用实例（支持测试注入自定义 Agent 与隔离目录）。"""
-    ws_root = (workspace_root or settings.chat_workspace_dir).resolve()
-    mem_root = (memory_root or settings.memory_dir).resolve()
     tutor = agent if agent is not None else TutorAgent(cfg=settings)
-    vision = VisionClient(settings.agent.vision)
+    cfg = tutor.cfg if isinstance(tutor, TutorAgent) else settings
+    ws_root = (workspace_root or cfg.chat_workspace_dir).resolve()
+    mem_root = (memory_root or cfg.memory_dir).resolve()
+    vision = VisionClient(cfg.agent.vision)
     chat_service = ChatService(
         agent=tutor,
         workspace_root=ws_root,
         memory_root=mem_root,
         vision=vision,
         planner_model=tutor.model if isinstance(tutor, TutorAgent) else None,
+        cfg=cfg,
     )
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        """初始化数据库、目录与 MCP 连接，退出时先清理任务再释放连接和日志。"""
-        log_file = setup_logger()
-        ws_root.mkdir(parents=True, exist_ok=True)
-        mem_root.mkdir(parents=True, exist_ok=True)
-        if init_database:
-            await init_db()
-        async with AsyncExitStack() as stack:
-            if agent is None:
-                tutor.mcp_tools = await stack.enter_async_context(load_mcp_tools())
-                logger.info(
-                    "MCP 工具已注册 count={} tools={}",
-                    len(tutor.mcp_tools), [tool.name for tool in tutor.mcp_tools],
-                )
+        """初始化数据库、目录与后台任务；退出时清理任务并刷新日志。"""
+        log_file = setup_logger(cfg.logs_dir, cfg.logging)
+        try:
+            ws_root.mkdir(parents=True, exist_ok=True)
+            mem_root.mkdir(parents=True, exist_ok=True)
+            if init_database:
+                await init_db()
+
             await chat_service.start()
             logger.info(
                 "服务启动完成 app={} model={} agent_enabled={} vision_enabled={} log_file={}",
-                settings.app_name,
-                settings.agent.llm.model or "unconfigured",
+                cfg.app_name,
+                cfg.agent.llm.model or "unconfigured",
                 tutor.enabled,
                 vision.enabled,
                 log_file,
             )
+            yield
+        finally:
             try:
-                yield
-            finally:
                 await chat_service.close()
-        logger.info("服务正在关闭 app={}", settings.app_name)
-        await logger.complete()
+            finally:
+                try:
+                    await close_db()
+                finally:
+                    logger.info("服务正在关闭 app={}", cfg.app_name)
+                    await logger.complete()
 
-    application = FastAPI(title=settings.app_name, lifespan=_lifespan)
+    application = FastAPI(title=cfg.app_name, lifespan=_lifespan)
     application.state.memory_root = mem_root
     application.state.chat_service = chat_service
     application.add_middleware(

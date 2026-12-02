@@ -97,22 +97,15 @@ def safe_join(root: Path, *segments: str) -> Path:
     return resolved
 
 
-def clean_shell_env(
-    workspace_dir: Path, skills_dir: Path, passthrough: Sequence[str] = (),
-) -> dict[str, str]:
-    """复用服务账户的工具查找、用户目录与 NODE_PATH，并透传配置指定变量。
+def clean_shell_env(workspace_dir: Path, skills_dir: Path) -> dict[str, str]:
+    """构造固定的最小 Shell 环境，不接受配置或调用方追加宿主环境变量。
 
-    Args:
-        workspace_dir: 当前会话的工作目录和临时目录根路径。
-        skills_dir: 只读技能目录。
-        passthrough: 部署者明确允许传给命令的环境变量名称。
-
-    Returns:
-        保留 PATH 顺序及真实 HOME、覆盖会话路径的命令环境。
+    只保留运行工具所需的 PATH、语言区域、时区和 NODE_PATH；会话目录相关
+    变量由后端统一覆盖，避免把 API Key 等宿主环境变量意外传给命令。
     """
     env = {
         key: os.environ[key]
-        for key in ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "NODE_PATH", *passthrough)
+        for key in ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "NODE_PATH")
         if key in os.environ
     }
     env.setdefault("PATH", os.defpath)
@@ -653,7 +646,6 @@ def build_backend(
     *,
     skills_dir: Path,
     shell_timeout: int,
-    shell_env_passthrough: Sequence[str] = (),
     record_execution: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
 ) -> WorkspaceBackend:
     """直接创建当前会话工作区、只读附件、只读技能和个人记忆挂载。
@@ -662,7 +654,6 @@ def build_backend(
         principal: 已认证身份与本轮目录。
         skills_dir: 系统技能目录。
         shell_timeout: 默认命令超时。
-        shell_env_passthrough: 当前部署允许额外传给命令的环境变量名称。
         record_execution: 应用的执行记录回调；独立文件工具测试无需连接数据库。
 
     Returns:
@@ -679,7 +670,7 @@ def build_backend(
             root_dir=principal.workspace_dir,
             virtual_mode=False,
             timeout=shell_timeout,
-            env=clean_shell_env(principal.workspace_dir, skills_dir, shell_env_passthrough),
+            env=clean_shell_env(principal.workspace_dir, skills_dir),
             inherit_env=False,
             readonly_roots=(principal.workspace_dir / "attachments", skills_dir),
             pending=pending,
