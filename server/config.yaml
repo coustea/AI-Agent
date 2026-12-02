@@ -12,7 +12,7 @@ app:
 
 # ------------------------------ MySQL ----------------------------------------
 database:
-  url: "mysql+aiomysql://root:Aa123456@127.0.0.1:3306/agent"  # SQLAlchemy 异步连接 URL。
+  url: "mysql+aiomysql://root:REPLACE_WITH_DB_PASSWORD@127.0.0.1:3306/agent"  # SQLAlchemy 异步连接 URL。
   echo: false                    # 是否输出 SQLAlchemy 执行的 SQL。
   pool_size: 20                  # 连接池常驻连接数。
   max_overflow: 30               # 连接池允许临时超出的连接数。
@@ -37,16 +37,14 @@ agent:
     input_modalities: ["text","image"]     # 模型输入能力；视觉模型改为 ["text", "image"]，必须与实际模型能力一致。
     temperature: 0.2               # 默认采样温度；DeepSeek 思考模式可能忽略此参数。
     max_output_tokens: 8192        # 单次模型响应最大输出 Token；Tutor/Explorer/Worker/摘要共用。
-    request_timeout: 120.0         # HTTP 请求连接和读取超时（秒）。
-    total_timeout: 900.0           # 一次完整流式模型调用的总时限（秒）。
-    stream_chunk_timeout: 120.0    # 流式响应相邻分片之间允许的最大等待时间（秒）。
+    request_timeout: 120.0         # HTTP 传输层连接、读取、写入和连接池等待上限（秒）。
+    total_timeout: 900.0           # 单次模型调用从开始到结束的总时限（秒）。
+    stream_chunk_timeout: 120.0    # 异步流相邻内容分片的最大空闲时间（秒）；keepalive 不重置计时。
 
   # 所有 Agent 共用的上下文与历史压缩配置。
-  # context_window 是 Agent Harness 管理的总上下文容量，不放在 llm 下。
-  # working_tokens 是输入预算上限；运行时按 safety_ratio 预留空间，再扣除最大输出 Token。
+  # 所有 Agent 共用同一上下文窗口；输入预算由窗口、安全比例和最大输出 Token 计算。
   context:
     context_window: 65536          # 模型单次请求总上下文容量；例如 llama.cpp 单个 slot 的 ctx-size。
-    working_tokens: 65536          # Agent 历史、提示词和工具定义可使用的输入 Token 预算上限。
     safety_ratio: 0.05             # 为协议字段、工具 Schema 和估算误差预留的上下文比例。
     tool_results_keep: 3           # 触发工具历史清理后，最近保留的工具结果数量。
     tool_clear_ratio: 0.55         # 输入预算达到该比例时，清理较早的工具调用历史。
@@ -55,11 +53,13 @@ agent:
 
   # Agent 执行与资源限制。Tutor、Explorer、Worker 使用相同的执行策略。
   execution:
-    max_steps: 200                 # 单次 Agent 图执行允许的最大模型/工具步骤数。
-    max_concurrency: 3             # 单次图执行中允许的并发工具/子任务上限。
-    model_retries: 1               # 可恢复模型异常的额外重试次数；1 表示最多尝试 2 次。
-    run_timeout: 14400.0           # 单次 Agent 整轮执行的最长时间（秒）。
-    shell_timeout: 7200            # 单次 Bash 命令的默认超时时间（秒）。
+    max_model_calls: 200           # 每个 Agent 单轮运行允许发起的模型调用次数上限。
+    max_concurrency: 3             # 单轮图执行中允许同时运行的工具/子任务上限。
+    model_retries: 1               # 主模型和摘要模型的额外重试次数；1 表示最多尝试 2 次。
+    run_timeout: 14400.0           # 单轮任务从上下文准备到 Agent 执行完成的总时限（秒）。
+    shell_timeout: 7200            # 单次 Bash 命令默认超时，也是 execute 工具可指定的上限（秒）。
+    result_save_timeout: 10.0      # 保存回答、轨迹和上下文快照的最长等待时间（秒）。
+    memory_sync_timeout: 5.0       # 将工作区记忆同步到数据库的最长等待时间（秒）。
 
   # 独立视觉审核模型；不参与主对话模型思考开关。
   vision:
@@ -73,7 +73,7 @@ agent:
 
 # ------------------------------ 联网搜索 -------------------------------------
 search:
-  api_key: "REPLACE_WITH_TAVILY_API_KEY"  # Tavily API Key；留空时不注册联网搜索工具。
+  api_key: "tvly-3B3VSR-WBItQSfs8UKfgix33bHtSGflq4c8rQUAy5kuVmQLt8"  # Tavily API Key；留空时不注册联网搜索工具。
   max_results: 5                          # 单次搜索最多保留的结果条数。
 
 # ------------------------------ 路径 -----------------------------------------
@@ -97,3 +97,4 @@ attachments:
   max_bytes: 10485760              # 单个附件最大字节数（10 MiB）。
   max_extract_chars: 24000         # 文档预提取文本最大字符数。
   max_per_message: 5               # 单条消息最多关联的附件数量。
+  document_extract_timeout: 30.0   # DOC 外部转换进程的最长运行时间（秒）。

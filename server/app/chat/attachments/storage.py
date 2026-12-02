@@ -122,8 +122,8 @@ def _validate_content(ext: str, data: bytes) -> None:
         _decode_text(data)
 
 
-def extract_document_text(ext: str, data: bytes) -> str:
-    """提取文本、PDF、DOCX 或 DOC 内容，保留可用的标题和页码。"""
+def extract_document_text(ext: str, data: bytes, *, timeout: float) -> str:
+    """提取文本、PDF、DOCX 或 DOC 内容；DOC 外部转换使用配置的超时。"""
     ext = ext.lower()
 
     if ext in _TEXT_EXTS:
@@ -175,7 +175,7 @@ def extract_document_text(ext: str, data: bytes) -> str:
                 command = [converter, tmp.name]
 
             result = subprocess.run(
-                command, capture_output=True, text=True, timeout=30, check=False
+                command, capture_output=True, text=True, timeout=timeout, check=False
             )
             if result.returncode:
                 raise InvalidUploadError("无法解析 DOC 文件，请转为 DOCX 后重试")

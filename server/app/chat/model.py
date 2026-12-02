@@ -22,7 +22,7 @@ from langchain_core.exceptions import (
 from langchain_core.language_models import BaseChatModel, LanguageModelInput
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
-from langchain_openai import ChatOpenAI, StreamChunkTimeoutError
+from langchain_openai import ChatOpenAI
 from loguru import logger
 from pydantic import Field
 
@@ -54,7 +54,6 @@ RETRY_ERRORS = (
     ModelRateLimitError,
     ModelTimeoutError,
     TimeoutError,
-    StreamChunkTimeoutError,
 )
 
 
@@ -79,7 +78,12 @@ def validate_model_response(message: AIMessage) -> None:
 class ReasoningChatOpenAI(ChatOpenAI):
     """保留同一轮工具续写所需的原始思考字段的 OpenAI 兼容客户端。"""
 
-    total_timeout: float = Field(default=300.0, gt=0, allow_inf_nan=False, exclude=True)
+    total_timeout: float = Field(
+        default_factory=lambda: settings.agent.llm.total_timeout,
+        gt=0,
+        allow_inf_nan=False,
+        exclude=True,
+    )
     model_source: str = Field(default="", exclude=True)
 
     async def _astream(

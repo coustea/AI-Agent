@@ -128,7 +128,7 @@ def build_tutor_agent(
         ),
 
         ModelCallLimitMiddleware(
-            run_limit=cfg.agent.execution.max_steps,
+            run_limit=cfg.agent.execution.max_model_calls,
             exit_behavior="error",
         ),
 
@@ -278,7 +278,7 @@ class TutorAgent:
                 graph,
                 prepared.messages,
                 result,
-                max_steps=cfg.agent.execution.max_steps,
+                max_model_calls=cfg.agent.execution.max_model_calls,
                 context_window=cfg.agent.context.context_window,
                 principal=prepared.principal,
                 max_concurrency=cfg.agent.execution.max_concurrency,

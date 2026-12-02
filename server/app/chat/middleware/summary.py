@@ -28,19 +28,19 @@ from app.config import AppSettings
 def get_context_budget(cfg: AppSettings) -> int:
     """计算 Tutor、Explorer、Worker 共用的实际输入预算。
 
-    上下文窗口和历史预算属于 Agent Harness；最大输出 Token 属于 LLM。
-    先按 safety_ratio 预留空间，再扣除最大输出，最后限制在 working_tokens 内。
+    上下文窗口属于 Agent Harness，最大输出 Token 属于 LLM。
+    先按 safety_ratio 预留协议空间，再扣除最大输出 Token。
     """
     context = cfg.agent.context
     input_capacity = (
         int(context.context_window * (1 - context.safety_ratio))
         - cfg.agent.llm.max_output_tokens
     )
-    budget = min(context.working_tokens, input_capacity)
+    budget = input_capacity
     if budget <= 0:
         raise ValueError(
             "模型输入预算无效：请检查 agent.context.context_window、"
-            "agent.context.working_tokens、agent.context.safety_ratio "
+            "agent.context.safety_ratio "
             "和 agent.llm.max_output_tokens"
         )
     return budget
