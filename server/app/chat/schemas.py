@@ -34,7 +34,7 @@ class StartRunReq(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    content: str | None = Field(default=None, min_length=1, max_length=20000)
+    content: str | None = Field(default=None, max_length=20000)
     attachment_ids: list[str] = Field(default_factory=list, max_length=10)
     enable_thinking: bool = False
 

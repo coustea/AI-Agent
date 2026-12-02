@@ -34,6 +34,7 @@ agent:
     base_url: "http://127.0.0.1:18080/v1"  # OpenAI 兼容 API 地址。
     api_key: "local"              # 服务端 API Key；不要返回给前端或提交到公开仓库。
     model: "qwen3-coder-30b"       # 后端固定使用的模型 ID。
+    input_modalities: ["text"]     # 模型输入能力；视觉模型改为 ["text", "image"]，必须与实际模型能力一致。
     temperature: 0.2               # 默认采样温度；DeepSeek 思考模式可能忽略此参数。
     max_output_tokens: 8192        # 单次模型响应最大输出 Token；Tutor/Explorer/Worker/摘要共用。
     request_timeout: 120.0         # HTTP 请求连接和读取超时（秒）。

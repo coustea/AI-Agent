@@ -1,4 +1,4 @@
-"""校验并保存附件原件，提供保留页码与标题的文档提取函数供提问期调用。"""
+"""附件格式校验、原件存储和文档文本提取。"""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 from io import BytesIO
 from pathlib import Path
+from zipfile import BadZipFile, ZipFile
 
 import fitz
 from docx import Document as DocxDocument
@@ -28,161 +29,215 @@ KIND_TEXT = "text"
 KIND_IMAGE = "image"
 KIND_UNKNOWN = "unknown"
 
-
-class InvalidUploadError(Exception):
-    """附件后缀、空文件、大小超限或非法会话路径等上传校验异常（映射 HTTP 400）。"""
-
-
-_ATTACHMENT_KINDS: dict[str, str] = {
+_TEXT_EXTS = {
+    ".txt", ".md", ".log", ".csv", ".json", ".yaml", ".yml",
+    ".toml", ".ini", ".xml", ".py", ".go", ".js", ".ts", ".sql",
+}
+_IMAGE_FORMATS = {
+    ".png": "PNG",
+    ".jpg": "JPEG",
+    ".jpeg": "JPEG",
+    ".webp": "WEBP",
+    ".gif": "GIF",
+}
+_ATTACHMENT_KINDS = {
+    **{ext: KIND_TEXT for ext in _TEXT_EXTS},
+    **{ext: KIND_IMAGE for ext in _IMAGE_FORMATS},
     ".doc": KIND_DOC,
     ".docx": KIND_DOCX,
     ".pdf": KIND_PDF,
-    ".md": KIND_TEXT,
-    ".png": KIND_IMAGE,
-    ".jpg": KIND_IMAGE,
-    ".jpeg": KIND_IMAGE,
-    ".webp": KIND_IMAGE,
-    ".gif": KIND_IMAGE,
 }
-# 支持列表从同一份类型映射生成，避免上传校验与附件分类各维护一套扩展名。
-SUPPORTED_EXTS: frozenset[str] = frozenset(_ATTACHMENT_KINDS)
+SUPPORTED_EXTS = frozenset(_ATTACHMENT_KINDS)
+
+
+class InvalidUploadError(ValueError):
+    """附件格式、大小或摘要校验失败。"""
 
 
 def get_attachment_kind(ext: str) -> str:
-    """将文件后缀归类为标准业务类型（`doc`/`docx`/`pdf`/`text`/`image`/`unknown`）。"""
     return _ATTACHMENT_KINDS.get(ext.lower(), KIND_UNKNOWN)
 
 
 def sanitize_filename(name: str) -> str:
-    """清洗客户端上传的原始展示文件名（剥离伪造路径前缀与空字节并限制长度）。"""
-    cleaned = Path(name.strip()).name.replace("\x00", "")
-    if not cleaned or cleaned in {".", ".."}:
-        return "attachment"
-    return cleaned[:120]
+    name = name.strip().replace("\\", "/")
+    cleaned = Path(name).name.replace("\x00", "")
+    return cleaned[:120] if cleaned and cleaned not in {".", ".."} else "attachment"
 
 
 def get_attachment_path(attachment: Attachment, workspace_root: Path) -> Path:
-    """通过零信任 `safe_join` 将附件相对存储路径解析为受控宿主机物理路径。"""
     return safe_join(workspace_root, attachment.stored)
 
 
+def _decode_text(data: bytes) -> str:
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            text = data.decode(encoding)
+            if "\x00" in text:
+                raise InvalidUploadError("文本文件包含二进制内容")
+            return text.strip()
+        except UnicodeDecodeError:
+            continue
+    raise InvalidUploadError("文本编码无法识别，请使用 UTF-8 或 GB18030")
+
+
+def _validate_content(ext: str, data: bytes) -> None:
+    if ext in _IMAGE_FORMATS:
+        try:
+            with Image.open(BytesIO(data)) as image:
+                if image.format != _IMAGE_FORMATS[ext]:
+                    raise InvalidUploadError(f"图片内容与扩展名 {ext} 不匹配")
+                image.verify()
+        except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
+            if isinstance(exc, InvalidUploadError):
+                raise
+            raise InvalidUploadError("图片文件损坏或格式不受支持") from exc
+        return
+
+    if ext == ".pdf":
+        if b"%PDF-" not in data[:1024]:
+            raise InvalidUploadError("文件内容不是有效的 PDF")
+        try:
+            with fitz.open(stream=data, filetype="pdf") as document:
+                if document.page_count == 0:
+                    raise InvalidUploadError("PDF 文件没有页面")
+        except (fitz.FileDataError, fitz.EmptyFileError) as exc:
+            raise InvalidUploadError("PDF 文件损坏或格式不正确") from exc
+        return
+
+    if ext == ".docx":
+        try:
+            with ZipFile(BytesIO(data)) as archive:
+                if "word/document.xml" not in archive.namelist():
+                    raise InvalidUploadError("文件内容不是有效的 DOCX")
+        except BadZipFile as exc:
+            raise InvalidUploadError("DOCX 文件损坏或格式不正确") from exc
+        return
+
+    if ext == ".doc":
+        if not data.startswith(bytes.fromhex("D0CF11E0A1B11AE1")):
+            raise InvalidUploadError("文件内容不是有效的 DOC")
+        return
+
+    if ext in _TEXT_EXTS:
+        _decode_text(data)
+
+
 def extract_document_text(ext: str, data: bytes) -> str:
-    """同步提取 `.md` / `.pdf` / `.docx` / `.doc` 的结构化 Markdown 文本。"""
-    low = ext.lower()
-    if low == ".md":
-        return data.decode("utf-8", errors="replace").strip()
+    """提取文本、PDF、DOCX 或 DOC 内容，保留可用的标题和页码。"""
+    ext = ext.lower()
 
-    if low == ".pdf":
-        parts: list[str] = []
-        with fitz.open(stream=data, filetype="pdf") as doc:
-            # 将页码保留为 Markdown 标题，后续文档分块和检索可据此定位原始页面。
-            for page_no, page in enumerate(doc, start=1):
-                text = page.get_text("text").strip()
-                if text:
-                    parts.append(f"## [第 {page_no} 页]\n{text}")
-        return "\n\n".join(parts).strip()
+    if ext in _TEXT_EXTS:
+        return _decode_text(data)
 
-    if low == ".docx":
-        doc = DocxDocument(BytesIO(data))
+    if ext == ".pdf":
+        with fitz.open(stream=data, filetype="pdf") as document:
+            pages = [
+                f"## [第 {number} 页]\n{text}"
+                for number, page in enumerate(document, start=1)
+                if (text := page.get_text("text").strip())
+            ]
+        return "\n\n".join(pages)
+
+    if ext == ".docx":
+        document = DocxDocument(BytesIO(data))
         lines: list[str] = []
-        # 段落与表格按原始顺序读取，否则表格会被移到文末并归入错误章节。
-        for block in doc.iter_inner_content():
+        for block in document.iter_inner_content():
             if isinstance(block, Table):
                 for row in block.rows:
                     cells = [cell.text.strip() for cell in row.cells]
                     if any(cells):
                         lines.append(" | ".join(cells))
                 continue
+
             text = block.text.strip()
             if not text:
                 continue
-            style_name = (block.style.name or "").lower() if block.style else ""
-            if style_name.startswith("heading "):
-                # DOCX 标题样式转换为相同层级的 Markdown 标题，保留长文档的章节边界。
-                tail = style_name.split()[-1]
-                level = min(6, max(1, int(tail))) if tail.isdigit() else 2
-                lines.append(f"{'#' * level} {text}")
+            style = (block.style.name or "").lower() if block.style else ""
+            if style.startswith("heading "):
+                level = style.split()[-1]
+                level = min(6, max(1, int(level))) if level.isdigit() else 2
+                prefix = "#" * level
+                lines.append(f"{prefix} {text}")
             else:
                 lines.append(text)
-        return "\n".join(lines).strip()
+        return "\n".join(lines)
 
-    if low == ".doc":
+    if ext == ".doc":
         with tempfile.NamedTemporaryFile(suffix=".doc", delete=True) as tmp:
             tmp.write(data)
-            # 转换器从临时文件读取，先刷新缓冲区，避免读取到尚未完整写入的内容。
             tmp.flush()
             converter = shutil.which("textutil")
-            if converter:
-                command = [converter, "-convert", "txt", "-stdout", tmp.name]
-            else:
+            command = [converter, "-convert", "txt", "-stdout", tmp.name] if converter else None
+            if command is None:
                 converter = shutil.which("antiword")
                 if converter is None:
                     raise InvalidUploadError("缺少 DOC 转换工具，请转为 DOCX 或 PDF 后上传")
                 command = [converter, tmp.name]
-            res = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            if res.returncode != 0:
-                raise InvalidUploadError("无法解析 DOC 文件，请转为 DOCX 后重试")
-            return res.stdout.strip()
 
-    raise InvalidUploadError(f"不支持的文档格式: {ext}")
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=30, check=False
+            )
+            if result.returncode:
+                raise InvalidUploadError("无法解析 DOC 文件，请转为 DOCX 后重试")
+            return result.stdout.strip()
+
+    raise InvalidUploadError(f"不支持的文档格式：{ext}")
 
 
 def get_image_size(data: bytes) -> tuple[int | None, int | None]:
-    """轻量读取图片像素尺寸（宽, 高），损坏或无法识别时返回 `(None, None)`。"""
     try:
-        with Image.open(BytesIO(data)) as img:
-            return int(img.width), int(img.height)
+        with Image.open(BytesIO(data)) as image:
+            return int(image.width), int(image.height)
     except (UnidentifiedImageError, OSError, ValueError):
         return None, None
 
 
 def validate_upload(
-    filename: str, data: bytes, sha256: str, *, max_bytes: int | None = None
+    filename: str,
+    data: bytes,
+    sha256: str,
+    *,
+    max_bytes: int | None = None,
 ) -> str:
-    """校验格式、大小及客户端摘要，返回已规范化的扩展名。"""
+    """校验扩展名、大小、真实内容和客户端 SHA-256，返回规范化扩展名。"""
     ext = Path(filename).suffix.lower()
     if ext not in SUPPORTED_EXTS:
-        allowed = ", ".join(sorted(SUPPORTED_EXTS))
-        raise InvalidUploadError(f"不支持的文件类型 {ext!r}，支持：{allowed}")
-    limit = max_bytes or settings.chat.max_attachment_bytes
+        raise InvalidUploadError(
+            f"不支持的文件类型 {ext!r}，支持：{', '.join(sorted(SUPPORTED_EXTS))}"
+        )
+
+    limit = settings.chat.max_attachment_bytes if max_bytes is None else max_bytes
     if not data:
         raise InvalidUploadError("附件内容为空")
     if len(data) > limit:
         raise InvalidUploadError(f"附件超过大小上限 {limit >> 20} MB")
     if not re.fullmatch(r"[0-9a-f]{64}", sha256) or hashlib.sha256(data).hexdigest() != sha256:
         raise InvalidUploadError("附件 SHA-256 校验失败，请重新选择文件")
+
+    _validate_content(ext, data)
     return ext
 
 
 def original_matches(attachment: Attachment, workspace_root: Path) -> bool:
-    """校验原件大小和实际摘要，丢失或损坏时不允许命中去重。"""
-    path = get_attachment_path(attachment, workspace_root)
+    """去重命中前确认原件存在、大小和摘要均正确。"""
     try:
+        path = get_attachment_path(attachment, workspace_root)
         if not path.is_file() or path.stat().st_size != attachment.size:
             return False
-        with path.open("rb") as handle:
-            return hashlib.file_digest(handle, "sha256").hexdigest() == attachment.sha256
-    except FileNotFoundError:
+        with path.open("rb") as file:
+            return hashlib.file_digest(file, "sha256").hexdigest() == attachment.sha256
+    except OSError:
         return False
 
 
 def _write_original(attachment: Attachment, data: bytes, workspace_root: Path) -> None:
-    """原子保存或恢复已校验原件，替换失败时保留原文件。"""
     path = get_attachment_path(attachment, workspace_root)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(
-            dir=path.parent, prefix=".upload-", delete=False
-        ) as handle:
-            temporary = Path(handle.name)
-            handle.write(data)
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".upload-", delete=False) as file:
+            temporary = Path(file.name)
+            file.write(data)
         os.replace(temporary, path)
     finally:
         if temporary is not None:
@@ -190,8 +245,10 @@ def _write_original(attachment: Attachment, data: bytes, workspace_root: Path) -
 
 
 async def write_original(attachment: Attachment, data: bytes, workspace_root: Path) -> None:
-    """等待原子写入结束后再传播取消，避免清理后后台线程又留下原件。"""
-    task = asyncio.create_task(asyncio.to_thread(_write_original, attachment, data, workspace_root))
+    """在线程中原子写入；收到取消时等待写入结束再传播取消。"""
+    task = asyncio.create_task(
+        asyncio.to_thread(_write_original, attachment, data, workspace_root)
+    )
     try:
         await asyncio.shield(task)
     except asyncio.CancelledError:

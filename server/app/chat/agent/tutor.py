@@ -29,6 +29,7 @@ from app.chat.agent.worker import build_worker_agent
 from app.chat.context import PreparedTurn
 from app.chat.middleware.context import ToolHistoryEdit
 from app.chat.middleware.filesystem import WorkspaceFilesystemMiddleware
+from app.chat.middleware.multimodal import MultimodalInputMiddleware
 from app.chat.middleware.summary import build_summary_middleware, get_context_budget
 from app.chat.middleware.tokens import TokenMiddleware, count_context_tokens
 from app.chat.middleware.tool_guard import guard_tool_call
@@ -160,6 +161,11 @@ def build_tutor_agent(
         TraceMiddleware("tutor", result=result, principal=principal),
         ModelRefusalMiddleware(),
         # 计数置于最内层，看到的是实际请求；重试的每次尝试分别记录 usage。
+        MultimodalInputMiddleware(
+            workspace_root=principal.workspace_dir,
+            max_image_bytes=cfg.chat.max_attachment_bytes,
+            enabled=cfg.agent.llm.supports_images,
+        ),
         TokenMiddleware("tutor"),
         ToolResultMiddleware(),
         guard_tool_call,
