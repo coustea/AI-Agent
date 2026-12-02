@@ -17,6 +17,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.chat.attachments import storage
 from app.chat.attachments.vision import VisionClient
+from app.chat.middleware.tokens import AuxiliaryModelTokens
 from app.chat.prompt import AttachmentBlockInput, build_doc_planner_messages
 from app.chat.workspace import UnsafePathError
 from app.config import settings
@@ -148,7 +149,8 @@ async def plan_document_search(
                     filename=filename,
                     question=question,
                     doc_map=doc_map,
-                )
+                ),
+                config={"callbacks": [AuxiliaryModelTokens("doc_planner")]},
             )
             valid_ids = {
                 int(value)
@@ -237,7 +239,9 @@ async def _prepare_attachment(
     vision: VisionClient | None,
     planner_model: BaseChatModel | None,
     text_budget: int,
+    supports_images: bool = False,
 ) -> tuple[AttachmentBlockInput, tuple[str, str] | None]:
+    """准备当前附件的有界预览及按需阅读入口。"""
     block = AttachmentBlockInput(
         filename=attachment.filename,
         kind=attachment.kind,
@@ -268,10 +272,10 @@ async def _prepare_attachment(
         return replace(block, status="read_failed", body="附件原件路径无效。"), None
 
     if attachment.kind == storage.KIND_IMAGE:
-        if settings.agent.llm.supports_images:
+        if supports_images:
             return replace(
                 block,
-                body="图片原件已作为视觉输入提供。",
+                body="图片原件可按附件路径复核。",
                 image_input=True,
             ), None
 
@@ -292,6 +296,8 @@ async def _prepare_attachment(
         try:
             data = await asyncio.to_thread(path.read_bytes)
             description = await vision.analyze_image(data, attachment.mime, attachment.filename)
+            if not description.strip():
+                raise ValueError("视觉模型未返回有效内容")
             cached_text = f"{_IMAGE_DESCRIPTION_PREFIX}{description}"
             return replace(block, body=description), (cached_text, "")
         except Exception as exc:
@@ -346,6 +352,11 @@ async def _prepare_attachment(
         return replace(block, body=text), update
 
     chunks = split_document(text)
+    # 分块标题既是模型可搜索的锚点，也让无换行的长文本可分页读取。
+    extracted = path.with_name(path.name + ".extracted.md")
+    if not extracted.exists():
+        indexed = "\n\n".join(f"### [C{chunk.chunk_id}] {chunk.heading}\n{chunk.body}" for chunk in chunks)
+        await asyncio.to_thread(storage.write_atomic, extracted, indexed.encode("utf-8"))
     doc_map = build_document_map(chunks)
     plan = await plan_document_search(
         planner_model,
@@ -354,14 +365,12 @@ async def _prepare_attachment(
         doc_map=doc_map,
         chunk_count=len(chunks),
     )
-    selected = select_chunks(chunks, plan, max(2000, text_budget - len(doc_map) - 300))
-    keywords = "、".join(plan.keywords) or "文档结构"
-    sections = [f"### [C{chunk.chunk_id}] {chunk.heading}\n{chunk.body}" for chunk in selected]
-    body = (
-        f"[文档共 {len(text)} 字，召回 {len(selected)}/{len(chunks)} 个片段；关键词：{keywords}]\n\n"
-        f"#### 文档目录\n{doc_map}\n\n"
-        "#### 相关内容\n" + "\n\n".join(sections)
-    )
+    selected = select_chunks(chunks, plan, text_budget)
+    anchors = "、".join(f"[C{chunk.chunk_id}] {chunk.heading}" for chunk in selected)
+    location = extracted.relative_to(conversation_root).as_posix()
+    intro = f"全文 {len(text)} 字，{len(chunks)} 个片段。用 grep 定位章节、read_file 分段阅读 {location}。"
+    excerpt = "\n".join(f"[C{chunk.chunk_id}] {chunk.body}" for chunk in selected)
+    body = intro + "\n" + (f"相关章节：{anchors}\n{excerpt}")[:text_budget]
     return replace(block, body=body), update
 
 
@@ -373,12 +382,13 @@ async def prepare_attachments(
     workspace_root: Path,
     vision: VisionClient | None = None,
     planner_model: BaseChatModel | None = None,
+    supports_images: bool = False,
 ) -> list[AttachmentBlockInput]:
     """并发处理附件，数据库缓存由当前协程顺序回写。"""
     if not attachments:
         return []
 
-    text_budget = max(4000, settings.chat.max_extract_chars // len(attachments))
+    text_budget = settings.chat.max_extract_chars // len(attachments)
     async with asyncio.TaskGroup() as group:
         tasks = [
             group.create_task(
@@ -389,6 +399,7 @@ async def prepare_attachments(
                     vision=vision,
                     planner_model=planner_model,
                     text_budget=text_budget,
+                    supports_images=supports_images,
                 )
             )
             for attachment in attachments

@@ -21,7 +21,7 @@ from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_openai import StreamChunkTimeoutError
 
 from app.chat.agent.tutor import build_tutor_agent
-from app.chat.model import build_chat_model
+from app.chat.model import build_chat_model, configure_model_thinking
 from app.chat.schemas import RunResult
 from app.chat.stream import format_run_error, stream_graph
 from app.chat.workspace import ChatPrincipal, build_backend
@@ -146,32 +146,27 @@ def local_config(server: SimpleNamespace, mode: str, *, total: float, idle: floa
     """用独立时限和无效测试密钥构造本地模型配置。"""
     llm = replace(
         settings.agent.llm, api_key="test-only", base_url=server.url, model=mode,
-        timeout=total, stream_chunk_timeout=idle, max_retries=1, context_window=32768,
-        max_tokens=2048, max_completion_tokens=None, extra_body={}, thinking_extra_body={},
+        total_timeout=total, stream_chunk_timeout=idle, max_output_tokens=2048,
     )
-    return replace(settings, agent=replace(settings.agent, llm=llm))
+    return replace(settings, agent=replace(settings.agent, llm=llm,
+        execution=replace(settings.agent.execution, model_retries=1),
+        context=replace(settings.agent.context, context_window=32768)))
 
 
 @pytest.mark.parametrize("thinking", [False, True])
-@pytest.mark.parametrize("budget_key", ["max_tokens", "max_completion_tokens"])
+@pytest.mark.parametrize("provider", ["deepseek", "spark"])
 async def test_model_wire_parameters(
-    model_server: SimpleNamespace, thinking: bool, budget_key: str,
+    model_server: SimpleNamespace, thinking: bool, provider: str,
 ) -> None:
     """从实际 HTTP 请求核对思考参数的顶层覆盖和子任务输出上限。"""
     cfg = local_config(model_server, "complete", total=5, idle=5)
-    llm = replace(
-        cfg.agent.llm, max_tokens=2048 if budget_key == "max_tokens" else None,
-        max_completion_tokens=2048 if budget_key == "max_completion_tokens" else None,
-        extra_body={"thinking": {"type": "disabled", "off_only": True}, "shared_option": 42},
-        thinking_extra_body={"thinking": {"type": "enabled"}},
-    )
-    client = build_chat_model(replace(cfg, agent=replace(cfg.agent, llm=llm)), enable_thinking=thinking)
+    cfg = replace(cfg, agent=replace(cfg.agent, llm=replace(cfg.agent.llm, provider=provider)))
+    client = configure_model_thinking(build_chat_model(cfg), cfg, enable_thinking=thinking)
     assert client is not None
     await client.bind(max_tokens=137).ainvoke("测试")
     payload = model_server.requests[-1]
-    assert payload["thinking"] == ({"type": "enabled"} if thinking else {"type": "disabled", "off_only": True})
-    assert payload["shared_option"] == 42
-    assert {key: payload[key] for key in ("max_tokens", "max_completion_tokens") if key in payload} == {budget_key: 137}
+    assert payload["thinking"] == ({"type": "enabled"} if thinking else {"type": "disabled"})
+    assert {key: payload[key] for key in ("max_tokens", "max_completion_tokens") if key in payload} == {"max_tokens": 137}
 
 
 @pytest.mark.parametrize("stream,field,other_field", [
@@ -182,7 +177,7 @@ async def test_tool_reasoning_wire_scope(
 ) -> None:
     """同一轮工具续写按原字段发送思考，换模型或开始新一轮后不再发送。"""
     cfg = local_config(model_server, "reasoning-tool", total=5, idle=5)
-    client = build_chat_model(cfg, enable_thinking=True)
+    client = configure_model_thinking(build_chat_model(cfg), cfg, enable_thinking=True)
     assert client is not None
     client.streaming = stream
     question = HumanMessage(content="查资料")
@@ -190,7 +185,7 @@ async def test_tool_reasoning_wire_scope(
     history = [question, reply, ToolMessage(content="资料", tool_call_id="t1")]
     await client.ainvoke(history)
     payload = model_server.requests[-1]
-    assert "thinking" not in payload and "reasoning_effort" not in payload
+    assert payload["reasoning_effort"] == "high"
     assistant = payload["messages"][1]
     assert assistant[field] == "选择工具" and other_field not in assistant
     await client.ainvoke([*history, HumanMessage(content="新问题")])
@@ -293,7 +288,7 @@ async def test_production_retry_never_executes_partial_tool_arguments(
         try:
             async for event in stream_graph(
                 graph, [HumanMessage(content="测试")], result, max_steps=5,
-                context_window=cfg.agent.llm.context_window, principal=principal,
+                context_window=cfg.agent.context.context_window, principal=principal,
             ):
                 events.append(event)
         except StreamChunkTimeoutError:
@@ -322,7 +317,7 @@ def test_model_and_stream_timeouts_have_distinct_user_errors() -> None:
     assert "本轮" not in total + idle
 
 
-@pytest.mark.parametrize("field", ["timeout", "stream_chunk_timeout"])
+@pytest.mark.parametrize("field", ["total_timeout", "stream_chunk_timeout"])
 @pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan")])
 def test_model_deadlines_reject_invalid_config(
     monkeypatch: pytest.MonkeyPatch, field: str, value: float,
@@ -342,11 +337,11 @@ def test_model_deadlines_have_independent_config_and_default(monkeypatch: pytest
     """请求总时限不限制分片配置，省略分片配置时固定使用 120 秒默认值。"""
     from app import config
 
-    text = {**config._RAW["agent"]["llm"], "timeout": 30}
+    text = {**config._RAW["agent"]["llm"], "total_timeout": 30}
     text.pop("stream_chunk_timeout", None)
     monkeypatch.setattr(config, "_RAW", {**config._RAW, "agent": {"llm": text}})
     cfg = config.load_settings()
-    assert cfg.agent.llm.timeout == 30
+    assert cfg.agent.llm.total_timeout == 30
     assert cfg.agent.llm.stream_chunk_timeout == 120
 
 
@@ -371,7 +366,7 @@ async def test_truncated_protocol_never_commits_or_executes_tools(
     try:
         with pytest.raises(ModelConnectionError if mode == "eof" else ModelProtocolError):
             async for _ in stream_graph(graph, [HumanMessage(content="测试协议")], result,
-                                        max_steps=5, context_window=cfg.agent.llm.context_window,
+                                        max_steps=5, context_window=cfg.agent.context.context_window,
                                         principal=principal):
                 pass
         assert model_server.attempts[mode] == (2 if mode == "eof" else 1)
@@ -401,7 +396,7 @@ async def test_missing_tool_call_index_never_produces_empty_arguments(
                               result=result, cfg=cfg)
     try:
         async for _ in stream_graph(graph, [HumanMessage(content="写文件")], result,
-                                    max_steps=5, context_window=cfg.agent.llm.context_window,
+                                    max_steps=5, context_window=cfg.agent.context.context_window,
                                     principal=principal):
             pass
         assert result.final_message is not None

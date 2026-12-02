@@ -13,7 +13,6 @@ from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 from langchain_core.tools import ToolException
 
 from app.chat.middleware.tool_result import (
-    REPEAT_FAILURE_LIMIT,
     ToolResultMiddleware,
     format_tool_error,
 )
@@ -88,33 +87,22 @@ def request(name: str, args: dict[str, Any] | None = None, call_id: str = "call"
     )
 
 
-async def test_repeated_identical_failure_stops_reexecution() -> None:
-    """完全相同的调用连续失败达到上限后不再执行，避免无效重试消耗模型调用。"""
+async def test_failed_calls_do_not_block_other_workers() -> None:
+    """共享同一工具中间件的 Worker 可以在环境修复后执行相同参数。"""
     middleware = ToolResultMiddleware()
-    executions = 0
+    target = request("execute", {"command": "python build.py"})
 
     async def failing(_request: ToolCallRequest) -> ToolMessage:
-        """模拟稳定失败的工具。"""
-        nonlocal executions
-        executions += 1
+        """模拟依赖暂未准备好。"""
         raise ToolException("依赖缺失")
 
-    target = request("execute", {"command": "python build.py"})
-    for _ in range(REPEAT_FAILURE_LIMIT):
-        result = await middleware.awrap_tool_call(target, failing)
-        assert isinstance(result, ToolMessage) and result.status == "error"
-    blocked = await middleware.awrap_tool_call(target, failing)
-    assert isinstance(blocked, ToolMessage) and blocked.status == "error"
-    assert "相同的参数已连续失败" in blocked.content
-    # 第三次没有真正执行工具，失败回执仍然配对到同一个调用。
-    assert executions == REPEAT_FAILURE_LIMIT
-    assert blocked.tool_call_id == "call"
+    async def recovered(req: ToolCallRequest) -> ToolMessage:
+        """确认同参数的新调用能够真正执行。"""
+        return ToolMessage(content="完成", tool_call_id=req.tool_call["id"])
 
-    # 参数不同的调用不受影响：仍然真实执行，并以可恢复错误回执返回。
-    other = request("execute", {"command": "python build.py --check"}, call_id="other")
-    recovered = await middleware.awrap_tool_call(other, failing)
-    assert isinstance(recovered, ToolMessage) and recovered.status == "error"
-    assert executions == REPEAT_FAILURE_LIMIT + 1
+    results = await asyncio.gather(*(middleware.awrap_tool_call(target, failing) for _ in range(2)))
+    assert all(item.status == "error" for item in results)
+    assert (await middleware.awrap_tool_call(target, recovered)).content == "完成"
 
 
 class FakeVisionClient:
@@ -205,16 +193,21 @@ def test_prompts_require_batched_operations_and_no_repeated_work() -> None:
     tutor = load_prompt("agents/tutor").body
     worker = load_prompt("agents/worker").body
     explorer = load_prompt("agents/explorer").body
+    workspace = load_prompt("workspace").body
     assert "调用效率" in tutor and "同一次模型响应" in tutor
     assert "不要连续重试完全相同的调用" in tutor
     assert "只补做缺失部分" in tutor
     assert "调用效率" in worker and "重复回读" in worker
     assert "并行发出" in explorer
+    # 不可逆操作确认、完成与停止、技能确认边界不得因压缩提示词而丢失。
+    assert "不可逆操作" in tutor and "不为了确认" in tutor
+    assert "普通 warning" in workspace and "非阻塞修复最多两轮" in workspace
+    skills = load_prompt("middleware/skills").body
+    assert "不重复确认" in skills and "区分阻断与非阻断" in skills
     # Todo 不再要求每个细粒度步骤单独更新。
     todo = load_prompt("middleware/todo").body
     assert "批量更新" in todo and "完成一次工具调用本身不构成更新理由" in todo
     # 技能按需加载，不阅读内部实现源码。
-    skills = load_prompt("middleware/skills").body
     assert "渐进加载" in skills and "不搜索或通读技能内部实现" in skills
 
 
@@ -222,7 +215,7 @@ def test_workspace_prompt_batches_deterministic_steps() -> None:
     """工作区规范要求把有确定顺序的检查与执行合并为一次调用。"""
     workspace = load_prompt("workspace").body
     assert "合并到一条命令或一段脚本" in workspace
-    assert "已有产物经确认可用时不重新生成" in workspace
+    assert "只补做缺失部分" in load_prompt("agents/tutor").body
 
 
 def test_vision_settings_are_configurable() -> None:

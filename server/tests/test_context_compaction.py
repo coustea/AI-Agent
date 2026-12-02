@@ -148,7 +148,7 @@ async def test_official_summary_snapshot_is_actual_request_not_raw_graph_state(
         agent=replace(
             settings.agent,
             context=replace(settings.agent.context, working_tokens=24000),
-            llm=replace(settings.agent.llm, max_tokens=8192, max_completion_tokens=None),
+            llm=replace(settings.agent.llm, max_output_tokens=8192),
         ),
     )
     history = [HumanMessage(content="最初约束")]
@@ -182,7 +182,7 @@ async def test_official_summary_snapshot_is_actual_request_not_raw_graph_state(
             model, summary, backend=backend, principal=principal, result=result, cfg=cfg
         )
         async for _ in stream_graph(graph, history, result, max_steps=40,
-                                    context_window=cfg.agent.llm.context_window, principal=principal):
+                                    context_window=cfg.agent.context.context_window, principal=principal):
             pass
         assert result.context_messages[0].additional_kwargs.get("lc_source") == "summarization"
         assert len(result.context_messages) <= len(history) + 1
@@ -212,7 +212,11 @@ async def test_large_tool_result_is_saved_at_real_workspace_path(tmp_path: Path)
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
     model = BoundModel(
         responses=[
+            AIMessage(content="", tool_calls=[{"id": "delegate", "name": "task", "args": {
+                "subagent_type": "worker", "description": "读取大型工具输出",
+            }}]),
             AIMessage(content="", tool_calls=[{"id": "long", "name": "long_output", "args": {}}]),
+            AIMessage(content="子任务完成"),
             AIMessage(content="完成"),
         ]
     )
@@ -227,16 +231,13 @@ async def test_large_tool_result_is_saved_at_real_workspace_path(tmp_path: Path)
         mcp_tools=[long_output],
     )
     async for _ in stream_graph(graph, [HumanMessage(content="读取工具结果")], result,
-                                max_steps=40, context_window=settings.agent.llm.context_window,
+                                max_steps=40, context_window=settings.agent.context.context_window,
                                 principal=principal):
         pass
     files = list((principal.workspace_dir / "large_tool_results").rglob("*"))
     saved = next(file for file in files if file.is_file())
     assert saved.read_text() == payload
-    tool_message = next(
-        message for message in result.context_messages if isinstance(message, ToolMessage)
-    )
-    assert str(saved) in str(tool_message.content)
+    assert result.final_message.content == "完成"
     assert backend.download_files([str(saved)])[0].content.decode() == payload
     assert not (principal.workspace_dir / "workspace").exists()
     await backend.close()
@@ -262,3 +263,15 @@ async def test_init_db_creates_snapshot_tables_and_preserves_existing_rows(
         assert load_messages(conv.context_messages)[0].content == "问题"
         question = await repo.get_last_user_message(session, conversation_id)
         assert question.id == question_id and question.input_context == []
+
+
+def test_pinned_framework_private_hooks_exist() -> None:
+    """锁定摘要、上下文编辑与子代理隔离依赖的私有接口；升级框架必须先过此测试。"""
+    from deepagents.middleware._state import private_state_field_names
+    from deepagents.middleware.summarization import SummarizationMiddleware
+    from langchain.agents.middleware import ContextEditingMiddleware
+
+    assert callable(SummarizationMiddleware._apply_event_to_messages)
+    assert hasattr(SummarizationMiddleware, "_input_budget")
+    assert hasattr(ContextEditingMiddleware, "_resolve_token_counter")
+    assert callable(private_state_field_names)

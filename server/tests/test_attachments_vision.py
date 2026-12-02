@@ -94,12 +94,12 @@ class _FakeVision(VisionClient):
     def __init__(self) -> None:
         """初始化模拟视觉客户端。"""
         self._model = object()  # type: ignore[assignment]
-        self.calls: list[tuple[str, str]] = []
+        self.calls: list[str] = []
 
-    async def analyze_image(self, data: bytes, mime: str, filename: str, question: str) -> str:
+    async def analyze_image(self, data: bytes, mime: str, filename: str) -> str:
         """结合用户问题返回结构化模拟解析结果。"""
-        self.calls.append((filename, question))
-        return f"### 图片完整信息\n图中显示 {filename} ({mime}, {len(data)}B)\n### 针对用户问题的关键观察\n针对「{question}」定位到第 2 行空指针异常。"
+        self.calls.append(filename)
+        return f"### 图片完整信息\n图中显示 {filename} ({mime}, {len(data)}B)\n### 针对用户问题的关键观察\n定位到第 2 行空指针异常。"
 
 
 class _FakePlannerModel:
@@ -116,7 +116,7 @@ class _FakePlannerModel:
         assert schema is pipeline_mod.SearchPlan and method == "function_calling"
         return self
 
-    async def ainvoke(self, messages: list[Any]) -> pipeline_mod.SearchPlan:
+    async def ainvoke(self, messages: list[Any], **kwargs: Any) -> pipeline_mod.SearchPlan:
         """记录提示词并返回经过真实 Schema 校验的规划。"""
         self.prompts.append(str(messages[-1].content))
         if self._fail:
@@ -129,7 +129,7 @@ async def test_planner_rejects_ids_outside_actual_input_map() -> None:
     model = _FakePlannerModel('{"keywords": ["模型关键词"], "chunk_ids": [2]}')
     plan = await pipeline_mod.plan_document_search(
         model, filename="sample.md", question="local", doc_map="[C1] 开始\n[C3] 结束",
-        max_chunk_id=3,
+        chunk_count=3,
     )
     assert plan.keywords == ("local",) and plan.chunk_ids == (1, 3)
 
@@ -222,7 +222,7 @@ async def test_turn_driven_vision_and_multi_turn_history_without_tools(
         vision=fake_vision,
     )
     assert len(fake_vision.calls) == 1
-    assert fake_vision.calls[0] == ("err.png", "这个报错截图第 2 行怎么修？")
+    assert fake_vision.calls[0] == "err.png"
     turn1_text = str(turn1.messages[-1].content)
     assert "第 2 行空指针异常" in turn1_text
     assert "inspect_image" not in turn1_text
@@ -311,7 +311,7 @@ async def test_long_doc_ai_keyword_planning_and_fallback(
     assert "第 3 章 死锁与银行家算法" in planner.prompts[0]
 
     injected = str(prepared.messages[-1].content)
-    assert "AI 规划关键词（银行家算法、循环等待、安全序列）" in injected
+    assert ".extracted.md" in injected and filler not in injected
     assert "银行家算法通过安全性检查寻找安全序列" in injected
 
     # 验证规划器超时/失败时的兜底路径不会中断对话
@@ -327,7 +327,11 @@ async def test_long_doc_ai_keyword_planning_and_fallback(
         planner_model=_FakePlannerModel(fail=True),  # type: ignore[arg-type]
     )
     fallback_text = str(fallback_turn.messages[-1].content)
-    assert "文档目录概览" in fallback_text and "第 1 章 进程概述" in fallback_text
+    assert "相关章节" in fallback_text and "第 1 章 进程概述" in fallback_text
+    original = att_mod.get_attachment_path(doc_att, ws)
+    assert original.read_text() == long_md
+    indexed = original.with_name(original.name + ".extracted.md").read_text()
+    assert "[C1]" in indexed and "银行家算法通过安全性检查" in indexed
 
 
 async def test_vision_error_keeps_actual_client_configuration() -> None:
@@ -348,7 +352,7 @@ async def test_vision_error_keeps_actual_client_configuration() -> None:
     client = VisionClient(replace(settings.agent.vision, model="isolated-vision", timeout=0.3))
     client._model = FailedVision()
     with pytest.raises(ModelTimeoutError) as raised:
-        await client.analyze_image(b"image", "image/png", "测试.png", "识别图片")
+        await client.analyze_image(b"image", "image/png", "测试.png")
     reason = error_reason(raised.value)
     assert "isolated-vision" in reason and "0.3 秒" in reason
     assert "视觉响应读取超时" in reason and "测试.png" in reason
@@ -357,12 +361,12 @@ async def test_vision_error_keeps_actual_client_configuration() -> None:
 @pytest.mark.parametrize(
     ("case", "status", "explanation"),
     [
-        ("missing", "original_missing", "附件原件缺失或不可读取"),
-        ("no_vision", "vision_unavailable", "视觉模型未启用"),
-        ("empty_vision", "extraction_failed", "视觉模型未返回有效内容"),
-        ("failed_vision", "extraction_failed", "图片视觉解析暂不可用"),
+        ("missing", "original_missing", "附件原件不存在或不可读取"),
+        ("no_vision", "vision_unavailable", "视觉模型未配置"),
+        ("empty_vision", "extraction_failed", "图片视觉解析失败"),
+        ("failed_vision", "extraction_failed", "图片视觉解析失败"),
         ("broken_doc", "extraction_failed", "文档文本提取失败"),
-        ("empty_doc", "empty", "文档无可提取文本"),
+        ("empty_doc", "empty", "文档没有可提取的文本"),
     ],
 )
 async def test_attachment_explanations_and_cache_writeback(
@@ -377,7 +381,7 @@ async def test_attachment_explanations_and_cache_writeback(
     conv = await repo.create_conversation(db_session, "u")
     filename, data = "image.png", _make_png_bytes()
     if case == "broken_doc":
-        filename, data = "broken.docx", b"invalid zip"
+        filename, data = "broken.docx", _make_docx_bytes("标题", "正文")
     elif case == "empty_doc":
         filename, data = "empty.md", b"  \n"
     att = await upload_attachment(
@@ -388,13 +392,15 @@ async def test_attachment_explanations_and_cache_writeback(
         data=data,
         workspace_root=ws,
     )
+    if case == "broken_doc":
+        att_mod.get_attachment_path(att, ws).write_bytes(b"invalid zip")
     if case == "missing":
         att_mod.get_attachment_path(att, ws).unlink()
 
     class Vision(_FakeVision):
         """返回空分析或明确可恢复异常，不发起真实模型请求。"""
 
-        async def analyze_image(self, data: bytes, mime: str, filename: str, question: str) -> str:
+        async def analyze_image(self, data: bytes, mime: str, filename: str) -> str:
             """验证并发准备阶段未提前修改缓存。"""
             assert att.text == att.extract_error == ""
             if case == "failed_vision":

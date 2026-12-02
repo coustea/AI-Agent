@@ -6,7 +6,6 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from deepagents.middleware._state import private_state_field_names
-from deepagents.middleware.memory import MemoryMiddleware
 from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
 from deepagents.middleware.skills import SkillsMiddleware
 from deepagents.middleware.subagents import SubAgentMiddleware
@@ -14,7 +13,6 @@ from deepagents.middleware.unsupported_content import UnsupportedContentMiddlewa
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
     AgentMiddleware,
-    ContextEditingMiddleware,
     ModelCallLimitMiddleware,
     ModelRefusalMiddleware,
     ModelRetryMiddleware,
@@ -27,7 +25,7 @@ from langgraph.graph.state import CompiledStateGraph
 from app.chat.agent.explorer import build_explorer_agent
 from app.chat.agent.worker import build_worker_agent
 from app.chat.context import PreparedTurn
-from app.chat.middleware.context import ToolHistoryEdit
+from app.chat.middleware.context import RequestContextEditingMiddleware, ToolHistoryEdit
 from app.chat.middleware.filesystem import WorkspaceFilesystemMiddleware
 from app.chat.middleware.multimodal import MultimodalInputMiddleware
 from app.chat.middleware.summary import build_summary_middleware, get_context_budget
@@ -119,24 +117,18 @@ def build_tutor_agent(
                 variables=("skills_locations", "skills_load_warnings", "skills_list"),
             ).body,
         ),
-        MemoryMiddleware(
-            backend=backend,
-            sources=[str((principal.memory_dir / "AGENTS.md").resolve())],
-            system_prompt=load_prompt("middleware/memory", variables=("agent_memory",)).body,
-            add_cache_control=True,
-        ),
         ModelCallLimitMiddleware(
             run_limit=cfg.agent.execution.max_steps,
             exit_behavior="error",
         ),
         WorkspaceFilesystemMiddleware(
             backend=backend,
-            max_execute_timeout=cfg.agent.execution.run_timeout,
+            max_execute_timeout=cfg.agent.execution.shell_timeout,
         ),
         PatchToolCallsMiddleware(),
         UnsupportedContentMiddleware(),
         # 唯一的工具历史裁剪入口，先于摘要释放空间。
-        ContextEditingMiddleware(
+        RequestContextEditingMiddleware(
             edits=[
                 ToolHistoryEdit(
                     trigger=int(budget * cfg.agent.context.tool_clear_ratio),
@@ -151,7 +143,6 @@ def build_tutor_agent(
             name="tutor",
             backend=backend,
             cfg=cfg,
-            budget=budget,
         ),
         ModelRetryMiddleware(
             max_retries=cfg.agent.execution.model_retries,
@@ -191,6 +182,7 @@ def build_tutor_agent(
         system_prompt=join_blocks(
             prompt.body,
             load_prompt("workspace").body,
+            load_prompt("middleware/memory").body,
             build_execution_paths(principal, cfg, include_memory=True),
         ),
         context_schema=ChatPrincipal,

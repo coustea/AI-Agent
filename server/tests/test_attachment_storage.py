@@ -36,7 +36,7 @@ def test_attachment_types_share_supported_extensions() -> None:
         ".doc": "doc",
         ".docx": "docx",
         ".pdf": "pdf",
-        ".md": "text",
+        **dict.fromkeys(".txt .md .log .csv .json .yaml .yml .toml .ini .xml .py .go .js .ts .sql".split(), "text"),
         ".png": "image",
         ".jpg": "image",
         ".jpeg": "image",
@@ -47,8 +47,12 @@ def test_attachment_types_share_supported_extensions() -> None:
     for ext, kind in expected.items():
         for suffix in (ext, ext.upper()):
             assert storage_mod.get_attachment_kind(suffix) == kind
-            assert storage_mod.validate_upload("文件" + suffix, DATA, SHA) == ext
-    for ext in ("", ".exe", ".txt"):
+            if kind == "text":
+                assert storage_mod.validate_upload("文件" + suffix, DATA, SHA) == ext
+            else:
+                with pytest.raises(InvalidUploadError):
+                    storage_mod.validate_upload("文件" + suffix, DATA, SHA)
+    for ext in ("", ".exe", ".bin"):
         assert storage_mod.get_attachment_kind(ext) == "unknown"
         with pytest.raises(InvalidUploadError, match="不支持的文件类型"):
             storage_mod.validate_upload("文件" + ext, DATA, SHA)
@@ -78,7 +82,7 @@ async def test_dedup_restore_and_parse_cache(
     att.text = "已解析缓存"
     db_session.add(att)
     await db_session.commit()
-    assert (await upload(service, db_session, "u", conv_id, filename="改名.pdf")).id == first.id
+    assert (await upload(service, db_session, "u", conv_id, filename="改名.md")).id == first.id
     hit = await service.lookup_attachment(
         db_session, user_id="u", conversation_id=conv_id, sha256=SHA, size=len(DATA)
     )
@@ -219,7 +223,7 @@ async def test_unreadable_attachment_degrades_without_aborting_turn(
     conv = await repo.create_conversation(db_session, "u")
     response = await upload(service, db_session, "u", conv.id)
     attachment = await db_session.get(Attachment, response.id)
-    attachment.stored = stored
+    attachment.stored = f"u/{conv.id}/attachments/missing.md" if stored == "missing.md" else stored
     prepared, update = await _prepare_attachment(
         attachment, question="请读取", workspace_root=temp_roots[0],
         vision=None, planner_model=None, text_budget=4000,
@@ -234,7 +238,9 @@ async def test_doc_converter_timeout_does_not_abort_turn(
     """外部 DOC 转换器超时进入附件解析失败分支，原件仍保留供后续处理。"""
     service = ChatService(agent=ScriptAgent(), workspace_root=temp_roots[0])
     conv = await repo.create_conversation(db_session, "u")
-    response = await upload(service, db_session, "u", conv.id, filename="sample.doc")
+    data = bytes.fromhex("D0CF11E0A1B11AE1") + DATA
+    response = await upload(service, db_session, "u", conv.id, filename="sample.doc",
+                            data=data, sha256=hashlib.sha256(data).hexdigest())
     attachment = await db_session.get(Attachment, response.id)
 
     def timeout(command: list[str], **kwargs: Any) -> Any:
@@ -253,7 +259,7 @@ async def test_doc_converter_timeout_does_not_abort_turn(
     )
     assert prepared.status == "extraction_failed" and "转换超时" in prepared.body
     assert update is None
-    assert get_attachment_path(attachment, temp_roots[0]).read_bytes() == DATA
+    assert get_attachment_path(attachment, temp_roots[0]).read_bytes() == data
 
 
 async def test_attachment_removed_during_read_does_not_cache_io_error(
@@ -441,15 +447,15 @@ async def test_cancelled_upload_waits_for_disk_then_cleans_candidate(
     from app.chat.attachments import storage
 
     started, release = threading.Event(), threading.Event()
-    write = storage._write_original
+    write = storage.write_atomic
 
-    def slow_write(att: Attachment, data: bytes, root: Path) -> None:
+    def slow_write(path: Path, data: bytes) -> None:
         """在磁盘写入前等待测试释放。"""
         started.set()
         assert release.wait(2)
-        write(att, data, root)
+        write(path, data)
 
-    monkeypatch.setattr(storage, "_write_original", slow_write)
+    monkeypatch.setattr(storage, "write_atomic", slow_write)
     service = ChatService(agent=ScriptAgent(), workspace_root=temp_roots[0])
     conv = await repo.create_conversation(db_session, "u")
     task = asyncio.create_task(upload(service, db_session, "u", conv.id))

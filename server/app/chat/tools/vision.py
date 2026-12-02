@@ -17,6 +17,7 @@ from langchain_core.exceptions import (
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import BaseTool, ToolException, tool
 
+from app.chat.middleware.tokens import AuxiliaryModelTokens
 from app.chat.messages import extract_message_text
 from app.config import AppSettings
 
@@ -67,6 +68,7 @@ def build_vision_review(cfg: AppSettings) -> BaseTool | None:
 
     client = ChatOpenAI(
         model=vision.model,
+        callbacks=[AuxiliaryModelTokens("review")],
         api_key=vision.api_key,
         base_url=vision.base_url.rstrip("/"),
         temperature=0.2,

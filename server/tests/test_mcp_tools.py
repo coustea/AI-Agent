@@ -173,7 +173,10 @@ async def test_agents_load_skills_and_call_real_mcp(
     model = BoundModel(messages=iter(responses))
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
-    agent = TutorAgent(model=model, cfg=replace(settings, skills_dir=skills))
+    cfg = replace(settings, skills_dir=skills, agent=replace(
+        settings.agent, tutor_mcp_tools=("external_metric",) if agent_name == "tutor" else (),
+    ))
+    agent = TutorAgent(model=model, cfg=cfg)
     result = RunResult()
     try:
         async with MCPAdapter(server) as adapter:

@@ -337,7 +337,7 @@ async def test_production_worker_uses_same_create_append_chain(backend: Workspac
     graph = build_tutor_agent(model, model, backend=backend, principal=principal, result=result, cfg=cfg)
     from app.chat.stream import stream_graph
     async for _ in stream_graph(graph, [HumanMessage(content="委派生成完整示例")], result,
-                                max_steps=100, context_window=cfg.agent.llm.context_window,
+                                max_steps=100, context_window=cfg.agent.context.context_window,
                                 principal=principal):
         pass
     assert path.read_text() == "".join(pieces) and len(ast.parse(path.read_text()).body) == 10

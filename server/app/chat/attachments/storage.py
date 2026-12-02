@@ -230,8 +230,8 @@ def original_matches(attachment: Attachment, workspace_root: Path) -> bool:
         return False
 
 
-def _write_original(attachment: Attachment, data: bytes, workspace_root: Path) -> None:
-    path = get_attachment_path(attachment, workspace_root)
+def write_atomic(path: Path, data: bytes) -> None:
+    """在目标目录原子发布原件或派生的只读文本。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary: Path | None = None
     try:
@@ -247,7 +247,7 @@ def _write_original(attachment: Attachment, data: bytes, workspace_root: Path) -
 async def write_original(attachment: Attachment, data: bytes, workspace_root: Path) -> None:
     """在线程中原子写入；收到取消时等待写入结束再传播取消。"""
     task = asyncio.create_task(
-        asyncio.to_thread(_write_original, attachment, data, workspace_root)
+        asyncio.to_thread(write_atomic, get_attachment_path(attachment, workspace_root), data)
     )
     try:
         await asyncio.shield(task)

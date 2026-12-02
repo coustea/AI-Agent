@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from contextvars import ContextVar
 from typing import Any
@@ -18,6 +19,12 @@ from langchain_core.messages import (
 REASONING_FIELDS = ("reasoning_content", "reasoning")
 _REASONING_BLOCK_TYPES = frozenset({"thinking", "reasoning", "reasoning_content"})
 REASONING_CONTEXT: ContextVar[str | None] = ContextVar("reasoning_context", default=None)
+_DATA_URL_RE = re.compile(r"(data:[^;,\s]+;base64,)[A-Za-z0-9+/=]{16,}")
+
+
+def redact_data_url(text: str) -> str:
+    """把内联 Base64 数据替换为占位符，避免日志与历史保留二进制正文。"""
+    return _DATA_URL_RE.sub(r"\1[omitted]", text)
 
 
 def project_reasoning(
@@ -168,6 +175,7 @@ def preview_args(
     def clean(value: Any) -> Any:
         """保留参数结构，仅截短长文本值。"""
         if isinstance(value, str):
+            value = redact_data_url(value)
             return value if name == "write_todos" or len(value) <= 300 else value[:300] + "…"
         if isinstance(value, dict):
             return {key: clean(item) for key, item in value.items()}

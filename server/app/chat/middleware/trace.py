@@ -1,4 +1,4 @@
-"""统一记录调用日志和进度，每次调用仅创建一个等待通知任务。"""
+"""记录 Agent、模型和工具的生命周期与调用关系。"""
 
 from __future__ import annotations
 
@@ -25,7 +25,6 @@ from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
     BaseMessage,
-    HumanMessage,
     ToolMessage,
     convert_to_messages,
 )
@@ -41,13 +40,12 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 from loguru import logger
 
-from app.chat.messages import extract_message_text, extract_reasoning_text, preview_args
+from app.chat.messages import extract_message_text, extract_reasoning_text, preview_args, redact_data_url
 from app.chat.model import ReasoningChatOpenAI, validate_model_response
 from app.chat.schemas import RunResult
 from app.chat.workspace import ChatPrincipal
 from app.logger import error_reason
 
-WAIT_INTERVAL = 15.0
 MAX_DETAIL = 600
 
 
@@ -58,16 +56,12 @@ class FirstOutputCallback(AsyncCallbackHandler):
         """记录单次请求的起点。"""
         self.started = time.perf_counter()
         self.elapsed_ms: int | None = None
-        self.chunks = 0
-        self.last_chunk: float | None = None
 
     async def on_llm_new_token(
         self, token: str | list[str | dict[str, Any]],
         *, chunk: ChatGenerationChunk | GenerationChunk | None = None, **kwargs: Any,
     ) -> None:
         """忽略空协议帧，在首个有效分片到达时记录延迟。"""
-        self.chunks += 1
-        self.last_chunk = time.perf_counter()
         if self.elapsed_ms is not None:
             return
         message = chunk.message if isinstance(chunk, ChatGenerationChunk) else None
@@ -81,7 +75,7 @@ class FirstOutputCallback(AsyncCallbackHandler):
 def compact(value: Any, limit: int = 160) -> str:
     """把文本或参数压成单行摘要，超长时截断并标注剩余字符数。"""
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
-    text = " ".join(text.split())
+    text = " ".join(redact_data_url(text).split())
     if len(text) <= limit:
         return text
     return text[:limit].rstrip() + f"…（+{len(text) - limit} 字符）"
@@ -89,7 +83,7 @@ def compact(value: Any, limit: int = 160) -> str:
 
 def compact_tail(text: str, limit: int = 300) -> str:
     """按行折叠为单行摘要，超长时保留前三行与末尾两行，避免真实错误被截掉。"""
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    lines = [line.strip() for line in redact_data_url(text).splitlines() if line.strip()]
     flat = " / ".join(lines)
     if len(flat) <= limit:
         return flat
@@ -136,21 +130,8 @@ def model_details(model: BaseChatModel) -> str:
 
 
 def model_result(message: AIMessage) -> str:
-    """汇总单行的 Token、缓存命中、结束原因与工具调用，不输出正文。"""
-    usage = message.usage_metadata or {}
-    tokens = "/".join(
-        str(usage.get(key)) if usage.get(key) is not None else "-"
-        for key in ("input_tokens", "output_tokens", "total_tokens")
-    )
-    details = usage.get("input_token_details")
-    cached = None
-    if isinstance(details, dict):
-        cached = details.get("cache_read") or details.get("cached_tokens")
-    parts = [
-        f"tokens={tokens}",
-        f"cached={cached if cached is not None else '-'}",
-        f"finish={message.response_metadata.get('finish_reason', '未提供')}",
-    ]
+    """汇总单行的 结束原因与工具调用，不输出正文。"""
+    parts = [f"finish={message.response_metadata.get('finish_reason', '未提供')}"]
     if message.tool_calls:
         parts.append(
             "tools="
@@ -226,35 +207,17 @@ class TraceMiddleware(AgentMiddleware):
         self._model_attempts: dict[tuple[Any, ...], int] = {}
 
     async def abefore_agent(self, state: AgentState, runtime: Runtime) -> None:
-        """记录当前 Agent 输入的短预览。
+        """记录当前 Agent 启动。
 
         Args:
             state: 本次 Agent 的输入状态。
             runtime: 框架注入的运行上下文。
         """
-        if self.agent_name == "tutor":
-            self.started = time.perf_counter()
-        messages = state["messages"]
-        if messages and isinstance(messages[-1], HumanMessage):
-            self.log("用户输入", f"内容：{compact(messages[-1].content, 160)}")
+        self.log("Agent 开始")
 
     async def aafter_agent(self, state: AgentState, runtime: Runtime) -> None:
-        """在主代理收尾时从现有调用记录汇总文件轮次、工具耗时及整轮耗时。"""
-        if self.agent_name != "tutor":
-            return
-        writes = [
-            message for message in self.result.transcript
-            if isinstance(message, ToolMessage) and message.name in {"write_file", "append_file"}
-        ]
-        if writes:
-            failed = sum(message.status == "error" for message in writes)
-            elapsed = int((time.perf_counter() - self.started) * 1000)
-            tool_ms = sum(message.additional_kwargs.get("elapsed_ms", 0) for message in writes)
-            self.log(
-                "文件编写统计",
-                f"调用轮次={len(writes)} · 成功={len(writes) - failed} · 失败={failed}"
-                f" · 工具耗时={tool_ms}ms · 本轮耗时={elapsed}ms",
-            )
+        """记录当前 Agent 正常结束。"""
+        self.log("Agent 完成")
 
     @asynccontextmanager
     async def observe(
@@ -266,7 +229,7 @@ class TraceMiddleware(AgentMiddleware):
         detail: str = "",
         args: dict[str, Any] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        """为一次调用统一计时、发送进度并清理唯一的等待任务。
+        """为一次调用计时并发送开始和终态事件。
 
         Args:
             phase: 模型或工具阶段。
@@ -318,26 +281,6 @@ class TraceMiddleware(AgentMiddleware):
             }
         )
 
-        async def report_wait() -> None:
-            """用同一个定时任务同时写等待日志和进度。"""
-            while True:
-                await asyncio.sleep(WAIT_INTERVAL)
-                elapsed = int((time.perf_counter() - start) * 1000)
-                first = outcome.get("stream")
-                state = "等待模型首包" if phase == "model" else "工具执行中"
-                if first is not None and first.last_chunk is not None:
-                    idle = time.perf_counter() - first.last_chunk
-                    state = f"{'生成中' if idle < WAIT_INTERVAL else '流式停滞'} chunks={first.chunks} idle={idle:.1f}s"
-                call_log(f"{state} {duration(elapsed)}", phase=phase, name=name)
-                writer(
-                    {
-                        **event,
-                        "state": "running",
-                        "elapsed_ms": elapsed,
-                    }
-                )
-
-        reporter = asyncio.create_task(report_wait())
         try:
             yield outcome
         except (asyncio.CancelledError, GraphBubbleUp):
@@ -355,11 +298,6 @@ class TraceMiddleware(AgentMiddleware):
                 outcome["result"] = compact_tail(reason, 300)
             raise
         finally:
-            reporter.cancel()
-            try:
-                await reporter
-            except asyncio.CancelledError:
-                pass
             state = outcome["state"]
             label = {"completed": "完成", "failed": "失败", "cancelled": "已取消"}[state]
             elapsed = int((time.perf_counter() - start) * 1000)
@@ -424,7 +362,6 @@ class TraceMiddleware(AgentMiddleware):
             phase="model", name="model", call_id=call_id, detail=model_info
         ) as outcome:
             first = FirstOutputCallback()
-            outcome["stream"] = first
             config = get_config()
             callbacks = get_async_callback_manager_for_config(config)
             callbacks.add_handler(first)

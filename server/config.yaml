@@ -43,10 +43,11 @@ agent:
 
   # 所有 Agent 共用的上下文与历史压缩配置。
   # context_window 是 Agent Harness 管理的总上下文容量，不放在 llm 下。
-  # working_tokens 是实际输入工作预算；运行时会扣除输出预算并预留 5% 安全空间。
+  # working_tokens 是输入预算上限；运行时按 safety_ratio 预留空间，再扣除最大输出 Token。
   context:
     context_window: 65536          # 模型单次请求总上下文容量；例如 llama.cpp 单个 slot 的 ctx-size。
     working_tokens: 65536          # Agent 历史、提示词和工具定义可使用的输入 Token 预算上限。
+    safety_ratio: 0.05             # 为协议字段、工具 Schema 和估算误差预留的上下文比例。
     tool_results_keep: 3           # 触发工具历史清理后，最近保留的工具结果数量。
     tool_clear_ratio: 0.55         # 输入预算达到该比例时，清理较早的工具调用历史。
     summary_trigger_ratio: 0.85    # 输入预算达到该比例时，触发滚动摘要。

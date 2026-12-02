@@ -8,7 +8,6 @@ from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
 from deepagents.middleware.unsupported_content import UnsupportedContentMiddleware
 from langchain.agents.middleware import (
     AgentMiddleware,
-    ContextEditingMiddleware,
     ModelCallLimitMiddleware,
     ModelRefusalMiddleware,
     ModelRetryMiddleware,
@@ -16,7 +15,7 @@ from langchain.agents.middleware import (
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool
 
-from app.chat.middleware.context import ToolHistoryEdit
+from app.chat.middleware.context import RequestContextEditingMiddleware, ToolHistoryEdit
 from app.chat.middleware.multimodal import MultimodalInputMiddleware
 from app.chat.middleware.summary import build_summary_middleware, get_context_budget
 from app.chat.middleware.tokens import TokenMiddleware, count_context_tokens
@@ -76,7 +75,7 @@ def build_explorer_agent(
         ),
         PatchToolCallsMiddleware(),
         UnsupportedContentMiddleware(),
-        ContextEditingMiddleware(
+        RequestContextEditingMiddleware(
             edits=[
                 ToolHistoryEdit(
                     trigger=int(budget * cfg.agent.context.tool_clear_ratio),
@@ -93,7 +92,6 @@ def build_explorer_agent(
             # 这样归档落在会话工作区，不获得长期记忆访问权。
             backend=backend.for_subagent(principal, readonly=False),
             cfg=cfg,
-            budget=budget,
         ),
         ModelRetryMiddleware(
             max_retries=cfg.agent.execution.model_retries,

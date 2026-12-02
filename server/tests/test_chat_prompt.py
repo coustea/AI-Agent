@@ -19,7 +19,6 @@ from app.chat.prompt import (
     AttachmentBlockInput,
     build_doc_planner_messages,
     build_user_message,
-    build_vision_prompt,
     build_xml_block,
     join_blocks,
     load_prompt,
@@ -68,9 +67,9 @@ def test_static_prompt_loading_and_tutor_environment() -> None:
     with pytest.raises(FileNotFoundError):
         load_prompt("tutor")
     tutor = load_prompt("agents/tutor").body
-    assert "同一次模型响应" in tutor and "逐文件制作前用 task 委派" in tutor
+    assert "同一次模型响应" in tutor and "并发委派无依赖模块" in tutor
     assert "禁止调用任何工具" not in tutor and "<action_policy>" not in tutor
-    assert "直接调用 MCP、检索、文件和命令工具" in tutor
+    assert "未直接提供的 MCP 操作交给 worker" in tutor
     assert "禁止把用户的完整需求或全部功能整体交给 Worker" in tutor
     worker = load_prompt("agents/worker")
     assert "只负责一个边界明确的局部模块" in worker.description
@@ -149,11 +148,6 @@ def test_dynamic_turn_history_planner_and_vision_prompts() -> None:
     assert "<document_map>" in str(planner_msgs[1].content)
     assert "<user_question>\n死锁怎么避免？\n</user_question>" in str(planner_msgs[1].content)
 
-    vision_prompt = build_vision_prompt(filename="code.png", question="  ")
-    assert '<image_context filename="code.png">' in vision_prompt
-    assert "请解析图片内容" in vision_prompt
-    assert "无法辨识" in vision_prompt
-
     empty_ws_msg = build_user_message(today="2026-11-27", question="什么是闭包？")
     assert "工作区目前为空" not in str(empty_ws_msg.content)
     assert "什么是闭包？" in str(empty_ws_msg.content)
@@ -213,12 +207,12 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(tmp_path: Pat
         assert f'{field}="' not in sys_text
     assert str(agent.cfg.skills_dir / "pptx/SKILL.md") in sys_text
     assert str(agent.cfg.skills_dir / "kokoro-tts/SKILL.md") in sys_text
-    assert "掌握 Go 并发" in sys_text
+    assert "掌握 Go 并发" not in sys_text
     # 确认默认冗长英文样板已被完全替换
     assert "<memory_guidelines>" not in sys_text
     assert "When in doubt, check if a skill exists" not in sys_text
     assert "Important To-Do List Usage Notes" not in sys_text
-    assert "{agent_memory}" in load_prompt("middleware/memory").body
+    assert "{agent_memory}" not in load_prompt("middleware/memory").body
     assert "{skills_list}" in load_prompt("middleware/skills").body
     assert load_prompt("middleware/todo").tool_description
 
@@ -231,40 +225,13 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(tmp_path: Pat
 
 
 def test_config_requires_explicit_context_window(monkeypatch: pytest.MonkeyPatch) -> None:
-    """验证主文本模型启用时必须显式配置正整数 agent.llm.context_window，禁止隐式硬编码 128000。"""
-    base_raw: dict[str, Any] = {
-        "agent": {
-            "llm": {
-                "max_tokens": 8192,
-                "base_url": "https://example.com/v2",
-                "api_key": "sk-test",
-                "model": "test-model",
-            }
-        }
-    }
-    monkeypatch.setattr(config_mod, "_RAW", base_raw)
-    with pytest.raises(ValueError, match="context_window"):
-        config_mod.load_settings()
-
-    monkeypatch.setattr(
-        config_mod,
-        "_RAW",
-        {"agent": {"llm": {**base_raw["agent"]["llm"], "context_window": 0}}},
-    )
-    with pytest.raises(ValueError, match="context_window"):
-        config_mod.load_settings()
-
-    monkeypatch.setattr(
-        config_mod,
-        "_RAW",
-        {"agent": {"llm": {**base_raw["agent"]["llm"], "context_window": 1048576}}},
-    )
-    loaded = config_mod.load_settings()
-    assert loaded.agent.llm.context_window == 1048576
-
-    monkeypatch.setattr(config_mod, "_RAW", {"agent": {"llm": {}}})
-    disabled = config_mod.load_settings()
-    assert disabled.agent.llm.context_window == 0
+    """Harness 的窗口可独立配置，零窗口和超过窗口的输出预算须在启动时拒绝。"""
+    for window in (0, 4096):
+        monkeypatch.setattr(config_mod, "_RAW", {"agent": {"context": {"context_window": window}}})
+        with pytest.raises(ValueError, match="context_window"):
+            config_mod.load_settings()
+    monkeypatch.setattr(config_mod, "_RAW", {"agent": {"context": {"context_window": 1048576}}})
+    assert config_mod.load_settings().agent.context.context_window == 1048576
 
 
 def test_config_loads_shell_environment_names(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -287,9 +254,9 @@ def test_config_rejects_invalid_environment_names(
 
 
 @pytest.mark.parametrize("override,match", [
-    ({"max_tokens": 16, "max_completion_tokens": 16}, "只能填写一个"),
-    ({"extra_body": {"tools": []}}, "额外参数"),
-    ({"thinking_extra_body": {"max_tokens": 1}}, "额外参数"),
+    ({"max_tokens": 16, "max_completion_tokens": 16}, "max_tokens"),
+    ({"extra_body": {"tools": []}}, "extra_body"),
+    ({"thinking_extra_body": {"max_tokens": 1}}, "extra_body"),
     ({"protocol": {}}, "protocol"),
 ])
 def test_agent_llm_rejects_conflicting_request_fields(
