@@ -36,6 +36,7 @@ async def prepare_turn(
     workspace_root: Path,
     vision: VisionClient | None = None,
     planner_model: BaseChatModel | None = None,
+    supports_images: bool = False,
     enable_thinking: bool = False,
 ) -> PreparedTurn:
     """处理本轮附件后，将用户问题追加到唯一的有效历史。
@@ -49,6 +50,7 @@ async def prepare_turn(
         workspace_root: 附件所在的工作区根目录。
         vision: 可选视觉客户端。
         planner_model: 可选长文档规划模型。
+        supports_images: 主模型是否支持原生图片输入。
         enable_thinking: 本轮思考开关。
 
     Returns:
@@ -61,6 +63,7 @@ async def prepare_turn(
         workspace_root=workspace_root,
         vision=vision,
         planner_model=planner_model,
+        supports_images=supports_images,
     )
     current = build_user_message(
         today=datetime.now().strftime("%Y-%m-%d"),

@@ -387,11 +387,14 @@ class ChatService:
                 raise RegenerateUnavailableError("该会话缺少可重新生成的输入快照")
             question = user_message.content
             attachment_ids = user_message.attachment_ids or []
-        if not question.strip():
-            raise EmptyQuestionError("问题内容不能为空")
+        question = question or ""
         attachment_ids = list(dict.fromkeys(item.strip() for item in attachment_ids if item.strip()))
         if len(attachment_ids) > self._max_attachments:
             raise InvalidUploadError(f"单条消息最多附带 {self._max_attachments} 个附件")
+        if not question.strip():
+            if not attachment_ids:
+                raise EmptyQuestionError("问题内容或附件至少提供一项")
+            question = "请分析我上传的附件。"
         if conversation.context_messages is None:
             raise RegenerateUnavailableError("会话缺少有效上下文，请修复后继续；历史与文件仍可查看")
         attachments = await repo.find_attachments(session, user_id, conversation_id, attachment_ids)
@@ -568,7 +571,9 @@ class ChatService:
                     prepared = await prepare_turn(
                         session, principal=principal, history=history, question=user_message.content,
                         attachments=attachments, workspace_root=self._workspace_root,
-                        vision=self._vision, planner_model=self._planner_model, enable_thinking=enable_thinking,
+                        vision=self._vision, planner_model=self._planner_model,
+                        supports_images=self._agent.cfg.agent.llm.supports_images,
+                        enable_thinking=enable_thinking,
                     )
                 await emit("progress", {
                     "type": "progress", "agent": "tutor", "call_id": "prepare", "phase": "prepare",

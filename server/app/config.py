@@ -57,6 +57,8 @@ class ModelSettings(AgentSection):
     api_key: str = field(default="", repr=False)
     # 服务端固定使用的模型 ID，不允许用户逐轮切换。
     model: str = ""
+    # 模型实际支持的输入模态；纯文本模型使用 ("text",)，视觉模型使用 ("text", "image")。
+    input_modalities: tuple[Literal["text", "image"], ...] = ("text",)
     # 默认生成温度；DeepSeek 思考模式可能忽略该参数。
     temperature: Temperature = 0.2
     # 单次模型响应允许生成的最大 Token 数，主 Agent、子 Agent 和摘要共用。
@@ -69,6 +71,11 @@ class ModelSettings(AgentSection):
     stream_chunk_timeout: Seconds = 120
 
     @property
+    def supports_images(self) -> bool:
+        """当前主模型是否声明支持图片输入。"""
+        return "image" in self.input_modalities
+
+    @property
     def source_id(self) -> str:
         """生成模型来源标识，防止跨模型复用历史思考内容。"""
         source = f"{self.provider}:{self.base_url.rstrip('/')}:{self.model}"
@@ -76,7 +83,12 @@ class ModelSettings(AgentSection):
 
     @model_validator(mode="after")
     def validate_model(self) -> Self:
-        """校验模型连接信息是否完整。"""
+        """校验模型连接信息与输入模态声明。"""
+        if (
+            "text" not in self.input_modalities
+            or len(set(self.input_modalities)) != len(self.input_modalities)
+        ):
+            raise ValueError("agent.llm.input_modalities 必须包含 text，且不能重复")
         connection = (self.base_url, self.api_key, self.model)
         if any(connection) and not all(connection):
             raise ValueError("主模型必须完整配置 base_url、api_key 和 model")

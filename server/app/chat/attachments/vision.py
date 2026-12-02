@@ -1,66 +1,68 @@
-"""使用 agent.vision 配置的多模态图片视觉解析客户端。
-
-架构角色说明：
-- 附件上传阶段（`storage.py`）仅做字节落盘与图片宽高读取，零网络阻塞；
-- 当用户真正发出问题时，由 `pipeline.py` 调用本客户端执行「问题驱动」视觉解析，并将解析文本写回
-  `attachments.text`，使二轮、三轮追问可直接复用历史解析文本，无需重复发起多模态请求或暴露视觉工具。
-"""
+"""纯文本主模型使用的图片描述客户端。"""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 
 from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 
 from app.chat.messages import extract_message_text
-from app.chat.prompt import build_vision_prompt
 from app.config import VisionSettings, settings
 
 
 class VisionClient:
-    """无状态多模态视觉模型客户端，未配置凭据时自动降级为 `enabled=False`。"""
+    """使用独立视觉模型生成可跨问题复用的通用图片描述。"""
 
     def __init__(self, cfg: VisionSettings | None = None) -> None:
-        """按视觉模型配置初始化底层 OpenAI 兼容客户端。"""
-        self._cfg = cfg or settings.agent.vision
+        cfg = cfg or settings.agent.vision
         self._model: ChatOpenAI | None = None
-        if self._cfg.api_key and self._cfg.base_url and self._cfg.model:
+        self._semaphore = asyncio.Semaphore(cfg.max_concurrency)
+
+        if cfg.api_key and cfg.base_url and cfg.model:
             self._model = ChatOpenAI(
-                model=self._cfg.model,
-                api_key=self._cfg.api_key,
-                base_url=self._cfg.base_url.rstrip("/"),
+                model=cfg.model,
+                api_key=cfg.api_key,
+                base_url=cfg.base_url.rstrip("/"),
                 temperature=0.2,
-                max_tokens=self._cfg.max_tokens,
-                timeout=self._cfg.timeout,
-                max_retries=self._cfg.max_retries,
+                max_tokens=cfg.max_tokens,
+                timeout=cfg.timeout,
+                max_retries=cfg.max_retries,
             )
 
     @property
     def enabled(self) -> bool:
-        """返回视觉模型凭据是否已配置就绪。"""
         return self._model is not None
 
-    async def analyze_image(self, data: bytes, mime: str, filename: str, question: str) -> str:
-        """将图片编码为内联 Data URL，结合当轮问题提取全量文字与关键视觉观察。"""
+    async def analyze_image(self, data: bytes, mime: str, filename: str) -> str:
+        """生成通用描述，不绑定某一轮问题，结果可以安全缓存到附件记录。"""
         if self._model is None:
-            raise RuntimeError("视觉模型未配置（请检查 config.yaml 中 agent.vision）")
-        encoded = base64.b64encode(data).decode("ascii")
-        data_url = f"data:{mime};base64,{encoded}"
-        prompt = build_vision_prompt(filename=filename, question=question)
-        # 在同一条多模态消息中发送问题与图片字节，让解析结果对应用户当轮实际关注的内容。
-        message = HumanMessage(
-            content=[
-                {"type": "text", "text": prompt},
-                {"type": "image_url", "image_url": {"url": data_url}},
-            ]
-        )
-        try:
+            raise RuntimeError("视觉模型未配置，请检查 config.yaml 中的 agent.vision")
+        if not data:
+            raise ValueError("图片内容为空")
+
+        data_url = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
+        prompt = f"""请对这张图片进行客观、完整的通用描述，供后续回答不同问题时参考。
+
+请尽可能覆盖：
+1. 图片类型、整体主题和主要内容。
+2. 主体、物体、人物及其位置关系。
+3. 图片中清晰可见的文字，尽量按区域完整转录。
+4. 图表、表格、流程图中的标题、标签、图例、数据和关系。
+5. 可能影响理解的重要细节。
+
+只描述图片中实际可见的信息；无法辨认的文字或细节请明确说明，不要猜测。
+文件名：{filename}"""
+
+        message = HumanMessage(content=[
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": data_url}},
+        ])
+        async with self._semaphore:
             response = await self._model.ainvoke([message])
-        except Exception as exc:
-            # 只补充实际请求配置，异常仍由附件流程统一记录并决定降级行为。
-            exc.add_note(
-                f"图片模型：{self._cfg.model}；请求超时配置：{self._cfg.timeout:g} 秒；文件：{filename}"
-            )
-            raise
-        return extract_message_text(response.content).strip()
+
+        result = extract_message_text(response.content).strip()
+        if not result:
+            raise ValueError("视觉模型未返回有效内容")
+        return result

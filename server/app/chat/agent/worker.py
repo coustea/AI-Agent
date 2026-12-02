@@ -18,6 +18,7 @@ from langchain_core.tools import BaseTool
 
 from app.chat.middleware.context import ToolHistoryEdit
 from app.chat.middleware.filesystem import WorkspaceFilesystemMiddleware
+from app.chat.middleware.multimodal import MultimodalInputMiddleware
 from app.chat.middleware.summary import build_summary_middleware, get_context_budget
 from app.chat.middleware.tokens import TokenMiddleware, count_context_tokens
 from app.chat.middleware.tool_guard import guard_tool_call
@@ -112,6 +113,11 @@ def build_worker_agent(
         ),
         TraceMiddleware("worker", result=result, principal=principal),
         ModelRefusalMiddleware(),
+        MultimodalInputMiddleware(
+            workspace_root=principal.workspace_dir,
+            max_image_bytes=cfg.chat.max_attachment_bytes,
+            enabled=cfg.agent.llm.supports_images,
+        ),
         TokenMiddleware("worker"),
         ToolResultMiddleware(),
         guard_tool_call,

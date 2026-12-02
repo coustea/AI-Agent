@@ -87,6 +87,11 @@ def estimate_context(
                 tokens += 85
             else:
                 tokens += estimate_text_tokens(json.dumps(block, ensure_ascii=False))
+        if isinstance(message, HumanMessage):
+            # 图片尚未在模型调用中间件展开时，按引用数量提前计入上下文预算。
+            refs = message.additional_kwargs.get("attachment_refs")
+            if isinstance(refs, list):
+                tokens += 85 * len(refs)
         if isinstance(message, AIMessage) and message.tool_calls:
             tokens += estimate_text_tokens(json.dumps(message.tool_calls, ensure_ascii=False))
         if isinstance(message, ToolMessage):
