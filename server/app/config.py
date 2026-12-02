@@ -62,11 +62,11 @@ class ModelSettings(AgentSection):
     temperature: Temperature = 0.2
     # 单次模型响应允许生成的最大 Token 数，主 Agent、子 Agent 和摘要共用。
     max_output_tokens: PositiveInt = 8192
-    # HTTP 请求的连接/读取等待上限。
+    # HTTP 传输层连接、读取、写入和连接池等待上限。
     request_timeout: Seconds = 120
-    # 一次完整流式模型调用的总时限。
+    # 单次模型调用从开始到结束的总时限。
     total_timeout: Seconds = 900
-    # 流式响应相邻分片之间允许的最大空闲时间。
+    # 异步流中相邻内容分片的最大空闲时间；SSE keepalive 不会重置此计时。
     stream_chunk_timeout: Seconds = 120
 
     @property
@@ -126,26 +126,28 @@ class VisionSettings(AgentSection):
 class ExecutionSettings(AgentSection):
     """Agent 执行边界：调用次数、并发、超时与统一模型重试策略。"""
 
-    # 单次 Agent 图执行允许的最大步骤数。
-    max_steps: PositiveInt = 200
-    # 单次图执行允许同时运行的工具/子任务数量上限。
+    # 每个 Agent 在单轮任务中允许发起的模型调用次数上限。
+    max_model_calls: PositiveInt = 200
+    # 单轮图执行允许同时运行的工具/子任务数量上限。
     max_concurrency: PositiveInt = 3
-    # 可恢复模型异常的额外重试次数。
+    # 主模型和摘要模型遇到可恢复异常时的额外重试次数。
     model_retries: RetryCount = 1
-    # 单轮 Agent 执行的总时限（秒）。
+    # 单轮 Agent 从准备上下文到执行完成的总时限（秒）。
     run_timeout: Seconds = 14400
-    # 单次 Shell 命令的默认超时时间（秒）。
+    # 单次 Shell 命令的默认超时时间及工具可指定超时的上限（秒）。
     shell_timeout: PositiveInt = 7200
+    # 保存本轮消息、轨迹和上下文快照的最长等待时间（秒）。
+    result_save_timeout: Seconds = 10
+    # 将工作区记忆文件同步到数据库的最长等待时间（秒）。
+    memory_sync_timeout: Seconds = 5
 
 
 @dataclass(frozen=True)
 class ContextSettings(AgentSection):
-    """Tutor、Explorer、Worker 共用的上下文容量、工作预算与历史压缩策略。"""
+    """Tutor、Explorer、Worker 共用的上下文容量与历史压缩策略。"""
 
     # 模型单次请求的总上下文容量；属于 Agent Harness 的输入预算管理。
     context_window: PositiveInt = 65536
-    # Agent 实际使用的最大输入预算；还会受 context_window 和输出预算共同约束。
-    working_tokens: PositiveInt = 65536
     # 为协议字段、工具 Schema 和 Token 估算误差预留的上下文比例。
     safety_ratio: Ratio = 0.05
     # 工具历史清理时，最近保留多少条工具结果。
@@ -203,12 +205,13 @@ class SearchSettings:
 
 @dataclass(frozen=True)
 class ChatSettings:
-    """Chat 心跳与附件限制。"""
+    """Chat 心跳、附件限制与文档转换策略。"""
 
     heartbeat_seconds: float  # SSE 心跳间隔（秒）。
     max_attachment_bytes: int  # 单个附件最大字节数。
     max_extract_chars: int  # 文档提取文本最大字符数。
     max_attachments_per_message: int  # 单条消息允许关联的附件数量上限。
+    document_extract_timeout: float  # DOC 外部转换进程的最长运行时间（秒）。
 
 
 @dataclass(frozen=True)
@@ -300,6 +303,9 @@ def load_settings() -> AppSettings:
             ),
             max_attachments_per_message=max(
                 1, int(get_cfg("attachments.max_per_message", 5))
+            ),
+            document_extract_timeout=max(
+                1.0, float(get_cfg("attachments.document_extract_timeout", 30.0))
             ),
         ),
     )

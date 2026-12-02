@@ -75,7 +75,7 @@ def build_worker_agent(
         ),
 
         ModelCallLimitMiddleware(
-            run_limit=cfg.agent.execution.max_steps,
+            run_limit=cfg.agent.execution.max_model_calls,
             exit_behavior="error",
         ),
 

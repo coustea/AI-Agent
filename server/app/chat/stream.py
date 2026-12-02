@@ -83,14 +83,16 @@ async def stream_graph(
     messages: list[BaseMessage],
     result: RunResult,
     *,
-    max_steps: int,
+    max_model_calls: int,
     context_window: int,
     principal: ChatPrincipal,
     max_concurrency: int = 3,
 ) -> AsyncIterator[AgentEvent]:
     """读取 messages/custom/values，更新本轮统计并产出前端事件。"""
     config = {
-        "recursion_limit": (max_steps + 1) * len(graph.get_graph().nodes),
+        # LangGraph 统计的是节点跳转，不是模型调用；按调用上限和图节点数
+        # 推导一个宽松的递归保护值，真正的模型调用上限由 ModelCallLimitMiddleware 执行。
+        "recursion_limit": (max_model_calls + 1) * len(graph.get_graph().nodes),
         "max_concurrency": max_concurrency,
     }
     current_call: str | None = None

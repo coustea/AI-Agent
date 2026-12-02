@@ -320,7 +320,12 @@ async def _prepare_attachment(
             return replace(block, status="read_failed", body="附件原件暂时不可读取。"), None
 
         try:
-            text = await asyncio.to_thread(storage.extract_document_text, attachment.ext, data)
+            text = await asyncio.to_thread(
+                storage.extract_document_text,
+                attachment.ext,
+                data,
+                timeout=settings.chat.document_extract_timeout,
+            )
             update = (text, "")
         except TimeoutExpired:
             extract_error = "文档转换超时，请稍后重试"

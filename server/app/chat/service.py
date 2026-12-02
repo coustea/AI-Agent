@@ -636,7 +636,8 @@ class ChatService:
                             "工作区资源清理未完成；原因：{}", error_reason(exc)
                         )
 
-                save_deadline = asyncio.timeout(10)
+                save_timeout = self.cfg.agent.execution.result_save_timeout
+                save_deadline = asyncio.timeout(save_timeout)
                 try:
                     async with save_deadline:
                         await self.save_result(
@@ -647,7 +648,7 @@ class ChatService:
                         )
                 except Exception as exc:
                     reason = (
-                        "结果保存达到 10 秒等待上限"
+                        f"结果保存达到 {save_timeout:g} 秒等待上限"
                         if save_deadline.expired()
                         else error_reason(exc)
                     )
@@ -658,7 +659,8 @@ class ChatService:
                         "保存对话结果失败",
                     )
                 if memory_path is not None and memory_before is not None:
-                    profile_deadline = asyncio.timeout(5)
+                    memory_sync_timeout = self.cfg.agent.execution.memory_sync_timeout
+                    profile_deadline = asyncio.timeout(memory_sync_timeout)
                     try:
                         current = memory_path.stat()
                         if (current.st_ino, current.st_mtime_ns, current.st_size) != (
@@ -667,7 +669,11 @@ class ChatService:
                             async with profile_deadline, session_scope() as session:
                                 await profile_service.sync_memory_from_disk(session, conversation.user_id, self._memory_root)
                     except Exception as exc:
-                        reason = "画像同步达到 5 秒上限" if profile_deadline.expired() else error_reason(exc)
+                        reason = (
+                            f"画像同步达到 {memory_sync_timeout:g} 秒上限"
+                            if profile_deadline.expired()
+                            else error_reason(exc)
+                        )
                         run_log.opt(exception=exc).warning("画像同步未完成，已提交的对话结果保留；原因：{}", reason)
                 result.elapsed_ms = int((time.monotonic() - started) * 1000)
                 status = "interrupted" if self._closing and result.status != STATUS_COMPLETED else result.status
