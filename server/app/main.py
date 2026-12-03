@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
@@ -18,7 +18,7 @@ from app.chat import repo as chat_repo
 from app.chat.agent.tutor import TutorAgent
 from app.chat.api import router as chat_router
 from app.chat.attachments.storage import InvalidUploadError
-from app.chat.attachments.vision import VisionClient
+from app.chat.tools.mcp import load_mcp_tools
 from app.chat.service import (
     AgentUnavailableError,
     ChatService,
@@ -106,43 +106,44 @@ def create_app(
     init_database: bool = True,
 ) -> FastAPI:
     """构造并装配 FastAPI 应用实例（支持测试注入自定义 Agent 与隔离目录）。"""
-    tutor = agent if agent is not None else TutorAgent(cfg=settings)
-    cfg = tutor.cfg if isinstance(tutor, TutorAgent) else settings
+    cfg = getattr(agent, "cfg", None) or settings
+    tutor = agent if agent is not None else TutorAgent(cfg=cfg)
     ws_root = (workspace_root or cfg.chat_workspace_dir).resolve()
     mem_root = (memory_root or cfg.memory_dir).resolve()
-    vision = VisionClient(cfg.agent.vision)
     chat_service = ChatService(
         agent=tutor,
         workspace_root=ws_root,
         memory_root=mem_root,
-        vision=vision,
-        planner_model=tutor.model if isinstance(tutor, TutorAgent) else None,
-        cfg=cfg,
     )
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        """初始化数据库、目录与后台任务；退出时清理任务并刷新日志。"""
+        """初始化数据库、MCP 连接、目录与后台任务；退出时先清任务再断开 MCP。"""
         log_file = setup_logger(cfg.logs_dir, cfg.logging)
-        try:
-            ws_root.mkdir(parents=True, exist_ok=True)
-            mem_root.mkdir(parents=True, exist_ok=True)
-            if init_database:
-                await init_db()
-
-            await chat_service.start()
-            logger.info(
-                "服务启动完成 app={} model={} agent_enabled={} vision_enabled={} log_file={}",
-                cfg.app_name,
-                cfg.agent.llm.model or "unconfigured",
-                tutor.enabled,
-                vision.enabled,
-                log_file,
-            )
-            yield
-        finally:
+        async with AsyncExitStack() as stack:
             try:
-                await chat_service.close()
+                ws_root.mkdir(parents=True, exist_ok=True)
+                mem_root.mkdir(parents=True, exist_ok=True)
+                if init_database:
+                    await init_db()
+
+                if agent is None and isinstance(tutor, TutorAgent):
+                    tutor.mcp_tools = await stack.enter_async_context(load_mcp_tools())
+
+                await chat_service.start()
+                try:
+                    logger.info(
+                        "服务启动完成 app={} model={} agent_enabled={} vision_enabled={} mcp_tools={} log_file={}",
+                        cfg.app_name,
+                        cfg.agent.llm.model or "unconfigured",
+                        tutor.enabled,
+                        bool(cfg.agent.vision.model),
+                        len(getattr(tutor, "mcp_tools", ())),
+                        log_file,
+                    )
+                    yield
+                finally:
+                    await chat_service.close()
             finally:
                 try:
                     await close_db()

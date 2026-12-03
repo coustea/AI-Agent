@@ -1,4 +1,4 @@
-"""官方滚动摘要装配；单次物理摘要请求自带重试、观测与协议校验。"""
+"""官方滚动摘要装配；思考模式、重试与预算均由配置决定。"""
 
 from __future__ import annotations
 
@@ -18,32 +18,20 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, get_bu
 from langchain_core.runnables import RunnableLambda
 
 from app.chat.messages import extract_message_text
-from app.chat.middleware.tokens import TokenMiddleware, count_context_tokens
-from app.chat.model import RETRY_ERRORS, ModelProtocolError, validate_model_response
+from app.chat.middleware.tokens import (
+    count_context_tokens,
+    emit_context_metrics,
+    emit_usage_metrics,
+)
+from app.chat.model import (
+    RETRY_ERRORS,
+    ModelProtocolError,
+    configure_model_thinking,
+    validate_model_response,
+)
 from app.chat.prompt import load_prompt
 from app.chat.workspace import WorkspaceBackend
 from app.config import AppSettings
-
-
-def get_context_budget(cfg: AppSettings) -> int:
-    """计算 Tutor、Explorer、Worker 共用的实际输入预算。
-
-    上下文窗口属于 Agent Harness，最大输出 Token 属于 LLM。
-    先按 safety_ratio 预留协议空间，再扣除最大输出 Token。
-    """
-    context = cfg.agent.context
-    input_capacity = (
-        int(context.context_window * (1 - context.safety_ratio))
-        - cfg.agent.llm.max_output_tokens
-    )
-    budget = input_capacity
-    if budget <= 0:
-        raise ValueError(
-            "模型输入预算无效：请检查 agent.context.context_window、"
-            "agent.context.safety_ratio "
-            "和 agent.llm.max_output_tokens"
-        )
-    return budget
 
 
 def effective_messages(state: dict[str, Any]) -> list[BaseMessage]:
@@ -58,6 +46,7 @@ class BudgetedSummary(SummarizationMiddleware):
     """使用 Harness 配置的硬上限执行官方压缩后的溢出检查。"""
 
     def __init__(self, *, budget: int, **kwargs: Any) -> None:
+        """保存 Harness 输入预算，避免依赖外部模型 profile。"""
         super().__init__(**kwargs)
         self.budget = budget
 
@@ -73,29 +62,42 @@ def build_summary_middleware(
     backend: WorkspaceBackend,
     cfg: AppSettings,
 ) -> AgentMiddleware:
-    """装配官方摘要；预算统一从配置计算，不由 Agent 重复传参。"""
-    budget = get_context_budget(cfg)
+    """按配置装配官方摘要的输入预算与独立思考模式。"""
+    budget = cfg.agent.input_budget
+    summary_model = configure_model_thinking(
+        model,
+        cfg,
+        enable_thinking=cfg.agent.llm.summary_enable_thinking,
+    )
     summary_prompt = load_prompt("middleware/summary", variables=("messages",)).body
-    metrics = TokenMiddleware(name + "_summary")
+    summary_agent = f"{name}_summary"
+    trigger = (
+        "tokens",
+        max(1, int(budget * cfg.agent.context.summary_trigger_ratio)),
+    )
 
     async def invoke_summary_once(messages: Sequence[BaseMessage]) -> str:
         """发起一次物理摘要请求，并在本次尝试内完成观测与协议校验。"""
         rendered = get_buffer_string(messages)
         prompt = HumanMessage(content=summary_prompt.format(messages=rendered))
         call_id = uuid4().hex
-        metrics.record_context([prompt], call_id=call_id)
+        emit_context_metrics(summary_agent, [prompt], call_id=call_id)
 
         try:
-            response = await model.ainvoke(
+            response = await summary_model.ainvoke(
                 [prompt],
                 config={"metadata": {"model_call_id": call_id}},
             )
         except Exception as exc:
-            metrics.record_usage(getattr(exc, "usage_metadata", None), call_id=call_id)
+            emit_usage_metrics(
+                summary_agent,
+                getattr(exc, "usage_metadata", None),
+                call_id=call_id,
+            )
             raise
 
         if isinstance(response, AIMessage):
-            metrics.record_usage(response.usage_metadata, call_id=call_id)
+            emit_usage_metrics(summary_agent, response.usage_metadata, call_id=call_id)
             validate_model_response(response)
 
         text = extract_message_text(response.content).strip()
@@ -108,6 +110,9 @@ def build_summary_middleware(
         stop_after_attempt=cfg.agent.execution.model_retries + 1,
     )
 
+    cached_keep: int | None = None
+    cached_middleware: BudgetedSummary | None = None
+
     @wrap_model_call(
         state_schema=SummarizationMiddleware.state_schema,
         name="WorkingSummarizationMiddleware",
@@ -116,7 +121,8 @@ def build_summary_middleware(
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
-        """按当前请求的固定开销动态设置保留量，避免并发请求共享可变策略。"""
+        """按当前请求固定开销动态计算保留量，并在预算不变时复用摘要实例。"""
+        nonlocal cached_keep, cached_middleware
         fixed_tokens = count_context_tokens(
             [],
             system_message=request.system_message,
@@ -132,19 +138,18 @@ def build_summary_middleware(
             1,
             int(available_history * cfg.agent.context.summary_target_ratio),
         )
-        middleware = BudgetedSummary(
-            model=model,
-            backend=backend,
-            budget=budget,
-            trigger=(
-                "tokens",
-                max(1, int(budget * cfg.agent.context.summary_trigger_ratio)),
-            ),
-            keep=("tokens", keep_tokens),
-            token_counter=count_context_tokens,
-            trim_tokens_to_summarize=None,
-            summarizer=summary_runner.ainvoke,
-        )
-        return await middleware.awrap_model_call(request, handler)
+        if cached_middleware is None or keep_tokens != cached_keep:
+            cached_keep = keep_tokens
+            cached_middleware = BudgetedSummary(
+                model=summary_model,
+                backend=backend,
+                budget=budget,
+                trigger=trigger,
+                keep=("tokens", keep_tokens),
+                token_counter=count_context_tokens,
+                trim_tokens_to_summarize=None,
+                summarizer=summary_runner.ainvoke,
+            )
+        return await cached_middleware.awrap_model_call(request, handler)
 
     return summarize

@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import cache
 from typing import Any
 
 import httpx
@@ -27,7 +28,7 @@ from loguru import logger
 from pydantic import Field
 
 from app.chat.messages import REASONING_FIELDS, project_reasoning
-from app.config import AppSettings, settings
+from app.config import AppSettings, ModelSettings, settings
 
 
 @dataclass
@@ -293,11 +294,11 @@ class ReasoningChatOpenAI(ChatOpenAI):
 
 
 def thinking_parameters(
-    provider: str,
-    model_name: str,
+    config: ModelSettings,
     enable_thinking: bool,
 ) -> dict[str, Any]:
     """根据供应商和模型系列生成思考开关参数，不把供应商协议暴露给前端。"""
+    provider = config.provider
     if provider in {"spark", "deepseek"}:
         return {
             "thinking": {
@@ -306,14 +307,14 @@ def thinking_parameters(
         }
 
     if provider == "llamacpp":
-        name = model_name.lower().replace("_", "-")
+        name = config.model.lower().replace("_", "-")
         if "qwen3" in name or "qwen-3" in name:
             # Qwen3 的 llama.cpp Jinja 模板通过 enable_thinking 控制思考模式。
             return {"chat_template_kwargs": {"enable_thinking": enable_thinking}}
 
         # 其他本地模板遵循 llama.cpp 的 reasoning_effort 约定；
         # none 关闭思考，其余值将思考强度交给模型模板决定。
-        return {"reasoning_effort": "high" if enable_thinking else "none"}
+        return {"reasoning_effort": config.reasoning_effort if enable_thinking else "none"}
 
     raise ValueError(f"不支持的模型供应商: {provider}")
 
@@ -332,19 +333,17 @@ def configure_model_thinking(
     return model.model_copy(
         update={
             "extra_body": thinking_parameters(
-                model_settings.provider,
-                model_settings.model,
+                model_settings,
                 enable_thinking,
             )
         }
     )
 
 
-def build_chat_model(
-    cfg: AppSettings | None = None,
-) -> ReasoningChatOpenAI | None:
-    """只按后端配置构造基础模型客户端；思考参数在每轮请求到达后再注入。"""
-    config = (cfg or settings).agent.llm
+@cache
+def build_chat_model(cfg: AppSettings) -> ReasoningChatOpenAI | None:
+    """按不可变配置缓存基础模型客户端，供 Agent 与文档规划按需复用。"""
+    config = cfg.agent.llm
     if not config.model:
         return None
 
@@ -361,8 +360,7 @@ def build_chat_model(
         stream_usage=True,
         use_responses_api=False,
         stream_chunk_timeout=config.stream_chunk_timeout,
-        # 基础客户端默认关闭思考，供附件规划等内部任务复用；
-        # 每轮 Agent 与摘要共用 configure_model_thinking 按前端开关配置的模型。
-        extra_body=thinking_parameters(config.provider, config.model, False),
+        # 缓存实例保持中性配置，各调用场景通过浅拷贝应用自己的思考开关。
+        extra_body=thinking_parameters(config, False),
         model_source=config.source_id,
     )

@@ -159,3 +159,12 @@ class RunResult:
     # 实际同时执行的最大工具调用数，用于验证并发委派是否真的生效。
     peak_concurrency: int = 0
     elapsed_ms: int = 0
+
+    @property
+    def usage_complete(self) -> bool:
+        """判断本轮所有模型调用是否均收到了供应商真实 usage。"""
+        return (
+            self.model_calls > 0
+            and sum(item.get("usage_calls", 0) for item in self.model_usage.values())
+            == self.model_calls
+        )

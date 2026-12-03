@@ -75,8 +75,8 @@ def test_static_prompt_loading_and_tutor_environment() -> None:
     assert "只负责一个边界明确的局部模块" in worker.description
     assert "不接管整体任务" in worker.body
     workspace = load_prompt("workspace").body
-    assert "小文件一次完成" in workspace and "1000" not in workspace
-    assert "--no-sync --project" in workspace and "不提供宿主机沙箱隔离" in workspace
+    assert "小文件用 `write_file` 一次创建" in workspace and "1000" not in workspace
+    assert "--no-sync --project" in workspace and "不提供操作系统级沙箱隔离" in workspace
     assert "1000" not in load_prompt("middleware/skills").body
     for text in (tutor, workspace, load_prompt("agents/worker").body):
         assert "Kokoro" not in text and "HyperFrames" not in text
@@ -221,7 +221,7 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(tmp_path: Pat
     assert todo_tools[0].description == load_prompt("middleware/todo").tool_description
     execute = next(t for t in captured["tools"] if t.name == "execute")
     assert execute.description == WORKSPACE_EXECUTE_DESCRIPTION
-    assert "# 复用运行环境" in sys_text
+    assert "# 运行环境与命令规范" in sys_text
 
 
 def test_config_requires_explicit_context_window(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -232,25 +232,6 @@ def test_config_requires_explicit_context_window(monkeypatch: pytest.MonkeyPatch
             config_mod.load_settings()
     monkeypatch.setattr(config_mod, "_RAW", {"agent": {"context": {"context_window": 1048576}}})
     assert config_mod.load_settings().agent.context.context_window == 1048576
-
-
-def test_config_loads_shell_environment_names(monkeypatch: pytest.MonkeyPatch) -> None:
-    """环境透传配置默认关闭，显式列表仅保存变量名称。"""
-    monkeypatch.setattr(config_mod, "_RAW", {})
-    assert config_mod.load_settings().agent.execution.shell_env_passthrough == []
-    names = ["TOOLCHAIN_ROOT", "SDK_PATH"]
-    monkeypatch.setattr(config_mod, "_RAW", {"agent": {"execution": {"shell_env_passthrough": names}}})
-    assert config_mod.load_settings().agent.execution.shell_env_passthrough == names
-
-
-@pytest.mark.parametrize("names", [None, "PATH", {"PATH": "/bin"}, [1], [""], ["A=B"], ["bad name"]])
-def test_config_rejects_invalid_environment_names(
-    monkeypatch: pytest.MonkeyPatch, names: Any,
-) -> None:
-    """错误的环境名称配置在启动时直接报错，不退化成整包继承环境。"""
-    monkeypatch.setattr(config_mod, "_RAW", {"agent": {"execution": {"shell_env_passthrough": names}}})
-    with pytest.raises(ValueError, match="shell_env_passthrough"):
-        config_mod.load_settings()
 
 
 @pytest.mark.parametrize("override,match", [

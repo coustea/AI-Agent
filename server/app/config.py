@@ -46,7 +46,7 @@ class AgentSection:
 
 @dataclass(frozen=True)
 class ModelSettings(AgentSection):
-    """主对话模型连接与生成参数；思考开关由前端逐轮传入。"""
+    """主对话与辅助调用共用的模型连接、生成参数和内部任务思考策略。"""
 
     # 模型供应商：目前仅支持 Spark、DeepSeek 和 llama.cpp。
     provider: ModelProvider = "llamacpp"
@@ -60,6 +60,12 @@ class ModelSettings(AgentSection):
     input_modalities: tuple[Literal["text", "image"], ...] = ("text",)
     # 默认生成温度；DeepSeek 思考模式可能忽略该参数。
     temperature: Temperature = 0.2
+    # 滚动摘要是否启用思考，独立于前端本轮开关。
+    summary_enable_thinking: bool = False
+    # 长文档检索规划是否启用思考，独立于前端本轮开关。
+    planner_enable_thinking: bool = False
+    # llama.cpp 非 Qwen3 模板启用思考时使用的强度。
+    reasoning_effort: Annotated[str, Field(min_length=1)] = "high"
     # 单次模型响应允许生成的最大 Token 数，主 Agent、子 Agent 和摘要共用。
     max_output_tokens: PositiveInt = 8192
     # HTTP 传输层连接、读取、写入和连接池等待上限。
@@ -104,6 +110,8 @@ class VisionSettings(AgentSection):
     api_key: str = field(default="", repr=False)
     # 视觉模型 ID。
     model: str = ""
+    # 视觉描述与图片审核共用的生成温度。
+    temperature: Temperature = 0.2
     # 单次图片审核允许生成的最大 Token 数。
     max_tokens: PositiveInt = 2048
     # 单次视觉请求超时（秒）。
@@ -126,10 +134,12 @@ class VisionSettings(AgentSection):
 class ExecutionSettings(AgentSection):
     """Agent 执行边界：调用次数、并发、超时与统一模型重试策略。"""
 
-    # 每个 Agent 在单轮任务中允许发起的模型调用次数上限。
+    # Tutor 主智能体在单轮任务中允许发起的模型调用次数上限。
     max_model_calls: PositiveInt = 200
+    # Explorer / Worker 子智能体在单次委派中允许的模型调用次数上限。
+    subagent_max_model_calls: PositiveInt = 40
     # 单轮图执行允许同时运行的工具/子任务数量上限。
-    max_concurrency: PositiveInt = 3
+    max_concurrency: PositiveInt = 6
     # 主模型和摘要模型遇到可恢复异常时的额外重试次数。
     model_retries: RetryCount = 1
     # 单轮 Agent 从准备上下文到执行完成的总时限（秒）。
@@ -150,10 +160,14 @@ class ContextSettings(AgentSection):
     context_window: PositiveInt = 65536
     # 为协议字段、工具 Schema 和 Token 估算误差预留的上下文比例。
     safety_ratio: Ratio = 0.05
+    # 单次工具输出超过该估算 Token 阈值时自动落盘并注入预览摘要。
+    tool_result_tokens: PositiveInt = 4096
     # 工具历史清理时，最近保留多少条工具结果。
     tool_results_keep: PositiveInt = 3
-    # 达到工作预算该比例时，开始清理较早的工具历史。
-    tool_clear_ratio: Ratio = 0.55
+    # 达到工作预算该比例时，开始成批清理较早的工具历史。
+    tool_clear_ratio: Ratio = 0.72
+    # 每次触发工具历史清理时至少腾出的预算比例，避免每步改动前缀破坏 KV Cache。
+    tool_clear_min_ratio: Ratio = 0.15
     # 达到工作预算该比例时，触发滚动摘要。
     summary_trigger_ratio: Ratio = 0.85
     # 摘要完成后，历史消息目标保留到工作预算的该比例。
@@ -173,10 +187,20 @@ class ContextSettings(AgentSection):
 class AgentSettings(AgentSection):
     """Agent Harness 的统一模型、执行、上下文与视觉审核配置。"""
 
+    # 允许 Tutor 直接调用的 MCP 工具白名单；留空表示 MCP 工具仅授予 Worker。
+    tutor_mcp_tools: tuple[str, ...] = ()
     llm: ModelSettings = field(default_factory=ModelSettings)
     vision: VisionSettings = field(default_factory=VisionSettings)
     execution: ExecutionSettings = field(default_factory=ExecutionSettings)
     context: ContextSettings = field(default_factory=ContextSettings)
+
+    @property
+    def input_budget(self) -> int:
+        """计算 Tutor、Explorer、Worker 共用的实际模型输入预算。"""
+        return (
+            int(self.context.context_window * (1 - self.context.safety_ratio))
+            - self.llm.max_output_tokens
+        )
 
     @model_validator(mode="after")
     def validate_context_budget(self) -> Self:
@@ -184,12 +208,7 @@ class AgentSettings(AgentSection):
         if self.llm.max_output_tokens >= self.context.context_window:
             raise ValueError("agent.llm.max_output_tokens 必须小于 agent.context.context_window")
 
-        # 输入预算先扣除配置的安全空间，再预留模型最大输出 Token。
-        available_input = (
-            int(self.context.context_window * (1 - self.context.safety_ratio))
-            - self.llm.max_output_tokens
-        )
-        if available_input <= 0:
+        if self.input_budget <= 0:
             raise ValueError("上下文窗口不足以容纳最大输出 Token，请调大 context_window 或调低 max_output_tokens")
 
         return self

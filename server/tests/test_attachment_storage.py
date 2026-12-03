@@ -107,7 +107,7 @@ async def test_dedup_restore_and_parse_cache(
         history=[],
         question="读取",
         attachments=[att],
-        workspace_root=ws,
+        cfg=service.cfg,
     )
     assert str(get_attachment_path(att, ws)) in str(prepared.messages[-1].content)
     assert "已解析缓存" in str(prepared.messages[-1].content)
@@ -209,7 +209,7 @@ def test_docx_extraction_preserves_tables_between_sections() -> None:
     doc.add_paragraph("第二节正文")
     buffer = BytesIO()
     doc.save(buffer)
-    assert storage_mod.extract_document_text(".docx", buffer.getvalue()).splitlines() == [
+    assert storage_mod.extract_document_text(".docx", buffer.getvalue(), timeout=30).splitlines() == [
         "# 第一节", "表格前", "第一节数据", "表格后", "# 第二节", "第二节正文",
     ]
 
@@ -224,9 +224,10 @@ async def test_unreadable_attachment_degrades_without_aborting_turn(
     response = await upload(service, db_session, "u", conv.id)
     attachment = await db_session.get(Attachment, response.id)
     attachment.stored = f"u/{conv.id}/attachments/missing.md" if stored == "missing.md" else stored
+    principal = ChatPrincipal("u", conv.id, temp_roots[0] / "u" / conv.id, temp_roots[1] / "u")
     prepared, update = await _prepare_attachment(
-        attachment, question="请读取", workspace_root=temp_roots[0],
-        vision=None, planner_model=None, text_budget=4000,
+        attachment, principal=principal, question="请读取", cfg=service.cfg,
+        text_budget=4000,
     )
     assert prepared.status == ("original_missing" if stored == "missing.md" else "read_failed")
     assert prepared.body and not update
@@ -253,9 +254,10 @@ async def test_doc_converter_timeout_does_not_abort_turn(
 
     monkeypatch.setattr(storage_mod.shutil, "which", converter)
     monkeypatch.setattr(storage_mod.subprocess, "run", timeout)
+    principal = ChatPrincipal("u", conv.id, temp_roots[0] / "u" / conv.id, temp_roots[1] / "u")
     prepared, update = await _prepare_attachment(
-        attachment, question="提取文本", workspace_root=temp_roots[0],
-        vision=None, planner_model=None, text_budget=4000,
+        attachment, principal=principal, question="提取文本", cfg=service.cfg,
+        text_budget=4000,
     )
     assert prepared.status == "extraction_failed" and "转换超时" in prepared.body
     assert update is None
@@ -276,9 +278,10 @@ async def test_attachment_removed_during_read_does_not_cache_io_error(
         raise FileNotFoundError("文件已移走")
 
     monkeypatch.setattr(Path, "read_bytes", missing)
+    principal = ChatPrincipal("u", conv.id, temp_roots[0] / "u" / conv.id, temp_roots[1] / "u")
     prepared, update = await _prepare_attachment(
-        attachment, question="提取文本", workspace_root=temp_roots[0],
-        vision=None, planner_model=None, text_budget=4000,
+        attachment, principal=principal, question="提取文本", cfg=service.cfg,
+        text_budget=4000,
     )
     assert prepared.status == "read_failed" and update is None
 

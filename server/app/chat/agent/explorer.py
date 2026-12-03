@@ -1,12 +1,8 @@
-
 """装配只读文件检索与联网搜索的 Explorer 子智能体。"""
 
 from __future__ import annotations
 
 from deepagents import SubAgent
-from deepagents.middleware.filesystem import FilesystemMiddleware
-from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
-from deepagents.middleware.unsupported_content import UnsupportedContentMiddleware
 from langchain.agents.middleware import (
     AgentMiddleware,
     ModelCallLimitMiddleware,
@@ -16,105 +12,92 @@ from langchain.agents.middleware import (
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool
 
+from app.chat.agent import AgentRunContext
 from app.chat.middleware.context import RequestContextEditingMiddleware, ToolHistoryEdit
+from app.chat.middleware.filesystem import WorkspaceFilesystemMiddleware
 from app.chat.middleware.multimodal import MultimodalInputMiddleware
-from app.chat.middleware.summary import build_summary_middleware, get_context_budget
-from app.chat.middleware.tokens import TokenMiddleware
-from app.chat.middleware.tool_guard import guard_tool_call
-from app.chat.middleware.tool_result import ToolResultMiddleware
-from app.chat.middleware.trace import TraceMiddleware
+from app.chat.middleware.summary import build_summary_middleware
+from app.chat.middleware.tool_result import build_tool_error_middleware
+from app.chat.middleware.trace import (
+    ModelProtocolMiddleware,
+    ModelTraceMiddleware,
+    ToolTraceMiddleware,
+)
 from app.chat.model import RETRY_ERRORS
 from app.chat.prompt import join_blocks, load_prompt
-from app.chat.schemas import RunResult
-from app.chat.tools.search import build_web_search
-from app.chat.workspace import ChatPrincipal, WorkspaceBackend
-from app.config import AppSettings
+
 
 def build_explorer_agent(
     model: BaseChatModel,
+    run_ctx: AgentRunContext,
     *,
-    backend: WorkspaceBackend,
-    principal: ChatPrincipal,
-    result: RunResult,
-    cfg: AppSettings,
+    web_search: BaseTool | None = None,
     paths: str,
 ) -> SubAgent:
-    """使用本轮模型创建只读检索智能体及其摘要。"""
-
-    budget = get_context_budget(cfg)
+    """使用本轮共享上下文创建只读检索智能体。"""
+    cfg = run_ctx.cfg
+    budget = cfg.agent.input_budget
     prompt = load_prompt("agents/explorer")
 
-    # Explorer 的文件操作只读。
-    readonly_backend = backend.for_subagent(principal, readonly=True)
+    # Explorer 的文件工具只读；摘要归档写入会话工作区，但不访问长期记忆。
+    readonly_backend = run_ctx.backend.for_subagent(run_ctx.principal, readonly=True)
+    summary_backend = run_ctx.backend.for_subagent(run_ctx.principal, readonly=False)
 
-    # 摘要归档需要写入会话工作区，但不允许访问长期记忆。
-    summary_backend = backend.for_subagent(principal, readonly=False)
-
-    tools: list[BaseTool] = [
-        tool
-        for tool in (build_web_search(cfg),)
-        if tool is not None
-    ]
+    tools: list[BaseTool] = [web_search] if web_search is not None else []
 
     middleware: list[AgentMiddleware] = [
         ModelCallLimitMiddleware(
-            run_limit=cfg.agent.execution.max_model_calls,
+            run_limit=cfg.agent.execution.subagent_max_model_calls,
             exit_behavior="error",
         ),
-
-        # 只提供读取和检索工具，不提供写入和 Shell。
-        FilesystemMiddleware(
-            backend=readonly_backend,
-            tools=["ls", "read_file", "glob", "grep"],
+        ToolTraceMiddleware(
+            "explorer",
+            result=run_ctx.result,
+            principal=run_ctx.principal,
         ),
-
-        PatchToolCallsMiddleware(),
-        UnsupportedContentMiddleware(),
-
-        # 先清理历史工具结果，再执行滚动摘要。
+        build_tool_error_middleware(),
+        WorkspaceFilesystemMiddleware(
+            backend=readonly_backend,
+            tool_token_limit_before_evict=cfg.agent.context.tool_result_tokens,
+            readonly=True,
+        ),
+        # 先成批清理工具历史（保护提示缓存），再执行滚动摘要。
         RequestContextEditingMiddleware(
             edits=[
                 ToolHistoryEdit(
-                    trigger=max(
-                        1,
-                        int(budget * cfg.agent.context.tool_clear_ratio),
+                    trigger=max(1, int(budget * cfg.agent.context.tool_clear_ratio)),
+                    clear_at_least=max(
+                        2048,
+                        int(budget * cfg.agent.context.tool_clear_min_ratio),
                     ),
                     keep=cfg.agent.context.tool_results_keep,
                     clear_tool_inputs=True,
                 )
             ],
         ),
-
         build_summary_middleware(
             model,
             name="explorer",
             backend=summary_backend,
             cfg=cfg,
         ),
-
         ModelRetryMiddleware(
             max_retries=cfg.agent.execution.model_retries,
             retry_on=RETRY_ERRORS,
             on_failure="error",
         ),
-
-        TraceMiddleware(
-            "explorer",
-            result=result,
-            principal=principal,
-        ),
-
-        ModelRefusalMiddleware(),
-
         MultimodalInputMiddleware(
-            workspace_root=principal.workspace_dir,
+            workspace_root=run_ctx.principal.workspace_dir,
             max_image_bytes=cfg.chat.max_attachment_bytes,
             enabled=cfg.agent.llm.supports_images,
         ),
-
-        TokenMiddleware("explorer"),
-        ToolResultMiddleware(),
-        guard_tool_call,
+        ModelTraceMiddleware(
+            "explorer",
+            result=run_ctx.result,
+            principal=run_ctx.principal,
+        ),
+        ModelProtocolMiddleware(),
+        ModelRefusalMiddleware(),
     ]
 
     return {

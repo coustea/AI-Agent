@@ -242,13 +242,6 @@ def test_environment_is_explicit_whitelist(
     assert Path(env["SERVER_PYTHON"]).is_file()
     assert env["HOME"] == str(Path.home())
     assert not (backend.default.cwd / ".home").exists()
-    env = clean_shell_env(
-        backend.default.cwd, backend.default.cwd.parent / "skills",
-        ("TOOLCHAIN_ROOT", "NOT_DEFINED", "WORKSPACE"),
-    )
-    assert env["TOOLCHAIN_ROOT"] == "/configured/toolchain" and "NOT_DEFINED" not in env
-    assert "MY_UNUSUAL_CREDENTIAL" not in env and "NODE_OPTIONS" not in env
-    assert Path(env["WORKSPACE"]) == backend.default.cwd
 
 
 def test_environment_without_optional_host_variables(

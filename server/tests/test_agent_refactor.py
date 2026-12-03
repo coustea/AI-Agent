@@ -230,7 +230,8 @@ async def test_failed_run_persists_known_usage_in_sse_and_message_history(
 
 
 async def test_summary_usage_is_counted_with_main_usage(tmp_path: Path) -> None:
-    """官方摘要子图通过同一 TokenMiddleware 上报，主请求与摘要真实 usage 只累计一次。"""
+    """官方摘要子图与主请求通过同一无状态上报接口记录 usage，各自真实消耗只累计一次。"""
+    from app.chat.agent import AgentRunContext
     from app.chat.agent.tutor import build_tutor_agent
     from app.chat.stream import stream_graph
 
@@ -251,10 +252,10 @@ async def test_summary_usage_is_counted_with_main_usage(tmp_path: Path) -> None:
     history = [HumanMessage(content="重要旧约束" * 2000), AIMessage(content="已确认"),
                HumanMessage(content="后续资料" * 2000), AIMessage(content="已读取"), HumanMessage(content="继续")]
     result = RunResult()
-    graph = build_tutor_agent(model, backend=backend, principal=principal, result=result, cfg=cfg)
+    run_ctx = AgentRunContext(principal=principal, backend=backend, result=result, cfg=cfg)
+    graph = build_tutor_agent(model, run_ctx)
     try:
-        async for _ in stream_graph(graph, history, result, max_model_calls=40,
-                                    context_window=cfg.agent.context.context_window, principal=principal):
+        async for _ in stream_graph(graph, history, result, principal=principal, cfg=cfg):
             pass
         assert result.total_tokens == 123 and result.model_calls == 2
         assert result.model_usage["tutor_summary"]["total_tokens"] == 111

@@ -14,7 +14,6 @@ from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
 
-from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from loguru import logger
 from sqlalchemy.exc import IntegrityError
@@ -33,7 +32,6 @@ from app.chat.attachments.storage import (
     validate_upload,
     write_original,
 )
-from app.chat.attachments.vision import VisionClient
 from app.chat.context import prepare_turn
 from app.chat.messages import (
     dump_messages,
@@ -63,7 +61,7 @@ from app.chat.workspace import (
     resolve_output_file,
     safe_join,
 )
-from app.config import AppSettings, settings
+from app.config import settings
 from app.db import session_scope, utcnow
 from app.logger import error_reason
 from app.models import AgentRun, Attachment, CommandExecution, Conversation, Message, RunEvent
@@ -177,28 +175,31 @@ class ChatService:
     def __init__(
         self,
         *,
-        agent: TutorAgent,
+        agent: TutorAgent | None,
         workspace_root: Path | None = None,
         memory_root: Path | None = None,
-        vision: VisionClient | None = None,
-        planner_model: BaseChatModel | None = None,
-        max_attachments_per_message: int | None = None,
-        cfg: AppSettings | None = None,
     ) -> None:
         """保存业务依赖、配置及当前进程负责的后台任务；会话占用由数据库约束保证。"""
         self._agent = agent
-        self.cfg = cfg or agent.cfg or settings
+        self.cfg = getattr(agent, "cfg", None) or settings
         self._workspace_root = (workspace_root or self.cfg.chat_workspace_dir).resolve()
         self._memory_root = (memory_root or self.cfg.memory_dir).resolve()
-        self._vision = vision
-        self._planner_model = planner_model
-        self._max_attachments = (
-            self.cfg.chat.max_attachments_per_message
-            if max_attachments_per_message is None
-            else max_attachments_per_message
-        )
+        self._max_attachments = self.cfg.chat.max_attachments_per_message
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._run_signals: dict[str, asyncio.Event] = {}
         self._closing = False
+
+    def _to_conversation_resp(self, conversation: Conversation) -> ConversationResp:
+        """将持久化会话模型转换为附带上下文窗口大小的响应 DTO。"""
+        response = ConversationResp.model_validate(conversation, from_attributes=True)
+        response.context_window = self.cfg.agent.context.context_window
+        return response
+
+    def _notify_run(self, run_id: str) -> None:
+        """唤醒等待该运行新事件的所有 SSE 订阅协程。"""
+        signal = self._run_signals.pop(run_id, None)
+        if signal is not None:
+            signal.set()
 
     async def create_conversation(
         self, session: AsyncSession, user_id: str, title: str = ""
@@ -215,9 +216,7 @@ class ChatService:
         """
         conversation = await repo.create_conversation(session, user_id, title)
         await session.commit()
-        response = ConversationResp.model_validate(conversation, from_attributes=True)
-        response.context_window = self.cfg.agent.context.context_window
-        return response
+        return self._to_conversation_resp(conversation)
 
     async def list_conversations(
         self, session: AsyncSession, user_id: str, limit: int = 50
@@ -233,12 +232,7 @@ class ChatService:
             包含模型上下文窗口的会话响应列表。
         """
         rows = await repo.list_conversations(session, user_id, limit)
-        responses: list[ConversationResp] = []
-        for conversation in rows:
-            response = ConversationResp.model_validate(conversation, from_attributes=True)
-            response.context_window = self.cfg.agent.context.context_window
-            responses.append(response)
-        return responses
+        return [self._to_conversation_resp(conversation) for conversation in rows]
 
     async def delete_conversation(self, session: AsyncSession, conversation_id: str, user_id: str) -> None:
         """在会话行锁内校验占用并软删除，避免删除与启动任务并发。"""
@@ -332,7 +326,7 @@ class ChatService:
         )
         run_usage = {key: getattr(result, key) for key in
                      ("input_tokens", "output_tokens", "total_tokens")}
-        run_usage["complete"] = sum(item.get("usage_calls", 0) for item in result.model_usage.values()) == result.model_calls
+        run_usage["complete"] = result.usage_complete
         native = answer_row.model_message or dump_messages([AIMessage(content=answer_row.content)])[0]
         native["data"].setdefault("additional_kwargs", {})["run_usage"] = run_usage
         answer_row.model_message = native
@@ -380,7 +374,7 @@ class ChatService:
         enable_thinking: bool,
     ) -> AgentRun:
         """在同一事务中校验会话、保存提问并注册运行，提交后启动后台任务。"""
-        if self._closing or not self._agent.enabled:
+        if self._closing or self._agent is None or not self._agent.enabled:
             raise AgentUnavailableError("对话能力未启用")
         # 行锁串行化“检查占用 + 保存提问”，active_key 唯一约束再兜住数据库层竞争。
         conversation = await repo.get_conversation(session, conversation_id, user_id, lock=True)
@@ -504,7 +498,7 @@ class ChatService:
     async def _finish_run(
         self, run_id: str, status: str, error: str = "", events: list[RunEvent] | None = None,
     ) -> AgentRun:
-        """原子提交事件与运行终态；重复取消或服务关闭不能覆盖已经完成的结果。"""
+        """原子提交事件与运行终态并唤醒订阅者；不能覆盖已经完成的结果。"""
         async with session_scope() as session:
             run = await session.get(AgentRun, run_id, with_for_update=True)
             if run.active_key is not None:
@@ -512,7 +506,8 @@ class ChatService:
                 run.active_key, run.finished_at = None, utcnow()
                 session.add(run)
                 session.add_all(events or [])
-            return run
+        self._notify_run(run_id)
+        return run
 
     async def _run(
         self, run_id: str, *, conversation: Conversation, user_message: Message,
@@ -536,15 +531,16 @@ class ChatService:
         run_log.info("对话开始 run_id={} 问题长度={}", run_id, len(user_message.content))
 
         async def emit(name: str, data: dict[str, Any]) -> None:
-            """有界批量持久化：合并同一调用的连续正文分片，阶段变化立即可见。"""
+            """有界批量持久化：合并同一调用的连续正文分片，落库后立即唤醒订阅者。"""
             nonlocal last_flush
             buffer_event(pending, run_id, name, data)
             if name in {"progress", "error"} or len(pending) >= 32 or time.monotonic() - last_flush >= .1:
                 async with session_scope() as session:
                     session.add_all(pending)
-                # 事务成功后才丢弃批次，数据库失败时仍能在最终收尾尝试保存尚未提交的事件。
+                # 事务成功后才丢弃批次并唤醒等待者，数据库失败时留待最终收尾补传。
                 pending.clear()
                 last_flush = time.monotonic()
+                self._notify_run(run_id)
 
         try:
             async with session_scope() as session:
@@ -576,10 +572,12 @@ class ChatService:
                 stage, stage_started = "附件准备", time.monotonic()
                 async with session_scope() as session:
                     prepared = await prepare_turn(
-                        session, principal=principal, history=history, question=user_message.content,
-                        attachments=attachments, workspace_root=self._workspace_root,
-                        vision=self._vision, planner_model=self._planner_model,
-                        supports_images=self.cfg.agent.llm.supports_images,
+                        session,
+                        principal=principal,
+                        history=history,
+                        question=user_message.content,
+                        attachments=attachments,
+                        cfg=self.cfg,
                         enable_thinking=enable_thinking,
                     )
                 await emit("progress", {
@@ -686,13 +684,7 @@ class ChatService:
                         "total_tokens": result.total_tokens, "cached_tokens": result.cached_tokens,
                         "model_calls": result.model_calls, "peak_concurrency": result.peak_concurrency,
                         "tool_calls": result.tool_calls or None,
-                        "usage_complete": (
-                            result.model_calls > 0
-                            and sum(
-                                item.get("usage_calls", 0)
-                                for item in result.model_usage.values()
-                            ) == result.model_calls
-                        ),
+                        "usage_complete": result.usage_complete,
                     }))
                 elif result.error:
                     pending.append(RunEvent(run_id=run_id, name="error", data={"message": result.error, "retryable": False}))
@@ -718,9 +710,11 @@ class ChatService:
                 await cleanup
 
     async def events(self, run: AgentRun, after: int) -> AsyncGenerator[tuple[int, str, dict[str, Any]], None]:
-        """为已验证归属的运行补发游标之后的事件，订阅取消不影响后台任务。"""
+        """为已验证归属的运行补发游标之后的事件，事件提交后即时唤醒且不影响后台任务。"""
         run_id = run.id
         while True:
+            # 在查库前锁定本轮唤醒信号，避免查询与等待之间漏掉并发写入通知。
+            signal = self._run_signals.setdefault(run_id, asyncio.Event())
             async with session_scope() as session:
                 run = await session.get(AgentRun, run_id)
                 rows = (await session.exec(select(RunEvent).where(
@@ -730,9 +724,14 @@ class ChatService:
                 after = row.id
                 yield row.id, row.name, row.data
             if not rows and run.active_key is None:
+                self._run_signals.pop(run_id, None)
                 yield after, "end", {"status": run.status, "message": run.error}
                 return
-            await asyncio.sleep(.2)
+            if not rows:
+                try:
+                    await asyncio.wait_for(signal.wait(), timeout=1.0)
+                except TimeoutError:
+                    pass
 
     async def record_execution(self, run_id: str, data: dict[str, Any]) -> None:
         """记录通用命令起止信息，并发布可读取日志的执行标识。"""
@@ -745,6 +744,7 @@ class ChatService:
             execution.elapsed_ms = data.get("elapsed_ms", 0)
             session.add(execution)
             session.add(RunEvent(run_id=run_id, name="execution", data=data))
+        self._notify_run(run_id)
 
     async def execution_logs(self, user_id: str, execution_id: str, offset: int) -> dict[str, Any]:
         """验证执行归属后按字节游标读取有限日志，避免整文件加载。"""

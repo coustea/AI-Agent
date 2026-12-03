@@ -10,17 +10,17 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from subprocess import TimeoutExpired
 
-from langchain_core.language_models import BaseChatModel
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.chat.attachments import storage
-from app.chat.attachments.vision import VisionClient
+from app.chat.attachments.vision import get_vision_client
 from app.chat.middleware.tokens import AuxiliaryModelTokens
+from app.chat.model import RETRY_ERRORS, build_chat_model, configure_model_thinking
 from app.chat.prompt import AttachmentBlockInput, build_doc_planner_messages
-from app.chat.workspace import UnsafePathError
-from app.config import settings
+from app.chat.workspace import ChatPrincipal, UnsafePathError
+from app.config import AppSettings
 from app.logger import error_reason
 from app.models import Attachment
 
@@ -132,18 +132,27 @@ def _fallback_keywords(question: str) -> tuple[str, ...]:
 
 
 async def plan_document_search(
-    planner_model: BaseChatModel | None,
+    cfg: AppSettings,
     *,
     filename: str,
     question: str,
     doc_map: str,
     chunk_count: int,
 ) -> SearchPlan:
-    """让模型把用户问题转成文档关键词；失败时使用简单本地关键词。"""
-    if planner_model is not None:
-        try:
+    """按配置获取规划模型生成文档关键词，失败时使用本地关键词。"""
+    try:
+        planner_model = build_chat_model(cfg)
+        if planner_model is not None:
+            planner_model = configure_model_thinking(
+                planner_model,
+                cfg,
+                enable_thinking=cfg.agent.llm.planner_enable_thinking,
+            )
             plan = await planner_model.with_structured_output(
                 SearchPlan, method="function_calling"
+            ).with_retry(
+                retry_if_exception_type=RETRY_ERRORS,
+                stop_after_attempt=cfg.agent.execution.model_retries + 1,
             ).ainvoke(
                 build_doc_planner_messages(
                     filename=filename,
@@ -162,12 +171,12 @@ async def plan_document_search(
             ):
                 raise ValueError("文档检索规划无效")
             return plan
-        except Exception as exc:
-            logger.warning(
-                "文档检索规划失败 filename={} reason={}，改用本地关键词",
-                filename,
-                error_reason(exc),
-            )
+    except Exception as exc:
+        logger.warning(
+            "文档检索规划失败 filename={} reason={}，改用本地关键词",
+            filename,
+            error_reason(exc),
+        )
 
     return SearchPlan(
         keywords=_fallback_keywords(question),
@@ -234,12 +243,10 @@ def select_chunks(
 async def _prepare_attachment(
     attachment: Attachment,
     *,
+    principal: ChatPrincipal,
     question: str,
-    workspace_root: Path,
-    vision: VisionClient | None,
-    planner_model: BaseChatModel | None,
+    cfg: AppSettings,
     text_budget: int,
-    supports_images: bool = False,
 ) -> tuple[AttachmentBlockInput, tuple[str, str] | None]:
     """准备当前附件的有界预览及按需阅读入口。"""
     block = AttachmentBlockInput(
@@ -255,11 +262,10 @@ async def _prepare_attachment(
     if attachment.ext.lower() not in storage.SUPPORTED_EXTS:
         return replace(block, status="unsupported", body="附件格式不受支持。"), None
 
+    workspace_root = principal.workspace_dir.parent.parent
+    conversation_root = principal.workspace_dir.resolve()
     try:
         path = storage.get_attachment_path(attachment, workspace_root)
-        conversation_root = (
-            workspace_root / attachment.user_id / attachment.conversation_id
-        ).resolve()
         stored = path.relative_to(conversation_root).as_posix()
         block = replace(block, path=str(path), stored=stored)
         if not path.is_file():
@@ -272,7 +278,7 @@ async def _prepare_attachment(
         return replace(block, status="read_failed", body="附件原件路径无效。"), None
 
     if attachment.kind == storage.KIND_IMAGE:
-        if supports_images:
+        if cfg.agent.llm.supports_images:
             return replace(
                 block,
                 body="图片原件可按附件路径复核。",
@@ -286,7 +292,7 @@ async def _prepare_attachment(
                 body=attachment.text.removeprefix(_IMAGE_DESCRIPTION_PREFIX),
             ), None
 
-        if vision is None or not vision.enabled:
+        if not cfg.agent.vision.model:
             return replace(
                 block,
                 status="vision_unavailable",
@@ -294,6 +300,7 @@ async def _prepare_attachment(
             ), None
 
         try:
+            vision = get_vision_client(cfg.agent.vision)
             data = await asyncio.to_thread(path.read_bytes)
             description = await vision.analyze_image(data, attachment.mime, attachment.filename)
             if not description.strip():
@@ -324,7 +331,7 @@ async def _prepare_attachment(
                 storage.extract_document_text,
                 attachment.ext,
                 data,
-                timeout=settings.chat.document_extract_timeout,
+                timeout=cfg.chat.document_extract_timeout,
             )
             update = (text, "")
         except TimeoutExpired:
@@ -364,7 +371,7 @@ async def _prepare_attachment(
         await asyncio.to_thread(storage.write_atomic, extracted, indexed.encode("utf-8"))
     doc_map = build_document_map(chunks)
     plan = await plan_document_search(
-        planner_model,
+        cfg,
         filename=attachment.filename,
         question=question,
         doc_map=doc_map,
@@ -382,29 +389,25 @@ async def _prepare_attachment(
 async def prepare_attachments(
     session: AsyncSession,
     *,
+    principal: ChatPrincipal,
     attachments: list[Attachment],
     question: str,
-    workspace_root: Path,
-    vision: VisionClient | None = None,
-    planner_model: BaseChatModel | None = None,
-    supports_images: bool = False,
+    cfg: AppSettings,
 ) -> list[AttachmentBlockInput]:
     """并发处理附件，数据库缓存由当前协程顺序回写。"""
     if not attachments:
         return []
 
-    text_budget = settings.chat.max_extract_chars // len(attachments)
+    text_budget = cfg.chat.max_extract_chars // len(attachments)
     async with asyncio.TaskGroup() as group:
         tasks = [
             group.create_task(
                 _prepare_attachment(
                     attachment,
+                    principal=principal,
                     question=question,
-                    workspace_root=workspace_root,
-                    vision=vision,
-                    planner_model=planner_model,
+                    cfg=cfg,
                     text_budget=text_budget,
-                    supports_images=supports_images,
                 )
             )
             for attachment in attachments

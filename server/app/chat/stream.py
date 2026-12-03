@@ -30,6 +30,7 @@ from app.chat.middleware.summary import effective_messages
 from app.chat.model import ModelOutputTruncatedError, ModelProtocolError
 from app.chat.schemas import AgentEvent, RunResult
 from app.chat.workspace import ChatPrincipal, ExecutionUnavailableError
+from app.config import AppSettings
 
 
 def format_run_error(exc: BaseException) -> tuple[str, bool]:
@@ -83,17 +84,17 @@ async def stream_graph(
     messages: list[BaseMessage],
     result: RunResult,
     *,
-    max_model_calls: int,
-    context_window: int,
     principal: ChatPrincipal,
-    max_concurrency: int = 3,
+    cfg: AppSettings,
 ) -> AsyncIterator[AgentEvent]:
     """读取 messages/custom/values，更新本轮统计并产出前端事件。"""
+    execution = cfg.agent.execution
+    context_window = cfg.agent.context.context_window
     config = {
         # LangGraph 统计的是节点跳转，不是模型调用；按调用上限和图节点数
         # 推导一个宽松的递归保护值，真正的模型调用上限由 ModelCallLimitMiddleware 执行。
-        "recursion_limit": (max_model_calls + 1) * len(graph.get_graph().nodes),
-        "max_concurrency": max_concurrency,
+        "recursion_limit": (execution.max_model_calls + 1) * len(graph.get_graph().nodes),
+        "max_concurrency": execution.max_concurrency,
     }
     current_call: str | None = None
     current_step = None

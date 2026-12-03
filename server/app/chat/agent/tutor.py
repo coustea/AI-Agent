@@ -1,5 +1,4 @@
-
-"""装配 Tutor 主智能体，复用模型客户端并转发每轮执行事件。"""
+"""装配 Tutor 主智能体，复用模型与工具客户端并转发每轮执行事件。"""
 
 from __future__ import annotations
 
@@ -7,10 +6,8 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from deepagents.middleware._state import private_state_field_names
-from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
 from deepagents.middleware.skills import SkillsMiddleware
 from deepagents.middleware.subagents import SubAgentMiddleware
-from deepagents.middleware.unsupported_content import UnsupportedContentMiddleware
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
     AgentMiddleware,
@@ -23,6 +20,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool
 from langgraph.graph.state import CompiledStateGraph
 
+from app.chat.agent import AgentRunContext
 from app.chat.agent.explorer import build_explorer_agent
 from app.chat.agent.worker import build_worker_agent
 from app.chat.context import PreparedTurn
@@ -30,77 +28,73 @@ from app.chat.messages import REASONING_CONTEXT
 from app.chat.middleware.context import RequestContextEditingMiddleware, ToolHistoryEdit
 from app.chat.middleware.filesystem import WorkspaceFilesystemMiddleware
 from app.chat.middleware.multimodal import MultimodalInputMiddleware
-from app.chat.middleware.summary import build_summary_middleware, get_context_budget
-from app.chat.middleware.tokens import TokenMiddleware
+from app.chat.middleware.summary import build_summary_middleware
 from app.chat.middleware.tool_guard import guard_tool_call
-from app.chat.middleware.tool_result import ToolResultMiddleware
-from app.chat.middleware.trace import TraceMiddleware
+from app.chat.middleware.tool_result import build_tool_error_middleware
+from app.chat.middleware.trace import (
+    ModelProtocolMiddleware,
+    ModelTraceMiddleware,
+    ToolTraceMiddleware,
+)
 from app.chat.model import RETRY_ERRORS, build_chat_model, configure_model_thinking
 from app.chat.prompt import build_execution_paths, join_blocks, load_prompt
 from app.chat.schemas import AgentEvent, RunResult
 from app.chat.stream import stream_graph
 from app.chat.tools.search import build_web_search
-from app.chat.tools.vision import build_vision_review
+from app.chat.tools.vision import review
 from app.chat.workspace import ChatPrincipal, WorkspaceBackend
 from app.config import AppSettings, settings
 
+
 def build_tutor_agent(
     model: BaseChatModel,
+    run_ctx: AgentRunContext,
     *,
-    backend: WorkspaceBackend,
-    principal: ChatPrincipal,
-    result: RunResult,
-    cfg: AppSettings,
+    web_search: BaseTool | None = None,
+    review_tool: BaseTool | None = None,
     mcp_tools: list[BaseTool] | None = None,
 ) -> CompiledStateGraph[Any, Any]:
-    """使用同一本轮模型装配 Tutor、子智能体与摘要。"""
-
-    budget = get_context_budget(cfg)
+    """使用同一本轮模型装配 Tutor、Explorer 与 Worker。"""
+    cfg = run_ctx.cfg
+    budget = cfg.agent.input_budget
     mcp_tools = mcp_tools or []
 
-    # 子 Agent 不获得长期记忆路径。
-    subagent_paths = build_execution_paths(principal, cfg)
-
-    # 只有 Tutor 获得长期记忆路径。
+    # 子智能体与主智能体共享环境目录；只有 Tutor 额外获得长期记忆路径。
+    subagent_paths = build_execution_paths(run_ctx.principal, cfg)
     tutor_paths = build_execution_paths(
-        principal,
+        run_ctx.principal,
         cfg,
         include_memory=True,
     )
 
     prompt = load_prompt("agents/tutor")
     todo_prompt = load_prompt("middleware/todo")
-
     if todo_prompt.tool_description is None:
         raise ValueError("Todo 提示词缺少 tool_description")
 
-    # 项目工具与 MCP 工具在这里显式注册。
-    # 文件工具、Todo 等由对应中间件提供，不重复注册。
+    # MCP 默认只授予 Worker；若配置显式声明白名单则允许 Tutor 直接调用。
+    tutor_mcp_allowlist = set(cfg.agent.tutor_mcp_tools)
+    tutor_mcp = (
+        [tool for tool in mcp_tools if tool.name in tutor_mcp_allowlist]
+        if tutor_mcp_allowlist
+        else []
+    )
     tools: list[BaseTool] = [
         tool
-        for tool in (
-            build_web_search(cfg),
-            build_vision_review(cfg),
-            *mcp_tools,
-        )
+        for tool in (web_search, review_tool, *tutor_mcp)
         if tool is not None
     ]
 
     explorer = build_explorer_agent(
         model,
-        backend=backend,
-        principal=principal,
-        result=result,
-        cfg=cfg,
+        run_ctx,
+        web_search=web_search,
         paths=subagent_paths,
     )
-
     worker = build_worker_agent(
         model,
-        backend=backend,
-        principal=principal,
-        result=result,
-        cfg=cfg,
+        run_ctx,
+        review_tool=review_tool,
         mcp_tools=mcp_tools,
         paths=subagent_paths,
     )
@@ -110,9 +104,8 @@ def build_tutor_agent(
             system_prompt=todo_prompt.body,
             tool_description=todo_prompt.tool_description,
         ),
-
         SkillsMiddleware(
-            backend=backend,
+            backend=run_ctx.backend,
             sources=[str(cfg.skills_dir.resolve()) + "/"],
             system_prompt=load_prompt(
                 "middleware/skills",
@@ -123,64 +116,58 @@ def build_tutor_agent(
                 ),
             ).body,
         ),
-
         ModelCallLimitMiddleware(
             run_limit=cfg.agent.execution.max_model_calls,
             exit_behavior="error",
         ),
-
-        WorkspaceFilesystemMiddleware(
-            backend=backend,
-            max_execute_timeout=cfg.agent.execution.shell_timeout,
+        ToolTraceMiddleware(
+            "tutor",
+            result=run_ctx.result,
+            principal=run_ctx.principal,
         ),
-
-        PatchToolCallsMiddleware(),
-        UnsupportedContentMiddleware(),
-
-        # 先清理工具历史，再执行滚动摘要。
+        build_tool_error_middleware(),
+        WorkspaceFilesystemMiddleware(
+            backend=run_ctx.backend,
+            max_execute_timeout=cfg.agent.execution.shell_timeout,
+            tool_token_limit_before_evict=cfg.agent.context.tool_result_tokens,
+        ),
+        # 先成批清理工具历史（保护提示缓存），再执行滚动摘要。
         RequestContextEditingMiddleware(
             edits=[
                 ToolHistoryEdit(
-                    trigger=max(
-                        1,
-                        int(budget * cfg.agent.context.tool_clear_ratio),
+                    trigger=max(1, int(budget * cfg.agent.context.tool_clear_ratio)),
+                    clear_at_least=max(
+                        2048,
+                        int(budget * cfg.agent.context.tool_clear_min_ratio),
                     ),
                     keep=cfg.agent.context.tool_results_keep,
                     clear_tool_inputs=True,
                 )
             ],
         ),
-
         build_summary_middleware(
             model,
             name="tutor",
-            backend=backend,
+            backend=run_ctx.backend,
             cfg=cfg,
         ),
-
         ModelRetryMiddleware(
             max_retries=cfg.agent.execution.model_retries,
             retry_on=RETRY_ERRORS,
             on_failure="error",
         ),
-
-        TraceMiddleware(
-            "tutor",
-            result=result,
-            principal=principal,
-        ),
-
-        ModelRefusalMiddleware(),
-
-        # 多模态处理放在模型调用链内部。
         MultimodalInputMiddleware(
-            workspace_root=principal.workspace_dir,
+            workspace_root=run_ctx.principal.workspace_dir,
             max_image_bytes=cfg.chat.max_attachment_bytes,
             enabled=cfg.agent.llm.supports_images,
         ),
-
-        TokenMiddleware("tutor"),
-        ToolResultMiddleware(),
+        ModelTraceMiddleware(
+            "tutor",
+            result=run_ctx.result,
+            principal=run_ctx.principal,
+        ),
+        ModelProtocolMiddleware(),
+        ModelRefusalMiddleware(),
         guard_tool_call,
     ]
 
@@ -194,7 +181,7 @@ def build_tutor_agent(
         tools=tools,
         middleware=[
             SubAgentMiddleware(
-                backend=backend,
+                backend=run_ctx.backend,
                 subagents=[explorer, worker],
                 task_description=(
                     "委派独立子任务，提供目标、必要背景、文件范围和验收条件。"
@@ -214,8 +201,9 @@ def build_tutor_agent(
         context_schema=ChatPrincipal,
     )
 
+
 class TutorAgent:
-    """管理共享模型客户端与启动期 MCP 工具。"""
+    """管理共享模型客户端、工具实例与启动期 MCP 工具。"""
 
     def __init__(
         self,
@@ -223,10 +211,11 @@ class TutorAgent:
         model: BaseChatModel | None = None,
         cfg: AppSettings | None = None,
     ) -> None:
-        """初始化共享模型客户端。"""
-
+        """初始化共享模型客户端及可复用的联网搜索、视觉审核工具。"""
         self.cfg = cfg or settings
         self.model = model if model is not None else build_chat_model(self.cfg)
+        self.web_search = build_web_search(self.cfg)
+        self.review_tool = review if self.cfg.agent.vision.model else None
 
         # 由应用启动阶段填充，避免每轮重复启动 MCP Server。
         self.mcp_tools: list[BaseTool] = []
@@ -243,7 +232,6 @@ class TutorAgent:
         backend: WorkspaceBackend,
     ) -> AsyncIterator[AgentEvent]:
         """创建当前会话的独立 Graph，并转发执行事件。"""
-
         cfg = self.cfg
         token = REASONING_CONTEXT.set(cfg.agent.llm.source_id)
 
@@ -257,13 +245,17 @@ class TutorAgent:
                 cfg,
                 enable_thinking=prepared.enable_thinking,
             )
-
-            graph = build_tutor_agent(
-                model,
-                backend=backend,
+            run_ctx = AgentRunContext(
                 principal=prepared.principal,
+                backend=backend,
                 result=result,
                 cfg=cfg,
+            )
+            graph = build_tutor_agent(
+                model,
+                run_ctx,
+                web_search=self.web_search,
+                review_tool=self.review_tool,
                 mcp_tools=self.mcp_tools,
             )
 
@@ -271,10 +263,8 @@ class TutorAgent:
                 graph,
                 prepared.messages,
                 result,
-                max_model_calls=cfg.agent.execution.max_model_calls,
-                context_window=cfg.agent.context.context_window,
                 principal=prepared.principal,
-                max_concurrency=cfg.agent.execution.max_concurrency,
+                cfg=cfg,
             ):
                 yield event
 

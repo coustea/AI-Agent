@@ -121,16 +121,22 @@ def test_agent_layout_and_file_only_traceback(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """终端仅输出明确原因，文件保留完整异常链且不打印局部变量，原始原因不脱敏。"""
-    from app.chat.middleware.trace import log
+    from app.chat.middleware.trace import _TraceEmitter
+    from app.chat.schemas import RunResult
+    from app.chat.workspace import ChatPrincipal
 
     path = setup_logger(
         tmp_path, LoggingSettings(level="INFO", rotation="00:00", retention="7 days"), enqueue=False
     )
+    emitter = _TraceEmitter(
+        "tutor",
+        result=RunResult(),
+        principal=ChatPrincipal("user-1", "conv-1", tmp_path, tmp_path),
+    )
     with logger.contextualize(user_id="user-1", conversation_id="conv-1"):
-        log(
+        emitter.log(
             "开始",
             '参数：command=echo {"中文": 1}',
-            agent_name="tutor",
             phase="tool",
             name="execute",
         )
@@ -186,7 +192,7 @@ async def test_concurrent_trace_logs_keep_session_identity(
 
     async def run(user: str, conv: str) -> None:
         """交错进入独立调用作用域。"""
-        trace = module.TraceMiddleware(
+        trace = module.ToolTraceMiddleware(
             "worker",
             result=RunResult(),
             principal=ChatPrincipal(user, conv, tmp_path / conv, tmp_path / user),

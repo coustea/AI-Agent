@@ -8,7 +8,6 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from decimal import ROUND_HALF_UP, Decimal
-from functools import partial
 from typing import Any
 from uuid import uuid4
 
@@ -32,7 +31,7 @@ from langchain_core.outputs import ChatGenerationChunk, GenerationChunk
 from langchain_core.runnables.config import (
     get_async_callback_manager_for_config,
     patch_config,
-    set_config_context,
+    var_child_runnable_config,
 )
 from langgraph.config import get_config, get_stream_writer
 from langgraph.errors import GraphBubbleUp
@@ -41,6 +40,7 @@ from langgraph.types import Command
 from loguru import logger
 
 from app.chat.messages import extract_message_text, extract_reasoning_text, preview_args, redact_data_url
+from app.chat.middleware.tokens import emit_context_metrics, emit_usage_metrics
 from app.chat.model import ReasoningChatOpenAI, validate_model_response
 from app.chat.schemas import RunResult
 from app.chat.workspace import ChatPrincipal
@@ -58,8 +58,11 @@ class FirstOutputCallback(AsyncCallbackHandler):
         self.elapsed_ms: int | None = None
 
     async def on_llm_new_token(
-        self, token: str | list[str | dict[str, Any]],
-        *, chunk: ChatGenerationChunk | GenerationChunk | None = None, **kwargs: Any,
+        self,
+        token: str | list[str | dict[str, Any]],
+        *,
+        chunk: ChatGenerationChunk | GenerationChunk | None = None,
+        **kwargs: Any,
     ) -> None:
         """忽略空协议帧，在首个有效分片到达时记录延迟。"""
         if self.elapsed_ms is not None:
@@ -130,7 +133,7 @@ def model_details(model: BaseChatModel) -> str:
 
 
 def model_result(message: AIMessage) -> str:
-    """汇总单行的 结束原因与工具调用，不输出正文。"""
+    """汇总单行的结束原因与工具调用，不输出正文。"""
     parts = [f"finish={message.response_metadata.get('finish_reason', '未提供')}"]
     if message.tool_calls:
         parts.append(
@@ -147,51 +150,12 @@ def duration(elapsed_ms: int) -> str:
     """将共享的实际毫秒数按前端规则显示为毫秒或一位小数的秒。"""
     if elapsed_ms < 1000:
         return f"{elapsed_ms} ms"
-    # 与前端 toFixed(1) 一样，对实际浮点值取最近值，中点向上而非 Python 的偶数舍入。
     seconds = Decimal.from_float(elapsed_ms / 1000).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
     return f"{seconds} s"
 
 
-def log(
-    action: str,
-    detail: str = "",
-    *,
-    agent_name: str = "",
-    level: str = "INFO",
-    principal: ChatPrincipal | None = None,
-    phase: str = "",
-    name: str = "",
-    call_id: str = "",
-    parent_call_id: str | None = None,
-) -> None:
-    """绑定会话与调用标签，输出单行事件日志。"""
-    if phase == "model":
-        label = "模型"
-    elif phase == "tool":
-        label = name
-    else:
-        label = ""
-    logger.bind(
-        agent_trace=True,
-        agent_name=agent_name,
-        call_label=label,
-        action=action,
-        call_id=call_id,
-        parent_call_id=parent_call_id,
-        **(
-            {"user_id": principal.user_id, "conversation_id": principal.conversation_id}
-            if principal
-            else {}
-        ),
-    ).log(
-        level, "{}{}",
-        f"call={call_id} parent={parent_call_id or '-'} · " if call_id else "",
-        compact(detail, MAX_DETAIL) if detail else "",
-    )
-
-
-class TraceMiddleware(AgentMiddleware):
-    """观测模型和工具的完整生命周期，运行数据仅保存在当前调用内。"""
+class _TraceEmitter:
+    """封装同一智能体的结构化日志与 progress 事件发送逻辑。"""
 
     def __init__(
         self,
@@ -200,24 +164,45 @@ class TraceMiddleware(AgentMiddleware):
         result: RunResult,
         principal: ChatPrincipal,
     ) -> None:
-        """保存用于区分主代理和子代理的固定名称。"""
+        """保存会话身份与本轮共享运行结果。"""
         self.agent_name = agent_name
         self.result = result
-        self.log = partial(log, agent_name=agent_name, principal=principal)
+        self.principal = principal
         self._model_attempts: dict[tuple[Any, ...], int] = {}
 
-    async def abefore_agent(self, state: AgentState, runtime: Runtime) -> None:
-        """记录当前 Agent 启动。
-
-        Args:
-            state: 本次 Agent 的输入状态。
-            runtime: 框架注入的运行上下文。
-        """
-        self.log("Agent 开始")
-
-    async def aafter_agent(self, state: AgentState, runtime: Runtime) -> None:
-        """记录当前 Agent 正常结束。"""
-        self.log("Agent 完成")
+    def log(
+        self,
+        action: str,
+        detail: str = "",
+        *,
+        level: str = "INFO",
+        phase: str = "",
+        name: str = "",
+        call_id: str = "",
+        parent_call_id: str | None = None,
+    ) -> None:
+        """绑定会话与调用标签，输出单行结构化事件日志。"""
+        if phase == "model":
+            label = "模型"
+        elif phase == "tool":
+            label = name
+        else:
+            label = ""
+        logger.bind(
+            agent_trace=True,
+            agent_name=self.agent_name,
+            call_label=label,
+            action=action,
+            call_id=call_id,
+            parent_call_id=parent_call_id,
+            user_id=self.principal.user_id,
+            conversation_id=self.principal.conversation_id,
+        ).log(
+            level,
+            "{}{}",
+            f"call={call_id} parent={parent_call_id or '-'} · " if call_id else "",
+            compact(detail, MAX_DETAIL) if detail else "",
+        )
 
     @asynccontextmanager
     async def observe(
@@ -229,57 +214,47 @@ class TraceMiddleware(AgentMiddleware):
         detail: str = "",
         args: dict[str, Any] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        """为一次调用计时并发送开始和终态事件。
-
-        Args:
-            phase: 模型或工具阶段。
-            name: 模型或工具名称。
-            call_id: 本次调用的独立标识。
-            detail: 模型说明或共用参数预览的日志排版。
-            args: 日志与进度共用的结构化参数预览，不从日志文本反向解析。
-
-        Yields:
-            当前作用域的结束状态及结果预览，由调用入口填充。
-
-        Raises:
-            BaseException: 原调用异常继续传播，包括超时、取消和图控制流信号。
-        """
+        """为一次模型或工具调用计时并发送开始与终态事件。"""
         start = time.perf_counter()
         writer = get_stream_writer()
         metadata = get_config().get("metadata", {})
-        call_log = partial(
-            self.log, call_id=call_id,
-            parent_call_id=metadata.get("lc_subagent_tool_call_id"),
-        )
+        parent_call_id = metadata.get("lc_subagent_tool_call_id")
         attempt = None
         if phase == "model":
             step = (
-                metadata.get("lc_subagent_tool_call_id"),
-                metadata.get("langgraph_checkpoint_ns"), metadata.get("langgraph_step"), name,
+                parent_call_id,
+                metadata.get("langgraph_checkpoint_ns"),
+                metadata.get("langgraph_step"),
+                name,
             )
             attempt = self._model_attempts.get(step, 0) + 1
             self._model_attempts[step] = attempt
-        event = {
+        event: dict[str, Any] = {
             "type": "progress",
             "agent": self.agent_name,
             "call_id": call_id,
             "phase": phase,
             "name": name,
-            "parent_call_id": metadata.get("lc_subagent_tool_call_id"),
+            "parent_call_id": parent_call_id,
             "step": metadata.get("langgraph_step"),
             **({"attempt": attempt} if attempt is not None else {}),
         }
         outcome: dict[str, Any] = {"state": "completed", "detail": "", "attempt": attempt}
         call_detail = f"attempt={attempt} · {detail}" if attempt is not None else detail
-        call_log("开始", f"参数：{call_detail}" if call_detail else "参数：无", phase=phase, name=name)
-        writer(
-            {
-                **event,
-                "state": "running",
-                "elapsed_ms": 0,
-                **({"args": args} if args is not None else {}),
-            }
+        self.log(
+            "开始",
+            f"参数：{call_detail}" if call_detail else "参数：无",
+            phase=phase,
+            name=name,
+            call_id=call_id,
+            parent_call_id=parent_call_id,
         )
+        writer({
+            **event,
+            "state": "running",
+            "elapsed_ms": 0,
+            **({"args": args} if args is not None else {}),
+        })
 
         try:
             yield outcome
@@ -287,7 +262,6 @@ class TraceMiddleware(AgentMiddleware):
             outcome["state"] = "cancelled"
             raise
         except Exception as exc:
-            # 只观测并原样抛出，不能把未知异常转换成成功或可恢复结果。
             reason = error_reason(exc)
             outcome.update(
                 state="failed",
@@ -310,31 +284,34 @@ class TraceMiddleware(AgentMiddleware):
             else:
                 final_detail = f"结果：attempt={attempt} · {outcome['detail']}"
             level = {"completed": "INFO", "failed": "ERROR", "cancelled": "WARNING"}[state]
-            call_log(
+            self.log(
                 f"{label} {duration(elapsed)}",
                 final_detail,
                 level=level,
                 phase=phase,
                 name=name,
+                call_id=call_id,
+                parent_call_id=parent_call_id,
             )
-            writer(
-                {
-                    **event,
-                    "state": state,
-                    "elapsed_ms": elapsed,
-                    "result": outcome.get("result", ""),
-                }
-            )
+            writer({
+                **event,
+                "state": state,
+                "elapsed_ms": elapsed,
+                "result": outcome.get("result", ""),
+            })
             if phase == "tool":
                 message = outcome.get("message") or ToolMessage(
-                    content=outcome["result"], name=name, tool_call_id=call_id, status="error"
+                    content=outcome["result"],
+                    name=name,
+                    tool_call_id=call_id,
+                    status="error",
                 )
                 message = message.model_copy(
                     update={
                         "additional_kwargs": {
                             **message.additional_kwargs,
                             "agent": self.agent_name,
-                            "parent_call_id": event["parent_call_id"],
+                            "parent_call_id": parent_call_id,
                             "elapsed_ms": elapsed,
                             "state": state,
                         }
@@ -342,93 +319,42 @@ class TraceMiddleware(AgentMiddleware):
                 )
                 self.result.transcript.append(message)
 
-    async def awrap_model_call(
+
+class ToolTraceMiddleware(AgentMiddleware):
+    """外层工具调用观测器：覆盖所有预检拦截、异常转换与结果落盘。"""
+
+    def __init__(
         self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    ) -> ModelResponse:
-        """记录模型生命周期与日志摘要，返回框架归一化的原始响应。
-
-        Args:
-            request: 当前模型请求。
-            handler: 框架提供的下游调用入口。
-
-        Returns:
-            原始模型响应，相关 Command 继续由框架合并。
-        """
-        model_info = model_details(request.model)
-        call_id = uuid4().hex
-        async with self.observe(
-            phase="model", name="model", call_id=call_id, detail=model_info
-        ) as outcome:
-            first = FirstOutputCallback()
-            config = get_config()
-            callbacks = get_async_callback_manager_for_config(config)
-            callbacks.add_handler(first)
-
-            # 子任务显式继承附加回调和 call_id；共享模型客户端上不保存本轮观测状态。
-            with set_config_context({
-                **patch_config(config, callbacks=callbacks),
-                "metadata": {**config.get("metadata", {}), "model_call_id": call_id,
-                             "model_attempt": outcome["attempt"]},
-            }) as context:
-                response = await asyncio.create_task(handler(request), context=context)
-            details = [
-                f"首包={first.elapsed_ms}ms"
-                if first.elapsed_ms is not None
-                else "首包=未提供"
-            ]
-            parent_call_id = get_config().get("metadata", {}).get("lc_subagent_tool_call_id")
-            for message in response.result:
-                if not isinstance(message, AIMessage):
-                    continue
-                # TokenMiddleware 已采集 usage；在记录成功及执行工具之前拒绝残缺响应。
-                validate_model_response(message)
-                self.result.transcript.append(
-                    message.model_copy(
-                        update={
-                            "additional_kwargs": {
-                                **message.additional_kwargs,
-                                "agent": self.agent_name,
-                                "parent_call_id": parent_call_id,
-                            }
-                        }
-                    )
-                )
-                details.append(model_result(message))
-            outcome["detail"] = " · ".join(details)
-            return response
+        agent_name: str,
+        *,
+        result: RunResult,
+        principal: ChatPrincipal,
+    ) -> None:
+        """初始化工具生命周期记录器。"""
+        self._trace = _TraceEmitter(agent_name, result=result, principal=principal)
 
     async def awrap_tool_call(
         self,
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
-        """记录与前端一致的参数和结果，识别工具错误并保持原始返回值。
-
-        Args:
-            request: 工具调用及真实参数。
-            handler: 后续异常转换、预检及工具执行入口。
-
-        Returns:
-            原始工具结果及其状态更新。
-        """
+        """记录参数预览、耗时与终态，并将工具回执写入轨迹。"""
         call = request.tool_call
         assert call["id"] is not None
-        self.result.tool_calls.append(call["name"])
-        # 执行仍使用原始 request；只生成一份供日志和前端共用的展示参数。
+        self._trace.result.tool_calls.append(call["name"])
         args = preview_args(call["name"], call["args"])
         if call["name"] in {"write_file", "append_file"} and isinstance(call["args"].get("content"), str):
             args["characters"] = len(call["args"]["content"])
             args["bytes"] = len(call["args"]["content"].encode("utf-8"))
-        fields = []
+        fields: list[str] = []
         for key, value in args.items():
             if call["name"] == "write_todos" and key == "todos" and isinstance(value, list):
                 text = compact(format_todos(value), 200)
             else:
                 text = compact(value, 200)
             fields.append(f"{key}={text}")
-        async with self.observe(
+
+        async with self._trace.observe(
             phase="tool",
             name=call["name"],
             call_id=call["id"],
@@ -467,9 +393,7 @@ class TraceMiddleware(AgentMiddleware):
                     outcome["state"] = "failed"
                 if failed and call["name"] == "execute":
                     flat = " ".join(text.split())
-                    excerpt = (
-                        flat if len(flat) <= 300 else flat[:150] + " … " + flat[-150:]
-                    )
+                    excerpt = flat if len(flat) <= 300 else flat[:150] + " … " + flat[-150:]
                     code = exit_code if exit_code is not None else "未提供"
                     summary = f"exit_code={code} · {excerpt}"
                 else:
@@ -481,3 +405,114 @@ class TraceMiddleware(AgentMiddleware):
                     cleaned = preview_args("write_todos", {"todos": todos})
                     outcome["result"] += " · " + compact(format_todos(cleaned["todos"]), 200)
             return result
+
+
+class ModelTraceMiddleware(AgentMiddleware):
+    """内层模型调用观测器：统计单次物理请求的延迟、上下文分类与真实 usage。"""
+
+    def __init__(
+        self,
+        agent_name: str,
+        *,
+        result: RunResult,
+        principal: ChatPrincipal,
+    ) -> None:
+        """初始化模型生命周期记录器。"""
+        self.agent_name = agent_name
+        self._trace = _TraceEmitter(agent_name, result=result, principal=principal)
+
+    async def abefore_agent(self, state: AgentState, runtime: Runtime) -> None:
+        """记录当前 Agent 启动。"""
+        self._trace.log("Agent 开始")
+
+    async def aafter_agent(self, state: AgentState, runtime: Runtime) -> None:
+        """记录当前 Agent 正常结束。"""
+        self._trace.log("Agent 完成")
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        """在重试内层观测单次物理模型请求、首包延迟与真实 Token 消耗。"""
+        model_info = model_details(request.model)
+        call_id = uuid4().hex
+        async with self._trace.observe(
+            phase="model",
+            name="model",
+            call_id=call_id,
+            detail=model_info,
+        ) as outcome:
+            emit_context_metrics(
+                self.agent_name,
+                request.messages,
+                call_id=call_id,
+                system_message=request.system_message,
+                tools=request.tools,
+                attempt=outcome["attempt"],
+            )
+            first = FirstOutputCallback()
+            config = get_config()
+            callbacks = get_async_callback_manager_for_config(config)
+            callbacks.add_handler(first)
+
+            # 直接通过 ContextVar 挂载本轮 FirstOutputCallback，避免每次模型调用额外创建子 Task。
+            token = var_child_runnable_config.set(patch_config(config, callbacks=callbacks))
+            try:
+                response = await handler(request)
+            except Exception as exc:
+                emit_usage_metrics(
+                    self.agent_name,
+                    getattr(exc, "usage_metadata", None),
+                    call_id=call_id,
+                )
+                raise
+            finally:
+                var_child_runnable_config.reset(token)
+
+            details = [
+                f"首包={first.elapsed_ms}ms"
+                if first.elapsed_ms is not None
+                else "首包=未提供"
+            ]
+            parent_call_id = config.get("metadata", {}).get("lc_subagent_tool_call_id")
+            for message in response.result:
+                if not isinstance(message, AIMessage):
+                    continue
+                emit_usage_metrics(self.agent_name, message.usage_metadata, call_id=call_id)
+                self._trace.result.transcript.append(
+                    message.model_copy(
+                        update={
+                            "additional_kwargs": {
+                                **message.additional_kwargs,
+                                "agent": self.agent_name,
+                                "parent_call_id": parent_call_id,
+                            }
+                        }
+                    )
+                )
+                details.append(model_result(message))
+            outcome["detail"] = " · ".join(details)
+            return response
+
+
+class ModelProtocolMiddleware(AgentMiddleware):
+    """在执行工具前拒绝截断或残缺的模型工具调用，并保留异常上的 usage 统计。"""
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        """校验模型响应协议完整性；若截断或损坏则附带 usage 后抛出异常。"""
+        response = await handler(request)
+        for message in response.result:
+            if not isinstance(message, AIMessage):
+                continue
+            try:
+                validate_model_response(message)
+            except Exception as exc:
+                if message.usage_metadata is not None and not hasattr(exc, "usage_metadata"):
+                    setattr(exc, "usage_metadata", message.usage_metadata)
+                raise
+        return response
