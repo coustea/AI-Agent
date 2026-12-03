@@ -56,7 +56,7 @@ export function FileCard({
           {filename}
         </span>
         {isNew && (
-          <span className="inline-flex h-4 shrink-0 items-center rounded-md bg-primary px-1.5 text-[10px] font-medium text-primary-foreground">
+          <span className="inline-flex h-4 shrink-0 items-center rounded-md bg-accent-soft px-1.5 text-[10px] font-medium text-accent">
             新
           </span>
         )}
@@ -107,7 +107,7 @@ export function FileCard({
   return (
     <div
       className={cn(
-        "group/file relative overflow-hidden rounded-2xl border border-border/55 bg-file-card transition-colors hover:border-foreground/25",
+        "group/file relative overflow-hidden rounded-2xl border border-border/60 bg-file-card transition-colors hover:border-accent/40",
         isWorkspace ? "w-full" : compact ? "w-[216px] max-w-full" : "w-[236px] max-w-full",
       )}
     >
@@ -125,7 +125,7 @@ export function FileCard({
       )}
 
       {(onPreview || onDownload) && !compact && (
-        <div className="absolute top-2.5 right-2.5 flex items-center gap-0.5 opacity-0 transition-opacity group-hover/file:opacity-100 focus-within:opacity-100">
+        <div className="hover-reveal absolute top-2.5 right-2.5 flex items-center gap-0.5">
           {onPreview && (
             <button
               type="button"

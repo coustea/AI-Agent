@@ -24,8 +24,8 @@ interface ChatHeaderProps {
   hasNewFiles: boolean;
   sidebarOpen: boolean;
   workspaceOpen: boolean;
-  isDark?: boolean;
-  onToggleTheme?: () => void;
+  isDark: boolean;
+  onToggleTheme: () => void;
   onOpenMobileSidebar: () => void;
   onOpenDesktopSidebar: () => void;
   onCreateConversation: () => void;
@@ -43,7 +43,7 @@ export function ChatHeader({
   hasNewFiles,
   sidebarOpen,
   workspaceOpen,
-  isDark = false,
+  isDark,
   onToggleTheme,
   onOpenMobileSidebar,
   onOpenDesktopSidebar,
@@ -51,7 +51,7 @@ export function ChatHeader({
   onToggleWorkspace,
 }: ChatHeaderProps) {
   return (
-    <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/70 bg-background/95 px-3 backdrop-blur-xs sm:px-4">
+    <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/60 bg-background px-3 sm:px-5">
       <div className="flex min-w-0 items-center gap-1.5">
         <Button
           type="button"
@@ -90,37 +90,38 @@ export function ChatHeader({
         )}
 
         <div className="flex min-w-0 items-center gap-2 pl-1">
-          <h1 className="truncate text-[13px] font-medium text-foreground">
+          <h1 className="truncate text-[14px] font-medium tracking-[-0.01em] text-foreground">
             {hasMessages ? title : "新对话"}
           </h1>
 
           {streaming && (
-            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border bg-muted/70 px-2 py-0.5 text-[11px] text-muted-foreground">
-              <Loader2 className="size-3 animate-spin text-foreground" aria-hidden="true" />
-              <span>执行中</span>
+            <span
+              role="status"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-accent-soft px-2.5 py-0.5 text-[11px] font-medium text-accent"
+            >
+              <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+              <span>研习中…</span>
             </span>
           )}
         </div>
       </div>
 
       <div className="flex shrink-0 items-center gap-1">
-        {onToggleTheme && (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            aria-label={isDark ? "切换到白色主题" : "切换到黑色主题"}
-            title={isDark ? "切换到白色主题" : "切换到黑色主题"}
-            onClick={onToggleTheme}
-            className="size-8 text-muted-foreground hover:text-foreground"
-          >
-            {isDark ? (
-              <Sun className="size-3.5" aria-hidden="true" />
-            ) : (
-              <Moon className="size-3.5" aria-hidden="true" />
-            )}
-          </Button>
-        )}
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          aria-label={isDark ? "切换到浅色模式" : "切换到深色模式"}
+          title={isDark ? "切换到浅色模式" : "切换到深色模式"}
+          onClick={onToggleTheme}
+          className="size-8 text-muted-foreground hover:text-foreground"
+        >
+          {isDark ? (
+            <Sun className="size-3.5" aria-hidden="true" />
+          ) : (
+            <Moon className="size-3.5" aria-hidden="true" />
+          )}
+        </Button>
 
         <ContextUsageBadge
           tokens={contextTokens}
@@ -133,24 +134,25 @@ export function ChatHeader({
           variant={workspaceOpen ? "secondary" : "ghost"}
           size="sm"
           onClick={onToggleWorkspace}
+          aria-pressed={workspaceOpen}
           aria-label={workspaceOpen ? "收起工作区产物面板" : "展开工作区产物面板"}
           className={cn(
             "relative h-8 gap-1.5 rounded-lg px-2.5 text-xs font-medium",
             workspaceOpen
-              ? "border border-border bg-muted text-foreground"
+              ? "bg-accent-soft text-accent"
               : "text-muted-foreground hover:text-foreground",
           )}
         >
           <PanelRight className="size-3.5" aria-hidden="true" />
           <span className="hidden sm:inline">产物</span>
           {workspaceCount > 0 && (
-            <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-md bg-background px-1 font-mono text-[10px] tabular-nums text-foreground ring-1 ring-border">
+            <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-md bg-background/85 px-1 font-mono text-[10px] tabular-nums text-foreground ring-1 ring-border">
               {workspaceCount}
             </span>
           )}
           {hasNewFiles && !workspaceOpen && (
             <span
-              className="size-1.5 rounded-full bg-foreground"
+              className="size-1.5 rounded-full bg-accent"
               aria-label="有新生成的工作区文件"
             />
           )}

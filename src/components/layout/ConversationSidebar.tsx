@@ -59,7 +59,7 @@ interface ConversationSidebarProps {
   theme: ThemePreference;
   onSelect: (id: string) => void;
   onCreate: () => void;
-  onRename: (id: string, title: string) => Promise<void>;
+  onRename: (id: string, title: string) => Promise<boolean>;
   onDelete: (id: string) => Promise<void>;
   onThemeChange: (next: ThemePreference) => void;
   onOpenProfile: () => void;
@@ -147,8 +147,8 @@ export function ConversationSidebar({
     if (!renaming || !renameValue.trim()) return;
     setRenameSaving(true);
     try {
-      await onRename(renaming.id, renameValue.trim());
-      setRenaming(null);
+      const ok = await onRename(renaming.id, renameValue.trim());
+      if (ok) setRenaming(null);
     } finally {
       setRenameSaving(false);
     }
@@ -172,10 +172,10 @@ export function ConversationSidebar({
       {/* 顶部品牌与侧栏折叠按钮 */}
       <div className="flex h-12 shrink-0 items-center justify-between px-3">
         <div className="flex items-center gap-2 pl-1">
-          <div className="flex size-6 items-center justify-center rounded-md bg-primary text-primary-foreground">
-            <BrandMark className="size-3.5" />
-          </div>
-          <span className="text-sm font-semibold tracking-tight">Mentorly</span>
+          <BrandMark className="size-4.5 shrink-0 text-accent" />
+          <span translate="no" className="text-[15px] font-semibold tracking-[-0.02em]">
+            Mentorly
+          </span>
         </div>
 
         {onCollapseDesktop && (
@@ -210,9 +210,9 @@ export function ConversationSidebar({
         <button
           type="button"
           onClick={onCreate}
-          className="flex h-9 w-full items-center gap-2 rounded-lg border border-border bg-background px-3 text-xs font-medium text-foreground shadow-2xs transition-colors hover:bg-muted"
+          className="flex h-9 w-full items-center gap-2 rounded-xl px-2.5 text-[13px] font-medium text-foreground transition-colors hover:bg-muted"
         >
-          <SquarePen className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <SquarePen className="size-4 shrink-0 text-accent" aria-hidden="true" />
           <span>新建对话</span>
         </button>
 
@@ -224,11 +224,13 @@ export function ConversationSidebar({
             />
             <input
               type="search"
+              name="conversation-search"
+              autoComplete="off"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="搜索历史对话…"
               aria-label="搜索历史对话"
-              className="h-8 w-full rounded-lg border border-transparent bg-muted/70 pr-7 pl-8 text-xs text-foreground placeholder:text-muted-foreground transition-colors focus:border-border focus:bg-background focus:outline-none"
+              className="h-8 w-full rounded-lg border border-transparent bg-muted/70 pr-7 pl-8 text-xs text-foreground placeholder:text-muted-foreground transition-colors focus-visible:border-foreground/30 focus-visible:bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
             />
             {query && (
               <button
@@ -245,7 +247,7 @@ export function ConversationSidebar({
       </div>
 
       {/* 按时间分组的会话列表 */}
-      <div className="min-h-0 flex-1 overflow-y-auto thin-scrollbar">
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain thin-scrollbar">
         <nav aria-label="会话历史" className="px-2 pb-4">
           {loading ? (
             <div className="space-y-1.5 px-1 pt-2">
@@ -275,12 +277,13 @@ export function ConversationSidebar({
                         <li key={conv.id} className="group relative flex items-center">
                           <button
                             type="button"
+                            aria-current={isActive ? "true" : undefined}
                             onClick={() => onSelect(conv.id)}
                             className={cn(
-                              "flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 py-2 pr-8 text-left text-[13px] transition-colors",
+                              "flex min-w-0 flex-1 items-center rounded-lg px-2.5 py-2 pr-8 text-left text-[13px] transition-colors",
                               isActive
                                 ? "bg-muted font-medium text-foreground"
-                                : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                                : "text-muted-foreground hover:bg-muted/70 hover:text-foreground",
                             )}
                           >
                             <span className="min-w-0 flex-1 truncate">
@@ -294,7 +297,7 @@ export function ConversationSidebar({
                                 type="button"
                                 aria-label={`会话 ${conv.title || "新会话"} 的更多操作`}
                                 className={cn(
-                                  "absolute right-1.5 flex size-6 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-background hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100",
+                                  "hover-reveal absolute right-1.5 flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-background hover:text-foreground focus-visible:opacity-100",
                                   isActive && "opacity-75",
                                 )}
                               >
@@ -334,7 +337,7 @@ export function ConversationSidebar({
               type="button"
               className="flex w-full items-center gap-2.5 rounded-xl px-2 py-1.5 text-left transition-colors hover:bg-muted"
             >
-              <div className="flex size-7 shrink-0 items-center justify-center rounded-full bg-primary font-mono text-xs font-semibold text-primary-foreground">
+              <div className="flex size-7 shrink-0 items-center justify-center rounded-full bg-foreground text-xs font-medium text-background">
                 {initial}
               </div>
               <div className="min-w-0 flex-1">
@@ -360,8 +363,8 @@ export function ConversationSidebar({
             >
               {(
                 [
-                  { value: "light", label: "白色主题", icon: Sun },
-                  { value: "dark", label: "黑色主题", icon: Moon },
+                  { value: "light", label: "浅色", icon: Sun },
+                  { value: "dark", label: "深色", icon: Moon },
                   { value: "system", label: "跟随系统", icon: Monitor },
                 ] as const
               ).map((opt) => {
@@ -397,12 +400,14 @@ export function ConversationSidebar({
               <Label htmlFor="rename-title">对话标题</Label>
               <Input
                 id="rename-title"
+                name="title"
+                autoComplete="off"
                 autoFocus
                 required
                 maxLength={200}
                 value={renameValue}
                 onChange={(e) => setRenameValue(e.target.value)}
-                placeholder="输入新的对话标题"
+                placeholder="输入新的对话标题…"
                 className="border-input"
               />
             </div>
@@ -411,7 +416,7 @@ export function ConversationSidebar({
                 取消
               </Button>
               <Button type="submit" disabled={renameSaving || !renameValue.trim()}>
-                保存标题
+                {renameSaving ? "保存中…" : "保存标题"}
               </Button>
             </DialogFooter>
           </form>
@@ -435,7 +440,7 @@ export function ConversationSidebar({
               disabled={deleteBusy}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
-              确认删除
+              {deleteBusy ? "删除中…" : "确认删除"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

@@ -13,9 +13,10 @@ import { Skeleton } from "@/components/ui/skeleton";
 import {
   downloadAuthenticatedFile,
   formatElapsed,
+  formatInteger,
   previewModeOf,
 } from "@/lib/files";
-import { extractCopyText } from "@/lib/messageBlocks";
+import { extractCopyText, formatAgentLabel } from "@/lib/messageBlocks";
 import type {
   AttachmentBrief,
   ChatMessageItem,
@@ -31,11 +32,6 @@ interface MessageListProps {
   onRetry: (assistantClientId: string) => void;
   onPreviewAttachment: (file: PreviewableFile) => void;
 }
-
-const AGENT_LABELS: Record<string, string> = {
-  explorer: "Explorer",
-  worker: "Worker",
-};
 
 function StreamingStatusPill({ calls }: { calls: ProgressEventData[] }) {
   const [now, setNow] = useState<number | null>(null);
@@ -60,7 +56,7 @@ function StreamingStatusPill({ calls }: { calls: ProgressEventData[] }) {
             : call.elapsed_ms;
         const agentLabel =
           call.agent !== "tutor" && call.name !== "summary"
-            ? `${AGENT_LABELS[call.agent] ?? call.agent} · `
+            ? `${formatAgentLabel(call.agent)} · `
             : "";
         const phaseLabel =
           call.name === "summary" || call.phase === "summary"
@@ -74,10 +70,10 @@ function StreamingStatusPill({ calls }: { calls: ProgressEventData[] }) {
           <div
             key={`${call.agent}:${call.parent_call_id ?? ""}:${call.call_id}`}
             role="status"
-            className="inline-flex items-center gap-2 rounded-lg border border-border/70 bg-sidebar/80 px-2.5 py-1 text-xs text-muted-foreground"
+            className="inline-flex items-center gap-2 rounded-lg border border-border/70 bg-sidebar/90 px-2.5 py-1 text-xs text-muted-foreground"
           >
             <Loader2
-              className="size-3.5 shrink-0 animate-spin text-foreground motion-reduce:[animation-duration:6s]"
+              className="size-3.5 shrink-0 animate-spin text-accent motion-reduce:[animation-duration:6s]"
               aria-hidden="true"
             />
             <span>
@@ -158,7 +154,7 @@ const MessageRow = memo(function MessageRow({
 }: MessageRowProps) {
   if (msg.role === "user") {
     return (
-      <article className="group msg-settled flex flex-col items-end gap-1.5">
+      <article className="group flex flex-col items-end gap-1.5">
         {msg.attachments && msg.attachments.length > 0 && (
           <div className="flex max-w-[90%] flex-wrap justify-end gap-2">
             {msg.attachments.map((att) => (
@@ -170,10 +166,10 @@ const MessageRow = memo(function MessageRow({
             ))}
           </div>
         )}
-        <div className="max-w-[84%] rounded-2xl border border-border/70 bg-muted/80 px-4 py-2.5 text-[14.5px] leading-relaxed whitespace-pre-wrap break-words text-foreground">
+        <div className="max-w-[80%] rounded-[20px] bg-secondary px-4.5 py-2.5 text-[15px] leading-[1.68] whitespace-pre-wrap break-words text-foreground">
           {msg.content}
         </div>
-        <div className="msg-actions-hover">
+        <div className="hover-reveal">
           <CopyButton text={msg.content} label="复制提问" />
         </div>
       </article>
@@ -200,28 +196,25 @@ const MessageRow = memo(function MessageRow({
     "供应商已返回的累计消耗，包含主代理、子代理和摘要；缺失 usage 的调用未计入",
   ];
   if (msg.cachedTokens && msg.cachedTokens > 0) {
-    usageTooltipParts.push(`含缓存命中 ${msg.cachedTokens.toLocaleString()} tokens`);
+    usageTooltipParts.push(`含缓存命中 ${formatInteger(msg.cachedTokens)} tokens`);
   }
   if (msg.modelCalls && msg.modelCalls > 1) {
     usageTooltipParts.push(`共 ${msg.modelCalls} 次模型调用`);
   }
 
   return (
-    <article className={isStreamingMsg ? "group flex items-start gap-3" : "group msg-settled flex items-start gap-3"}>
-      <div
-        className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg border border-border bg-sidebar text-foreground"
-        aria-hidden="true"
-      >
-        <BrandMark className={isStreamingMsg ? "size-3.5 animate-pulse" : "size-3.5"} />
-      </div>
+    <article className="group flex items-start gap-3.5">
+      <BrandMark className="mt-0.5 size-[18px] shrink-0 text-accent" />
 
       <div className="min-w-0 flex-1 space-y-2">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-foreground">Mentorly</span>
+          <span translate="no" className="text-xs font-medium text-muted-foreground">
+            Mentorly
+          </span>
           <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums text-muted-foreground">
             {msg.usage?.total_tokens != null && (
               <span title={usageTooltipParts.join("；")}>
-                {msg.usage.total_tokens.toLocaleString()} tokens
+                {formatInteger(msg.usage.total_tokens)} tokens
                 {msg.usage.complete === false ? "（部分已知）" : ""}
               </span>
             )}
@@ -268,8 +261,8 @@ const MessageRow = memo(function MessageRow({
         {progress.length > 0 && <StreamingStatusPill calls={progress} />}
 
         {showPendingSpinner && (
-          <div className="flex items-center gap-2 py-1.5 text-xs text-muted-foreground">
-            <Loader2 className="size-3.5 animate-spin text-foreground" aria-hidden="true" />
+          <div role="status" className="flex items-center gap-2 py-1.5 text-xs text-muted-foreground">
+            <Loader2 className="size-3.5 animate-spin text-accent" aria-hidden="true" />
             <span>正在生成回答…</span>
           </div>
         )}
@@ -303,7 +296,7 @@ const MessageRow = memo(function MessageRow({
             className={
               isLastMessage
                 ? "flex items-center gap-1 pt-0.5"
-                : "msg-actions-hover flex items-center gap-1 pt-0.5"
+                : "hover-reveal flex items-center gap-1 pt-0.5"
             }
           >
             <CopyButton text={copyText} label="复制回答" />
@@ -351,17 +344,26 @@ export function MessageList({
   }, [messages, streaming]);
 
   useEffect(() => {
+    if (!streaming) return;
     const contentEl = contentRef.current;
     if (!contentEl || typeof ResizeObserver === "undefined") return;
+    let rafId: number | null = null;
     const observer = new ResizeObserver(() => {
-      const scroller = scrollerRef.current;
-      if (scroller && stickToBottomRef.current) {
-        scroller.scrollTop = scroller.scrollHeight;
-      }
+      if (!stickToBottomRef.current || rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        const scroller = scrollerRef.current;
+        if (scroller && stickToBottomRef.current) {
+          scroller.scrollTop = scroller.scrollHeight;
+        }
+      });
     });
     observer.observe(contentEl);
-    return () => observer.disconnect();
-  }, [loading]);
+    return () => {
+      observer.disconnect();
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+  }, [loading, streaming]);
 
   const scrollToBottom = () => {
     const el = scrollerRef.current;
@@ -373,7 +375,7 @@ export function MessageList({
 
   if (loading) {
     return (
-      <div className="mx-auto w-full max-w-[760px] space-y-6 px-4 py-8 sm:px-6">
+      <div className="mx-auto w-full max-w-[768px] space-y-6 px-4 py-8 sm:px-6">
         <Skeleton className="ml-auto h-12 w-2/3 rounded-2xl" />
         <div className="space-y-2.5">
           <Skeleton className="h-4 w-5/6" />
@@ -391,9 +393,9 @@ export function MessageList({
       <div
         ref={scrollerRef}
         onScroll={handleScroll}
-        className="h-full overflow-y-auto px-4 pt-6 pb-8 sm:px-6 thin-scrollbar"
+        className="h-full overflow-y-auto overscroll-contain px-4 pt-6 pb-10 sm:px-6 thin-scrollbar [scrollbar-gutter:stable]"
       >
-        <div ref={contentRef} className="mx-auto w-full max-w-[760px] space-y-8">
+        <div ref={contentRef} className="mx-auto w-full max-w-[768px] space-y-9">
           {messages.map((msg, idx) => {
             const hasPrevUser = seenUser;
             if (msg.role === "user") seenUser = true;

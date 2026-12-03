@@ -52,42 +52,37 @@ export function EmptyState({ username, onPickPrompt, composer }: EmptyStateProps
   const greeting = getGreeting();
 
   return (
-    <div className="mx-auto flex min-h-full w-full max-w-[760px] flex-col justify-center px-4 py-10 sm:px-6">
+    <div className="mx-auto flex min-h-full w-full max-w-[768px] flex-col justify-center px-4 py-12 sm:px-6">
       <div className="mb-7 flex flex-col items-center text-center">
-        <div className="mb-4 flex size-10 items-center justify-center rounded-xl border border-border bg-sidebar text-foreground">
-          <BrandMark className="size-5" />
-        </div>
-        <h2 className="text-2xl font-semibold tracking-tight text-foreground sm:text-[28px]">
+        <BrandMark className="mb-3.5 size-7 text-accent" />
+        <h2 className="font-serif text-[30px] font-normal tracking-[-0.025em] text-foreground sm:text-[36px]">
           {username ? `${greeting}，${username}` : `${greeting}，今天想学什么？`}
         </h2>
-        <p className="mt-2 max-w-[52ch] text-xs leading-relaxed text-muted-foreground sm:text-[13px]">
-          支持概念讲解、文档精读、实时工具执行，以及在工作区直接生成 Markdown 笔记、图解、PPTX 课件与 MP4 讲解视频。
+        <p className="mt-2 max-w-[46ch] text-[14px] leading-relaxed text-muted-foreground">
+          对话研习、文档精读与工具执行，直接在工作区交付笔记、图解与课件。
         </p>
       </div>
 
-      {/* 居中悬浮的 Claude Code 主输入框 */}
+      {/* 居中悬浮主输入框 */}
       {composer}
 
-      {/* 输入框下方的快捷起步提示 */}
-      <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
+      {/* Claude / Gemini 风格轻量胶囊快捷指令 */}
+      <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
         {STARTERS.map((item) => {
           const Icon = item.icon;
           return (
             <button
               key={item.title}
               type="button"
+              title={item.description}
               onClick={() => onPickPrompt(item.prompt)}
-              className="group flex items-start gap-2.5 rounded-xl border border-border/80 bg-background px-3.5 py-3 text-left transition-colors hover:border-foreground/35 hover:bg-sidebar"
+              className="group interactive-press inline-flex items-center gap-2 rounded-full border border-border/80 bg-card px-3.5 py-2 text-[13px] font-medium text-foreground/85 hover:border-border hover:bg-muted/70 hover:text-foreground"
             >
-              <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground transition-colors group-hover:bg-primary group-hover:text-primary-foreground">
-                <Icon className="size-3.5" aria-hidden="true" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-xs font-medium text-foreground">{item.title}</div>
-                <p className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground">
-                  {item.description}
-                </p>
-              </div>
+              <Icon
+                className="size-3.5 shrink-0 text-muted-foreground transition-colors group-hover:text-accent"
+                aria-hidden="true"
+              />
+              <span>{item.title}</span>
             </button>
           );
         })}

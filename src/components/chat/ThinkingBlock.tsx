@@ -59,12 +59,12 @@ export function ThinkingBlock({
       >
         {streaming ? (
           <>
-            <Loader2 className="size-3.5 shrink-0 animate-spin text-foreground" aria-hidden="true" />
+            <Loader2 className="size-3.5 shrink-0 animate-spin text-accent" aria-hidden="true" />
             <span className="font-medium text-foreground">深度思考中…</span>
           </>
         ) : (
           <>
-            <Brain className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+            <Brain className="size-3.5 shrink-0 text-accent/80" aria-hidden="true" />
             <span className="font-medium text-foreground/85 group-hover/think:text-foreground">
               已深度思考
             </span>

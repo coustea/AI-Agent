@@ -107,15 +107,18 @@ export function AuthView() {
   };
 
   return (
-    <main className="flex min-h-dvh flex-col items-center justify-center bg-background px-4 py-10">
+    <main className="flex h-dvh flex-col items-center justify-center overflow-y-auto bg-background px-4 py-10 thin-scrollbar">
       <div className="w-full max-w-[400px]">
         <div className="mb-7 flex flex-col items-center text-center">
-          <div className="mb-3.5 flex size-10 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-sm">
-            <BrandMark className="size-5" />
-          </div>
-          <h1 className="text-xl font-semibold tracking-tight text-foreground">Mentorly</h1>
-          <p className="mt-1 text-xs text-muted-foreground">
-            智能学习工作台 · 对话、工具轨迹与产物交付
+          <BrandMark className="mb-3 size-7 text-accent" />
+          <h1
+            translate="no"
+            className="font-serif text-[26px] font-medium tracking-[-0.02em] text-foreground"
+          >
+            Mentorly
+          </h1>
+          <p className="mt-1.5 text-xs text-muted-foreground">
+            AI 研习工作台 · 对话、工具轨迹与产物交付
           </p>
         </div>
 
@@ -166,7 +169,7 @@ export function AuthView() {
                           if (submitError) setSubmitError(null);
                         }}
                         onBlur={() => setTouched((prev) => ({ ...prev, username: true }))}
-                        placeholder="例如：林知行"
+                        placeholder="例如：林知行…"
                         className="h-10"
                       />
                       <FieldError id="auth-username-err" message={usernameError} />
@@ -238,7 +241,7 @@ export function AuthView() {
                           if (submitError) setSubmitError(null);
                         }}
                         onBlur={() => setTouched((prev) => ({ ...prev, password: true }))}
-                        placeholder={mode === "login" ? "输入登录密码" : "设置登录密码"}
+                        placeholder={mode === "login" ? "输入登录密码…" : "设置登录密码…"}
                         className="h-10 pr-10"
                       />
                       <button
@@ -272,7 +275,13 @@ export function AuthView() {
                     {submitting && (
                       <Loader2 className="mr-2 size-4 animate-spin" aria-hidden="true" />
                     )}
-                    {mode === "login" ? "进入工作台" : "创建账号并登录"}
+                    {submitting
+                      ? mode === "login"
+                        ? "正在登录…"
+                        : "正在创建…"
+                      : mode === "login"
+                        ? "进入工作台"
+                        : "创建账号并登录"}
                   </Button>
                 </div>
               </form>

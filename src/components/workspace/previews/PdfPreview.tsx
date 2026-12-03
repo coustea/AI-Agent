@@ -18,14 +18,14 @@ export default function PdfPreview({ file }: PdfPreviewProps) {
   const theme = useMemo(
     () => ({
       preference: isDark ? ("dark" as const) : ("light" as const),
-      light: { accent: "#0a0a0b" },
-      dark: { accent: "#fafafa" },
+      light: { accent: "#B54B2A" },
+      dark: { accent: "#E07D5C" },
     }),
     [isDark],
   );
 
   return (
-    <div className="h-full w-full overflow-hidden rounded-xl border border-border bg-sidebar">
+    <div className="h-full w-full overflow-hidden bg-sidebar">
       <PDFViewer
         src={file}
         readOnly

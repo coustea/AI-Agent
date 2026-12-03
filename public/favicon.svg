@@ -1,7 +1,27 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="100%" height="100%">
-  <rect x="8" y="8" width="112" height="112" rx="20" fill="#FFFFFF" stroke="#09090B" stroke-opacity="0.1" stroke-width="2" />
-  <circle cx="64" cy="64" r="28" stroke="#09090B" stroke-width="5" fill="none" />
-  <path d="M 51 74 L 51 54 L 64 67 L 77 54 L 77 74" stroke="#09090B" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="none" />
-  <path d="M 42 86 L 86 42" stroke="#2563EB" stroke-width="5" stroke-linecap="round" fill="none" />
-  <path d="M 73 42 L 86 42 L 86 55" stroke="#2563EB" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <style>
+    .bg { fill: #FAF9F6; }
+    .mark { stroke: #B54B2A; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #1A1A18; }
+      .mark { stroke: #E07D5C; }
+    }
+  </style>
+  <rect class="bg" width="64" height="64" rx="16" />
+  <g transform="translate(8 8) scale(2)">
+    <path
+      class="mark"
+      d="M4.5 6.2C4.5 5.1 5.4 4.2 6.5 4.2H10.5C11.33 4.2 12 4.87 12 5.7V19.2C11.15 18.2 9.85 17.6 8.3 17.6H5.5C4.95 17.6 4.5 17.15 4.5 16.6V6.2Z"
+      stroke-width="1.75"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <path
+      class="mark"
+      d="M19.5 6.2C19.5 5.1 18.6 4.2 17.5 4.2H13.5C12.67 4.2 12 4.87 12 5.7V19.2C12.85 18.2 14.15 17.6 15.7 17.6H18.5C19.05 17.6 19.5 17.15 19.5 16.6V6.2Z"
+      stroke-width="1.75"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+  </g>
 </svg>

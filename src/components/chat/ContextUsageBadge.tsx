@@ -3,6 +3,7 @@ import {
   DropdownMenuContent,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { formatInteger } from "@/lib/files";
 import { cn } from "@/lib/utils";
 import type { ContextBreakdown } from "@/types/api";
 
@@ -23,12 +24,12 @@ const BREAKDOWN_META: Array<{
   barClass: string;
   hideWhenZero?: boolean;
 }> = [
-  { key: "system", label: "系统指令", barClass: "bg-foreground" },
-  { key: "tools", label: "工具定义", barClass: "bg-foreground/75" },
-  { key: "summary", label: "历史摘要", barClass: "bg-foreground/58", hideWhenZero: true },
-  { key: "user", label: "用户消息", barClass: "bg-foreground/42" },
+  { key: "system", label: "系统指令", barClass: "bg-accent" },
+  { key: "tools", label: "工具定义", barClass: "bg-accent/70" },
+  { key: "summary", label: "历史摘要", barClass: "bg-foreground/65", hideWhenZero: true },
+  { key: "user", label: "用户消息", barClass: "bg-foreground/45" },
   { key: "assistant", label: "助手消息", barClass: "bg-foreground/30" },
-  { key: "tool_results", label: "工具返回", barClass: "bg-foreground/20" },
+  { key: "tool_results", label: "工具返回", barClass: "bg-foreground/18" },
 ];
 
 function formatTokenCount(tokens: number): string {
@@ -72,7 +73,7 @@ export function ContextUsageBadge({
             isDanger
               ? "font-medium text-destructive"
               : isElevated
-                ? "font-medium text-foreground"
+                ? "font-medium text-accent"
                 : "text-muted-foreground hover:text-foreground",
           )}
         >
@@ -126,7 +127,7 @@ export function ContextUsageBadge({
         </div>
 
         <div className="mt-1 font-mono text-[11px] tabular-nums text-muted-foreground">
-          {safeTokens.toLocaleString()} / {windowSize.toLocaleString()} tokens
+          {formatInteger(safeTokens)} / {formatInteger(windowSize)} tokens
         </div>
 
         <div className="relative mt-2.5 flex h-1.5 w-full overflow-hidden rounded-full bg-muted">

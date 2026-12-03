@@ -47,7 +47,7 @@ export default function MediaPreview({
   }, [file.download_url, file.name]);
 
   return (
-    <div className="relative h-full w-full overflow-hidden rounded-xl border border-border bg-black">
+    <div className="relative h-full w-full overflow-hidden bg-black">
       <div ref={container} className="h-full w-full" />
       {error && (
         <div className="absolute inset-0 bg-sidebar">

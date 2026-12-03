@@ -8,6 +8,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import {
   classifyFile,
   downloadAuthenticatedFile,
+  formatShortDateTime,
   previewModeOf,
   type FileCategory,
 } from "@/lib/files";
@@ -34,17 +35,6 @@ const FILTER_OPTIONS: { key: "all" | FileCategory; label: string }[] = [
   { key: "image", label: "图片" },
   { key: "video", label: "音视频" },
 ];
-
-function formatModified(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleString("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
 
 export function WorkspacePanel({
   hasConversation,
@@ -74,10 +64,10 @@ export function WorkspacePanel({
 
   return (
     <aside className="flex h-full w-full flex-col bg-sidebar text-foreground">
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-border/70 px-4">
+      <div className="flex h-12 shrink-0 items-center justify-between border-b border-border/60 px-4">
         <div className="flex items-center gap-2">
-          <FolderOpen className="size-4 text-muted-foreground" aria-hidden="true" />
-          <h2 className="text-[13px] font-semibold">工作区产物</h2>
+          <FolderOpen className="size-4 text-accent/85" aria-hidden="true" />
+          <h2 className="text-[13.5px] font-medium">工作区产物</h2>
           {files.length > 0 && (
             <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
               {files.length}
@@ -115,7 +105,7 @@ export function WorkspacePanel({
       <div
         role="tablist"
         aria-label="产物分类筛选"
-        className="flex shrink-0 gap-1 overflow-x-auto border-b border-border/70 px-3 py-2"
+        className="flex shrink-0 gap-1 overflow-x-auto border-b border-border/60 px-3 py-2"
       >
         {FILTER_OPTIONS.map((opt) => (
           <button
@@ -125,9 +115,9 @@ export function WorkspacePanel({
             aria-selected={filter === opt.key}
             onClick={() => setFilter(opt.key)}
             className={cn(
-              "shrink-0 rounded-lg px-2.5 py-1 text-xs transition-colors",
+              "shrink-0 rounded-full px-2.5 py-1 text-xs transition-colors",
               filter === opt.key
-                ? "bg-primary font-medium text-primary-foreground"
+                ? "bg-foreground font-medium text-background"
                 : "text-muted-foreground hover:bg-muted hover:text-foreground",
             )}
           >
@@ -136,7 +126,7 @@ export function WorkspacePanel({
         ))}
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto thin-scrollbar">
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain thin-scrollbar">
         <div className="p-3">
           {!hasConversation ? (
             <div className="rounded-2xl border border-dashed border-border px-4 py-10 text-center text-xs leading-relaxed text-muted-foreground">
@@ -168,7 +158,7 @@ export function WorkspacePanel({
                       size={file.size}
                       variant="workspace"
                       isNew={newPaths.has(file.path)}
-                      meta={`${file.path} · ${formatModified(file.modified_at)}`}
+                      meta={[file.path, formatShortDateTime(file.modified_at)].filter(Boolean).join(" · ")}
                       busy={downloading === file.path}
                       onPrimaryAction={() =>
                         canPreview ? onPreview(file) : void handleDownload(file)

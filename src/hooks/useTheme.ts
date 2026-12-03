@@ -1,10 +1,15 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
 export type ThemePreference = "system" | "light" | "dark";
 
 const STORAGE_KEY = "color-scheme";
+const DARK_MQ = "(prefers-color-scheme: dark)";
 
-function readThemePreference(): ThemePreference {
+let cachedPref: ThemePreference | null = null;
+const listeners = new Set<() => void>();
+let listening = false;
+
+function readPreference(): ThemePreference {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw === "light" || raw === "dark") return raw;
@@ -14,66 +19,80 @@ function readThemePreference(): ThemePreference {
   return "system";
 }
 
-function applyThemePreference(pref: ThemePreference): void {
-  const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-  document.documentElement.classList.toggle("dark", pref === "dark" || (pref === "system" && prefersDark));
+function getPreference(): ThemePreference {
+  if (cachedPref === null) {
+    cachedPref = typeof window !== "undefined" ? readPreference() : "system";
+  }
+  return cachedPref;
+}
+
+function resolveDark(pref: ThemePreference): boolean {
+  if (pref === "dark") return true;
+  if (pref === "light") return false;
+  return typeof window !== "undefined" && window.matchMedia(DARK_MQ).matches;
+}
+
+function applyPreference(pref: ThemePreference): void {
+  if (typeof document === "undefined") return;
+  document.documentElement.classList.toggle("dark", resolveDark(pref));
+}
+
+function notify(): void {
+  for (const listener of listeners) listener();
+}
+
+function ensureExternalListeners(): void {
+  if (listening || typeof window === "undefined") return;
+  listening = true;
+  const mq = window.matchMedia(DARK_MQ);
+  const sync = () => {
+    cachedPref = readPreference();
+    applyPreference(cachedPref);
+    notify();
+  };
+  mq.addEventListener("change", sync);
+  window.addEventListener("storage", (e) => {
+    if (e.key === STORAGE_KEY || e.key === null) sync();
+  });
+}
+
+function subscribe(listener: () => void): () => void {
+  ensureExternalListeners();
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function getDarkSnapshot(): boolean {
+  return resolveDark(getPreference());
+}
+
+function setThemePreference(next: ThemePreference): void {
+  try {
+    if (next === "system") {
+      localStorage.removeItem(STORAGE_KEY);
+    } else {
+      localStorage.setItem(STORAGE_KEY, next);
+    }
+  } catch {
+    // 即使无法持久化也立即应用到当前页
+  }
+  cachedPref = next;
+  applyPreference(next);
+  notify();
 }
 
 export function useTheme() {
-  const [theme, setThemeState] = useState<ThemePreference>(readThemePreference);
+  const theme = useSyncExternalStore(subscribe, getPreference, () => "system" as ThemePreference);
+  const isDark = useSyncExternalStore(subscribe, getDarkSnapshot, () => false);
 
   useEffect(() => {
-    applyThemePreference(theme);
+    applyPreference(theme);
   }, [theme]);
 
-  useEffect(() => {
-    const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const sync = () => {
-      const current = readThemePreference();
-      applyThemePreference(current);
-      setThemeState(current);
-    };
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === STORAGE_KEY || e.key === null) sync();
-    };
-    mq.addEventListener("change", sync);
-    window.addEventListener("storage", onStorage);
-    return () => {
-      mq.removeEventListener("change", sync);
-      window.removeEventListener("storage", onStorage);
-    };
-  }, []);
-
-  const setTheme = useCallback((next: ThemePreference) => {
-    try {
-      if (next === "system") {
-        localStorage.removeItem(STORAGE_KEY);
-      } else {
-        localStorage.setItem(STORAGE_KEY, next);
-      }
-    } catch {
-      // 即使无法持久化也立即应用到当前页
-    }
-    setThemeState(next);
-  }, []);
-
-  return { theme, setTheme };
+  return { theme, isDark, setTheme: setThemePreference };
 }
 
-/** 订阅文档根节点的 `.dark` 类名，供第三方预览库及图表组件同步深浅色主题。 */
+/** 订阅当前明暗主题状态，供第三方预览库及图表组件同步。 */
 export function useDocumentDarkMode(): boolean {
-  const [dark, setDark] = useState(() =>
-    typeof document !== "undefined" ? document.documentElement.classList.contains("dark") : false,
-  );
-
-  useEffect(() => {
-    const root = document.documentElement;
-    const sync = () => setDark(root.classList.contains("dark"));
-    sync();
-    const observer = new MutationObserver(sync);
-    observer.observe(root, { attributes: true, attributeFilter: ["class"] });
-    return () => observer.disconnect();
-  }, []);
-
-  return dark;
+  return useSyncExternalStore(subscribe, getDarkSnapshot, () => false);
 }

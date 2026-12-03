@@ -91,7 +91,7 @@ export function ArtifactPreviewDialog({
             : "h-[86dvh] w-full max-w-[min(94vw,1160px)]",
         )}
       >
-        <DialogHeader className="flex shrink-0 flex-row items-center justify-between gap-3 border-b border-border px-4 py-3">
+        <DialogHeader className="flex shrink-0 flex-row items-center justify-between gap-3 border-b border-border/70 px-4 py-3">
           <div className="flex min-w-0 items-center gap-2.5">
             {file && <FileIcon filename={file.name} className="size-5 shrink-0" />}
             <div className="min-w-0">
@@ -192,7 +192,7 @@ export function ArtifactPreviewDialog({
           </div>
         </DialogHeader>
 
-        <div className="min-h-0 flex-1 overflow-hidden bg-background p-4">
+        <div className="min-h-0 flex-1 overflow-hidden bg-background">
           {file && (
             <FilePreview
               key={file.id ?? file.download_url}

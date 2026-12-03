@@ -4,7 +4,7 @@ import { cn } from "@/lib/utils";
 
 const VARIANTS = {
   default: "bg-primary text-primary-foreground hover:bg-primary/90",
-  outline: "border border-border bg-background text-foreground hover:bg-muted",
+  outline: "border border-border bg-card text-foreground hover:bg-muted",
   secondary: "bg-secondary text-secondary-foreground hover:bg-secondary/80",
   ghost: "text-foreground hover:bg-muted",
 } as const;
@@ -29,7 +29,7 @@ export function Button({
   return (
     <button
       className={cn(
-        "inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg text-sm font-medium transition-colors disabled:pointer-events-none disabled:opacity-45 [&_svg]:pointer-events-none [&_svg]:shrink-0",
+        "interactive-press inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg text-sm font-medium disabled:pointer-events-none disabled:opacity-45 [&_svg]:pointer-events-none [&_svg]:shrink-0",
         VARIANTS[variant],
         SIZES[size],
         className,

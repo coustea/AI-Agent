@@ -2,11 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MessageList } from "@/components/chat/MessageList";
-import { updateProgress } from "@/lib/messageBlocks";
-import type { ProgressEventData } from "@/types/api";
-
 import { dispatchSseFrame, extractSseFrames } from "@/lib/sse";
-import { updateTool } from "@/lib/messageBlocks";
+import { updateProgress, updateTool } from "@/lib/messageBlocks";
+import type { ProgressEventData } from "@/types/api";
 
 describe("SSE frame parser and dispatcher", () => {
   it("dispatches call lifecycle progress without creating message or tool ledger events", () => {

@@ -7,6 +7,16 @@ import type {
   ToolStep,
 } from "@/types/api";
 
+const AGENT_LABELS: Record<string, string> = {
+  explorer: "Explorer",
+  worker: "Worker",
+};
+
+/** 映射子代理标识为可读标签。 */
+export function formatAgentLabel(agent: string): string {
+  return AGENT_LABELS[agent] ?? agent;
+}
+
 /** 按 Agent 和调用 ID 更新非工具阶段进度（工具阶段由 ToolExecutionLedger 统一展示）。 */
 export function updateProgress(
   current: Record<string, ProgressEventData> | undefined,

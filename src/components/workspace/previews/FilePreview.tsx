@@ -1,6 +1,7 @@
 import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 
 import { MarkdownContent } from "@/components/chat/MarkdownContent";
+import { MermaidDiagramBlock } from "@/components/chat/DiagramBlock";
 import { PreviewStatus } from "@/components/workspace/previews/PreviewStatus";
 import {
   fetchAuthenticatedBlob,
@@ -10,7 +11,6 @@ import {
   previewModeOf,
   type PreviewMode,
 } from "@/lib/files";
-import { cn } from "@/lib/utils";
 import type { PreviewableFile } from "@/types/api";
 
 const CodePreview = lazy(() => import("@/components/workspace/previews/CodePreview"));
@@ -23,10 +23,9 @@ export type DualViewMode = "rendered" | "source";
 
 interface FilePreviewProps {
   file: PreviewableFile;
-  /** 受控双视图状态（Markdown / HTML / SVG 支持渲染态与源码态切换） */
+  /** 受控双视图状态（Markdown / HTML / SVG / Mermaid 支持渲染态与源码态切换） */
   dualView: DualViewMode;
   onDownload?: () => void;
-  className?: string;
 }
 
 class PreviewErrorBoundary extends Component<
@@ -82,7 +81,6 @@ export function FilePreview({
   file,
   dualView,
   onDownload,
-  className,
 }: FilePreviewProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -183,7 +181,7 @@ export function FilePreview({
 
     if (mode === "markdown" && textContent !== null) {
       return dualView === "rendered" ? (
-        <div className="h-full overflow-auto rounded-xl border border-border bg-card p-6 thin-scrollbar">
+        <div className="h-full overflow-auto overscroll-contain bg-background px-6 py-8 thin-scrollbar [scrollbar-gutter:stable]">
           <div className="mx-auto max-w-[74ch]">
             <MarkdownContent content={textContent} />
           </div>
@@ -195,9 +193,12 @@ export function FilePreview({
 
     if (mode === "mermaid" && textContent !== null) {
       return dualView === "rendered" ? (
-        <div className="h-full overflow-auto rounded-xl border border-border bg-card p-6 thin-scrollbar">
-          <MarkdownContent content={`\`\`\`mermaid\n${textContent}\n\`\`\``} />
-        </div>
+        <MermaidDiagramBlock
+          code={textContent}
+          language="mermaid"
+          isIncomplete={false}
+          embedded
+        />
       ) : (
         <CodePreview code={textContent} filename={file.name} />
       );
@@ -211,7 +212,7 @@ export function FilePreview({
           sandbox="allow-scripts"
           referrerPolicy="no-referrer"
           style={{ colorScheme: "light" }}
-          className="h-full w-full rounded-xl border border-border bg-white"
+          className="h-full w-full border-0 bg-white"
         />
       ) : (
         <CodePreview code={textContent} filename={file.name} />
@@ -232,14 +233,12 @@ export function FilePreview({
   };
 
   return (
-    <div className={cn("flex h-full min-h-0 flex-col gap-2", className)}>
-      <div className="min-h-0 flex-1 overflow-hidden">
-        <PreviewErrorBoundary resetKey={file.download_url} onDownload={onDownload}>
-          <Suspense fallback={<PreviewStatus kind="loading" message="正在加载预览引擎…" />}>
-            {renderViewer()}
-          </Suspense>
-        </PreviewErrorBoundary>
-      </div>
+    <div className="h-full min-h-0 overflow-hidden">
+      <PreviewErrorBoundary resetKey={file.download_url} onDownload={onDownload}>
+        <Suspense fallback={<PreviewStatus kind="loading" message="正在加载预览引擎…" />}>
+          {renderViewer()}
+        </Suspense>
+      </PreviewErrorBoundary>
     </div>
   );
 }
