@@ -303,7 +303,7 @@ async def test_six_short_writes_remain_real_and_editable(
     model = FileModel(responses=responses)
     result = RunResult()
     cfg = replace(settings, skills_dir=backend.default.cwd.parent / "skills")
-    graph = build_tutor_agent(model, model, backend=backend, principal=principal, result=result, cfg=cfg)
+    graph = build_tutor_agent(model, backend=backend, principal=principal, result=result, cfg=cfg)
     await graph.ainvoke({"messages": [HumanMessage(content="生成六段讲解")]}, context=principal)
     for i, path in enumerate(paths):
         assert path.read_text() == contents[i] + ("已校验。" if i < 4 else "")
@@ -334,10 +334,10 @@ async def test_production_worker_uses_same_create_append_chain(backend: Workspac
     model = FileModel(responses=responses)
     result = RunResult()
     cfg = replace(settings, skills_dir=backend.default.cwd.parent / "skills")
-    graph = build_tutor_agent(model, model, backend=backend, principal=principal, result=result, cfg=cfg)
+    graph = build_tutor_agent(model, backend=backend, principal=principal, result=result, cfg=cfg)
     from app.chat.stream import stream_graph
     async for _ in stream_graph(graph, [HumanMessage(content="委派生成完整示例")], result,
-                                max_steps=100, context_window=cfg.agent.context.context_window,
+                                max_model_calls=100, context_window=cfg.agent.context.context_window,
                                 principal=principal):
         pass
     assert path.read_text() == "".join(pieces) and len(ast.parse(path.read_text()).body) == 10

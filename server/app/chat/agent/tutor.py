@@ -46,7 +46,6 @@ from app.config import AppSettings, settings
 
 def build_tutor_agent(
     model: BaseChatModel,
-    summary_model: BaseChatModel,
     *,
     backend: WorkspaceBackend,
     principal: ChatPrincipal,
@@ -54,7 +53,7 @@ def build_tutor_agent(
     cfg: AppSettings,
     mcp_tools: list[BaseTool] | None = None,
 ) -> CompiledStateGraph[Any, Any]:
-    """显式装配 Tutor 工具、子智能体与中间件。"""
+    """使用同一本轮模型装配 Tutor、子智能体与摘要。"""
 
     budget = get_context_budget(cfg)
     mcp_tools = mcp_tools or []
@@ -89,7 +88,6 @@ def build_tutor_agent(
 
     explorer = build_explorer_agent(
         model,
-        summary_model,
         backend=backend,
         principal=principal,
         result=result,
@@ -99,7 +97,6 @@ def build_tutor_agent(
 
     worker = build_worker_agent(
         model,
-        summary_model,
         backend=backend,
         principal=principal,
         result=result,
@@ -155,7 +152,7 @@ def build_tutor_agent(
         ),
 
         build_summary_middleware(
-            summary_model,
+            model,
             name="tutor",
             backend=backend,
             cfg=cfg,
@@ -261,12 +258,8 @@ class TutorAgent:
                 enable_thinking=prepared.enable_thinking,
             )
 
-            # 摘要复用基础模型，不跟随本轮思考模式切换。
-            summary_model = self.model
-
             graph = build_tutor_agent(
                 model,
-                summary_model,
                 backend=backend,
                 principal=prepared.principal,
                 result=result,

@@ -130,9 +130,13 @@ async def test_disabled_agent_does_not_build_tutor_agent(
 async def test_agent_selects_model_for_current_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enable_thinking: bool
 ) -> None:
-    """每轮按思考开关选择真实客户端，另一客户端不会接收到普通推理请求。"""
+    """每轮只配置一次模型，主子 Agent 与摘要共用该模型。"""
+    from deepagents.middleware import subagents
+
+    from app.chat.agent import explorer, worker
     from app.chat.agent import tutor as module
     from app.chat.context import PreparedTurn
+    from app.chat.middleware.summary import build_summary_middleware
     from app.chat.schemas import RunResult
 
     models = {
@@ -147,9 +151,17 @@ async def test_agent_selects_model_for_current_turn(
         assert model is models[False]
         return models[enable_thinking]
 
-    monkeypatch.setattr(module, "configure_model_thinking", configure)
+    configure_mock = Mock(side_effect=configure)
+    monkeypatch.setattr(module, "configure_model_thinking", configure_mock)
     graph_builder = Mock(wraps=module.build_tutor_agent)
     monkeypatch.setattr(module, "build_tutor_agent", graph_builder)
+    summary_builder = Mock(wraps=build_summary_middleware)
+    for agent_module in (module, explorer, worker):
+        monkeypatch.setattr(agent_module, "build_summary_middleware", summary_builder)
+    main_builder = Mock(wraps=module.create_agent)
+    subagent_builder = Mock(wraps=subagents.create_agent)
+    monkeypatch.setattr(module, "create_agent", main_builder)
+    monkeypatch.setattr(subagents, "create_agent", subagent_builder)
     skills = tmp_path / "skills"
     skills.mkdir()
     agent = module.TutorAgent(cfg=replace(settings, skills_dir=skills))
@@ -166,10 +178,20 @@ async def test_agent_selects_model_for_current_turn(
             assert result.final_message.content == f"thinking={enable_thinking}"
         factory.assert_called_once_with(agent.cfg)
         assert agent.model is models[False]
+        assert configure_mock.call_count == 2
         assert len(graph_builder.call_args_list) == 2
         for call in graph_builder.call_args_list:
+            assert len(call.args) == 1 and call.args[0] is models[enable_thinking]
+        assert main_builder.call_count == 2 and subagent_builder.call_count == 4
+        for call in main_builder.call_args_list:
+            assert call.kwargs["model"] is models[enable_thinking]
+        for call in subagent_builder.call_args_list:
             assert call.args[0] is models[enable_thinking]
-            assert call.args[1] is models[False], "摘要必须使用复用的非思考客户端"
+        assert [call.kwargs["name"] for call in summary_builder.call_args_list] == [
+            "explorer", "worker", "tutor",
+        ] * 2
+        for call in summary_builder.call_args_list:
+            assert len(call.args) == 1 and call.args[0] is models[enable_thinking]
     finally:
         await backend.close()
 
@@ -225,7 +247,7 @@ async def test_delegation_does_not_inherit_parent_private_state(
     result = RunResult()
     try:
         graph = build_tutor_agent(
-            model, model, backend=backend, principal=principal,
+            model, backend=backend, principal=principal,
             result=result, cfg=replace(settings, skills_dir=skills),
         )
         state = await graph.ainvoke(
@@ -913,7 +935,6 @@ async def test_production_stack_uses_official_context_order(
     model = BoundModel(messages=iter([AIMessage(content="ok")]))
     module.build_tutor_agent(
         model,
-        model,
         backend=backend,
         principal=principal,
         result=RunResult(),
@@ -973,7 +994,7 @@ async def test_production_stack_uses_official_context_order(
     first_stacks = stacks.copy()
     stacks.clear()
     module.build_tutor_agent(
-        model, model, backend=backend, principal=principal, result=RunResult(),
+        model, backend=backend, principal=principal, result=RunResult(),
         cfg=replace(settings, skills_dir=skills), mcp_tools=[],
     )
     delegation = next(m for m in stacks["tutor"] if m.name == "SubAgentMiddleware")
@@ -1102,9 +1123,9 @@ async def test_invalid_model_results_never_become_success(tmp_path: Path, failur
             ]
         )
     )
-    summary = BoundModel(messages=iter([AIMessage(content="")]))
     cfg = replace(settings, skills_dir=skills)
     if failure == "empty_summary":
+        model = BoundModel(messages=iter([AIMessage(content="")]))
         history = [HumanMessage(content="旧历史" * 1000) for _ in range(8)] + history
         cfg = replace(
             cfg, agent=replace(
@@ -1114,7 +1135,7 @@ async def test_invalid_model_results_never_become_success(tmp_path: Path, failur
             )
         )
     graph = build_tutor_agent(
-        model, summary, backend=backend, principal=principal, result=result, cfg=cfg
+        model, backend=backend, principal=principal, result=result, cfg=cfg
     )
     events = []
     # 协议校验已迁移到模型层，使用明确的协议异常而不是通用 ValueError。
@@ -1123,7 +1144,7 @@ async def test_invalid_model_results_never_become_success(tmp_path: Path, failur
             graph,
             history,
             result,
-            max_steps=40,
+            max_model_calls=40,
             context_window=cfg.agent.context.context_window,
             principal=principal,
         ):
@@ -1622,13 +1643,13 @@ async def test_worker_mcp_tools_allowlist_filters_schema(tmp_path: Path) -> None
     model = BoundModel(messages=iter([AIMessage(content="ok")]))
     try:
         everything = build_worker_agent(
-            model, model, backend=backend, principal=principal, result=RunResult(),
+            model, backend=backend, principal=principal, result=RunResult(),
             cfg=replace(settings, skills_dir=skills), mcp_tools=[keep_tool, drop_tool], paths="",
         )
         assert {item.name for item in everything["tools"]} >= {"keep_tool", "drop_tool"}
 
         filtered = build_worker_agent(
-            model, model, backend=backend, principal=principal, result=RunResult(),
+            model, backend=backend, principal=principal, result=RunResult(),
             cfg=replace(
                 settings, skills_dir=skills,
                 agent=replace(settings.agent, worker_mcp_tools=("keep_tool",)),

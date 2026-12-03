@@ -147,7 +147,7 @@ async def test_official_summary_snapshot_is_actual_request_not_raw_graph_state(
         skills_dir=tmp_path / "skills",
         agent=replace(
             settings.agent,
-            context=replace(settings.agent.context, working_tokens=24000),
+            context=replace(settings.agent.context, context_window=32768),
             llm=replace(settings.agent.llm, max_output_tokens=8192),
         ),
     )
@@ -170,6 +170,7 @@ async def test_official_summary_snapshot_is_actual_request_not_raw_graph_state(
         result = RunResult()
         model = BoundModel(
             responses=[
+                *([AIMessage(content="保留最初约束的摘要")] if iteration == 0 else []),
                 AIMessage(
                     content="完整最终答案",
                     id=f"final-{iteration}",
@@ -177,11 +178,10 @@ async def test_official_summary_snapshot_is_actual_request_not_raw_graph_state(
                 )
             ]
         )
-        summary = BoundModel(responses=[AIMessage(content="保留最初约束的摘要")])
         graph = build_tutor_agent(
-            model, summary, backend=backend, principal=principal, result=result, cfg=cfg
+            model, backend=backend, principal=principal, result=result, cfg=cfg
         )
-        async for _ in stream_graph(graph, history, result, max_steps=40,
+        async for _ in stream_graph(graph, history, result, max_model_calls=40,
                                     context_window=cfg.agent.context.context_window, principal=principal):
             pass
         assert result.context_messages[0].additional_kwargs.get("lc_source") == "summarization"
@@ -223,7 +223,6 @@ async def test_large_tool_result_is_saved_at_real_workspace_path(tmp_path: Path)
     result = RunResult()
     graph = build_tutor_agent(
         model,
-        model,
         backend=backend,
         principal=principal,
         result=result,
@@ -231,7 +230,7 @@ async def test_large_tool_result_is_saved_at_real_workspace_path(tmp_path: Path)
         mcp_tools=[long_output],
     )
     async for _ in stream_graph(graph, [HumanMessage(content="读取工具结果")], result,
-                                max_steps=40, context_window=settings.agent.context.context_window,
+                                max_model_calls=40, context_window=settings.agent.context.context_window,
                                 principal=principal):
         pass
     files = list((principal.workspace_dir / "large_tool_results").rglob("*"))

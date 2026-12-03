@@ -161,8 +161,12 @@ async def test_model_wire_parameters(
     """从实际 HTTP 请求核对思考参数的顶层覆盖和子任务输出上限。"""
     cfg = local_config(model_server, "complete", total=5, idle=5)
     cfg = replace(cfg, agent=replace(cfg.agent, llm=replace(cfg.agent.llm, provider=provider)))
-    client = configure_model_thinking(build_chat_model(cfg), cfg, enable_thinking=thinking)
-    assert client is not None
+    base = build_chat_model(cfg)
+    assert base is not None
+    client = configure_model_thinking(base, cfg, enable_thinking=thinking)
+    assert client is not base
+    assert client.client is base.client and client.async_client is base.async_client
+    assert base.extra_body == {"thinking": {"type": "disabled"}}
     await client.bind(max_tokens=137).ainvoke("测试")
     payload = model_server.requests[-1]
     assert payload["thinking"] == ({"type": "enabled"} if thinking else {"type": "disabled"})
@@ -282,12 +286,12 @@ async def test_production_retry_never_executes_partial_tool_arguments(
     model = build_chat_model(cfg)
     assert model is not None
     result = RunResult()
-    graph = build_tutor_agent(model, model, backend=backend, principal=principal, result=result, cfg=cfg)
+    graph = build_tutor_agent(model, backend=backend, principal=principal, result=result, cfg=cfg)
     events = []
     try:
         try:
             async for event in stream_graph(
-                graph, [HumanMessage(content="测试")], result, max_steps=5,
+                graph, [HumanMessage(content="测试")], result, max_model_calls=5,
                 context_window=cfg.agent.context.context_window, principal=principal,
             ):
                 events.append(event)
@@ -361,12 +365,12 @@ async def test_truncated_protocol_never_commits_or_executes_tools(
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
     model = build_chat_model(cfg)
     result = RunResult()
-    graph = build_tutor_agent(model, model, backend=backend, principal=principal,
+    graph = build_tutor_agent(model, backend=backend, principal=principal,
                               result=result, cfg=cfg)
     try:
         with pytest.raises(ModelConnectionError if mode == "eof" else ModelProtocolError):
             async for _ in stream_graph(graph, [HumanMessage(content="测试协议")], result,
-                                        max_steps=5, context_window=cfg.agent.context.context_window,
+                                        max_model_calls=5, context_window=cfg.agent.context.context_window,
                                         principal=principal):
                 pass
         assert model_server.attempts[mode] == (2 if mode == "eof" else 1)
@@ -392,11 +396,11 @@ async def test_missing_tool_call_index_never_produces_empty_arguments(
     model = build_chat_model(cfg)
     assert model is not None
     result = RunResult()
-    graph = build_tutor_agent(model, model, backend=backend, principal=principal,
+    graph = build_tutor_agent(model, backend=backend, principal=principal,
                               result=result, cfg=cfg)
     try:
         async for _ in stream_graph(graph, [HumanMessage(content="写文件")], result,
-                                    max_steps=5, context_window=cfg.agent.context.context_window,
+                                    max_model_calls=5, context_window=cfg.agent.context.context_window,
                                     principal=principal):
             pass
         assert result.final_message is not None
