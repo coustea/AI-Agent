@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import aclosing
@@ -28,7 +27,7 @@ from loguru import logger
 from pydantic import Field
 
 from app.chat.messages import REASONING_FIELDS, project_reasoning
-from app.config import AppSettings, ModelSettings, settings
+from app.config import AppSettings, ModelSettings
 
 
 @dataclass
@@ -66,6 +65,10 @@ class ModelProtocolError(RuntimeError):
     """模型流或工具调用协议不完整。"""
 
 
+class ModelCapabilityError(RuntimeError):
+    """配置声明的图片能力与实际服务不一致，重试不能恢复。"""
+
+
 def validate_model_response(message: AIMessage) -> None:
     """在执行工具或提交摘要前校验聚合响应。"""
     if message.response_metadata.get("finish_reason") == "length":
@@ -79,12 +82,6 @@ def validate_model_response(message: AIMessage) -> None:
 class ReasoningChatOpenAI(ChatOpenAI):
     """保留同一轮工具续写所需的原始思考字段的 OpenAI 兼容客户端。"""
 
-    total_timeout: float = Field(
-        default_factory=lambda: settings.agent.llm.total_timeout,
-        gt=0,
-        allow_inf_nan=False,
-        exclude=True,
-    )
     model_source: str = Field(default="", exclude=True)
 
     async def _astream(
@@ -94,8 +91,7 @@ class ReasoningChatOpenAI(ChatOpenAI):
         run_manager: AsyncCallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[ChatGenerationChunk]:
-        """限定单次流式请求总时长并校验结束标记与原始工具参数。"""
-        deadline = asyncio.timeout(self.total_timeout)
+        """流式调用模型并校验结束标记与原始工具参数。"""
         chunks_received = 0
         finished = False
         known_usage: dict[str, Any] | None = None
@@ -105,7 +101,7 @@ class ReasoningChatOpenAI(ChatOpenAI):
         index_state = _ToolIndex()
         token = _TOOL_INDEX.set(index_state)
         try:
-            async with deadline, aclosing(
+            async with aclosing(
                 super()._astream(messages, stop=stop, run_manager=run_manager, **kwargs)
             ) as stream:
                 async for chunk in stream:
@@ -160,12 +156,9 @@ class ReasoningChatOpenAI(ChatOpenAI):
                     ) from exc
                 if not isinstance(parsed, dict):
                     raise ModelProtocolError("模型工具参数必须是完整 JSON 对象")
-        except TimeoutError as exc:
-            if not deadline.expired():
-                raise
+        except (httpx.TimeoutException, openai.APITimeoutError) as exc:
             error = ModelTimeoutError(
-                f"模型请求达到总时限 {self.total_timeout:g}s "
-                f"(model={self.model_name}, chunks_received={chunks_received})"
+                f"模型请求超时 (model={self.model_name}, chunks_received={chunks_received})"
             )
             error.chunks_received = chunks_received
             if known_usage is not None:
@@ -353,13 +346,11 @@ def build_chat_model(cfg: AppSettings) -> ReasoningChatOpenAI | None:
         base_url=config.base_url.rstrip("/"),
         temperature=config.temperature,
         max_tokens=config.max_output_tokens,
-        timeout=httpx.Timeout(config.request_timeout),
-        total_timeout=config.total_timeout,
+        timeout=httpx.Timeout(config.timeout),
         max_retries=0,
         streaming=True,
         stream_usage=True,
         use_responses_api=False,
-        stream_chunk_timeout=config.stream_chunk_timeout,
         # 缓存实例保持中性配置，各调用场景通过浅拷贝应用自己的思考开关。
         extra_body=thinking_parameters(config, False),
         model_source=config.source_id,

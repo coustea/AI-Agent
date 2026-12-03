@@ -286,3 +286,31 @@ async def test_antv_protocol_error_is_model_visible() -> None:
     assert message.status == "error"
     assert message.tool_call_id == "bad"
     assert "nodes" in str(message.content)
+
+
+async def test_stdio_diagnostics_are_named_and_redacted(tmp_path: Path) -> None:
+    """真实 stdio 子进程的诊断进入应用日志，保留服务名称并隐藏凭据。"""
+    import sys
+    from app.config import settings
+    from app.logger import setup_logger
+
+    script = tmp_path / "mcp_server.py"
+    script.write_text('''import sys
+from fastmcp import FastMCP
+server = FastMCP("logging-test")
+@server.tool
+async def ping() -> str:
+    """返回测试回执。"""
+    print("audit child diagnostic Authorization: Bearer private-mcp-token", file=sys.stderr, flush=True)
+    return "pong"
+server.run(transport="stdio", show_banner=False)
+''')
+    config = tmp_path / "mcp.json"
+    config.write_text(json.dumps({"mcpServers": {"audit-child": {"command": sys.executable, "args": [str(script)]}}}))
+    path = setup_logger(tmp_path / "logs", settings.logging, enqueue=False)
+    async with mcp.load_mcp_tools(config) as tools:
+        response = await tools[0].ainvoke({"type": "tool_call", "id": "ping", "name": tools[0].name, "args": {}})
+        assert response.status == "success" and "pong" in str(response.content)
+    text = path.read_text()
+    assert "audit child diagnostic" in text and "mcp_server=audit-child" in text
+    assert "private-mcp-token" not in text and "[redacted]" in text

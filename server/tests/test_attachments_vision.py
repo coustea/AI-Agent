@@ -1,4 +1,4 @@
-"""无工具附件预处理管道测试：延迟视觉解析、多轮复用、AI 关键词规划检索与工具清理校验。"""
+"""统一附件预处理测试：图片引用、多轮恢复与文档规划检索。"""
 
 from __future__ import annotations
 
@@ -91,20 +91,6 @@ def _make_docx_bytes(heading: str, text: str) -> bytes:
     return buf.getvalue()
 
 
-class _FakeVision(VisionClient):
-    """不发外网请求的模拟视觉客户端，记录调用次数与收到的用户问题。"""
-
-    def __init__(self) -> None:
-        """初始化模拟视觉客户端。"""
-        self._model = object()  # type: ignore[assignment]
-        self.calls: list[str] = []
-
-    async def analyze_image(self, data: bytes, mime: str, filename: str) -> str:
-        """结合用户问题返回结构化模拟解析结果。"""
-        self.calls.append(filename)
-        return f"### 图片完整信息\n图中显示 {filename} ({mime}, {len(data)}B)\n### 针对用户问题的关键观察\n定位到第 2 行空指针异常。"
-
-
 class _FakePlannerModel:
     """模拟 Stage 1 AI 检索规划模型：返回文档真实术语关键词与章节编号。"""
 
@@ -152,12 +138,12 @@ async def test_planner_unavailable_uses_local_keywords(
     loader.assert_called_once_with(settings)
 
 
-@pytest.mark.parametrize("mode", ["native", "cached"])
+@pytest.mark.parametrize("mode", ["native", "text", "cached"])
 async def test_image_bypass_does_not_load_auxiliary_models(
     db_session: AsyncSession, temp_roots: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch, mode: str,
 ) -> None:
-    """原生图片输入和描述缓存命中均不加载视觉或规划客户端。"""
+    """所有模型统一保留图片引用，忽略旧描述且不加载辅助模型。"""
     ws, mem = temp_roots
     conv = await repo.create_conversation(db_session, "u")
     attachment = await upload_attachment(
@@ -165,21 +151,20 @@ async def test_image_bypass_does_not_load_auxiliary_models(
         data=_make_png_bytes(), workspace_root=ws,
     )
     if mode == "cached":
-        attachment.text = pipeline_mod._IMAGE_DESCRIPTION_PREFIX + "已缓存图片描述"
+        attachment.text = "[image-description:v1]\n已缓存图片描述"
     cfg = replace(settings, agent=replace(settings.agent, llm=replace(
         settings.agent.llm, input_modalities=("text", "image") if mode == "native" else ("text",),
     )))
     loader = Mock(side_effect=AssertionError("不应加载辅助模型"))
-    monkeypatch.setattr(pipeline_mod, "get_vision_client", loader)
+    monkeypatch.setattr("app.chat.tools.vision.get_vision_client", loader)
     monkeypatch.setattr(pipeline_mod, "build_chat_model", loader)
     block, update = await pipeline_mod._prepare_attachment(
         attachment, principal=ChatPrincipal("u", conv.id, ws / "u" / conv.id, mem / "u"),
         question="描述图片", cfg=cfg, text_budget=4000,
     )
     assert block.status == "available" and update is None
-    assert block.image_input is (mode == "native")
-    if mode == "cached":
-        assert block.body == "已缓存图片描述"
+    assert block.kind == "image" and block.stored
+    assert "图片原件" in block.body and "已缓存图片描述" not in block.body
     loader.assert_not_called()
 
 
@@ -210,17 +195,16 @@ def test_document_selection_preserves_ranking_and_budget(
 
 
 @pytest.mark.asyncio
-async def test_turn_driven_vision_and_multi_turn_history_without_tools(
+async def test_image_references_and_document_text_survive_history(
     db_session: AsyncSession,
     temp_roots: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """验证图片上传不调视觉模型，发送消息时按问题解析并回写，二轮追问自动复用且零附件工具。"""
+    """图片只保留引用，文档正常提取，历史恢复不自动分析图片。"""
     ws, mem = temp_roots
     conv = await repo.create_conversation(db_session, "u1", "无工具附件测试")
-    fake_vision = _FakeVision()
-    loader = Mock(return_value=fake_vision)
-    monkeypatch.setattr(pipeline_mod, "get_vision_client", loader)
+    loader = Mock(side_effect=AssertionError("附件准备不应调用视觉模型"))
+    monkeypatch.setattr("app.chat.tools.vision.get_vision_client", loader)
 
     # 上传 DOCX（保留标题）与 PNG（仅落盘与读尺寸，不调视觉模型）。
     docx_att = await upload_attachment(
@@ -267,10 +251,9 @@ async def test_turn_driven_vision_and_multi_turn_history_without_tools(
     assert img_att.kind == att_mod.KIND_IMAGE
     assert img_att.width == 64 and img_att.height == 32
     assert img_att.text == ""
-    assert fake_vision.calls == []
     loader.assert_not_called()
 
-    # 3. 首轮提问触发问题驱动视觉解析并写回 DB
+    # 首轮只准备图片路径和引用，实际看图由请求边界或 review 完成。
     turn1 = await prepare_turn(
         db_session,
         principal=ChatPrincipal(
@@ -281,10 +264,11 @@ async def test_turn_driven_vision_and_multi_turn_history_without_tools(
         attachments=[img_att],
         cfg=text_only_cfg,
     )
-    assert len(fake_vision.calls) == 1
-    assert fake_vision.calls[0] == "err.png"
+    loader.assert_not_called()
+    assert img_att.text == ""
+    assert turn1.messages[-1].additional_kwargs["attachment_refs"]
     turn1_text = str(turn1.messages[-1].content)
-    assert "第 2 行空指针异常" in turn1_text
+    assert "err.png" in turn1_text
     assert "inspect_image" not in turn1_text
 
     # 落库首轮消息，模拟二轮追问（不再重复调用视觉模型）
@@ -309,11 +293,10 @@ async def test_turn_driven_vision_and_multi_turn_history_without_tools(
         attachments=[],
         cfg=text_only_cfg,
     )
-    assert len(fake_vision.calls) == 1
-    loader.assert_called_once_with(text_only_cfg.agent.vision)
+    loader.assert_not_called()
     history_contents = "\n".join(str(m.content) for m in turn2.messages[:-1])
     assert "<attachment" in history_contents
-    assert "第 2 行空指针异常" in history_contents
+    assert turn2.messages[0].additional_kwargs["attachment_refs"]
 
 
 @pytest.mark.asyncio
@@ -402,26 +385,24 @@ async def test_vision_error_keeps_actual_client_configuration() -> None:
     class FailedVision:
         """替代真实网络客户端。"""
 
-        async def ainvoke(self, messages: Any) -> Any:
+        async def ainvoke(self, messages: Any, config: dict[str, Any]) -> Any:
             """模拟上游请求超时。"""
             raise ModelTimeoutError("视觉响应读取超时")
 
     client = VisionClient(replace(settings.agent.vision, model="isolated-vision", timeout=0.3))
     client._model = FailedVision()
     with pytest.raises(ModelTimeoutError) as raised:
-        await client.analyze_image(b"image", "image/png", "测试.png")
+        await client.review_image("data:image/png;base64,aW1hZ2U=", "分析图片")
     reason = error_reason(raised.value)
     assert "isolated-vision" in reason and "0.3 秒" in reason
-    assert "视觉响应读取超时" in reason and "测试.png" in reason
+    assert "视觉响应读取超时" in reason
 
 
 @pytest.mark.parametrize(
     ("case", "status", "explanation"),
     [
         ("missing", "original_missing", "附件原件不存在或不可读取"),
-        ("no_vision", "vision_unavailable", "视觉模型未配置"),
-        ("empty_vision", "extraction_failed", "图片视觉解析失败"),
-        ("failed_vision", "extraction_failed", "图片视觉解析失败"),
+        ("no_vision", "available", "图片原件保存在附件路径"),
         ("broken_doc", "extraction_failed", "文档文本提取失败"),
         ("empty_doc", "empty", "文档没有可提取的文本"),
     ],
@@ -455,16 +436,6 @@ async def test_attachment_explanations_and_cache_writeback(
     if case == "missing":
         att_mod.get_attachment_path(att, ws).unlink()
 
-    class Vision(_FakeVision):
-        """返回空分析或明确可恢复异常，不发起真实模型请求。"""
-
-        async def analyze_image(self, data: bytes, mime: str, filename: str) -> str:
-            """验证并发准备阶段未提前修改缓存。"""
-            assert att.text == att.extract_error == ""
-            if case == "failed_vision":
-                raise ModelTimeoutError("isolated vision timeout")
-            return ""
-
     from app.config import settings
     text_only_cfg = replace(
         settings,
@@ -475,8 +446,6 @@ async def test_attachment_explanations_and_cache_writeback(
         ),
     )
     principal = ChatPrincipal("u", conv.id, ws / "u" / conv.id, mem / "u")
-    vision = Vision() if case in {"empty_vision", "failed_vision"} else None
-    monkeypatch.setattr(pipeline_mod, "get_vision_client", Mock(return_value=vision))
     item, update = await pipeline_mod._prepare_attachment(
         att,
         principal=principal,

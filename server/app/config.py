@@ -68,12 +68,8 @@ class ModelSettings(AgentSection):
     reasoning_effort: Annotated[str, Field(min_length=1)] = "high"
     # 单次模型响应允许生成的最大 Token 数，主 Agent、子 Agent 和摘要共用。
     max_output_tokens: PositiveInt = 8192
-    # HTTP 传输层连接、读取、写入和连接池等待上限。
-    request_timeout: Seconds = 120
-    # 单次模型调用从开始到结束的总时限。
-    total_timeout: Seconds = 900
-    # 异步流中相邻内容分片的最大空闲时间；SSE keepalive 不会重置此计时。
-    stream_chunk_timeout: Seconds = 120
+    # HTTP 请求超时（连接、读取、写入与连接池等待，秒）。
+    timeout: Seconds = 120
 
     @property
     def supports_images(self) -> bool:
@@ -142,14 +138,8 @@ class ExecutionSettings(AgentSection):
     max_concurrency: PositiveInt = 6
     # 主模型和摘要模型遇到可恢复异常时的额外重试次数。
     model_retries: RetryCount = 1
-    # 单轮 Agent 从准备上下文到执行完成的总时限（秒）。
-    run_timeout: Seconds = 14400
     # 单次 Shell 命令的默认超时时间及工具可指定超时的上限（秒）。
     shell_timeout: PositiveInt = 7200
-    # 保存本轮消息、轨迹和上下文快照的最长等待时间（秒）。
-    result_save_timeout: Seconds = 10
-    # 将工作区记忆文件同步到数据库的最长等待时间（秒）。
-    memory_sync_timeout: Seconds = 5
 
 
 @dataclass(frozen=True)
@@ -224,13 +214,11 @@ class SearchSettings:
 
 @dataclass(frozen=True)
 class ChatSettings:
-    """Chat 心跳、附件限制与文档转换策略。"""
+    """Chat 附件限制。"""
 
-    heartbeat_seconds: float  # SSE 心跳间隔（秒）。
     max_attachment_bytes: int  # 单个附件最大字节数。
     max_extract_chars: int  # 文档提取文本最大字符数。
     max_attachments_per_message: int  # 单条消息允许关联的附件数量上限。
-    document_extract_timeout: float  # DOC 外部转换进程的最长运行时间（秒）。
 
 
 @dataclass(frozen=True)
@@ -254,7 +242,6 @@ class AppSettings:
     db_pool_size: int
     db_max_overflow: int
     db_pool_recycle: int
-    db_pool_timeout: int
     jwt_secret: str
     jwt_algorithm: str
     jwt_expire_days: int
@@ -293,7 +280,6 @@ def load_settings() -> AppSettings:
         db_pool_size=int(get_cfg("database.pool_size", 20)),
         db_max_overflow=int(get_cfg("database.max_overflow", 30)),
         db_pool_recycle=int(get_cfg("database.pool_recycle", 1800)),
-        db_pool_timeout=int(get_cfg("database.pool_timeout", 30)),
         jwt_secret=str(get_cfg("jwt.secret_key", "")),
         jwt_algorithm=str(get_cfg("jwt.algorithm", "HS256")),
         jwt_expire_days=int(get_cfg("jwt.expire_days", 7)),
@@ -313,7 +299,6 @@ def load_settings() -> AppSettings:
             max_results=max(1, min(10, int(get_cfg("search.max_results", 5)))),
         ),
         chat=ChatSettings(
-            heartbeat_seconds=max(5.0, float(get_cfg("chat.heartbeat_seconds", 15))),
             max_attachment_bytes=max(
                 1024, int(get_cfg("attachments.max_bytes", 10 * 1024 * 1024))
             ),
@@ -322,9 +307,6 @@ def load_settings() -> AppSettings:
             ),
             max_attachments_per_message=max(
                 1, int(get_cfg("attachments.max_per_message", 5))
-            ),
-            document_extract_timeout=max(
-                1.0, float(get_cfg("attachments.document_extract_timeout", 30.0))
             ),
         ),
     )

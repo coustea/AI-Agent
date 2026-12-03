@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shlex
@@ -10,7 +11,9 @@ import shutil
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from langchain.agents.middleware import ClearToolUsesEdit
@@ -22,9 +25,52 @@ from app.chat.context import PreparedTurn
 from app.chat.messages import validate_messages
 from app.chat.middleware.tokens import count_context_tokens
 from app.chat.schemas import RunResult
+from app.chat.tools import vision as vision_tools
 from app.chat.workspace import ChatPrincipal, build_backend
-from app.config import settings
+from app.config import VisionSettings, settings
 from tests.test_context_compaction import BoundModel
+
+
+async def test_text_agent_analyzes_image_only_through_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """文本 Agent 用真实工具调用分析原图，结论进入工具历史且不回写图片描述。"""
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
+    principal.workspace_dir.mkdir()
+    path = principal.workspace_dir / "image.png"
+    path.write_bytes(b"image")
+    analyze = AsyncMock(return_value="图中第 2 行缺少空值检查")
+    loader = Mock(return_value=SimpleNamespace(review_image=analyze))
+    monkeypatch.setattr(vision_tools, "get_vision_client", loader)
+    cfg = replace(settings, skills_dir=skills, agent=replace(
+        settings.agent, llm=replace(settings.agent.llm, input_modalities=("text",)),
+        vision=VisionSettings(base_url="http://127.0.0.1:1/v1", api_key="test", model="test"),
+    ))
+    agent = TutorAgent(model=BoundModel(responses=[
+        AIMessage(content="", tool_calls=[{
+            "id": "look", "name": "review", "args": {"image_url": str(path), "prompt": "分析报错"},
+        }]),
+        AIMessage(content="请在第 2 行增加空值检查。"),
+    ]), cfg=cfg)
+    message = HumanMessage(content="分析图片", additional_kwargs={"attachment_refs": [{
+        "stored": "image.png", "mime": "image/png", "sha256": hashlib.sha256(b"image").hexdigest(),
+    }]})
+    result = RunResult()
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    loader.assert_not_called()
+    try:
+        async for _ in agent.stream_run(PreparedTurn(principal, [message]), result, backend):
+            pass
+    finally:
+        await backend.close()
+    analyze.assert_awaited_once_with(str(path), "分析报错")
+    loader.assert_called_once()
+    assert result.final_message.content == "请在第 2 行增加空值检查。"
+    assert any(isinstance(item, ToolMessage) and "空值检查" in item.content
+               for item in result.context_messages)
+    assert result.context_messages[0].additional_kwargs["attachment_refs"]
 
 
 def test_official_edit_clears_completed_code_without_changing_protocol() -> None:

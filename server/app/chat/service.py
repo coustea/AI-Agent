@@ -63,7 +63,7 @@ from app.chat.workspace import (
 )
 from app.config import settings
 from app.db import session_scope, utcnow
-from app.logger import error_reason
+from app.logger import CURRENT_CALL_ID, error_reason, log_exception, logged_error_id
 from app.models import AgentRun, Attachment, CommandExecution, Conversation, Message, RunEvent
 from app.profile import service as profile_service
 
@@ -277,6 +277,7 @@ class ChatService:
 
         messages: list[MessageResp] = []
         for message, hidden in entries:
+            metadata = (message.model_message or {}).get("data", {}).get("additional_kwargs", {})
             attachment_briefs = [
                 AttachmentBrief(
                     id=attachments_by_id[aid].id,
@@ -297,7 +298,9 @@ class ChatService:
                     content=message.content,
                     status=message.status,
                     tokens=message.tokens,
-                    usage=(message.model_message or {}).get("data", {}).get("additional_kwargs", {}).get("run_usage"),
+                    usage=metadata.get("run_usage"),
+                    run_id=metadata.get("run_id"),
+                    error=metadata.get("run_error", ""),
                     attachment_ids=message.attachment_ids or None,
                     attachments=attachment_briefs or None,
                     blocks=blocks,
@@ -329,6 +332,8 @@ class ChatService:
         run_usage["complete"] = result.usage_complete
         native = answer_row.model_message or dump_messages([AIMessage(content=answer_row.content)])[0]
         native["data"].setdefault("additional_kwargs", {})["run_usage"] = run_usage
+        native["data"]["additional_kwargs"]["run_id"] = result.run_id
+        native["data"]["additional_kwargs"]["run_error"] = result.error
         answer_row.model_message = native
         transcript = [
             repo.to_message_row(
@@ -423,17 +428,23 @@ class ChatService:
         if self._closing:
             await self._finish_run(run.id, "interrupted", "服务已关闭；未自动重放命令")
             raise AgentUnavailableError("服务正在关闭")
-        task = asyncio.create_task(self._run(
-            run.id, conversation=conversation, user_message=user_message, attachments=attachments,
-            enable_thinking=enable_thinking, regenerate=regenerate,
-        ), name=f"agent-run:{run.id}")
+        with logger.contextualize(
+            user_id=user_id, conversation_id=conversation_id, run_id=run.id,
+        ):
+            task = asyncio.create_task(self._run(
+                run.id, conversation=conversation, user_message=user_message, attachments=attachments,
+                enable_thinking=enable_thinking, regenerate=regenerate,
+            ), name=f"agent-run:{run.id}")
         self._tasks[run.id] = task
 
         def release(finished: asyncio.Task[None]) -> None:
             """统一移除已结束任务，并记录未能提交终态的系统错误。"""
             self._tasks.pop(run.id, None)
             if not finished.cancelled() and (error := finished.exception()) is not None:
-                logger.opt(exception=error).error("运行收尾失败 run_id={}", run.id)
+                log_exception(
+                    error, "运行收尾失败；原因：{}", error_reason(error),
+                    user_id=user_id, conversation_id=conversation_id, run_id=run.id,
+                )
 
         task.add_done_callback(release)
         return run
@@ -514,7 +525,7 @@ class ChatService:
         attachments: list[Attachment], enable_thinking: bool, regenerate: bool,
     ) -> None:
         """执行唯一的准备、推理和收尾流程，事件观察者不参与任务生命周期。"""
-        result = RunResult()
+        result = RunResult(run_id=run_id)
         pending: list[RunEvent] = []
         last_flush = time.monotonic()
         started = last_flush
@@ -526,9 +537,11 @@ class ChatService:
         memory_path = None
         memory_before = None
         stage, stage_started = "会话初始化", started
-        deadline = asyncio.timeout(self.cfg.agent.execution.run_timeout)
-        run_log = logger.bind(user_id=conversation.user_id, conversation_id=conversation.id)
-        run_log.info("对话开始 run_id={} 问题长度={}", run_id, len(user_message.content))
+        run_log = logger.bind(user_id=conversation.user_id, conversation_id=conversation.id, run_id=run_id)
+        run_log.info(
+            "对话开始 问题长度={} attachments={} thinking={} regenerate={}",
+            len(user_message.content), len(attachments), enable_thinking, regenerate,
+        )
 
         async def emit(name: str, data: dict[str, Any]) -> None:
             """有界批量持久化：合并同一调用的连续正文分片，落库后立即唤醒订阅者。"""
@@ -547,80 +560,84 @@ class ChatService:
                 run = await session.get(AgentRun, run_id)
                 run.status = "running"
                 session.add(run)
-            async with deadline:
-                await emit("progress", {
-                    "type": "progress", "agent": "tutor", "call_id": "prepare", "phase": "prepare",
-                    "name": "准备上下文与附件", "state": "running", "elapsed_ms": 0,
-                })
-                async with session_scope() as session:
-                    memory_path = await profile_service.ensure_memory(
-                        session, conversation.user_id, self._memory_root,
-                    )
-                stage, stage_started = "上下文恢复", time.monotonic()
-                history = load_messages(user_message.input_context)
-                memory_before = memory_path.stat()
-                principal = ChatPrincipal(
-                    conversation.user_id, conversation.id,
-                    safe_join(self._workspace_root, conversation.user_id, conversation.id), memory_path.parent,
+            await emit("progress", {
+                "type": "progress", "agent": "tutor", "call_id": "prepare", "phase": "prepare",
+                "name": "准备上下文与附件", "state": "running", "elapsed_ms": 0,
+            })
+            async with session_scope() as session:
+                memory_path = await profile_service.ensure_memory(
+                    session, conversation.user_id, self._memory_root,
                 )
-                backend = build_backend(
-                    principal,
-                    skills_dir=self.cfg.skills_dir,
-                    shell_timeout=self.cfg.agent.execution.shell_timeout,
-                    record_execution=partial(self.record_execution, run_id),
+            stage, stage_started = "上下文恢复", time.monotonic()
+            history = load_messages(user_message.input_context)
+            memory_before = memory_path.stat()
+            principal = ChatPrincipal(
+                conversation.user_id, conversation.id,
+                safe_join(self._workspace_root, conversation.user_id, conversation.id), memory_path.parent,
+            )
+            backend = build_backend(
+                principal,
+                skills_dir=self.cfg.skills_dir,
+                shell_timeout=self.cfg.agent.execution.shell_timeout,
+                record_execution=partial(self.record_execution, run_id),
+            )
+            stage, stage_started = "附件准备", time.monotonic()
+            async with session_scope() as session:
+                prepared = await prepare_turn(
+                    session,
+                    principal=principal,
+                    history=history,
+                    question=user_message.content,
+                    attachments=attachments,
+                    cfg=self.cfg,
+                    enable_thinking=enable_thinking,
                 )
-                stage, stage_started = "附件准备", time.monotonic()
-                async with session_scope() as session:
-                    prepared = await prepare_turn(
-                        session,
-                        principal=principal,
-                        history=history,
-                        question=user_message.content,
-                        attachments=attachments,
-                        cfg=self.cfg,
-                        enable_thinking=enable_thinking,
-                    )
-                await emit("progress", {
-                    "type": "progress", "agent": "tutor", "call_id": "prepare", "phase": "prepare",
-                    "name": "准备上下文与附件", "state": "completed", "elapsed_ms": int((time.monotonic() - started) * 1000),
-                })
-                stage, stage_started = "Agent 执行", time.monotonic()
-                # 上下文准备耗时单独记录：它与模型耗时无关，是排查整轮变慢的第一段。
-                prepare_ms = int((stage_started - started) * 1000)
-                async with aclosing(self._agent.stream_run(prepared, result, backend)) as stream:
-                    async for name, data in stream:
-                        if (
-                            not regenerate
-                            and name == "checkpoint"
-                            and result.context_messages is not None
-                            and time.monotonic() - last_checkpoint >= checkpoint_interval
-                        ):
-                            # 仅在工具执行完成后的有效检查点保存；context 事件只是估算更新，不触发持久化。
-                            last_checkpoint = time.monotonic()
-                            async with session_scope() as session:
-                                current = await repo.get_conversation(session, conversation.id, conversation.user_id)
-                                current.context_messages = dump_messages(result.context_messages, preserve_reasoning=True)
-                                current.context_tokens = result.context_tokens
-                                current.context_breakdown = result.context_breakdown
-                                session.add(current)
-                        await emit(name, data)
-                if result.final_message is None or not extract_message_text(result.final_message.content).strip():
-                    raise ValueError("Agent 未返回有效的最终回答")
-                result.status = STATUS_COMPLETED
+            await emit("progress", {
+                "type": "progress", "agent": "tutor", "call_id": "prepare", "phase": "prepare",
+                "name": "准备上下文与附件", "state": "completed", "elapsed_ms": int((time.monotonic() - started) * 1000),
+            })
+            stage, stage_started = "Agent 执行", time.monotonic()
+            # 上下文准备耗时单独记录：它与模型耗时无关，是排查整轮变慢的第一段。
+            prepare_ms = int((stage_started - started) * 1000)
+            run_log.info("上下文准备完成 elapsed_ms={} messages={} attachments={}",
+                         prepare_ms, len(prepared.messages), len(attachments))
+            async with aclosing(self._agent.stream_run(prepared, result, backend)) as stream:
+                async for name, data in stream:
+                    if (
+                        not regenerate
+                        and name == "checkpoint"
+                        and result.context_messages is not None
+                        and time.monotonic() - last_checkpoint >= checkpoint_interval
+                    ):
+                        # 仅在工具执行完成后的有效检查点保存；context 事件只是估算更新，不触发持久化。
+                        last_checkpoint = time.monotonic()
+                        async with session_scope() as session:
+                            current = await repo.get_conversation(session, conversation.id, conversation.user_id)
+                            current.context_messages = dump_messages(result.context_messages, preserve_reasoning=True)
+                            current.context_tokens = result.context_tokens
+                            current.context_breakdown = result.context_breakdown
+                            session.add(current)
+                    await emit(name, data)
+            if result.final_message is None or not extract_message_text(result.final_message.content).strip():
+                raise ValueError("Agent 未返回有效的最终回答")
+            result.status = STATUS_COMPLETED
         except asyncio.CancelledError:
             result.status = STATUS_CANCELLED
             run_log.info("对话已取消 stage={}；原因：收到显式停止或服务关闭信号", stage)
         except Exception as exc:
             result.status = STATUS_FAILED
             result.error, retryable = format_run_error(exc)
-            if deadline.expired():
-                result.error = f"本轮任务超过 {self.cfg.agent.execution.run_timeout:g} 秒时限，已有文件保留，可发送新指令继续"
-                retryable = True
-            reason = f"整轮执行达到 {self.cfg.agent.execution.run_timeout:g} 秒上限" if deadline.expired() else error_reason(exc)
-            run_log.opt(exception=exc).error(
-                "对话执行终止\n    原因：{}\n    发生阶段：{}\n    整轮耗时：{:.2f} 秒\n    阶段耗时：{:.2f} 秒\n    异常类型：{}",
-                reason, stage, time.monotonic() - started, time.monotonic() - stage_started, type(exc).__name__,
-            )
+            reason = error_reason(exc)
+            if logged_error_id(exc):
+                run_log.bind(error_id=logged_error_id(exc)).error(
+                    "对话执行终止 stage={} elapsed_ms={} stage_ms={}", stage,
+                    int((time.monotonic() - started) * 1000), int((time.monotonic() - stage_started) * 1000),
+                )
+            else:
+                log_exception(
+                    exc, "对话执行终止\n    原因：{}\n    发生阶段：{}\n    整轮耗时：{:.2f} 秒\n    阶段耗时：{:.2f} 秒\n    异常类型：{}",
+                    reason, stage, time.monotonic() - started, time.monotonic() - stage_started, type(exc).__name__,
+                )
             await emit("error", {"message": result.error, "retryable": retryable})
         finally:
             async def finalize() -> None:
@@ -630,49 +647,34 @@ class ChatService:
                         await backend.close()
                     except Exception as exc:
                         # 清理失败不能阻止已有回答和上下文快照落库。
-                        run_log.opt(exception=exc).error(
-                            "工作区资源清理未完成；原因：{}", error_reason(exc)
+                        log_exception(
+                            exc, "工作区资源清理未完成；原因：{}", error_reason(exc)
                         )
 
-                save_timeout = self.cfg.agent.execution.result_save_timeout
-                save_deadline = asyncio.timeout(save_timeout)
                 try:
-                    async with save_deadline:
-                        await self.save_result(
-                            conversation,
-                            result,
-                            user_message_id=user_message.id,
-                            regenerate=regenerate,
-                        )
-                except Exception as exc:
-                    reason = (
-                        f"结果保存达到 {save_timeout:g} 秒等待上限"
-                        if save_deadline.expired()
-                        else error_reason(exc)
+                    await self.save_result(
+                        conversation,
+                        result,
+                        user_message_id=user_message.id,
+                        regenerate=regenerate,
                     )
-                    run_log.opt(exception=exc).error("结果保存未完成；原因：{}", reason)
+                except Exception as exc:
+                    log_exception(exc, "结果保存未完成；原因：{}", error_reason(exc))
                     result.status, result.message_id, result.error = (
                         STATUS_FAILED,
                         0,
                         "保存对话结果失败",
                     )
                 if memory_path is not None and memory_before is not None:
-                    memory_sync_timeout = self.cfg.agent.execution.memory_sync_timeout
-                    profile_deadline = asyncio.timeout(memory_sync_timeout)
                     try:
                         current = memory_path.stat()
                         if (current.st_ino, current.st_mtime_ns, current.st_size) != (
                             memory_before.st_ino, memory_before.st_mtime_ns, memory_before.st_size
                         ):
-                            async with profile_deadline, session_scope() as session:
+                            async with session_scope() as session:
                                 await profile_service.sync_memory_from_disk(session, conversation.user_id, self._memory_root)
                     except Exception as exc:
-                        reason = (
-                            f"画像同步达到 {memory_sync_timeout:g} 秒上限"
-                            if profile_deadline.expired()
-                            else error_reason(exc)
-                        )
-                        run_log.opt(exception=exc).warning("画像同步未完成，已提交的对话结果保留；原因：{}", reason)
+                        log_exception(exc, "画像同步未完成，已提交的对话结果保留；原因：{}", error_reason(exc), level="WARNING")
                 result.elapsed_ms = int((time.monotonic() - started) * 1000)
                 status = "interrupted" if self._closing and result.status != STATUS_COMPLETED else result.status
                 if result.message_id and status != "interrupted":
@@ -728,10 +730,7 @@ class ChatService:
                 yield after, "end", {"status": run.status, "message": run.error}
                 return
             if not rows:
-                try:
-                    await asyncio.wait_for(signal.wait(), timeout=1.0)
-                except TimeoutError:
-                    pass
+                await signal.wait()
 
     async def record_execution(self, run_id: str, data: dict[str, Any]) -> None:
         """记录通用命令起止信息，并发布可读取日志的执行标识。"""
@@ -745,6 +744,11 @@ class ChatService:
             session.add(execution)
             session.add(RunEvent(run_id=run_id, name="execution", data=data))
         self._notify_run(run_id)
+        logger.bind(run_id=run_id, execution_id=data["id"], call_id=CURRENT_CALL_ID.get()).log(
+            "WARNING" if data["status"] in {"failed", "timed_out"} else "INFO",
+            "命令执行 status={} exit_code={} elapsed_ms={}；完整输出见执行日志接口",
+            data["status"], data.get("exit_code"), data.get("elapsed_ms", 0),
+        )
 
     async def execution_logs(self, user_id: str, execution_id: str, offset: int) -> dict[str, Any]:
         """验证执行归属后按字节游标读取有限日志，避免整文件加载。"""

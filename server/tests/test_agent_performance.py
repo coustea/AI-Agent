@@ -22,7 +22,7 @@ from app.chat.middleware.tool_result import (
 )
 from app.chat.model import ReasoningChatOpenAI, _TOOL_INDEX, _ToolIndex
 from app.chat.prompt import load_prompt
-from app.chat.tools.search import build_web_search
+from app.chat.tools.search import web_search
 from app.chat.tools import vision as vision_tools
 from app.chat.tools.vision import review
 from app.chat.workspace import ChatPrincipal
@@ -177,7 +177,7 @@ async def test_vision_rate_limit_is_retried_then_reported_as_tool_error(
 async def test_vision_concurrency_is_bounded(
     fake_vision: type[FakeVisionClient], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """附件描述和审核工具共享同一视觉并发闸门。"""
+    """附件准备不调用视觉模型，并发图片分析遵守配置的闸门。"""
     vision_cfg = replace(settings.agent.vision, max_concurrency=1, max_retries=0)
     cfg = replace(settings, agent=replace(
         settings.agent, vision=vision_cfg,
@@ -198,7 +198,6 @@ async def test_vision_concurrency_is_bounded(
         return await original(self, messages, **kwargs)
 
     monkeypatch.setattr(fake_vision, "ainvoke", slow)
-    monkeypatch.setattr(pipeline, "get_vision_client", get_vision_client)
     principal = ChatPrincipal("u", "c", tmp_path / "chat/u/c", tmp_path / "memory/u")
     path = principal.workspace_dir / "attachments/image.png"
     path.parent.mkdir(parents=True)
@@ -217,15 +216,14 @@ async def test_vision_concurrency_is_bounded(
         for i in range(3)
         ],
     )
-    assert prepared[0].body == "版式正常" and fake_vision.calls == 4
+    assert "图片原件" in prepared[0].body and fake_vision.calls == 3
     assert peak == 1
 
 
 def test_web_search_only_exposes_query_argument() -> None:
     """联网检索只向模型暴露 query 参数，避免供应商完整 Schema 占用每次请求预算。"""
-    tool = build_web_search(settings)
-    assert tool is not None and tool.name == "web_search"
-    assert set(tool.args) == {"query"}
+    assert web_search.name == "web_search"
+    assert set(web_search.args) == {"query"}
 
 
 def test_prompts_require_batched_operations_and_no_repeated_work() -> None:

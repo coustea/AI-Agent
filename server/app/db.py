@@ -58,15 +58,15 @@ class UtcDateTime(TypeDecorator):
 def _create_engine(url: str) -> AsyncEngine:
     """按连接串构造异步引擎；MySQL 固定连接时区并依赖 pool_recycle。"""
     if url.startswith("sqlite"):
-        return create_async_engine(url, echo=settings.db_echo)
+        return create_async_engine(url, echo=settings.db_echo, hide_parameters=True)
     # 禁用 pool_pre_ping 以规避 SQLAlchemy 2.0.49 与 aiomysql 签名冲突，由 pool_recycle 兜底。
     return create_async_engine(
         url,
         echo=settings.db_echo,
+        hide_parameters=True,
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         pool_recycle=settings.db_pool_recycle,
-        pool_timeout=settings.db_pool_timeout,
         connect_args={
             "init_command": "SET time_zone='+00:00'",
             "charset": "utf8mb4",

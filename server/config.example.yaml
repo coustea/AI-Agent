@@ -17,7 +17,6 @@ database:
   pool_size: 20                  # 连接池常驻连接数。
   max_overflow: 30               # 连接池允许临时超出的连接数。
   pool_recycle: 1800             # 连接回收周期（秒），避免长期连接失效。
-  pool_timeout: 30               # 从连接池获取连接的最长等待时间（秒）。
 
 # ------------------------------ JWT ------------------------------------------
 jwt:
@@ -40,9 +39,7 @@ agent:
     planner_enable_thinking: false  # 长文档检索规划思考开关。
     reasoning_effort: "high"        # llama.cpp 非 Qwen3 模板启用思考时的强度。
     max_output_tokens: 8192        # 单次模型响应最大输出 Token；Tutor/Explorer/Worker/摘要共用。
-    request_timeout: 120.0         # HTTP 请求连接和读取超时（秒）。
-    total_timeout: 900.0           # 一次完整流式模型调用的总时限（秒）。
-    stream_chunk_timeout: 120.0    # 流式响应相邻分片之间允许的最大等待时间（秒）。
+    timeout: 120.0                 # HTTP 请求超时（秒）。
 
   # 所有 Agent 共用的上下文与历史压缩配置。
   # context_window 是 Agent Harness 管理的总上下文容量，不放在 llm 下；
@@ -63,7 +60,6 @@ agent:
     subagent_max_model_calls: 40   # Explorer / Worker 单次委派允许的最大模型调用次数。
     max_concurrency: 6             # 单次图执行中允许的并发工具/子任务上限。
     model_retries: 1               # 可恢复模型异常的额外重试次数；1 表示最多尝试 2 次。
-    run_timeout: 14400.0           # 单次 Agent 整轮执行的最长时间（秒）。
     shell_timeout: 7200            # 单次 Bash 命令的默认超时时间（秒）。
 
   # 独立视觉审核模型；不参与主对话模型思考开关。
@@ -90,13 +86,9 @@ paths:
 
 # ------------------------------ 日志 -----------------------------------------
 logging:
-  level: "INFO"                    # 日志级别：DEBUG / INFO / WARNING / ERROR。
+  level: "INFO"  # INFO：关键生命周期；DEBUG：详细诊断；WARNING：重试/降级；ERROR：操作终止。
   rotation: "00:00"                # 日志轮转时间。
   retention: "7 days"              # 日志保留周期。
-
-# ------------------------------ Chat -----------------------------------------
-chat:
-  heartbeat_seconds: 15            # SSE 心跳间隔（秒），防止长任务连接被中间层关闭。
 
 # ------------------------------ 附件 ----------------------------------------
 attachments:

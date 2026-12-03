@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import inspect
 import logging
+import re
+import subprocess
 import sys
 import traceback
 from functools import partial
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from loguru import logger
 
-from app.config import LoggingSettings, settings
+if TYPE_CHECKING:
+    from app.config import LoggingSettings
 
 CONSOLE_FORMAT = (
     "<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> | "
@@ -24,7 +29,27 @@ CONSOLE_FORMAT = (
 FILE_FORMAT = "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level:<8} | {name}:{function}:{line} - {message}"
 
 _UVICORN_LOGGERS: tuple[str, ...] = ("uvicorn", "uvicorn.error", "uvicorn.access", "fastapi")
-_NOISY_LOGGERS: tuple[str, ...] = ("httpx", "httpcore", "urllib3", "openai")
+_NOISY_LOGGERS: tuple[str, ...] = ("httpx", "httpx2", "httpcore", "httpcore2", "urllib3", "openai")
+CURRENT_CALL_ID: ContextVar[str | None] = ContextVar("log_call_id", default=None)
+
+
+def redact_log(text: str) -> str:
+    """隐藏日志中的凭据和内联图片，保留错误原因、地址与调用位置。"""
+    text = re.sub(r"(data:[^\s;,]+;base64,)[A-Za-z0-9+/=]+", r"\1[omitted]", text)
+    text = re.sub(r"(?i)([\"']base64[\"']\s*:\s*)[\"'][^\"']*[\"']", r"\1[omitted]", text)
+    text = re.sub(r"(?i)((?:bearer|basic)\s+)[\w.+/=\-]+", r"\1[redacted]", text)
+    text = re.sub(r"(\w[\w+.-]*://)[^/@\s]+@", r"\1[redacted]@", text)
+    text = re.sub(r"(https?://[^\s?\"'<>]+)\?[^\s\"'<>]*", r"\1?[redacted]", text)
+    text = re.sub(
+        r"(?i)(--(?:api[-_]key|password|passwd|access[-_]token|token|secret)(?:=|\s+))"
+        r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s]+)", r"\1[redacted]", text,
+    )
+    return re.sub(
+        r"(?i)(\b(?:api[ _-]?key(?: provided)?|password|passwd|access_token|refresh_token|token|secret)\b"
+        r"[\"']?\s*[:=]\s*)(\"[^\"\n]*\"|'[^'\n]*'|[^\s,;&}\])]+)",
+        r"\1[redacted]",
+        text,
+    )
 
 
 def error_reason(exc: BaseException) -> str:
@@ -41,9 +66,23 @@ def error_reason(exc: BaseException) -> str:
             pending.extend(reversed(current.exceptions))
         else:
             message = str(current).strip() or "底层未提供详细消息"
+            if isinstance(current, (subprocess.CalledProcessError, subprocess.TimeoutExpired)) and current.stderr:
+                stderr = current.stderr
+                message += "\n转换器 stderr：" + (stderr.decode("utf-8", errors="replace") if isinstance(stderr, bytes) else stderr)
             notes = getattr(current, "__notes__", ())
             if notes:
                 message += "\n" + "\n".join(notes)
+            fields = []
+            for key in ("status_code", "request_id"):
+                value = getattr(current, key, None)
+                if value is not None:
+                    label = "provider_request_id" if key == "request_id" else key
+                    fields.append(f"{label}={value}")
+            response = getattr(current, "response", None)
+            if response is not None:
+                fields.append(f"url={response.url}")
+            if fields:
+                message += " [" + " · ".join(fields) + "]"
             reasons.append(f"{type(current).__name__}: {message}")
         cause = current.__cause__
         if cause is None and not current.__suppress_context__:
@@ -53,40 +92,56 @@ def error_reason(exc: BaseException) -> str:
     return "；底层原因：".join(reasons)
 
 
+def logged_error_id(exc: BaseException) -> str:
+    """查找当前异常及显式原因已记录的故障编号，用于传播时关联原始堆栈。"""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if error_id := getattr(current, "_app_error_id", ""):
+            return error_id
+        current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+    return ""
+
+
+def log_exception(
+    exc: BaseException, message: str, *args: Any, level: str = "ERROR", **fields: Any,
+) -> str:
+    """在故障首次出现时记录完整异常链，传播边界只记录同一故障编号与影响。"""
+    previous = logged_error_id(exc)
+    error_id = previous or uuid4().hex
+    logger.bind(error_id=error_id, **fields).opt(depth=1, exception=None if previous else exc).log(
+        level, message, *args,
+    )
+    return error_id
+
+
 def _format_trace(record: dict[str, Any]) -> None:
-    """为 Agent 日志组装单行事件，补齐会话身份并保留完整异常链。"""
+    """为所有日志补齐请求和运行身份，并脱敏消息与完整异常链。"""
     extra = record["extra"]
-    if extra.get("agent_trace"):
-        agent = str(extra.get("agent_name") or "-").removesuffix("_summary")
-        label = extra.get("call_label") or ""
-        head = f"[{agent}]" + (f" [{label}]" if label else "")
-        body = str(record["message"]).strip()
-        line = f"{head} {extra.get('action', '')}" + (f" · {body}" if body else "")
-        user_id = str(extra.get("user_id") or "")
-        conversation_id = str(extra.get("conversation_id") or "")
-        if user_id or conversation_id:
-            line += f" · u={user_id[:8] or '-'} · c={conversation_id[:8] or '-'}"
-        record["message"] = line.rstrip()
-    elif extra.get("user_id") or extra.get("conversation_id"):
-        record["message"] = (
-            f"[userid={extra.get('user_id', '-')}] "
-            f"[conversationid={extra.get('conversation_id', '-')}] " + record["message"]
-        )
+    if not extra.get("call_id"):
+        extra["call_id"] = CURRENT_CALL_ID.get()
+    for key in (
+        "request_id", "user_id", "conversation_id", "run_id", "agent", "phase", "tool",
+        "call_id", "parent_call_id", "execution_id", "error_id", "mcp_server",
+    ):
+        if extra.get(key):
+            record["message"] += f" · {key}={extra[key]}"
+    if extra.get("http_method"):
+        record["message"] += f" · http={extra['http_method']} {extra['http_path']}"
+    record["message"] = redact_log(record["message"])
     exception = record["exception"]
-    # 标准库格式保留完整异常链且不展开局部变量；仅写入文件。
-    extra["exception_text"] = "".join(traceback.format_exception(*exception)) if exception else ""
+    if exception and extra.get("error_id"):
+        # 只标记真正进入日志出口的异常；被日志级别过滤的尝试不能隐藏后续堆栈。
+        exception.value._app_error_id = extra["error_id"]
+    # 标准库堆栈保留源文件和异常链，不展开请求、对话等局部变量。
+    extra["exception_text"] = redact_log("".join(traceback.format_exception(*exception))) if exception else ""
 
 
 def _log_format(record: dict[str, Any], *, console: bool) -> str:
-    """按日志来源选择版式，终端只显示原因，文件追加完整堆栈。"""
+    """按日志来源选择版式，终端与文件均追加完整异常堆栈。"""
     template = CONSOLE_FORMAT if console else FILE_FORMAT
-    if record["extra"].get("agent_trace"):
-        template = (
-            "<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green>  <level>{level:<7}</level>  {message}"
-            if console
-            else "{time:YYYY-MM-DD HH:mm:ss.SSS}  {level:<7}  {message}"
-        )
-    return template + ("\n" if console else "\n{extra[exception_text]}")
+    return template + "\n{extra[exception_text]}"
 
 
 class _InterceptHandler(logging.Handler):
@@ -94,6 +149,11 @@ class _InterceptHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         """映射日志级别与真实调用栈深度后写入 Loguru。"""
+        if record.name == "uvicorn.access":
+            return
+        if record.exc_info and record.exc_info[1] is not None:
+            if record.name == "uvicorn.error" and logged_error_id(record.exc_info[1]):
+                return
         try:
             level: str | int = logger.level(record.levelname).name
         except ValueError:
@@ -115,52 +175,15 @@ class _InterceptHandler(logging.Handler):
         logger.opt(depth=depth, exception=record.exc_info).log(level, message)
 
 
-def setup_logger(
-    logs_dir: Path | None = None,
-    cfg: LoggingSettings | None = None,
-    *,
-    enqueue: bool = True,
-) -> Path:
-    """初始化全局 Loguru 终端与按日轮转文件输出，并接管 Uvicorn/第三方标准库日志。
-
-    Args:
-        logs_dir: 日志落盘目录，未指定时使用 `settings.logs_dir`。
-        cfg: 可选日志级别与轮转配置，未指定时使用 `settings.logging`。
-        enqueue: 文件写入是否启用异步安全队列（测试场景可关闭便于即时断言）。
-
-    Returns:
-        初始化完成的日志文件路径（`<logs_dir>/app.log`）。
-    """
-    log_cfg = cfg or settings.logging
-    target_dir = (logs_dir or settings.logs_dir).resolve()
-    target_dir.mkdir(parents=True, exist_ok=True)
-    log_file = target_dir / "app.log"
-    level = log_cfg.level.upper()
-
+def setup_console_logger(level: str = "INFO") -> None:
+    """在配置和业务模块加载前启用脱敏终端日志，并接管标准库日志。"""
     logger.configure(patcher=_format_trace)
     logger.remove()
     logger.add(
-        sys.stderr,
-        level=level,
-        format=partial(_log_format, console=True),
-        colorize=True,
-        backtrace=True,
-        diagnose=False,
+        sys.stderr, level=level, format=partial(_log_format, console=True),
+        colorize=sys.stderr.isatty(), diagnose=False,
     )
-    logger.add(
-        log_file,
-        level=level,
-        format=partial(_log_format, console=False),
-        rotation=log_cfg.rotation,
-        retention=log_cfg.retention,
-        encoding="utf-8",
-        enqueue=enqueue,
-        backtrace=True,
-        diagnose=False,
-    )
-
-    intercept = _InterceptHandler()
-    logging.basicConfig(handlers=[intercept], level=0, force=True)
+    logging.basicConfig(handlers=[_InterceptHandler()], level=0, force=True)
     for name in _UVICORN_LOGGERS:
         lib_logger = logging.getLogger(name)
         lib_logger.handlers.clear()
@@ -169,4 +192,37 @@ def setup_logger(
         lib_logger.propagate = True
     for name in _NOISY_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)
+
+
+def setup_logger(
+    logs_dir: Path,
+    cfg: LoggingSettings,
+    *,
+    enqueue: bool = True,
+) -> Path:
+    """初始化全局 Loguru 终端与按日轮转文件输出，并接管 Uvicorn/第三方标准库日志。
+
+    Args:
+        logs_dir: 已生效配置指定的日志目录。
+        cfg: 已生效的日志级别与轮转配置。
+        enqueue: 文件写入是否启用异步安全队列（测试场景可关闭便于即时断言）。
+
+    Returns:
+        初始化完成的日志文件路径（`<logs_dir>/app.log`）。
+    """
+    target_dir = logs_dir.resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    log_file = target_dir / "app.log"
+    level = cfg.level.upper()
+    setup_console_logger(level)
+    logger.add(
+        log_file,
+        level=level,
+        format=partial(_log_format, console=False),
+        rotation=cfg.rotation,
+        retention=cfg.retention,
+        encoding="utf-8",
+        enqueue=enqueue,
+        diagnose=False,
+    )
     return log_file

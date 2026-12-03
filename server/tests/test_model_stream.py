@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import socket
 from collections.abc import AsyncIterator
@@ -18,13 +19,12 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from langchain_core.exceptions import ModelTimeoutError
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langchain_openai import StreamChunkTimeoutError
 
 from app.chat.agent import AgentRunContext
 from app.chat.agent.tutor import build_tutor_agent
 from app.chat.attachments import pipeline
 from app.chat.attachments.vision import get_vision_client
-from app.chat.model import build_chat_model, configure_model_thinking
+from app.chat.model import ModelCapabilityError, build_chat_model, configure_model_thinking
 from app.chat.schemas import RunResult
 from app.chat.stream import format_run_error, stream_graph
 from app.chat.tools import vision as vision_tools
@@ -47,6 +47,11 @@ async def model_server(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
         mode = payload["model"]
         state.attempts[mode] = state.attempts.get(mode, 0) + 1
         attempt = state.attempts[mode]
+        if mode == "unsupported-image":
+            return JSONResponse(status_code=500, content={"error": {
+                "message": "image input is not supported - hint: you may need to provide the mmproj",
+                "type": "server_error",
+            }})
         if not payload.get("stream") and mode == "complete":
             return JSONResponse({
                 "id": "reply", "object": "chat.completion", "created": 1, "model": mode,
@@ -164,11 +169,11 @@ async def model_server(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
         sock.close()
 
 
-def local_config(server: SimpleNamespace, mode: str, *, total: float, idle: float) -> AppSettings:
-    """用独立时限和无效测试密钥构造本地模型配置。"""
+def local_config(server: SimpleNamespace, mode: str, *, timeout: float) -> AppSettings:
+    """用独立 HTTP 超时和无效测试密钥构造本地模型配置。"""
     llm = replace(
         settings.agent.llm, api_key="test-only", base_url=server.url, model=mode,
-        total_timeout=total, stream_chunk_timeout=idle, max_output_tokens=2048,
+        timeout=timeout, max_output_tokens=2048,
     )
     return replace(settings, agent=replace(settings.agent, llm=llm,
         execution=replace(settings.agent.execution, model_retries=1),
@@ -181,7 +186,7 @@ async def test_model_wire_parameters(
     model_server: SimpleNamespace, thinking: bool, provider: str,
 ) -> None:
     """从实际 HTTP 请求核对思考参数的顶层覆盖和子任务输出上限。"""
-    cfg = local_config(model_server, "complete", total=5, idle=5)
+    cfg = local_config(model_server, "complete", timeout=5)
     cfg = replace(cfg, agent=replace(cfg.agent, llm=replace(cfg.agent.llm, provider=provider)))
     base = build_chat_model(cfg)
     assert base is not None
@@ -204,7 +209,7 @@ async def test_planner_wire_parameters_follow_config(
     model_server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, thinking: bool,
 ) -> None:
     """规划模型内部加载并按配置发送温度、输出上限与思考强度。"""
-    cfg = local_config(model_server, "planner", total=5, idle=5)
+    cfg = local_config(model_server, "planner", timeout=5)
     cfg = replace(cfg, agent=replace(cfg.agent, llm=replace(
         cfg.agent.llm, provider="llamacpp", planner_enable_thinking=thinking,
         reasoning_effort="low", temperature=0.63, max_output_tokens=137,
@@ -227,7 +232,7 @@ async def test_summary_wire_parameters_follow_config(
     model_server: SimpleNamespace, tmp_path: Path, thinking: bool,
 ) -> None:
     """真实摘要请求按配置独立切换思考，普通请求与基础客户端不被修改。"""
-    cfg = local_config(model_server, "complete", total=5, idle=5)
+    cfg = local_config(model_server, "complete", timeout=5)
     skills = tmp_path / "skills"
     skills.mkdir()
     cfg = replace(cfg, skills_dir=skills, agent=replace(cfg.agent, llm=replace(
@@ -260,7 +265,7 @@ async def test_summary_wire_parameters_follow_config(
 async def test_vision_wire_parameters_follow_config(
     model_server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """附件描述和图片审核共享配置与客户端，真实请求使用视觉生成参数。"""
+    """图片分析和审核共享客户端，真实请求使用配置中的视觉生成参数。"""
     vision_cfg = replace(
         settings.agent.vision, base_url=model_server.url, api_key="test-only", model="complete",
         temperature=0.57, max_tokens=79, timeout=0.5, max_retries=0,
@@ -271,12 +276,64 @@ async def test_vision_wire_parameters_follow_config(
     client = get_vision_client(vision_cfg)
     assert get_vision_client(replace(vision_cfg)) is client
     assert get_vision_client(replace(vision_cfg, temperature=0.59)) is not client
-    assert await client.analyze_image(b"image", "image/png", "样例.png") == "完成"
+    assert await client.review_image("data:image/png;base64,aW1hZ2U=", "分析图片") == "完成"
     assert await review.ainvoke({"image_url": "data:image/png;base64,aW1hZ2U=", "prompt": "审核"}) == "完成"
     assert len(model_server.requests) == 2
     for payload in model_server.requests:
         assert payload["temperature"] == 0.57
         assert payload.get("max_tokens", payload.get("max_completion_tokens")) == 79
+
+
+@pytest.mark.parametrize("mode", ["native", "text", "unsupported-image"])
+async def test_image_request_and_history_use_one_message_path(
+    model_server: SimpleNamespace, tmp_path: Path, mode: str,
+) -> None:
+    """真实请求按能力携图，历史保持引用，部署拒图时只请求一次并明确报错。"""
+    cfg = local_config(model_server, "unsupported-image" if mode == "unsupported-image" else "complete",
+                       timeout=5)
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    cfg = replace(cfg, skills_dir=skills, agent=replace(cfg.agent, llm=replace(
+        cfg.agent.llm, input_modalities=("text",) if mode == "text" else ("text", "image"),
+    )))
+    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
+    principal.workspace_dir.mkdir()
+    image = b"test-image"
+    (principal.workspace_dir / "image.png").write_bytes(image)
+    message = HumanMessage(content="分析图片", additional_kwargs={"attachment_refs": [{
+        "stored": "image.png", "mime": "image/png", "sha256": hashlib.sha256(image).hexdigest(),
+    }]})
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    result = RunResult()
+    graph = build_tutor_agent(build_chat_model(cfg), AgentRunContext(principal, backend, result, cfg))
+
+    async def consume() -> None:
+        """执行实际生产图并消费事件。"""
+        async for _ in stream_graph(graph, [message], result, principal=principal, cfg=cfg):
+            pass
+
+    try:
+        if mode == "unsupported-image":
+            with pytest.raises(ModelCapabilityError) as raised:
+                await consume()
+            error, retryable = format_run_error(raised.value)
+            assert "mmproj" in error and not retryable
+        else:
+            await consume()
+            assert result.final_message.content == "完成"
+            saved = result.context_messages[0]
+            assert saved.content == message.content and saved.additional_kwargs["attachment_refs"]
+    finally:
+        await backend.close()
+    assert len(model_server.requests) == 1
+    content = model_server.requests[0]["messages"][-1]["content"]
+    image_blocks = [block for block in content if block["type"] == "image_url"]
+    assert bool(image_blocks) is (mode != "text")
+    if image_blocks:
+        assert image_blocks[0]["image_url"]["url"].startswith("data:image/png;base64,")
+    else:
+        assert "review" in json.dumps(content, ensure_ascii=False)
+    assert message.content == "分析图片" and message.additional_kwargs["attachment_refs"]
 
 
 async def test_vision_wire_timeout_uses_config(model_server: SimpleNamespace) -> None:
@@ -286,7 +343,7 @@ async def test_vision_wire_timeout_uses_config(model_server: SimpleNamespace) ->
         timeout=0.05, max_retries=0,
     ))
     with pytest.raises(ModelTimeoutError):
-        await client.analyze_image(b"image", "image/png", "超时.png")
+        await client.review_image("data:image/png;base64,aW1hZ2U=", "分析图片")
     assert model_server.attempts["headers"] == 1
 
 
@@ -297,7 +354,7 @@ async def test_tool_reasoning_wire_scope(
     model_server: SimpleNamespace, stream: bool, field: str, other_field: str,
 ) -> None:
     """同一轮工具续写按原字段发送思考，换模型或开始新一轮后不再发送。"""
-    cfg = local_config(model_server, "reasoning-tool", total=5, idle=5)
+    cfg = local_config(model_server, "reasoning-tool", timeout=5)
     client = configure_model_thinking(build_chat_model(cfg), cfg, enable_thinking=True)
     assert client is not None
     client.streaming = stream
@@ -311,46 +368,28 @@ async def test_tool_reasoning_wire_scope(
     assert assistant[field] == "选择工具" and other_field not in assistant
     await client.ainvoke([*history, HumanMessage(content="新问题")])
     assert not {field, other_field}.intersection(model_server.requests[-1]["messages"][1])
-    other = build_chat_model(local_config(model_server, "complete", total=5, idle=5))
+    other = build_chat_model(local_config(model_server, "complete", timeout=5))
     assert other is not None
     await other.ainvoke(history)
     assert not {field, other_field}.intersection(model_server.requests[-1]["messages"][1])
 
 
-@pytest.mark.parametrize("mode", ["continuous", "headers"])
-async def test_total_deadline_covers_headers_and_continuous_stream(
+@pytest.mark.parametrize("mode", ["headers", "idle"])
+async def test_http_timeout_covers_headers_and_idle_stream(
     model_server: SimpleNamespace, mode: str,
 ) -> None:
-    """持续出包和建连后迟迟不返回响应头都不能越过整次请求时限。"""
-    model = build_chat_model(local_config(model_server, mode, total=0.3, idle=1))
+    """响应头超时与流式分片停流均触发统一模型超时并关闭底层 HTTP 响应。"""
+    model = build_chat_model(local_config(model_server, mode, timeout=0.1))
     assert model is not None
-    start = asyncio.get_running_loop().time()
     try:
-        with pytest.raises(ModelTimeoutError, match="总时限"):
+        with pytest.raises(ModelTimeoutError) as caught:
             await model.ainvoke("测试")
-        assert asyncio.get_running_loop().time() - start < 1.5
-        assert model_server.attempts[mode] == 1
-        if mode == "continuous":
+        if mode == "idle":
+            assert getattr(caught.value, "chunks_received", None) == 1
             async with asyncio.timeout(1):
-                while not model_server.closed.get(mode):
+                while not model_server.closed.get("idle"):
                     await asyncio.sleep(0.005)
-    finally:
-        await model.root_async_client.close()
-        model.root_client.close()
-
-
-async def test_idle_deadline_is_independent_and_closes_response(model_server: SimpleNamespace) -> None:
-    """停流触发独立分片时限，保留异常分片数并关闭底层 HTTP 响应。"""
-    model = build_chat_model(local_config(model_server, "idle", total=2, idle=0.1))
-    assert model is not None
-    try:
-        with pytest.raises(StreamChunkTimeoutError) as caught:
-            await model.ainvoke("测试")
-        assert caught.value.chunks_received == 1
-        async with asyncio.timeout(1):
-            while not model_server.closed.get("idle"):
-                await asyncio.sleep(0.005)
-        assert model_server.attempts["idle"] == 1
+        assert model_server.attempts[mode] == 1
     finally:
         await model.root_async_client.close()
         model.root_client.close()
@@ -358,7 +397,7 @@ async def test_idle_deadline_is_independent_and_closes_response(model_server: Si
 
 async def test_cancellation_propagates_and_closes_response(model_server: SimpleNamespace) -> None:
     """用户取消原样传播，不被改成可重试的模型超时。"""
-    model = build_chat_model(local_config(model_server, "idle", total=2, idle=1))
+    model = build_chat_model(local_config(model_server, "idle", timeout=1))
     assert model is not None
     task = asyncio.create_task(model.ainvoke("测试"))
     try:
@@ -397,7 +436,7 @@ async def test_production_retry_never_executes_partial_tool_arguments(
     monkeypatch.setattr(trace._TraceEmitter, "log", capture)
     skills = tmp_path / "skills"
     skills.mkdir()
-    cfg = replace(local_config(model_server, mode, total=0.3, idle=0.1), skills_dir=skills)
+    cfg = replace(local_config(model_server, mode, timeout=0.1), skills_dir=skills)
     principal = ChatPrincipal("u", "c", tmp_path, tmp_path / "memory")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
     model = build_chat_model(cfg)
@@ -412,7 +451,7 @@ async def test_production_retry_never_executes_partial_tool_arguments(
                 graph, [HumanMessage(content="测试")], result, principal=principal, cfg=cfg,
             ):
                 events.append(event)
-        except StreamChunkTimeoutError:
+        except ModelTimeoutError:
             assert mode == "partial"
         else:
             assert mode == "retry" and result.final_message.content == "完成"
@@ -430,40 +469,25 @@ async def test_production_retry_never_executes_partial_tool_arguments(
         model.root_client.close()
 
 
-def test_model_and_stream_timeouts_have_distinct_user_errors() -> None:
-    """模型整次超时和分片停流分别提示，不误报成整轮超时。"""
-    total, _ = format_run_error(ModelTimeoutError("总时限"))
-    idle, _ = format_run_error(StreamChunkTimeoutError(120, chunks_received=1))
-    assert "模型请求超时" in total and "分片" in idle
-    assert "本轮" not in total + idle
+def test_model_timeout_error_message() -> None:
+    """模型超时提示明确可重试且不误报为整轮超时。"""
+    msg, retryable = format_run_error(ModelTimeoutError("请求超时"))
+    assert "模型请求超时" in msg and retryable and "本轮" not in msg
 
 
-@pytest.mark.parametrize("field", ["total_timeout", "stream_chunk_timeout"])
 @pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan")])
-def test_model_deadlines_reject_invalid_config(
-    monkeypatch: pytest.MonkeyPatch, field: str, value: float,
+def test_model_timeout_rejects_invalid_config(
+    monkeypatch: pytest.MonkeyPatch, value: float,
 ) -> None:
-    """非法时限在配置边界明确拒绝，避免底层静默关闭或替换超时保护。"""
+    """非法超时在配置边界明确拒绝，避免底层静默关闭或替换保护。"""
     from app import config
 
     raw = {**config._RAW, "agent": {
-        **config._RAW["agent"], "llm": {**config._RAW["agent"]["llm"], field: value},
+        **config._RAW["agent"], "llm": {**config._RAW["agent"]["llm"], "timeout": value},
     }}
     monkeypatch.setattr(config, "_RAW", raw)
-    with pytest.raises(ValueError, match=field):
+    with pytest.raises(ValueError, match="timeout"):
         config.load_settings()
-
-
-def test_model_deadlines_have_independent_config_and_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """请求总时限不限制分片配置，省略分片配置时固定使用 120 秒默认值。"""
-    from app import config
-
-    text = {**config._RAW["agent"]["llm"], "total_timeout": 30}
-    text.pop("stream_chunk_timeout", None)
-    monkeypatch.setattr(config, "_RAW", {**config._RAW, "agent": {"llm": text}})
-    cfg = config.load_settings()
-    assert cfg.agent.llm.total_timeout == 30
-    assert cfg.agent.llm.stream_chunk_timeout == 120
 
 
 @pytest.mark.parametrize("mode", ["eof", "invalidjson"])
@@ -477,7 +501,7 @@ async def test_truncated_protocol_never_commits_or_executes_tools(
 
     skills = tmp_path / "skills"
     skills.mkdir()
-    cfg = replace(local_config(model_server, mode, total=2, idle=1), skills_dir=skills)
+    cfg = replace(local_config(model_server, mode, timeout=1), skills_dir=skills)
     principal = ChatPrincipal("u", "c", tmp_path, tmp_path / "memory")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
     model = build_chat_model(cfg)
@@ -506,7 +530,7 @@ async def test_missing_tool_call_index_never_produces_empty_arguments(
 
     skills = tmp_path / "skills"
     skills.mkdir()
-    cfg = replace(local_config(model_server, "noindex", total=5, idle=2), skills_dir=skills)
+    cfg = replace(local_config(model_server, "noindex", timeout=5), skills_dir=skills)
     principal = ChatPrincipal("u", "c", tmp_path, tmp_path / "memory")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
     model = build_chat_model(cfg)

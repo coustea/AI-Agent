@@ -19,6 +19,7 @@ from langchain.agents.middleware.types import (
     ToolCallRequest,
 )
 from langchain_core.callbacks import AsyncCallbackHandler
+from langchain_core.exceptions import ModelAPIError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
@@ -39,15 +40,15 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 from loguru import logger
 
-from app.chat.messages import extract_message_text, extract_reasoning_text, preview_args, redact_data_url
+from app.chat.messages import (
+    extract_message_text, extract_reasoning_text, prepare_model_messages, preview_args, redact_data_url,
+)
 from app.chat.middleware.tokens import emit_context_metrics, emit_usage_metrics
-from app.chat.model import ReasoningChatOpenAI, validate_model_response
+from app.chat.model import ModelCapabilityError, validate_model_response
 from app.chat.schemas import RunResult
 from app.chat.workspace import ChatPrincipal
-from app.logger import error_reason
-
-MAX_DETAIL = 600
-
+from app.config import AppSettings
+from app.logger import CURRENT_CALL_ID, error_reason, log_exception
 
 class FirstOutputCallback(AsyncCallbackHandler):
     """使用原生流回调观测首次有效正文、思考或工具参数，不保留正文。"""
@@ -117,18 +118,20 @@ def format_todos(todos: list[Any]) -> str:
 
 
 def model_details(model: BaseChatModel) -> str:
-    """显示模型名称，并区分 HTTP、整次请求及分片等待的时限。"""
-    fields = model.model_dump(include={"model_name", "request_timeout"})
+    """显示模型连接与输出配置及 HTTP 超时时限。"""
+    fields = model.model_dump(include={
+        "model_name", "request_timeout", "openai_api_base", "temperature", "max_tokens",
+        "extra_body",
+    })
     name = fields.get("model_name") or type(model).__name__
     timeout = fields.get("request_timeout")
     if isinstance(timeout, (int, float)):
         timeout = f"{timeout:g}s"
     detail = f"model={name} · http_timeout={timeout if timeout is not None else '未提供'}"
-    if isinstance(model, ReasoningChatOpenAI):
-        detail += (
-            f" · total_timeout={model.total_timeout:g}s"
-            f" · stream_chunk_timeout={model.stream_chunk_timeout}s"
-        )
+    detail += f" · base_url={fields.get('openai_api_base') or 'SDK 默认地址'}"
+    detail += f" · temperature={fields.get('temperature')} · max_tokens={fields.get('max_tokens')}"
+    extra = fields.get("extra_body") or {}
+    detail += f" · thinking_parameters={extra}"
     return detail
 
 
@@ -180,29 +183,19 @@ class _TraceEmitter:
         name: str = "",
         call_id: str = "",
         parent_call_id: str | None = None,
+        exception: BaseException | None = None,
     ) -> None:
-        """绑定会话与调用标签，输出单行结构化事件日志。"""
-        if phase == "model":
-            label = "模型"
-        elif phase == "tool":
-            label = name
+        """绑定会话与调用标签，错误日志保留完整原因和异常链。"""
+        fields = {
+            "agent": self.agent_name, "phase": phase, "tool": name if phase == "tool" else "",
+            "action": action, "call_id": call_id, "parent_call_id": parent_call_id,
+            "user_id": self.principal.user_id, "conversation_id": self.principal.conversation_id,
+        }
+        message = action + (" · " + detail if detail else "")
+        if exception is not None:
+            log_exception(exception, message, level=level, **fields)
         else:
-            label = ""
-        logger.bind(
-            agent_trace=True,
-            agent_name=self.agent_name,
-            call_label=label,
-            action=action,
-            call_id=call_id,
-            parent_call_id=parent_call_id,
-            user_id=self.principal.user_id,
-            conversation_id=self.principal.conversation_id,
-        ).log(
-            level,
-            "{}{}",
-            f"call={call_id} parent={parent_call_id or '-'} · " if call_id else "",
-            compact(detail, MAX_DETAIL) if detail else "",
-        )
+            logger.bind(**fields).log(level, message)
 
     @asynccontextmanager
     async def observe(
@@ -240,6 +233,7 @@ class _TraceEmitter:
             **({"attempt": attempt} if attempt is not None else {}),
         }
         outcome: dict[str, Any] = {"state": "completed", "detail": "", "attempt": attempt}
+        failure: Exception | None = None
         call_detail = f"attempt={attempt} · {detail}" if attempt is not None else detail
         self.log(
             "开始",
@@ -256,12 +250,14 @@ class _TraceEmitter:
             **({"args": args} if args is not None else {}),
         })
 
+        token = CURRENT_CALL_ID.set(call_id)
         try:
             yield outcome
         except (asyncio.CancelledError, GraphBubbleUp):
             outcome["state"] = "cancelled"
             raise
         except Exception as exc:
+            failure = exc
             reason = error_reason(exc)
             outcome.update(
                 state="failed",
@@ -272,6 +268,7 @@ class _TraceEmitter:
                 outcome["result"] = compact_tail(reason, 300)
             raise
         finally:
+            CURRENT_CALL_ID.reset(token)
             state = outcome["state"]
             label = {"completed": "完成", "failed": "失败", "cancelled": "已取消"}[state]
             elapsed = int((time.perf_counter() - start) * 1000)
@@ -280,10 +277,12 @@ class _TraceEmitter:
                 final_detail = "原因：收到取消信号，调用已停止"
             elif phase == "tool":
                 outcome["result"] = outcome.get("result") or "无输出"
-                final_detail = f"结果：{outcome['result']}"
+                final_detail = outcome.get("log_detail", "工具未返回回执")
             else:
                 final_detail = f"结果：attempt={attempt} · {outcome['detail']}"
-            level = {"completed": "INFO", "failed": "ERROR", "cancelled": "WARNING"}[state]
+            if failure is not None:
+                final_detail = f"参数：{call_detail}\n    原因：{error_reason(failure)}"
+            level = {"completed": "INFO", "failed": "WARNING", "cancelled": "INFO"}[state]
             self.log(
                 f"{label} {duration(elapsed)}",
                 final_detail,
@@ -292,6 +291,7 @@ class _TraceEmitter:
                 name=name,
                 call_id=call_id,
                 parent_call_id=parent_call_id,
+                exception=failure,
             )
             writer({
                 **event,
@@ -346,13 +346,10 @@ class ToolTraceMiddleware(AgentMiddleware):
         if call["name"] in {"write_file", "append_file"} and isinstance(call["args"].get("content"), str):
             args["characters"] = len(call["args"]["content"])
             args["bytes"] = len(call["args"]["content"].encode("utf-8"))
-        fields: list[str] = []
-        for key, value in args.items():
-            if call["name"] == "write_todos" and key == "todos" and isinstance(value, list):
-                text = compact(format_todos(value), 200)
-            else:
-                text = compact(value, 200)
-            fields.append(f"{key}={text}")
+        # 进度事件保留用户可见参数；应用日志只记录字段名和规模。
+        fields = [f"argument_keys={sorted(call['args'])}"]
+        if "characters" in args:
+            fields.append(f"input_chars={args['characters']}")
 
         async with self._trace.observe(
             phase="tool",
@@ -389,6 +386,9 @@ class ToolTraceMiddleware(AgentMiddleware):
                 exit_code = None
                 if call["name"] == "execute" and isinstance(message.artifact, dict):
                     exit_code = message.artifact.get("exit_code")
+                outcome["log_detail"] = f"status={message.status} output_chars={len(text)}"
+                if call["name"] == "execute":
+                    outcome["log_detail"] += f" exit_code={exit_code}；完整输出按 execution_id 查询"
                 if failed:
                     outcome["state"] = "failed"
                 if failed and call["name"] == "execute":
@@ -401,6 +401,7 @@ class ToolTraceMiddleware(AgentMiddleware):
                 outcome["result"] = summary
             if isinstance(todos, list) and outcome["state"] == "completed":
                 outcome["result"] = f"任务计划已更新，共 {len(todos)} 项"
+                outcome["log_detail"] = f"todo_count={len(todos)}"
                 if todos != call["args"].get("todos"):
                     cleaned = preview_args("write_todos", {"todos": todos})
                     outcome["result"] += " · " + compact(format_todos(cleaned["todos"]), 200)
@@ -408,7 +409,7 @@ class ToolTraceMiddleware(AgentMiddleware):
 
 
 class ModelTraceMiddleware(AgentMiddleware):
-    """内层模型调用观测器：统计单次物理请求的延迟、上下文分类与真实 usage。"""
+    """统一准备模型请求、校验响应并记录单次调用的延迟、上下文与 usage。"""
 
     def __init__(
         self,
@@ -416,9 +417,12 @@ class ModelTraceMiddleware(AgentMiddleware):
         *,
         result: RunResult,
         principal: ChatPrincipal,
+        cfg: AppSettings,
     ) -> None:
         """初始化模型生命周期记录器。"""
         self.agent_name = agent_name
+        self.principal = principal
+        self.cfg = cfg
         self._trace = _TraceEmitter(agent_name, result=result, principal=principal)
 
     async def abefore_agent(self, state: AgentState, runtime: Runtime) -> None:
@@ -434,8 +438,8 @@ class ModelTraceMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
-        """在重试内层观测单次物理模型请求、首包延迟与真实 Token 消耗。"""
-        model_info = model_details(request.model)
+        """在重试内层完成请求转换、响应校验与单次物理调用观测。"""
+        model_info = model_details(request.model) + f" · max_attempts={self.cfg.agent.execution.model_retries + 1}"
         call_id = uuid4().hex
         async with self._trace.observe(
             phase="model",
@@ -443,6 +447,10 @@ class ModelTraceMiddleware(AgentMiddleware):
             call_id=call_id,
             detail=model_info,
         ) as outcome:
+            messages = await prepare_model_messages(
+                request.messages, workspace_root=self.principal.workspace_dir, cfg=self.cfg,
+            )
+            request = request.override(messages=messages)
             emit_context_metrics(
                 self.agent_name,
                 request.messages,
@@ -460,12 +468,26 @@ class ModelTraceMiddleware(AgentMiddleware):
             token = var_child_runnable_config.set(patch_config(config, callbacks=callbacks))
             try:
                 response = await handler(request)
+                for message in response.result:
+                    if not isinstance(message, AIMessage):
+                        continue
+                    try:
+                        validate_model_response(message)
+                    except Exception as exc:
+                        if message.usage_metadata is not None:
+                            exc.usage_metadata = message.usage_metadata
+                        raise
             except Exception as exc:
                 emit_usage_metrics(
                     self.agent_name,
                     getattr(exc, "usage_metadata", None),
                     call_id=call_id,
                 )
+                if isinstance(exc, ModelAPIError) and "image input is not supported" in str(exc).lower():
+                    raise ModelCapabilityError(
+                        "模型服务不支持图片输入，请修正多模态部署（如 mmproj），"
+                        "或将 agent.llm.input_modalities 配置为 [text] 后通过 review 分析图片"
+                    ) from exc
                 raise
             finally:
                 var_child_runnable_config.reset(token)
@@ -494,25 +516,3 @@ class ModelTraceMiddleware(AgentMiddleware):
                 details.append(model_result(message))
             outcome["detail"] = " · ".join(details)
             return response
-
-
-class ModelProtocolMiddleware(AgentMiddleware):
-    """在执行工具前拒绝截断或残缺的模型工具调用，并保留异常上的 usage 统计。"""
-
-    async def awrap_model_call(
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    ) -> ModelResponse:
-        """校验模型响应协议完整性；若截断或损坏则附带 usage 后抛出异常。"""
-        response = await handler(request)
-        for message in response.result:
-            if not isinstance(message, AIMessage):
-                continue
-            try:
-                validate_model_response(message)
-            except Exception as exc:
-                if message.usage_metadata is not None and not hasattr(exc, "usage_metadata"):
-                    setattr(exc, "usage_metadata", message.usage_metadata)
-                raise
-        return response

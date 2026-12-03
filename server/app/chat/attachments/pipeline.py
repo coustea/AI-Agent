@@ -1,4 +1,4 @@
-"""提问期附件预处理：原生图片输入、视觉描述缓存和文档检索。"""
+"""提问期附件预处理：保留图片原件引用，统一提取和检索文档文字。"""
 
 from __future__ import annotations
 
@@ -15,17 +15,15 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.chat.attachments import storage
-from app.chat.attachments.vision import get_vision_client
 from app.chat.middleware.tokens import AuxiliaryModelTokens
 from app.chat.model import RETRY_ERRORS, build_chat_model, configure_model_thinking
 from app.chat.prompt import AttachmentBlockInput, build_doc_planner_messages
 from app.chat.workspace import ChatPrincipal, UnsafePathError
 from app.config import AppSettings
-from app.logger import error_reason
+from app.logger import error_reason, log_exception
 from app.models import Attachment
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
-_IMAGE_DESCRIPTION_PREFIX = "[image-description:v1]\n"
 
 
 def _tokenize(text: str) -> list[str]:
@@ -172,10 +170,10 @@ async def plan_document_search(
                 raise ValueError("文档检索规划无效")
             return plan
     except Exception as exc:
-        logger.warning(
+        log_exception(exc,
             "文档检索规划失败 filename={} reason={}，改用本地关键词",
             filename,
-            error_reason(exc),
+            error_reason(exc), level="WARNING",
         )
 
     return SearchPlan(
@@ -269,53 +267,20 @@ async def _prepare_attachment(
         stored = path.relative_to(conversation_root).as_posix()
         block = replace(block, path=str(path), stored=stored)
         if not path.is_file():
+            logger.warning("附件原件缺失 attachment_id={} filename={} path={}", attachment.id, attachment.filename, path)
             return replace(
                 block,
                 status="original_missing",
                 body="附件原件不存在或不可读取。",
             ), None
-    except (UnsafePathError, OSError, ValueError):
+    except (UnsafePathError, OSError, ValueError) as exc:
+        log_exception(exc,
+            "附件路径不可用 attachment_id={} filename={}；原因：{}", attachment.id, attachment.filename, error_reason(exc), level="WARNING",
+        )
         return replace(block, status="read_failed", body="附件原件路径无效。"), None
 
     if attachment.kind == storage.KIND_IMAGE:
-        if cfg.agent.llm.supports_images:
-            return replace(
-                block,
-                body="图片原件可按附件路径复核。",
-                image_input=True,
-            ), None
-
-        # 仅复用新版通用描述，旧版按问题生成的图片答案会自动重新解析。
-        if attachment.text.startswith(_IMAGE_DESCRIPTION_PREFIX):
-            return replace(
-                block,
-                body=attachment.text.removeprefix(_IMAGE_DESCRIPTION_PREFIX),
-            ), None
-
-        if not cfg.agent.vision.model:
-            return replace(
-                block,
-                status="vision_unavailable",
-                body="当前模型不支持图片输入，且视觉模型未配置。",
-            ), None
-
-        try:
-            vision = get_vision_client(cfg.agent.vision)
-            data = await asyncio.to_thread(path.read_bytes)
-            description = await vision.analyze_image(data, attachment.mime, attachment.filename)
-            if not description.strip():
-                raise ValueError("视觉模型未返回有效内容")
-            cached_text = f"{_IMAGE_DESCRIPTION_PREFIX}{description}"
-            return replace(block, body=description), (cached_text, "")
-        except Exception as exc:
-            error = f"图片视觉解析失败（{type(exc).__name__}）"
-            logger.warning(
-                "图片视觉解析失败 att_id={} filename={} reason={}",
-                attachment.id,
-                attachment.filename,
-                error_reason(exc),
-            )
-            return replace(block, status="extraction_failed", body=error), ("", error)
+        return replace(block, body="图片原件保存在附件路径。"), None
 
     text, extract_error = attachment.text, attachment.extract_error
     update: tuple[str, str] | None = None
@@ -323,7 +288,10 @@ async def _prepare_attachment(
     if not text and not extract_error:
         try:
             data = await asyncio.to_thread(path.read_bytes)
-        except OSError:
+        except OSError as exc:
+            log_exception(exc,
+                "附件读取失败 attachment_id={} filename={}；原因：{}", attachment.id, attachment.filename, error_reason(exc), level="WARNING",
+            )
             return replace(block, status="read_failed", body="附件原件暂时不可读取。"), None
 
         try:
@@ -331,19 +299,22 @@ async def _prepare_attachment(
                 storage.extract_document_text,
                 attachment.ext,
                 data,
-                timeout=cfg.chat.document_extract_timeout,
             )
             update = (text, "")
-        except TimeoutExpired:
+        except TimeoutExpired as exc:
             extract_error = "文档转换超时，请稍后重试"
+            log_exception(exc,
+                "文档转换超时 attachment_id={} filename={} timeout={}s；影响：本轮附件无文本预览",
+                attachment.id, attachment.filename, storage.DEFAULT_DOC_EXTRACT_TIMEOUT, level="WARNING",
+            )
         except Exception as exc:
             extract_error = f"文档解析失败（{type(exc).__name__}）"
             update = ("", extract_error)
-            logger.warning(
-                "文档提取失败 att_id={} filename={} reason={}",
+            log_exception(exc,
+                "文档提取失败 attachment_id={} filename={} reason={}",
                 attachment.id,
                 attachment.filename,
-                error_reason(exc),
+                error_reason(exc), level="WARNING",
             )
 
     if extract_error:
@@ -420,6 +391,11 @@ async def prepare_attachments(
             attachment.text, attachment.extract_error = update
             session.add(attachment)
         prepared.append(block)
+        logger.info(
+            "附件准备完成 attachment_id={} filename={} kind={} status={} preview_chars={} cached={}",
+            attachment.id, attachment.filename, attachment.kind, block.status, len(block.body),
+            update is None and bool(attachment.text or attachment.extract_error),
+        )
 
     await session.flush()
     return prepared

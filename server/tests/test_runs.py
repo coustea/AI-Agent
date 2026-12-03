@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import AsyncIterator
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +15,6 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.chat import service as service_module
 from app.chat.context import PreparedTurn
 from app.chat.schemas import RunResult, AgentEvent
 from app.chat.service import AgentUnavailableError, ChatService, buffer_event
@@ -49,30 +47,6 @@ class CommandAgent:
         self.calls += 1
         result.final_message = AIMessage(content="已验证执行完成")
         yield "message", {"text": "已验证执行完成", "call_id": "m2"}
-
-
-async def test_run_deadline_reports_task_timeout_and_keeps_completed_files(
-    test_engine: Any, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """整轮达到时限时发布准确终态，并保留超时前已提交的文件。"""
-    cfg = service_module.settings
-    monkeypatch.setattr(service_module, "settings", replace(cfg, agent=replace(cfg.agent, execution=replace(cfg.agent.execution, run_timeout=0.3))))
-    agent = ScriptAgent()
-    agent.release = asyncio.Event()
-    async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
-        headers = await login(client)
-        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
-        accepted = await client.post(
-            f"/api/v1/conversations/{conv}/runs", headers=headers, json={"content": "生成文件后等待"},
-        )
-        run_id = accepted.json()["data"]["id"]
-        events = parse_sse((await client.get(f"/api/v1/runs/{run_id}/events", headers=headers)).text)
-        error = next(data["message"] for name, data in events if name == "error")
-        assert "本轮任务超过 0.3 秒时限" in error
-        assert events[-1][1]["status"] == "failed"
-        assert next(temp_roots[0].rglob("output/demo.md")).read_text().startswith("# Demo")
-        run = (await client.get(f"/api/v1/runs/{run_id}", headers=headers)).json()["data"]
-        assert run["status"] == "failed" and run["error"] == error
 
 
 async def test_run_passes_configured_environment_to_shell(

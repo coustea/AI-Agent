@@ -518,14 +518,7 @@ class _ShellBackend(_FileBackend, LocalShellBackend):
                     await process.wait()
                 if reader is not None:
                     await reader
-                if deadline.expired():
-                    error = sys.exception()
-                    if error is not None:
-                        captured = output.decode("utf-8", errors="replace")
-                        head, tail = captured[:400], captured[-400:]
-                        excerpt = captured if len(captured) <= 800 else head + "\n…\n" + tail
-                        error.add_note("命令：" + command[:300])
-                        error.add_note("已有输出：\n" + excerpt)
+
             finally:
                 log.close()
                 try:

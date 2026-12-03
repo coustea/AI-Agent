@@ -15,16 +15,15 @@ from langchain_core.tools import BaseTool
 from app.chat.agent import AgentRunContext
 from app.chat.middleware.context import RequestContextEditingMiddleware, ToolHistoryEdit
 from app.chat.middleware.filesystem import WorkspaceFilesystemMiddleware
-from app.chat.middleware.multimodal import MultimodalInputMiddleware
 from app.chat.middleware.summary import build_summary_middleware
 from app.chat.middleware.tool_result import build_tool_error_middleware
 from app.chat.middleware.trace import (
-    ModelProtocolMiddleware,
     ModelTraceMiddleware,
     ToolTraceMiddleware,
 )
 from app.chat.model import RETRY_ERRORS
 from app.chat.prompt import join_blocks, load_prompt
+from app.chat.tools.vision import review
 
 
 def build_explorer_agent(
@@ -43,7 +42,10 @@ def build_explorer_agent(
     readonly_backend = run_ctx.backend.for_subagent(run_ctx.principal, readonly=True)
     summary_backend = run_ctx.backend.for_subagent(run_ctx.principal, readonly=False)
 
-    tools: list[BaseTool] = [web_search] if web_search is not None else []
+    tools: list[BaseTool] = [
+        item for item in (web_search, review if cfg.agent.vision.model else None)
+        if item is not None
+    ]
 
     middleware: list[AgentMiddleware] = [
         ModelCallLimitMiddleware(
@@ -86,17 +88,12 @@ def build_explorer_agent(
             retry_on=RETRY_ERRORS,
             on_failure="error",
         ),
-        MultimodalInputMiddleware(
-            workspace_root=run_ctx.principal.workspace_dir,
-            max_image_bytes=cfg.chat.max_attachment_bytes,
-            enabled=cfg.agent.llm.supports_images,
-        ),
         ModelTraceMiddleware(
             "explorer",
             result=run_ctx.result,
             principal=run_ctx.principal,
+            cfg=cfg,
         ),
-        ModelProtocolMiddleware(),
         ModelRefusalMiddleware(),
     ]
 
