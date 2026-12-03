@@ -218,14 +218,20 @@ export function useChat() {
     }
   }, [abortStream, activateConversation]);
 
-  const renameConversation = useCallback(async (id: string, title: string) => {
+  const renameConversation = useCallback(async (id: string, title: string): Promise<boolean> => {
     const trimmed = title.trim();
-    if (!trimmed) return;
-    await api.renameConversation(id, trimmed);
-    setConversations((prev) =>
-      prev.map((c) => (c.id === id ? { ...c, title: trimmed } : c)),
-    );
-    toast.success("已更新会话标题");
+    if (!trimmed) return false;
+    try {
+      await api.renameConversation(id, trimmed);
+      setConversations((prev) =>
+        prev.map((c) => (c.id === id ? { ...c, title: trimmed } : c)),
+      );
+      toast.success("已更新会话标题");
+      return true;
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "重命名会话失败");
+      return false;
+    }
   }, []);
 
   const deleteConversation = useCallback(
@@ -439,9 +445,11 @@ export function useChat() {
 
         if (ctrl.signal.aborted) return true;
         if (!receivedDone) throw new Error(streamError);
-        await loadMessages(convId);
-        await loadConversations(false);
-        await refreshOutputs(convId, true);
+        await Promise.all([
+          loadMessages(convId),
+          loadConversations(false),
+          refreshOutputs(convId, true),
+        ]);
         return true;
       } catch (err) {
         if (ctrl.signal.aborted) return true;
@@ -601,7 +609,6 @@ export function useChat() {
         return;
       }
 
-      const snapshot: ChatMessageItem = targetMsg;
       setMessages((prev) =>
         prev.map((m) =>
           m.clientId === assistantClientId
@@ -632,13 +639,22 @@ export function useChat() {
             signal,
           ),
         {
-          restoreOnPreOpenError: snapshot,
+          restoreOnPreOpenError: targetMsg,
           fallbackError: "重新生成失败",
         },
       );
     },
     [runAssistantStream, sendMessage, streaming],
   );
+
+  const clearOutputNewFlag = useCallback((path: string): void => {
+    setNewOutputPaths((current) => {
+      if (!current.has(path)) return current;
+      const next = new Set(current);
+      next.delete(path);
+      return next;
+    });
+  }, []);
 
   const activeConversation = conversations.find((c) => c.id === activeId) ?? null;
 
@@ -655,11 +671,7 @@ export function useChat() {
     outputError,
     refreshOutputs,
     newOutputPaths,
-    clearOutputNewFlag: (path: string): void => setNewOutputPaths(current => {
-      const next = new Set(current);
-      next.delete(path);
-      return next;
-    }),
+    clearOutputNewFlag,
     enableThinking,
     setEnableThinking,
     selectConversation,

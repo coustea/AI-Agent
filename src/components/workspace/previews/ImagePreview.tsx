@@ -22,8 +22,8 @@ export default function ImagePreview({ src, alt, surface = "default" }: ImagePre
   return (
     <div
       className={cn(
-        "h-full w-full overflow-hidden rounded-xl border border-border",
-        surface === "light" ? "diagram-light-surface" : "bg-sidebar",
+        "h-full w-full overflow-hidden",
+        surface === "light" ? "diagram-light-surface" : "bg-sidebar/60",
       )}
     >
       <Lightbox

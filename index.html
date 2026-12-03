@@ -4,6 +4,9 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#FAF9F6" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#1A1A18" media="(prefers-color-scheme: dark)" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <script>
       try {
         var s = localStorage.getItem("color-scheme");
@@ -13,7 +16,7 @@
         document.documentElement.classList.toggle("dark", isDark);
       } catch (e) {}
     </script>
-    <title>Mentorly — 学习智能体工作台</title>
+    <title>Mentorly — 私人研习工作台</title>
   </head>
   <body>
     <div id="root"></div>

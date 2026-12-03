@@ -26,34 +26,21 @@ export function DropdownMenuContent({
   );
 }
 
+const MENU_ITEM_CLASS =
+  "relative flex cursor-pointer select-none items-center rounded-lg px-2.5 py-1.5 text-xs outline-none transition-colors focus:bg-muted data-[disabled]:pointer-events-none data-[disabled]:opacity-50";
+
 export function DropdownMenuItem({
   className,
   ...props
 }: React.ComponentProps<typeof DropdownPrimitive.Item>) {
-  return (
-    <DropdownPrimitive.Item
-      className={cn(
-        "relative flex cursor-pointer select-none items-center rounded-lg px-2.5 py-1.5 text-xs outline-none transition-colors focus:bg-muted data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
-        className,
-      )}
-      {...props}
-    />
-  );
+  return <DropdownPrimitive.Item className={cn(MENU_ITEM_CLASS, className)} {...props} />;
 }
 
 export function DropdownMenuRadioItem({
   className,
   ...props
 }: React.ComponentProps<typeof DropdownPrimitive.RadioItem>) {
-  return (
-    <DropdownPrimitive.RadioItem
-      className={cn(
-        "relative flex cursor-pointer select-none items-center rounded-lg px-2.5 py-1.5 text-xs outline-none transition-colors focus:bg-muted data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
-        className,
-      )}
-      {...props}
-    />
-  );
+  return <DropdownPrimitive.RadioItem className={cn(MENU_ITEM_CLASS, className)} {...props} />;
 }
 
 export function DropdownMenuLabel({

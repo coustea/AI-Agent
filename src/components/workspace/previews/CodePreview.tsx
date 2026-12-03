@@ -70,7 +70,7 @@ export default function CodePreview({ code, filename }: CodePreviewProps) {
   }, [langExtension]);
 
   return (
-    <div className="relative h-full overflow-hidden rounded-xl border border-border bg-card">
+    <div className="relative h-full overflow-hidden bg-card">
       <div className="absolute top-2 right-3 z-10 rounded-md border border-border bg-card/90 backdrop-blur-xs">
         <CopyButton text={code} label="复制代码" />
       </div>

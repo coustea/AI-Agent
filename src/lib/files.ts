@@ -179,6 +179,41 @@ export function formatElapsed(ms?: number): string {
   return `${(ms / 1000).toFixed(1)} s`;
 }
 
+const INT_FMT = new Intl.NumberFormat("zh-CN");
+const SHORT_DATETIME_FMT = new Intl.DateTimeFormat("zh-CN", {
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+const SHORT_TIME_FMT = new Intl.DateTimeFormat("zh-CN", {
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+export function formatInteger(value: number): string {
+  return INT_FMT.format(value);
+}
+
+export function formatShortDateTime(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : SHORT_DATETIME_FMT.format(d);
+}
+
+export function formatShortTime(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : SHORT_TIME_FMT.format(d);
+}
+
+export function triggerFileDownload(url: string, filename: string): void {
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
 async function fetchAuthenticated(url: string, signal?: AbortSignal): Promise<Response> {
   const res = await fetch(url, { headers: authHeaders(), signal });
   if (!res.ok) {
@@ -198,11 +233,6 @@ export async function fetchAuthenticatedText(url: string, signal?: AbortSignal):
 export async function downloadAuthenticatedFile(url: string, filename: string): Promise<void> {
   const blob = await fetchAuthenticatedBlob(url);
   const objectUrl = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = objectUrl;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
+  triggerFileDownload(objectUrl, filename);
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }

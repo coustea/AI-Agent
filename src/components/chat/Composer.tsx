@@ -188,10 +188,10 @@ export function Composer({
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
         className={cn(
-          "composer-surface relative mx-auto w-full max-w-[760px] rounded-2xl border bg-elevated transition-colors",
+          "composer-surface relative mx-auto w-full max-w-[768px] rounded-[24px] border bg-elevated transition-colors",
           dragging
-            ? "border-foreground bg-sidebar"
-            : "border-border focus-within:border-foreground/40",
+            ? "border-accent bg-sidebar"
+            : "border-border/90 focus-within:border-foreground/30 focus-within:ring-2 focus-within:ring-ring/15",
         )}
       >
         {attachments.length > 0 && (
@@ -254,7 +254,7 @@ export function Composer({
               type="button"
               disabled={uploadingCount > 0 || attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE}
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-45"
+              className="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-45"
             >
               {uploadingCount > 0 ? (
                 <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
@@ -263,7 +263,7 @@ export function Composer({
               )}
               <span>
                 {uploadingCount > 0
-                  ? `上传中 (${uploadingCount})`
+                  ? `上传中 (${uploadingCount})…`
                   : attachments.length > 0
                     ? `附件 ${attachments.length}/${MAX_ATTACHMENTS_PER_MESSAGE}`
                     : "添加附件"}
@@ -276,9 +276,9 @@ export function Composer({
               title={enableThinking ? "已开启深度思考（点击关闭）" : "点击开启深度思考"}
               onClick={onToggleThinking}
               className={cn(
-                "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-colors",
+                "inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs transition-colors",
                 enableThinking
-                  ? "border-foreground/30 bg-muted font-medium text-foreground"
+                  ? "border-accent/25 bg-accent-soft font-medium text-accent"
                   : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground",
               )}
             >
@@ -290,7 +290,7 @@ export function Composer({
               type="button"
               title="切换工作区产物面板"
               onClick={onOpenWorkspace}
-              className="hidden h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground sm:inline-flex"
+              className="hidden h-8 items-center gap-1.5 rounded-full px-3 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground sm:inline-flex"
             >
               <FolderOpen className="size-3.5" aria-hidden="true" />
               <span>工作区</span>
@@ -316,7 +316,7 @@ export function Composer({
                 type="button"
                 onClick={onStop}
                 aria-label="停止生成"
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-foreground bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted"
+                className="interactive-press inline-flex h-8 items-center gap-1.5 rounded-full bg-foreground px-3 text-xs font-medium text-background hover:opacity-90"
               >
                 <Square className="size-3 fill-current" aria-hidden="true" />
                 <span>停止</span>
@@ -326,7 +326,7 @@ export function Composer({
                 type="submit"
                 disabled={!canSend}
                 aria-label="发送消息"
-                className="inline-flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground transition-colors hover:bg-primary/90 disabled:pointer-events-none disabled:opacity-30"
+                className="interactive-press inline-flex size-8 items-center justify-center rounded-full bg-primary text-primary-foreground hover:bg-primary/90 disabled:pointer-events-none disabled:opacity-30"
               >
                 <ArrowUp className="size-4" aria-hidden="true" />
               </button>

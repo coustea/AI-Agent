@@ -27,8 +27,7 @@
     </filter>
   </defs>
 
-  <!-- 背景底板 -->
-  <rect x="10" y="10" width="720" height="360" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" filter="url(#cardShadow)"/>
+  <!-- 无外框透明画布，各行报文格直接排布呈现 -->
 
   <!-- 标尺刻度 0 - 31 位 -->
   <g font-family="ui-monospace, monospace" font-size="11" fill="#64748b" text-anchor="middle">

@@ -8,6 +8,7 @@ import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
+import { formatShortTime } from "@/lib/files";
 import { cn } from "@/lib/utils";
 import type { LearnerProfileUpdatePayload, LearningStyle, ProficiencyLevel } from "@/types/api";
 
@@ -71,6 +72,8 @@ function TagInput({
       <div className="flex gap-1.5">
         <Input
           id={id}
+          name={id}
+          autoComplete="off"
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
@@ -82,7 +85,14 @@ function TagInput({
           placeholder={placeholder}
           className="h-8 border-input text-xs"
         />
-        <Button type="button" variant="outline" size="sm" onClick={add} className="h-8 shrink-0 px-2.5 text-xs">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          aria-label={`添加${label}`}
+          onClick={add}
+          className="h-8 shrink-0 px-2.5 text-xs"
+        >
           <Plus className="size-3.5" aria-hidden="true" />
         </Button>
       </div>
@@ -162,14 +172,14 @@ export function LearnerProfileSheet({ open, onOpenChange }: LearnerProfileSheetP
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-[460px]">
-        <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-4">
+        <div className="flex h-12 shrink-0 items-center justify-between border-b border-border/70 px-4">
           <div className="flex items-center gap-2">
-            <Brain className="size-4 text-foreground" aria-hidden="true" />
-            <SheetTitle className="text-sm font-semibold">学习画像与长期记忆</SheetTitle>
+            <Brain className="size-4 text-accent" aria-hidden="true" />
+            <SheetTitle className="font-serif text-[15px] font-semibold">学习画像与长期记忆</SheetTitle>
           </div>
-          {updatedAt && (
-            <span className="font-mono text-[11px] text-muted-foreground">
-              {new Date(updatedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })} 同步
+          {formatShortTime(updatedAt) && (
+            <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+              {formatShortTime(updatedAt)} 同步
             </span>
           )}
         </div>
@@ -193,7 +203,7 @@ export function LearnerProfileSheet({ open, onOpenChange }: LearnerProfileSheetP
                 </TabsList>
               </div>
 
-              <div className="min-h-0 flex-1 overflow-y-auto thin-scrollbar">
+              <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain thin-scrollbar">
                 <TabsContent value="profile" className="m-0 space-y-4 p-4">
                   <div className="space-y-1.5">
                     <Label htmlFor="lp-bg" className="text-xs font-medium">
@@ -201,10 +211,12 @@ export function LearnerProfileSheet({ open, onOpenChange }: LearnerProfileSheetP
                     </Label>
                     <Input
                       id="lp-bg"
+                      name="background"
+                      autoComplete="off"
                       maxLength={200}
                       value={form.background}
                       onChange={(e) => setForm((f) => ({ ...f, background: e.target.value }))}
-                      placeholder="例如：计算机专业大三 / 后端开发转 AI 工程"
+                      placeholder="例如：计算机专业大三 / 后端开发转 AI 工程…"
                       className="h-9 border-input text-xs"
                     />
                   </div>
@@ -215,27 +227,30 @@ export function LearnerProfileSheet({ open, onOpenChange }: LearnerProfileSheetP
                     </Label>
                     <textarea
                       id="lp-goal"
+                      name="learning_goal"
+                      autoComplete="off"
                       rows={3}
                       maxLength={1000}
                       value={form.learning_goal}
                       onChange={(e) => setForm((f) => ({ ...f, learning_goal: e.target.value }))}
-                      placeholder="例如：两个月内攻克操作系统与计算机网络 408 核心考点，并能手写代码复现"
-                      className="w-full resize-none rounded-md border border-input bg-background px-3 py-2 text-xs leading-relaxed text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
+                      placeholder="例如：两个月内攻克操作系统与计算机网络 408 核心考点，并能手写代码复现…"
+                      className="w-full resize-none rounded-md border border-input bg-background px-3 py-2 text-xs leading-relaxed text-foreground placeholder:text-muted-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
                     />
                   </div>
 
-                  <div className="space-y-1.5">
-                    <Label className="text-xs font-medium">当前基础水平</Label>
+                  <fieldset className="space-y-1.5">
+                    <legend className="text-xs font-medium text-foreground">当前基础水平</legend>
                     <div className="grid grid-cols-3 gap-2">
                       {LEVEL_OPTIONS.map((opt) => (
                         <button
                           key={opt.value}
                           type="button"
+                          aria-pressed={form.proficiency_level === opt.value}
                           onClick={() => setForm((f) => ({ ...f, proficiency_level: opt.value }))}
                           className={cn(
                             "rounded-lg border p-2 text-left transition-colors",
                             form.proficiency_level === opt.value
-                              ? "border-foreground bg-muted font-medium"
+                              ? "border-accent bg-accent-soft font-medium"
                               : "border-border hover:bg-muted/50",
                           )}
                         >
@@ -244,20 +259,21 @@ export function LearnerProfileSheet({ open, onOpenChange }: LearnerProfileSheetP
                         </button>
                       ))}
                     </div>
-                  </div>
+                  </fieldset>
 
-                  <div className="space-y-1.5">
-                    <Label className="text-xs font-medium">偏好教学风格</Label>
+                  <fieldset className="space-y-1.5">
+                    <legend className="text-xs font-medium text-foreground">偏好教学风格</legend>
                     <div className="grid grid-cols-2 gap-2">
                       {STYLE_OPTIONS.map((opt) => (
                         <button
                           key={opt.value}
                           type="button"
+                          aria-pressed={form.learning_style === opt.value}
                           onClick={() => setForm((f) => ({ ...f, learning_style: opt.value }))}
                           className={cn(
                             "rounded-lg border p-2.5 text-left transition-colors",
                             form.learning_style === opt.value
-                              ? "border-foreground bg-muted font-medium"
+                              ? "border-accent bg-accent-soft font-medium"
                               : "border-border hover:bg-muted/50",
                           )}
                         >
@@ -266,12 +282,12 @@ export function LearnerProfileSheet({ open, onOpenChange }: LearnerProfileSheetP
                         </button>
                       ))}
                     </div>
-                  </div>
+                  </fieldset>
 
                   <TagInput
                     id="lp-langs"
                     label="熟悉 / 偏好编程语言"
-                    placeholder="输入语言后回车，如 Python、Go、C++"
+                    placeholder="输入语言后回车，如 Python、Go、C++…"
                     items={form.preferred_languages}
                     onChange={(next) => setForm((f) => ({ ...f, preferred_languages: next }))}
                   />
@@ -279,15 +295,15 @@ export function LearnerProfileSheet({ open, onOpenChange }: LearnerProfileSheetP
                   <TagInput
                     id="lp-weak"
                     label="薄弱知识点"
-                    placeholder="输入知识点后回车，如 TCP 拥塞控制、B+树"
+                    placeholder="输入知识点后回车，如 TCP 拥塞控制、B+树…"
                     items={form.weak_points}
                     onChange={(next) => setForm((f) => ({ ...f, weak_points: next }))}
                   />
                 </TabsContent>
 
                 <TabsContent value="memory" className="m-0 space-y-3 p-4">
-                  <div className="flex items-start gap-2 rounded-lg border border-border/80 bg-muted/40 p-3 text-[11.5px] leading-relaxed text-muted-foreground">
-                    <Sparkles className="mt-0.5 size-3.5 shrink-0 text-foreground" aria-hidden="true" />
+                  <div className="flex items-start gap-2 rounded-lg border border-border/80 bg-accent-soft/50 p-3 text-[11.5px] leading-relaxed text-muted-foreground">
+                    <Sparkles className="mt-0.5 size-3.5 shrink-0 text-accent" aria-hidden="true" />
                     <span>
                       此处内容与 Agent 的 <code className="font-mono text-foreground">/memory/AGENTS.md</code> 实时双向同步。
                       对话中 TutorAgent 发现你的新偏好或纠错时会自动追加到下方，你也可以随时手动编辑。
@@ -300,12 +316,15 @@ export function LearnerProfileSheet({ open, onOpenChange }: LearnerProfileSheetP
                     </Label>
                     <textarea
                       id="lp-notes"
+                      name="memory_notes"
+                      autoComplete="off"
+                      spellCheck={false}
                       rows={15}
                       maxLength={8000}
                       value={form.memory_notes}
                       onChange={(e) => setForm((f) => ({ ...f, memory_notes: e.target.value }))}
-                      placeholder="- 偏好用 Python 3.13 代码举例&#10;- 讲解算法时先画状态转移表再写代码"
-                      className="w-full resize-y rounded-lg border border-input bg-background p-3 font-mono text-xs leading-relaxed text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
+                      placeholder="- 偏好用 Python 3.13 代码举例&#10;- 讲解算法时先画状态转移表再写代码…"
+                      className="w-full resize-y rounded-lg border border-input bg-background p-3 font-mono text-xs leading-relaxed text-foreground placeholder:text-muted-foreground focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
                     />
                   </div>
                 </TabsContent>
@@ -322,7 +341,7 @@ export function LearnerProfileSheet({ open, onOpenChange }: LearnerProfileSheetP
                 ) : (
                   <Save className="size-3.5" aria-hidden="true" />
                 )}
-                <span>保存并同步</span>
+                <span>{saving ? "保存中…" : "保存并同步"}</span>
               </Button>
             </div>
           </form>

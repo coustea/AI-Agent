@@ -26,6 +26,7 @@ import {
 
 import { CopyButton } from "@/components/chat/CopyButton";
 import { formatBytes, formatElapsed } from "@/lib/files";
+import { formatAgentLabel } from "@/lib/messageBlocks";
 import { cn } from "@/lib/utils";
 import type { ToolStep } from "@/types/api";
 
@@ -49,11 +50,6 @@ const TOOL_META: Record<string, ToolMeta> = {
   web_search: { shortName: "WebSearch", verb: "联网搜索", icon: Globe },
   review: { shortName: "Review", verb: "图像审阅", icon: Eye },
   task: { shortName: "SubAgent", verb: "委派子代理", icon: Bot },
-};
-
-const AGENT_LABELS: Record<string, string> = {
-  explorer: "Explorer",
-  worker: "Worker",
 };
 
 function getToolMeta(name: string): ToolMeta & { runningVerb: string } {
@@ -168,7 +164,49 @@ function ToolRailRow({
       ? Math.max(step.elapsedMs ?? 0, now - step.startedAt)
       : step.elapsedMs;
 
-  const agentBadge = step.agent !== "tutor" ? (AGENT_LABELS[step.agent] ?? step.agent) : null;
+  const agentBadge = step.agent !== "tutor" ? formatAgentLabel(step.agent) : null;
+
+  const headerContent = (
+    <>
+      <ToolIcon className="mt-0.5 size-3.5 shrink-0 self-center text-muted-foreground" aria-hidden="true" />
+      <span className="shrink-0 font-medium text-foreground/90">{meta.verb}</span>
+      {agentBadge && (
+        <span className="shrink-0 rounded border border-border bg-muted/70 px-1.5 py-px font-mono text-[10px] font-medium text-muted-foreground">
+          {agentBadge}
+        </span>
+      )}
+      {target && (
+        <span
+          title={target}
+          className={cn(
+            "min-w-0 flex-1 truncate text-[12.5px] text-muted-foreground",
+            step.name !== "web_search" && step.name !== "write_todos" && step.name !== "review" && "font-mono",
+          )}
+        >
+          {target}
+        </span>
+      )}
+      <span className="ml-auto flex shrink-0 items-center gap-1 font-mono text-[11.5px] tabular-nums text-muted-foreground">
+        {step.status === "running" ? (
+          <span className={liveElapsedMs !== undefined ? "" : "font-sans"}>
+            {liveElapsedMs !== undefined ? formatElapsed(liveElapsedMs) : "运行中…"}
+          </span>
+        ) : step.status === "failed" ? (
+          <span className="font-sans text-destructive">失败</span>
+        ) : step.status === "cancelled" ? (
+          <span className="font-sans">已取消</span>
+        ) : step.elapsedMs !== undefined ? (
+          <span>{formatElapsed(step.elapsedMs)}</span>
+        ) : null}
+        {hasOutputBlock &&
+          (expanded ? (
+            <ChevronDown className="size-3 opacity-60 transition-opacity group-hover/step:opacity-100" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="size-3 opacity-45 transition-opacity group-hover/step:opacity-100" aria-hidden="true" />
+          ))}
+      </span>
+    </>
+  );
 
   return (
     <div className="relative pl-4">
@@ -177,63 +215,30 @@ function ToolRailRow({
         className="absolute top-[5px] -left-[5.5px] flex size-[10px] items-center justify-center rounded-full bg-background"
       >
         {step.status === "running" ? (
-          <Loader2 className="size-2.5 animate-spin text-foreground" />
+          <Loader2 className="size-2.5 animate-spin text-accent" />
         ) : step.status === "failed" ? (
           <CircleAlert className="size-2.5 text-destructive" />
         ) : step.status === "cancelled" ? (
           <Circle className="size-2.5 text-muted-foreground" />
         ) : (
-          <Check className="size-2.5 text-muted-foreground" />
+          <Check className="size-2.5 text-foreground/65" />
         )}
       </span>
 
-      <button
-        type="button"
-        disabled={!hasOutputBlock}
-        onClick={() => hasOutputBlock && setExpanded((v) => !v)}
-        className={cn(
-          "group/step flex w-full items-baseline gap-1.5 py-0.5 text-left text-[13px] leading-snug transition-colors",
-          hasOutputBlock ? "cursor-pointer hover:text-foreground" : "cursor-default",
-        )}
-      >
-        <ToolIcon className="mt-0.5 size-3.5 shrink-0 self-center text-muted-foreground" aria-hidden="true" />
-        <span className="shrink-0 font-medium text-foreground/90">{meta.verb}</span>
-        {agentBadge && (
-          <span className="shrink-0 rounded border border-border bg-muted/70 px-1.5 py-px font-mono text-[10px] font-medium text-muted-foreground">
-            {agentBadge}
-          </span>
-        )}
-        {target && (
-          <span
-            title={target}
-            className={cn(
-              "min-w-0 flex-1 truncate text-[12.5px] text-muted-foreground",
-              step.name !== "web_search" && step.name !== "write_todos" && step.name !== "review" && "font-mono",
-            )}
-          >
-            {target}
-          </span>
-        )}
-        <span className="ml-auto flex shrink-0 items-center gap-1 font-mono text-[11.5px] tabular-nums text-muted-foreground">
-          {step.status === "running" ? (
-            <span className={liveElapsedMs !== undefined ? "" : "font-sans"}>
-              {liveElapsedMs !== undefined ? formatElapsed(liveElapsedMs) : "运行中"}
-            </span>
-          ) : step.status === "failed" ? (
-            <span className="font-sans text-destructive">失败</span>
-          ) : step.status === "cancelled" ? (
-            <span className="font-sans">已取消</span>
-          ) : step.elapsedMs !== undefined ? (
-            <span>{formatElapsed(step.elapsedMs)}</span>
-          ) : null}
-          {hasOutputBlock &&
-            (expanded ? (
-              <ChevronDown className="size-3 opacity-60 transition-opacity group-hover/step:opacity-100" aria-hidden="true" />
-            ) : (
-              <ChevronRight className="size-3 opacity-45 transition-opacity group-hover/step:opacity-100" aria-hidden="true" />
-            ))}
-        </span>
-      </button>
+      {hasOutputBlock ? (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+          className="group/step flex w-full cursor-pointer items-baseline gap-1.5 py-0.5 text-left text-[13px] leading-snug transition-colors hover:text-foreground"
+        >
+          {headerContent}
+        </button>
+      ) : (
+        <div className="flex w-full items-baseline gap-1.5 py-0.5 text-left text-[13px] leading-snug">
+          {headerContent}
+        </div>
+      )}
 
       {todos && (
         <ul className="mt-1.5 space-y-1 text-[12.5px]">
@@ -243,9 +248,9 @@ function ToolRailRow({
             return (
               <li key={`${item.content}-${i}`} className="flex items-start gap-1.5">
                 {done ? (
-                  <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-foreground" aria-hidden="true" />
+                  <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-foreground/65" aria-hidden="true" />
                 ) : inProgress ? (
-                  <Loader2 className="mt-0.5 size-3.5 shrink-0 animate-spin text-foreground" aria-hidden="true" />
+                  <Loader2 className="mt-0.5 size-3.5 shrink-0 animate-spin text-accent" aria-hidden="true" />
                 ) : (
                   <Circle className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                 )}
@@ -269,7 +274,7 @@ function ToolRailRow({
       {expanded && detailText && (
         <div
           className={cn(
-            "relative mt-1.5 mb-1 overflow-hidden rounded-lg border bg-sidebar/80",
+            "relative mt-1.5 mb-1 overflow-hidden rounded-xl border bg-card",
             step.status === "failed" ? "border-destructive/40 bg-destructive-subtle/40" : "border-border/80",
           )}
         >
@@ -359,7 +364,7 @@ export function ToolExecutionLedger({ steps }: { steps: ToolStep[] }) {
       >
         {activeStep ? (
           <>
-            <Loader2 className="size-3.5 shrink-0 animate-spin text-foreground" aria-hidden="true" />
+            <Loader2 className="size-3.5 shrink-0 animate-spin text-accent" aria-hidden="true" />
             <span className="shrink-0 font-medium text-foreground">{activeVerb}</span>
             {activeTarget && (
               <span className="truncate font-mono text-[12.5px] text-muted-foreground">

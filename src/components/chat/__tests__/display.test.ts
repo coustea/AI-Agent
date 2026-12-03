@@ -73,6 +73,8 @@ describe("display components SSR rendering", () => {
     expect(html).toContain("已完成任务");
     expect(html).toContain("进行中任务");
     expect(html).toContain("待办任务");
+    expect(html).toContain('aria-expanded="true"');
+    expect(html).not.toContain('disabled=""');
   });
 
   it("renders GFM callouts and SVG diagram states cleanly", () => {
@@ -95,10 +97,36 @@ describe("display components SSR rendering", () => {
 
     const completeSvgHtml = renderToStaticMarkup(
       createElement(MarkdownContent, {
-        content: "```svg\n<svg viewBox=\"0 0 100 100\"><rect width=\"10\" height=\"10\"/></svg>\n```",
+        content: "```svg\n<svg viewBox=\"0 0 200 100\"><rect width=\"10\" height=\"10\"/></svg>\n```",
       }),
     );
-    expect(completeSvgHtml).toContain("SVG 图解");
+    expect(completeSvgHtml).toContain('aria-label="SVG 图解"');
+    expect(completeSvgHtml).toContain("aspect-ratio:200 / 100");
+    expect(completeSvgHtml).toContain("复制 SVG 源码");
+
+    const streamingMermaidHtml = renderToStaticMarkup(
+      createElement(MarkdownContent, {
+        streaming: true,
+        content: "```mermaid\ngraph TD\n  A-->B",
+      }),
+    );
+    expect(streamingMermaidHtml).toContain('aria-label="Mermaid 图解"');
+    expect(streamingMermaidHtml).toContain("正在绘制矢量图解");
+
+    const completeMermaidHtml = renderToStaticMarkup(
+      createElement(MarkdownContent, {
+        content: "```mermaid\ngraph TD\n  A-->B\n```",
+      }),
+    );
+    expect(completeMermaidHtml).toContain('aria-label="Mermaid 图解"');
+
+    const streamingListHtml = renderToStaticMarkup(
+      createElement(MarkdownContent, {
+        streaming: true,
+        content: "1. **重定向**：实现 `ls > output.txt`",
+      }),
+    );
+    expect(streamingListHtml).not.toContain("--streamdown-caret");
   });
 
   it("renders ContextUsageBadge with aligned 72% / 85% thresholds", () => {

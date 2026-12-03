@@ -4,7 +4,7 @@ interface BrandMarkProps {
   className?: string;
 }
 
-/** 极简几何星芒图标，致敬 Claude Code 终端徽记，严格纯黑白单色渲染 */
+/** 展卷书页几何印记，单色矢量渲染，适配明暗双主题 */
 export function BrandMark({ className }: BrandMarkProps) {
   return (
     <svg
@@ -14,10 +14,18 @@ export function BrandMark({ className }: BrandMarkProps) {
       className={cn("size-4 shrink-0", className)}
     >
       <path
-        d="M12 2.5V21.5M2.5 12H21.5M5.3 5.3L18.7 18.7M18.7 5.3L5.3 18.7"
+        d="M4.5 6.2C4.5 5.1 5.4 4.2 6.5 4.2H10.5C11.33 4.2 12 4.87 12 5.7V19.2C11.15 18.2 9.85 17.6 8.3 17.6H5.5C4.95 17.6 4.5 17.15 4.5 16.6V6.2Z"
         stroke="currentColor"
-        strokeWidth="2.1"
+        strokeWidth="1.75"
         strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M19.5 6.2C19.5 5.1 18.6 4.2 17.5 4.2H13.5C12.67 4.2 12 4.87 12 5.7V19.2C12.85 18.2 14.15 17.6 15.7 17.6H18.5C19.05 17.6 19.5 17.15 19.5 16.6V6.2Z"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
       />
     </svg>
   );

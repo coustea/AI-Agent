@@ -231,7 +231,6 @@ export interface ChatMessageItem extends Omit<Message, "blocks" | "status"> {
   elapsedMs?: number;
   cachedTokens?: number;
   modelCalls?: number;
-  usage?: UsageEventData["cumulative_usage"];
   localOnly?: boolean;
   progress?: Record<string, ProgressEventData>;
 }

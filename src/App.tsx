@@ -14,7 +14,7 @@ import { ArtifactPreviewDialog } from "@/components/workspace/ArtifactPreviewDia
 import { WorkspacePanel } from "@/components/workspace/WorkspacePanel";
 import { AuthProvider, useAuth } from "@/hooks/useAuth";
 import { useChat } from "@/hooks/useChat";
-import { useDocumentDarkMode, useTheme } from "@/hooks/useTheme";
+import { useTheme } from "@/hooks/useTheme";
 import type { Attachment, PreviewableFile, WorkspaceFile } from "@/types/api";
 
 const TOAST_CLASS_NAMES = {
@@ -25,8 +25,7 @@ const TOAST_CLASS_NAMES = {
 
 function WorkspaceApp() {
   const { user, logout } = useAuth();
-  const { theme, setTheme } = useTheme();
-  const isDark = useDocumentDarkMode();
+  const { theme, isDark, setTheme } = useTheme();
   const [draft, setDraft] = useState("");
   const [pendingAttachments, setPendingAttachments] = useState<Attachment[]>([]);
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
@@ -51,7 +50,7 @@ function WorkspaceApp() {
   }, []);
 
   const chat = useChat();
-  const { activeId, createConversation } = chat;
+  const { activeId, createConversation, retryMessage, clearOutputNewFlag } = chat;
 
   const ensureConversationId = useCallback(async () => {
     if (activeId) return activeId;
@@ -73,9 +72,20 @@ function WorkspaceApp() {
   };
 
   const handleOpenPreview = (file: WorkspaceFile) => {
-    chat.clearOutputNewFlag(file.path);
+    clearOutputNewFlag(file.path);
     setPreviewState({ file, fromWorkspace: true });
   };
+
+  const handleRetryMessage = useCallback(
+    (clientId: string) => {
+      void retryMessage(clientId);
+    },
+    [retryMessage],
+  );
+
+  const handlePreviewAttachment = useCallback((file: PreviewableFile) => {
+    setPreviewState({ file, fromWorkspace: false });
+  }, []);
 
   if (!user) return null;
 
@@ -147,8 +157,14 @@ function WorkspaceApp() {
 
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-lg focus:border focus:border-border focus:bg-card focus:px-3 focus:py-1.5 focus:text-xs focus:font-medium focus:text-foreground focus:shadow-md"
+      >
+        跳到主内容
+      </a>
       {desktopSidebarOpen && (
-        <div className="hidden w-[264px] shrink-0 border-r border-border/80 lg:block">
+        <div className="hidden w-[264px] shrink-0 border-r border-border/60 lg:block">
           {renderSidebar(false)}
         </div>
       )}
@@ -160,7 +176,7 @@ function WorkspaceApp() {
         </SheetContent>
       </Sheet>
 
-      <main className="flex min-w-0 flex-1 flex-col bg-background">
+      <main id="main-content" className="flex min-w-0 flex-1 flex-col bg-background">
         <ChatHeader
           title={chat.activeConversation?.title || "新会话"}
           hasMessages={!isEmpty}
@@ -197,8 +213,8 @@ function WorkspaceApp() {
               messages={chat.messages}
               loading={chat.loadingMessages}
               streaming={chat.streaming}
-              onRetry={(clientId) => void chat.retryMessage(clientId)}
-              onPreviewAttachment={(file) => setPreviewState({ file, fromWorkspace: false })}
+              onRetry={handleRetryMessage}
+              onPreviewAttachment={handlePreviewAttachment}
             />
             {composerNode}
           </>
@@ -206,7 +222,7 @@ function WorkspaceApp() {
       </main>
 
       {desktopWorkspaceOpen && (
-        <div className="hidden w-[328px] shrink-0 border-l border-border/80 xl:block">
+        <div className="hidden w-[328px] shrink-0 border-l border-border/60 xl:block">
           {renderWorkspace(false)}
         </div>
       )}
