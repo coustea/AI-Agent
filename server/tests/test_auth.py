@@ -5,8 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Request
 from fastapi.responses import Response
+from httpx import ASGITransport, AsyncClient
+from starlette.types import Receive, Scope, Send
 import pytest
 
 from app.auth.security import AuthError, AuthIdentity, create_token, current_user_ctx, get_current_user
@@ -82,16 +83,13 @@ async def test_jwt_middleware_access_rules(
     method: str, path: str, authorization: str, expected_status: int,
 ) -> None:
     """验证公开路径、预检请求放行，以及受保护路径的认证拦截。"""
-    request = Request({
-        "type": "http", "method": method, "path": path,
-        "headers": [(b"authorization", authorization.encode())],
-    })
+    async def downstream(scope: Scope, receive: Receive, send: Send) -> None:
+        """返回已到达下游 ASGI 应用的标记响应。"""
+        await Response(status_code=204)(scope, receive, send)
 
-    async def call_next(req: Request) -> Response:
-        """返回已到达下游处理函数的标记响应。"""
-        return Response(status_code=204)
-
-    response = await JWTAuthMiddleware(FastAPI()).dispatch(request, call_next)
+    app = JWTAuthMiddleware(downstream)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.request(method, path, headers={"Authorization": authorization})
     assert response.status_code == expected_status
 
 
@@ -100,27 +98,24 @@ async def test_jwt_middleware_restores_identity(fail: bool) -> None:
     """验证认证身份向下游传递，并在正常结束或异常时恢复上下文。"""
     user = User(email="alice@example.com", username="Alice", password_hash="unused")
     token = create_token(user)
-    request = Request({
-        "type": "http", "method": "GET", "path": "/api/v1/profile",
-        "headers": [(b"authorization", f"Bearer {token}".encode())],
-    })
     previous = AuthIdentity(user_id="outer", username="Outer", email="outer@example.com")
     ctx_token = current_user_ctx.set(previous)
 
-    async def call_next(req: Request) -> Response:
+    async def downstream(scope: Scope, receive: Receive, send: Send) -> None:
         """核实下游身份并按测试分支返回或抛出异常。"""
         assert get_current_user().user_id == user.id
         if fail:
             raise AuthError("下游认证失败")
-        return Response(status_code=204)
+        await Response(status_code=204)(scope, receive, send)
 
     try:
-        if fail:
-            with pytest.raises(AuthError, match="下游认证失败"):
-                await JWTAuthMiddleware(FastAPI()).dispatch(request, call_next)
-        else:
-            response = await JWTAuthMiddleware(FastAPI()).dispatch(request, call_next)
-            assert response.status_code == 204
+        async with AsyncClient(transport=ASGITransport(app=JWTAuthMiddleware(downstream)), base_url="http://test") as client:
+            if fail:
+                with pytest.raises(AuthError, match="下游认证失败"):
+                    await client.get("/api/v1/profile", headers={"Authorization": f"Bearer {token}"})
+            else:
+                response = await client.get("/api/v1/profile", headers={"Authorization": f"Bearer {token}"})
+                assert response.status_code == 204
         assert current_user_ctx.get() is previous
     finally:
         current_user_ctx.reset(ctx_token)

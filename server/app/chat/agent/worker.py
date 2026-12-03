@@ -16,12 +16,10 @@ from langchain_core.tools import BaseTool
 from app.chat.agent import AgentRunContext
 from app.chat.middleware.context import RequestContextEditingMiddleware, ToolHistoryEdit
 from app.chat.middleware.filesystem import WorkspaceFilesystemMiddleware
-from app.chat.middleware.multimodal import MultimodalInputMiddleware
 from app.chat.middleware.summary import build_summary_middleware
 from app.chat.middleware.tool_guard import guard_tool_call
 from app.chat.middleware.tool_result import build_tool_error_middleware
 from app.chat.middleware.trace import (
-    ModelProtocolMiddleware,
     ModelTraceMiddleware,
     ToolTraceMiddleware,
 )
@@ -106,17 +104,12 @@ def build_worker_agent(
             retry_on=RETRY_ERRORS,
             on_failure="error",
         ),
-        MultimodalInputMiddleware(
-            workspace_root=run_ctx.principal.workspace_dir,
-            max_image_bytes=cfg.chat.max_attachment_bytes,
-            enabled=cfg.agent.llm.supports_images,
-        ),
         ModelTraceMiddleware(
             "worker",
             result=run_ctx.result,
             principal=run_ctx.principal,
+            cfg=cfg,
         ),
-        ModelProtocolMiddleware(),
         ModelRefusalMiddleware(),
         guard_tool_call,
     ]

@@ -120,6 +120,8 @@ class MessageResp(BaseModel):
     attachments: list[AttachmentBrief] | None = None
     blocks: list[MessageBlockResp] | None = None
     usage: dict[str, Any] | None = None
+    run_id: str | None = None
+    error: str = ""
     created_at: datetime
 
 
@@ -139,6 +141,7 @@ class RunResult:
     """本轮回答、执行轨迹与有效上下文；展示记录剥离思考，内部快照保留协议字段。"""
 
     final_message: BaseMessage | None = None
+    run_id: str | None = None
     thinking_ms: int = 0
     status: RunStatus = "running"
     message_id: int = 0

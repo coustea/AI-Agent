@@ -28,6 +28,7 @@ KIND_PDF = "pdf"
 KIND_TEXT = "text"
 KIND_IMAGE = "image"
 KIND_UNKNOWN = "unknown"
+DEFAULT_DOC_EXTRACT_TIMEOUT = 30.0
 
 _TEXT_EXTS = {
     ".txt", ".md", ".log", ".csv", ".json", ".yaml", ".yml",
@@ -122,8 +123,10 @@ def _validate_content(ext: str, data: bytes) -> None:
         _decode_text(data)
 
 
-def extract_document_text(ext: str, data: bytes, *, timeout: float) -> str:
-    """提取文本、PDF、DOCX 或 DOC 内容；DOC 外部转换使用配置的超时。"""
+def extract_document_text(
+    ext: str, data: bytes, *, timeout: float = DEFAULT_DOC_EXTRACT_TIMEOUT,
+) -> str:
+    """提取文本、PDF、DOCX 或 DOC 内容；DOC 外部转换使用默认或指定超时。"""
     ext = ext.lower()
 
     if ext in _TEXT_EXTS:
@@ -178,7 +181,9 @@ def extract_document_text(ext: str, data: bytes, *, timeout: float) -> str:
                 command, capture_output=True, text=True, timeout=timeout, check=False
             )
             if result.returncode:
-                raise InvalidUploadError("无法解析 DOC 文件，请转为 DOCX 后重试")
+                raise subprocess.CalledProcessError(
+                    result.returncode, command, output=result.stdout, stderr=result.stderr,
+                )
             return result.stdout.strip()
 
     raise InvalidUploadError(f"不支持的文档格式：{ext}")

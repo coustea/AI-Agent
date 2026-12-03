@@ -60,7 +60,7 @@ def test_static_prompt_loading_and_tutor_environment() -> None:
     """校验角色元数据、精简指令与明确报错，不接受旧路径或旧 XML 模板。"""
     for name in ("agents/tutor", "agents/explorer", "agents/worker", "workspace",
                  "middleware/summary", "middleware/todo", "middleware/skills",
-                 "middleware/memory", "tasks/doc_planner", "tasks/vision"):
+                 "middleware/memory", "tasks/doc_planner"):
         prompt = load_prompt(name)
         assert prompt.name == Path(name).name and prompt.description and prompt.body
         assert "<identity>" not in prompt.body
@@ -113,8 +113,8 @@ def test_prompt_rejects_invalid_metadata_and_template_variables(
         load_prompt.cache_clear()
 
 
-def test_dynamic_turn_history_planner_and_vision_prompts() -> None:
-    """验证单轮用户消息、历史附件块、文档规划器消息与图片视觉提示词均按统一 XML 规范构建。"""
+def test_dynamic_turn_history_and_planner_prompts() -> None:
+    """用户消息保留图片引用，文档规划器消息按统一 XML 规范构建。"""
     msg = build_user_message(
         today="2026-11-27",
         question="请帮我检查第 2 行报错",
@@ -125,6 +125,9 @@ def test_dynamic_turn_history_planner_and_vision_prompts() -> None:
                 path="/tmp/test-session/attachments/img1.png",
                 status="available",
                 body="### 图片完整信息\nNullPointerException",
+                stored="attachments/img1.png",
+                mime="image/png",
+                sha256="a" * 64,
             )
         ],
     )

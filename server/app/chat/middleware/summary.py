@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
+import time
 
 from deepagents.middleware.summarization import (
     SUMMARIZATION_EVENT_KEY,
@@ -16,6 +17,7 @@ from langchain_core.exceptions import ContextOverflowError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, get_buffer_string
 from langchain_core.runnables import RunnableLambda
+from loguru import logger
 
 from app.chat.messages import extract_message_text
 from app.chat.middleware.tokens import (
@@ -32,6 +34,7 @@ from app.chat.model import (
 from app.chat.prompt import load_prompt
 from app.chat.workspace import WorkspaceBackend
 from app.config import AppSettings
+from app.logger import error_reason, log_exception
 
 
 def effective_messages(state: dict[str, Any]) -> list[BaseMessage]:
@@ -80,29 +83,36 @@ def build_summary_middleware(
         """发起一次物理摘要请求，并在本次尝试内完成观测与协议校验。"""
         rendered = get_buffer_string(messages)
         prompt = HumanMessage(content=summary_prompt.format(messages=rendered))
-        call_id = uuid4().hex
+        call_id = str(uuid4())
+        started = time.monotonic()
+        call_log = logger.bind(agent=summary_agent, call_id=call_id)
+        call_log.info("摘要请求开始 model={} thinking={}", cfg.agent.llm.model, cfg.agent.llm.summary_enable_thinking)
         emit_context_metrics(summary_agent, [prompt], call_id=call_id)
 
         try:
             response = await summary_model.ainvoke(
                 [prompt],
-                config={"metadata": {"model_call_id": call_id}},
+                config={"run_id": UUID(call_id), "metadata": {"model_call_id": call_id}},
             )
+            if isinstance(response, AIMessage):
+                emit_usage_metrics(summary_agent, response.usage_metadata, call_id=call_id)
+                validate_model_response(response)
+            text = extract_message_text(response.content).strip()
+            if not text:
+                raise ModelProtocolError("摘要模型未返回有效摘要")
         except Exception as exc:
             emit_usage_metrics(
                 summary_agent,
                 getattr(exc, "usage_metadata", None),
                 call_id=call_id,
             )
+            log_exception(
+                exc, "摘要尝试失败 elapsed_ms={}；原因：{}",
+                int((time.monotonic() - started) * 1000), error_reason(exc),
+                level="WARNING", agent=summary_agent, call_id=call_id,
+            )
             raise
-
-        if isinstance(response, AIMessage):
-            emit_usage_metrics(summary_agent, response.usage_metadata, call_id=call_id)
-            validate_model_response(response)
-
-        text = extract_message_text(response.content).strip()
-        if not text:
-            raise ModelProtocolError("摘要模型未返回有效摘要")
+        call_log.info("摘要请求完成 elapsed_ms={} output_chars={}", int((time.monotonic() - started) * 1000), len(text))
         return text
 
     summary_runner = RunnableLambda(invoke_summary_once).with_retry(

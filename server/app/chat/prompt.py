@@ -42,7 +42,6 @@ class AttachmentBlockInput:
     mime: str = ""
     stored: str = ""
     sha256: str = ""
-    image_input: bool = False
 
 
 def build_xml_block(
@@ -179,7 +178,7 @@ def build_user_message(
                     status=item.status,
                 )
             )
-            if item.image_input:
+            if item.kind == "image" and item.status == "available":
                 if not (item.stored and item.mime and item.sha256):
                     raise ValueError(f"图片附件引用信息不完整：{item.filename}")
                 image_refs.append({

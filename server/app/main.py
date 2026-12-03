@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
+import sys
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -12,29 +13,39 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from loguru import logger
 
-from app.auth.api import router as auth_router
-from app.auth.security import AuthError
-from app.chat import repo as chat_repo
-from app.chat.agent.tutor import TutorAgent
-from app.chat.api import router as chat_router
-from app.chat.attachments.storage import InvalidUploadError
-from app.chat.tools.mcp import load_mcp_tools
-from app.chat.service import (
-    AgentUnavailableError,
-    ChatService,
-    ConversationBusyError,
-    EmptyQuestionError,
-    RegenerateUnavailableError,
-)
-from app.config import settings
-from app.db import check_db_ready, close_db, init_db
-from app.logger import error_reason, setup_logger
-from app.middleware.jwt import JWTAuthMiddleware
-from app.profile.api import router as profile_router
-from app.response import fail, ok
+from app.logger import error_reason, log_exception, setup_console_logger, setup_logger
+
+# 配置校验和客户端构建发生前，启动错误也必须经过同一脱敏出口。
+setup_console_logger()
+try:
+    from app.config import settings
+
+    setup_logger(settings.logs_dir, settings.logging)
+    from app.auth.api import router as auth_router
+    from app.auth.security import AuthError
+    from app.chat import repo as chat_repo
+    from app.chat.agent.tutor import TutorAgent
+    from app.chat.api import router as chat_router
+    from app.chat.attachments.storage import InvalidUploadError
+    from app.chat.tools.mcp import load_mcp_tools
+    from app.chat.service import (
+        AgentUnavailableError,
+        ChatService,
+        ConversationBusyError,
+        EmptyQuestionError,
+        RegenerateUnavailableError,
+    )
+    from app.db import check_db_ready, close_db, init_db
+    from app.middleware.jwt import JWTAuthMiddleware
+    from app.profile.api import router as profile_router
+    from app.response import fail, ok
+except Exception as exc:
+    log_exception(exc, "应用装配失败；原因：{}", error_reason(exc))
+    logger.complete()
+    raise SystemExit(1) from None
 
 
-async def _chat_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+async def _chat_error_handler(request: Request, exc: Exception) -> JSONResponse:
     """在 SSE 建立前统一转换明确的 Chat 领域异常。"""
     status = {
         AgentUnavailableError: 503,
@@ -48,32 +59,22 @@ async def _chat_error_handler(_request: Request, exc: Exception) -> JSONResponse
     return fail(status, str(exc))
 
 
-async def _auth_error_handler(_request: Request, exc: AuthError) -> JSONResponse:
+async def _auth_error_handler(request: Request, exc: AuthError) -> JSONResponse:
     """将 AuthError 统一转换为 401 标准错误信封。"""
     return fail(401, str(exc))
 
 
-async def _validation_error_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+async def _validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
     """将请求参数校验异常转换为 400 响应。"""
     errors = exc.errors()
     first = errors[0].get("msg", "请求参数不合法") if errors else "请求参数不合法"
+    request.state.validation_fields = [error["loc"] for error in errors]
     return fail(400, str(first))
 
 
-async def _http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
+async def _http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
     """将 FastAPI HTTPException 统一映射为标准信封。"""
     return fail(exc.status_code, str(exc.detail))
-
-
-async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    """兜底未捕获异常，记录完整堆栈并防止对外泄露内部细节。"""
-    logger.opt(exception=exc).error(
-        "未捕获异常 {} {}；原因：{}；影响：返回 HTTP 500",
-        request.method,
-        request.url.path,
-        error_reason(exc),
-    )
-    return fail(500, "服务内部错误，请稍后重试")
 
 
 system_router = APIRouter()
@@ -91,9 +92,7 @@ async def readyz() -> JSONResponse:
     try:
         await check_db_ready()
     except Exception as exc:
-        logger.opt(exception=exc).warning(
-            "数据库就绪探测未通过；原因：{}；影响：返回 HTTP 503", error_reason(exc)
-        )
+        log_exception(exc, "数据库就绪探测未通过；原因：{}", error_reason(exc), level="WARNING")
         return fail(503, "数据库未就绪")
     return ok({"status": "ready"})
 
@@ -120,20 +119,24 @@ def create_app(
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         """初始化数据库、MCP 连接、目录与后台任务；退出时先清任务再断开 MCP。"""
         log_file = setup_logger(cfg.logs_dir, cfg.logging)
-        async with AsyncExitStack() as stack:
-            try:
+        stage = "工作目录初始化"
+        try:
+            async with AsyncExitStack() as stack:
                 ws_root.mkdir(parents=True, exist_ok=True)
                 mem_root.mkdir(parents=True, exist_ok=True)
+                stage = "数据库初始化"
                 if init_database:
                     await init_db()
 
+                stage = "MCP 工具连接"
                 if agent is None and isinstance(tutor, TutorAgent):
                     tutor.mcp_tools = await stack.enter_async_context(load_mcp_tools())
 
+                stage = "后台运行恢复"
                 await chat_service.start()
                 try:
                     logger.info(
-                        "服务启动完成 app={} model={} agent_enabled={} vision_enabled={} mcp_tools={} log_file={}",
+                        "服务启动完成 app={} model={} agent_enabled={} vision_configured={} mcp_tools={} log_file={}",
                         cfg.app_name,
                         cfg.agent.llm.model or "unconfigured",
                         tutor.enabled,
@@ -141,31 +144,51 @@ def create_app(
                         len(getattr(tutor, "mcp_tools", ())),
                         log_file,
                     )
+                    logger.info(
+                        "模型配置 source={} base_url={} input_modalities={} max_tokens={} timeout={}s "
+                        "model_retries={} vision_model={} vision_base_url={}",
+                        cfg.agent.llm.provider, cfg.agent.llm.base_url, cfg.agent.llm.input_modalities,
+                        cfg.agent.llm.max_output_tokens, cfg.agent.llm.timeout, cfg.agent.execution.model_retries,
+                        cfg.agent.vision.model, cfg.agent.vision.base_url,
+                    )
+                    stage = "服务运行"
                     yield
                 finally:
-                    await chat_service.close()
+                    try:
+                        await chat_service.close()
+                    except Exception:
+                        stage = "后台任务关闭"
+                        raise
+                    if sys.exception() is None:
+                        stage = "MCP 连接关闭"
+        except Exception as exc:
+            log_exception(exc, "应用生命周期失败 stage={}；原因：{}", stage, error_reason(exc))
+            raise
+        finally:
+            try:
+                await close_db()
+            except Exception as exc:
+                log_exception(exc, "数据库连接池关闭失败；原因：{}", error_reason(exc))
+                raise
             finally:
-                try:
-                    await close_db()
-                finally:
-                    logger.info("服务正在关闭 app={}", cfg.app_name)
-                    await logger.complete()
+                logger.info("应用生命周期结束 app={}", cfg.app_name)
+                await logger.complete()
 
     application = FastAPI(title=cfg.app_name, lifespan=_lifespan)
     application.state.memory_root = mem_root
     application.state.chat_service = chat_service
+    application.add_middleware(JWTAuthMiddleware)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Request-ID"],
     )
-    application.add_middleware(JWTAuthMiddleware)
     application.add_exception_handler(AuthError, _auth_error_handler)
     application.add_exception_handler(RequestValidationError, _validation_error_handler)
     application.add_exception_handler(HTTPException, _http_exception_handler)
-    application.add_exception_handler(Exception, _unhandled_exception_handler)
     for error in (
         AgentUnavailableError,
         ConversationBusyError,
@@ -184,7 +207,12 @@ def create_app(
     return application
 
 
-app = create_app()
+try:
+    app = create_app()
+except Exception as exc:
+    log_exception(exc, "应用构建失败；原因：{}", error_reason(exc))
+    logger.complete()
+    raise SystemExit(1) from None
 
 
 def main() -> None:
@@ -199,6 +227,7 @@ def main() -> None:
         reload=False,
         workers=1,
         log_config=None,
+        access_log=False,
     )
 
 

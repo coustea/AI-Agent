@@ -11,8 +11,8 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from loguru import logger
 
-from app.config import LoggingSettings
-from app.logger import error_reason, setup_logger
+from app.config import LoggingSettings, settings
+from app.logger import error_reason, redact_log, setup_logger
 from app.main import create_app
 
 
@@ -57,7 +57,7 @@ def test_setup_logger_intercepts_uvicorn_and_suppresses_noisy_libs(tmp_path: Pat
     logging.getLogger("httpx").warning("httpx real warning")
 
     text = log_file.read_text(encoding="utf-8")
-    assert text.count("GET /healthz 200") == 1
+    assert "GET /healthz 200" not in text
     assert "noisy http request" not in text
     assert text.count("httpx real warning") == 1
 
@@ -96,7 +96,7 @@ async def test_unhandled_exception_logged_without_leaking_details(tmp_path: Path
     assert "secret-internal-failure" not in body["message"]
 
     text = log_file.read_text(encoding="utf-8")
-    assert "未捕获异常 GET /boom-test" in text
+    assert "HTTP 处理失败 status=not_sent" in text
     assert "secret-internal-failure" in text
 
 
@@ -117,10 +117,10 @@ def test_error_reason_keeps_causes_and_empty_messages(grouped: bool) -> None:
         assert "TimeoutError: 底层未提供详细消息" in reason
 
 
-def test_agent_layout_and_file_only_traceback(
+def test_agent_layout_and_full_traceback(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """终端仅输出明确原因，文件保留完整异常链且不打印局部变量，原始原因不脱敏。"""
+    """终端与文件均保留完整异常链和源码位置，隐藏凭据且不打印局部变量。"""
     from app.chat.middleware.trace import _TraceEmitter
     from app.chat.schemas import RunResult
     from app.chat.workspace import ChatPrincipal
@@ -151,14 +151,12 @@ def test_agent_layout_and_file_only_traceback(
     terminal = capsys.readouterr().err
     file_text = path.read_text()
     for text in (terminal, file_text):
-        assert (
-            '[tutor] [execute] 开始 · 参数：command=echo {"中文": 1} · u=user-1 · c=conv-1'
-            in text
-        )
+        assert "agent=tutor" in text and "tool=execute" in text
+        assert "user_id=user-1" in text and "conversation_id=conv-1" in text
         assert 'echo {"中文": 1}' in text
-        assert "连接被拒绝" in text and "password=private" in text
-        assert "trace:log:" not in text
-    assert "Traceback (most recent call last)" not in terminal
+        assert "连接被拒绝" in text and "password=[redacted]" in text
+        assert "password=private" not in text
+        assert "Traceback (most recent call last)" in text
     assert "Traceback (most recent call last)" in file_text
     assert "direct cause" in file_text
     assert "\x1b[" not in file_text
@@ -225,11 +223,11 @@ async def test_concurrent_trace_logs_keep_session_identity(
     finally:
         logger.remove(sink)
     text = path.read_text()
-    assert text.count("u=u1 · c=c1") == 2
-    assert text.count("u=u2 · c=c2") == 2
-    assert "u=u1 · c=c2" not in text
-    assert "call=call_c1 parent=-" in text and "call=call_c2 parent=-" in text
-    assert "password=private" in text
+    assert text.count("user_id=u1 · conversation_id=c1") == 2
+    assert text.count("user_id=u2 · conversation_id=c2") == 2
+    assert "user_id=u1 · conversation_id=c2" not in text
+    assert "call_id=call_c1" in text and "call_id=call_c2" in text
+    assert "password=private" not in text
     for conv in ("c1", "c2"):
         start, end = [frame for frame in frames if frame["call_id"] == "call_" + conv]
         start_record = next(
@@ -244,9 +242,337 @@ async def test_concurrent_trace_logs_keep_session_identity(
             if record["extra"]["conversation_id"] == conv
             and record["extra"]["action"].startswith("完成")
         )
-        assert "[execute]" in terminal
-        assert "参数：" in start_record
-        assert "结果：" in terminal
-        assert start["args"]["command"] in start_record
-        assert end["result"] in terminal and module.duration(end["elapsed_ms"]) in terminal
+        assert "tool=execute" in terminal
+        assert "argument_keys=" in start_record
+        assert "output_chars=" in terminal
+        assert start["args"]["command"] not in start_record
+        assert end["result"] not in terminal and module.duration(end["elapsed_ms"]) in terminal
         assert ("c2" if conv == "c1" else "c1") not in terminal
+
+
+def test_provider_error_keeps_response_metadata() -> None:
+    """模型错误摘要保留供应商状态码、请求标识和真实请求地址。"""
+    import httpx
+    import openai
+
+    request = httpx.Request("POST", "http://provider.test/v1/chat/completions")
+    response = httpx.Response(500, request=request, headers={"x-request-id": "upstream-123"})
+    error = openai.InternalServerError("image input is not supported; provide mmproj", response=response, body=None)
+    reason = error_reason(error)
+    assert "status_code=500" in reason and "provider_request_id=upstream-123" in reason
+    assert "url=http://provider.test/v1/chat/completions" in reason and "mmproj" in reason
+
+
+@pytest.mark.parametrize("value", [
+    'api_key="private-key"', "password='private-password'", '"access_token": "private-token"',
+    "Incorrect API key provided: private-key",
+    "Authorization: Bearer private-bearer", "https://name:private-pass@provider.test/v1",
+    "data:image/png;base64,cHJpdmF0ZQ==", '"base64": "private-image"',
+    "Authorization: Basic private-basic", "https://provider.test/image?X-Amz-Signature=private-signature",
+    "curl --api-key private-key https://provider.test",
+])
+def test_sensitive_values_are_redacted(value: str) -> None:
+    """常见凭据、连接串和内联图片不会随完整异常写入日志。"""
+    assert "private" not in redact_log(value)
+    assert "cHJpdmF0ZQ" not in redact_log(value)
+
+
+async def test_trace_keeps_long_failure_and_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """单次调用日志完整保留长错误尾部、调用 ID 和源码堆栈，进度文案仍有界。"""
+    from app.chat.middleware import trace as module
+    from app.chat.schemas import RunResult
+    from app.chat.workspace import ChatPrincipal
+
+    path = setup_logger(tmp_path, settings.logging, enqueue=False)
+    frames: list[dict[str, Any]] = []
+    monkeypatch.setattr(module, "get_stream_writer", lambda: frames.append)
+    monkeypatch.setattr(module, "get_config", lambda: {"metadata": {}})
+    emitter = module._TraceEmitter(
+        "worker", result=RunResult(),
+        principal=ChatPrincipal("full-user-id", "full-conversation-id", tmp_path, tmp_path),
+    )
+    reason = "上游失败 " + "x" * 1500 + " 真实根因 mmproj_missing password=private-value"
+    with logger.contextualize(run_id="full-run-id"):
+        with pytest.raises(RuntimeError):
+            async with emitter.observe(phase="model", name="model", call_id="physical-call"):
+                raise RuntimeError(reason)
+    for output in (path.read_text(), capsys.readouterr().err):
+        assert "真实根因 mmproj_missing" in output and "private-value" not in output
+        assert "run_id=full-run-id" in output and "call_id=physical-call" in output
+        assert "full-conversation-id" in output and "test_logger.py" in output
+        assert "Traceback (most recent call last)" in output
+    assert frames[-1]["state"] == "failed"
+
+
+async def test_http_failure_identity_validation_and_concurrency(tmp_path: Path) -> None:
+    """并发 HTTP 的请求标识隔离；校验日志只包含字段位置，不记录请求体。"""
+    import asyncio
+
+    from fastapi import Body
+
+    path = setup_logger(tmp_path, settings.logging, enqueue=False)
+    application = create_app(agent=_DisabledAgent(), workspace_root=tmp_path / "work",
+                             memory_root=tmp_path / "memory", init_database=False)
+
+    @application.post("/check/{tag}")
+    async def check(tag: str, value: int = Body()) -> dict[str, Any]:
+        """在线程中记录路由标识，验证上下文跨协程与线程传递。"""
+        await asyncio.to_thread(logger.info, "路由执行 tag={}", tag)
+        return {"value": value}
+
+    async with AsyncClient(transport=ASGITransport(app=application), base_url="http://test") as client:
+        first, second = await asyncio.gather(client.post("/check/first", json=1), client.post("/check/second", json=2))
+        invalid = await client.post("/check/invalid", json="private-request-body")
+        denied = await client.get("/api/v1/conversations")
+    first_id, second_id = first.headers["X-Request-ID"], second.headers["X-Request-ID"]
+    assert first_id != second_id
+    text = path.read_text()
+    for tag, request_id in (("first", first_id), ("second", second_id)):
+        line = next(line for line in text.splitlines() if f"路由执行 tag={tag}" in line)
+        assert request_id in line
+    assert invalid.status_code == 400 and denied.status_code == 401
+    assert "fields=[('body',)]" in text
+    assert "private-request-body" not in text
+    assert denied.headers["X-Request-ID"] in text and "未登录或缺少认证凭据" in text
+
+
+async def test_background_run_inherits_log_identity(
+    test_engine: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """实际后台任务的附件与线程日志继承启动请求、会话和运行标识。"""
+    import asyncio
+
+    from app.chat import service as module
+    from app.chat.context import PreparedTurn
+    from tests.conftest import make_test_client
+    from tests.test_chat_api_sse import ScriptAgent, login
+
+    path = setup_logger(tmp_path / "logs", settings.logging, enqueue=False)
+    original = module.prepare_turn
+
+    async def prepare(*args: Any, **kwargs: Any) -> PreparedTurn:
+        """在真实上下文准备调用中发出跨线程日志。"""
+        await asyncio.to_thread(logger.info, "附件阶段线程探针")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(module, "prepare_turn", prepare)
+    async with make_test_client(agent=ScriptAgent(), workspace_root=tmp_path / "work", memory_root=tmp_path / "memory") as client:
+        headers = await login(client)
+        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        response = await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers, json={"content": "测试日志"})
+        run_id = response.json()["data"]["id"]
+        await client.get(f"/api/v1/runs/{run_id}/events", headers=headers)
+    line = next(line for line in path.read_text().splitlines() if "附件阶段线程探针" in line)
+    assert conv in line and f"run_id={run_id}" in line
+    assert response.headers["X-Request-ID"] in line
+
+
+def test_converted_tool_failure_keeps_original_exception(tmp_path: Path) -> None:
+    """被官方工具错误边界转换的异常仍有完整原因、堆栈和工具调用标识。"""
+    from langchain.agents.middleware.types import ToolCallRequest
+    from langchain_core.tools import ToolException
+
+    from app.chat.middleware.tool_result import format_tool_error
+
+    path = setup_logger(tmp_path, settings.logging, enqueue=False)
+    request = ToolCallRequest(tool_call={"name": "review", "id": "review-call", "args": {}},
+                              tool=None, state={}, runtime=None)
+    try:
+        try:
+            raise ConnectionRefusedError("连接被拒绝 " + "x" * 900 + " 根因末尾")
+        except ConnectionRefusedError as cause:
+            raise ToolException("视觉模型不可用") from cause
+    except ToolException as exc:
+        result = format_tool_error(exc, request)
+    text = path.read_text()
+    assert "视觉模型不可用" in result
+    assert "根因末尾" in text and "call_id=review-call" in text
+    assert "Traceback (most recent call last)" in text and "direct cause" in text
+
+
+async def test_database_error_hides_bound_conversation_content(tmp_path: Path) -> None:
+    """数据库异常保留 SQL 与驱动原因，绑定的对话正文不进入异常或日志。"""
+    from sqlalchemy import text
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from app.db import _create_engine
+
+    path = setup_logger(tmp_path / "logs", settings.logging, enqueue=False)
+    engine = _create_engine(f"sqlite+aiosqlite:///{tmp_path / 'logging.sqlite'}")
+    parameters = {"body": "private-conversation-content"}
+    try:
+        async with engine.connect() as connection:
+            try:
+                await connection.execute(text("INSERT INTO missing_table (body) VALUES (:body)"), parameters)
+            except SQLAlchemyError as exc:
+                logger.opt(exception=exc).error("数据库写入失败；原因：{}", error_reason(exc))
+                assert "private-conversation-content" not in str(exc)
+            else:
+                pytest.fail("expected missing table failure")
+    finally:
+        await engine.dispose()
+    logged = path.read_text()
+    assert "no such table" in logged and "missing_table" in logged
+    assert "private-conversation-content" not in logged
+
+
+async def test_real_http_logs_once_and_keeps_stream_status(tmp_path: Path) -> None:
+    """真实服务器只记录一份堆栈，流已开始时保留 200 并标记未完成。"""
+    import asyncio
+    import socket
+
+    import httpx
+    import uvicorn
+    from fastapi import HTTPException
+    from fastapi.responses import StreamingResponse
+    from collections.abc import AsyncIterator
+
+    path = setup_logger(tmp_path, settings.logging, enqueue=False)
+    application = create_app(agent=_DisabledAgent(), workspace_root=tmp_path / "work",
+                             memory_root=tmp_path / "memory", init_database=False)
+
+    @application.get("/audit-handled")
+    async def handled() -> None:
+        """返回预期客户端错误。"""
+        raise HTTPException(400, "invalid test input")
+
+    @application.get("/audit-boom")
+    async def boom() -> None:
+        """在响应开始前失败。"""
+        raise RuntimeError("audit request failure")
+
+    @application.get("/audit-stream")
+    async def stream() -> StreamingResponse:
+        """在响应开始后触发真实流式传输失败。"""
+        async def chunks() -> AsyncIterator[bytes]:
+            """先发送正文，再模拟上游断流。"""
+            yield b"initial body\n"
+            await asyncio.sleep(.01)
+            raise RuntimeError("audit stream failure")
+        return StreamingResponse(chunks())
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    server = uvicorn.Server(uvicorn.Config(application, lifespan="off", log_config=None))
+    serving = asyncio.create_task(server.serve(sockets=[sock]))
+    try:
+        async with asyncio.timeout(5):
+            while not server.started:
+                if serving.done():
+                    await serving
+                await asyncio.sleep(.01)
+        async with AsyncClient(base_url=f"http://127.0.0.1:{sock.getsockname()[1]}") as client:
+            invalid = await client.get("/audit-handled")
+            boom_response = await client.get("/audit-boom", headers={"Origin": "http://frontend.test"})
+            assert invalid.status_code == 400 and boom_response.status_code == 500
+            assert boom_response.headers["access-control-expose-headers"] == "X-Request-ID"
+            try:
+                async with client.stream("GET", "/audit-stream") as response:
+                    assert response.status_code == 200
+                    stream_id = response.headers["X-Request-ID"]
+                    await response.aread()
+            except httpx.RemoteProtocolError:
+                pass
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(serving, timeout=5)
+        sock.close()
+    text = path.read_text()
+    assert text.count("Traceback (most recent call last)") == 2
+    assert "Exception in ASGI application" not in text
+    assert "返回 HTTP 500" not in text
+    invalid_lines = [line for line in text.splitlines() if invalid.headers["X-Request-ID"] in line]
+    assert len(invalid_lines) == 1 and "status=400" in invalid_lines[0]
+    stream_end = next(line for line in text.splitlines() if "HTTP 结束" in line and stream_id in line)
+    assert "status=200" in stream_end and "response_complete=False" in stream_end
+
+
+def test_wrapped_failure_has_one_stack_and_stable_error_id(tmp_path: Path) -> None:
+    """同一异常传播时引用原始故障，独立异常仍保留自己的堆栈。"""
+    from app.logger import log_exception
+
+    path = setup_logger(tmp_path, settings.logging, enqueue=False)
+    try:
+        try:
+            raise ConnectionRefusedError("audit underlying failure")
+        except ConnectionRefusedError as exc:
+            original_id = log_exception(exc, "物理调用失败", level="WARNING", call_id="first")
+            raise RuntimeError("audit wrapper failure") from exc
+    except RuntimeError as exc:
+        propagated_id = log_exception(exc, "运行结束，引用底层故障", call_id="outer")
+    assert original_id == propagated_id
+    assert path.read_text().count("Traceback (most recent call last)") == 1
+    try:
+        raise ValueError("audit separate failure")
+    except ValueError as exc:
+        separate_id = log_exception(exc, "独立故障")
+    assert separate_id != original_id
+    assert path.read_text().count("Traceback (most recent call last)") == 2
+
+
+def test_filtered_warning_does_not_hide_final_failure(tmp_path: Path) -> None:
+    """ERROR 级别配置下，未输出的重试警告不会让最终异常丢失堆栈。"""
+    from app.logger import log_exception
+
+    path = setup_logger(tmp_path, LoggingSettings(level="ERROR", rotation="00:00", retention="7 days"), enqueue=False)
+    try:
+        raise ConnectionError("audit filtered failure")
+    except ConnectionError as exc:
+        log_exception(exc, "重试中", level="WARNING")
+        log_exception(exc, "重试耗尽")
+    text = path.read_text()
+    assert "重试中" not in text
+    assert "audit filtered failure" in text and "Traceback (most recent call last)" in text
+
+
+async def test_vision_usage_shares_call_id_with_lifecycle(tmp_path: Path) -> None:
+    """视觉生命周期与原生 usage 回调使用同一物理调用编号，并关联父工具。"""
+    from dataclasses import replace
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage
+    from app.chat.attachments.vision import VisionClient
+    from app.chat.middleware.tokens import AuxiliaryModelTokens
+    from app.logger import CURRENT_CALL_ID
+
+    path = setup_logger(tmp_path, settings.logging, enqueue=False)
+    client = VisionClient(replace(settings.agent.vision, max_retries=0))
+    client._model = FakeMessagesListChatModel(
+        responses=[AIMessage(content="private vision result", usage_metadata={"input_tokens": 4, "output_tokens": 2, "total_tokens": 6})],
+        callbacks=[AuxiliaryModelTokens("vision")],
+    )
+    token = CURRENT_CALL_ID.set("parent-tool")
+    try:
+        await client._invoke_with_retry("data:image/png;base64,cHJpdmF0ZQ==", "private prompt")
+    finally:
+        CURRENT_CALL_ID.reset(token)
+    lines = [line for line in path.read_text().splitlines() if "agent=vision" in line]
+    assert any("模型实际 usage" in line for line in lines)
+    call_ids = {line.split("call_id=")[1].split(" · ")[0] for line in lines}
+    assert len(call_ids) == 1
+    assert all("parent_call_id=parent-tool" in line for line in lines)
+    assert "private" not in path.read_text()
+
+
+def test_configuration_failure_uses_redacted_bootstrap_log() -> None:
+    """配置加载前的启动失败也保留堆栈，退出时不再重复打印未脱敏异常。"""
+    import subprocess
+    import sys
+
+    script = '''import builtins
+import runpy
+from unittest.mock import patch
+original = builtins.__import__
+def load(name, *args, **kwargs):
+    if name == "app.config":
+        raise RuntimeError("configuration failed api_key=private-bootstrap-token")
+    return original(name, *args, **kwargs)
+with patch("builtins.__import__", load):
+    runpy.run_module("app.main", run_name="__main__")
+'''
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 1
+    assert "应用装配失败" in result.stderr and "[redacted]" in result.stderr
+    assert "private-bootstrap-token" not in result.stderr
+    assert result.stderr.count("Traceback (most recent call last)") == 1

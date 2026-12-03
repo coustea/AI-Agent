@@ -498,3 +498,23 @@ async def test_restore_replace_failure_preserves_original(
     assert original.read_bytes() == b"damaged"
     assert not list(original.parent.glob(".upload-*"))
     assert len((await db_session.exec(select(Attachment))).all()) == 1
+
+
+def test_doc_converter_keeps_exit_code_and_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DOC 转换失败保留可定位的退出码和 stderr，不暴露文档正文。"""
+    import subprocess
+
+    from app.chat.attachments import storage
+    from app.logger import error_reason
+
+    def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        """模拟转换器失败，避免调用宿主转换工具。"""
+        return subprocess.CompletedProcess(command, 27, "private document body", "converter root cause")
+
+    monkeypatch.setattr(storage.shutil, "which", lambda name: "/test/converter")
+    monkeypatch.setattr(storage.subprocess, "run", run)
+    with pytest.raises(subprocess.CalledProcessError) as raised:
+        storage.extract_document_text(".doc", b"test document", timeout=1)
+    reason = error_reason(raised.value)
+    assert "27" in reason and "converter root cause" in reason
+    assert "private document body" not in reason

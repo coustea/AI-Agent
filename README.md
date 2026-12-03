@@ -160,11 +160,10 @@ cd server && cp config.example.yaml config.yaml
 | `jwt.secret_key` | JWT 签名密钥，建议 ≥ 32 位随机字符 |
 | `agent.llm` | 文本模型：`base_url`、`api_key`、`model`、`context_window`、输出上限（按端点选 `max_tokens`）、超时、重试；`extra_body` / `thinking_extra_body` 控制供应商特有参数 |
 | `agent.vision` | 视觉模型；留空则视觉审核工具不注册，接口留空凭据时自动禁用 |
-| `agent.execution` | `max_steps`、`max_concurrency`（子任务并行上限）、`run_timeout`、`shell_timeout`、`shell_env_passthrough` |
+| `agent.execution` | `max_steps`、`max_concurrency`（子任务并行上限）、`shell_timeout`、`shell_env_passthrough` |
 | `agent.context` | Tutor/Worker 共用工作预算、Explorer 独立预算、工具历史裁剪与摘要触发阈值 |
 | `search` | Tavily 联网搜索；`api_key` 留空自动禁用 |
 | `paths` | 工作区、技能目录、日志目录 |
-| `chat.heartbeat_seconds` | SSE 心跳间隔 |
 | `attachments` | 单附件大小、文档解析字符上限、单轮附件数 |
 
 `server/config/mcp.json` 声明 MCP Server。应用启动时由 `MCPAdapter` 建立连接并发现工具，工具在应用生命周期内复用；`${VAR}` 引用启动环境变量，缺失即报错。系统代码不预设任何固定 MCP 工具名。

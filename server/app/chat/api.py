@@ -21,7 +21,7 @@ from app.chat.service import ChatService
 from app.chat.workspace import UnsafePathError
 from app.config import settings
 from app.db import get_session
-from app.response import SSE_HEADERS, fail, ok, sse_with_heartbeat
+from app.response import SSE_HEADERS, encode_sse, fail, ok
 
 router = APIRouter()
 
@@ -146,13 +146,15 @@ async def run_events(
     """订阅持久事件；每帧携带游标，用于重连补发和去重。"""
     user_id = get_current_user().user_id
     run = await service.get_run(user_id, run_id)
-    async def source() -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        """只消费事件记录，不持有或取消 Agent 执行。"""
+    async def stream() -> AsyncIterator[str]:
+        """只消费并编码事件记录，不持有或取消 Agent 执行。"""
         async for cursor, name, data in service.events(run, after):
-            yield name, {**data, "cursor": cursor}
+            yield encode_sse(name, {**data, "cursor": cursor})
+
     return StreamingResponse(
-        sse_with_heartbeat(source(), heartbeat_seconds=settings.chat.heartbeat_seconds),
-        media_type="text/event-stream", headers=SSE_HEADERS,
+        stream(),
+        media_type="text/event-stream",
+        headers=SSE_HEADERS,
     )
 
 

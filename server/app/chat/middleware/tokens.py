@@ -27,6 +27,7 @@ from langgraph.config import get_config, get_stream_writer
 from loguru import logger
 
 from app.chat.messages import REASONING_CONTEXT, REASONING_FIELDS, project_reasoning
+from app.logger import CURRENT_CALL_ID, error_reason, log_exception
 
 _TOOL_SCHEMA_TOKENS: dict[int, tuple[ref[BaseTool], int]] = {}
 
@@ -175,8 +176,9 @@ class AuxiliaryModelTokens(BaseCallbackHandler):
         for batch in messages:
             details: dict[str, int] = {}
             breakdown = estimate_context(batch, tools=tools, details=details)
-            logger.info("模型输入估算 agent={} call={} tokens={} breakdown={} subsets={}",
-                        self.name, run_id, sum(breakdown.values()), breakdown, details)
+            logger.bind(agent=self.name, call_id=str(run_id), parent_call_id=CURRENT_CALL_ID.get()).debug(
+                "模型输入估算 tokens={} breakdown={} subsets={}", sum(breakdown.values()), breakdown, details,
+            )
 
     def on_llm_end(self, response: LLMResult, *, run_id: UUID, **kwargs: Any) -> None:
         """仅记录供应商实际返回的输入输出计数。"""
@@ -185,8 +187,16 @@ class AuxiliaryModelTokens(BaseCallbackHandler):
                 if isinstance(generation, ChatGeneration) and isinstance(generation.message, AIMessage):
                     usage = generation.message.usage_metadata
                     if usage:
-                        logger.info("模型实际 usage agent={} call={} input={} output={}", self.name,
-                                    run_id, usage.get("input_tokens"), usage.get("output_tokens"))
+                        logger.bind(agent=self.name, call_id=str(run_id), parent_call_id=CURRENT_CALL_ID.get()).info(
+                            "模型实际 usage input={} output={}", usage.get("input_tokens"), usage.get("output_tokens"),
+                        )
+
+    def on_llm_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
+        """记录图外辅助模型的物理请求错误，避免重试或回退隐藏原始异常。"""
+        log_exception(
+            error, "辅助模型请求失败；原因：{}", error_reason(error), level="WARNING",
+            agent=self.name, call_id=str(run_id), parent_call_id=CURRENT_CALL_ID.get(),
+        )
 
 
 def emit_context_metrics(
@@ -201,10 +211,8 @@ def emit_context_metrics(
     """使用统一估算口径记录本次模型请求，并推送给事件流（无状态纯函数）。"""
     details: dict[str, int] = {}
     breakdown = estimate_context(messages, system_message=system_message, tools=tools, details=details)
-    logger.info(
-        "模型输入估算 agent={} call={} tokens={} breakdown={} subsets={}",
-        agent_name,
-        call_id,
+    logger.bind(agent=agent_name, call_id=call_id).debug(
+        "模型输入估算 tokens={} breakdown={} subsets={}",
         sum(breakdown.values()),
         breakdown,
         details,
@@ -235,10 +243,8 @@ def emit_usage_metrics(
     """原样上报供应商真实 usage；没有 usage 时不伪造实际消耗。"""
     if usage is None:
         return
-    logger.info(
-        "模型实际 usage agent={} call={} input={} output={}",
-        agent_name,
-        call_id,
+    logger.bind(agent=agent_name, call_id=call_id).info(
+        "模型实际 usage input={} output={}",
         usage.get("input_tokens"),
         usage.get("output_tokens"),
     )

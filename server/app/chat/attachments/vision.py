@@ -1,22 +1,25 @@
-"""统一视觉审核与图片描述客户端：复用同一底层连接、并发闸门与限流重试策略。"""
+"""按需图片分析客户端，复用底层连接、并发闸门与限流重试策略。"""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import mimetypes
+import time
 from functools import cache
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+from uuid import UUID, uuid4
 
 from langchain_core.exceptions import ModelAPIError
 from langchain_core.messages import HumanMessage
+from loguru import logger
 
 from app.chat.messages import extract_message_text
 from app.chat.middleware.tokens import AuxiliaryModelTokens
 from app.chat.model import RETRY_ERRORS
-from app.chat.prompt import build_xml_block, load_prompt
 from app.config import VisionSettings
+from app.logger import CURRENT_CALL_ID, error_reason, log_exception
 
 
 @cache
@@ -47,7 +50,7 @@ def _resolve_image_input(image_url: str) -> str:
 
 
 class VisionClient:
-    """全模块唯一的视觉模型客户端，兼顾附件图片解析与审核工具复用。"""
+    """由图片分析工具按配置复用的视觉客户端。"""
 
     def __init__(self, cfg: VisionSettings) -> None:
         """按视觉配置构建共享异步模型客户端与单进程并发闸门。"""
@@ -73,8 +76,6 @@ class VisionClient:
         self,
         image_input: str,
         prompt: str,
-        *,
-        note_target: str | None = None,
     ) -> str:
         """在共享信号量约束下发起视觉请求，并在可恢复错误时指数退避重试。"""
         if self._model is None:
@@ -86,39 +87,43 @@ class VisionClient:
         ])
         last: Exception | None = None
         for attempt in range(self.cfg.max_retries + 1):
+            call_id = str(uuid4())
+            started = time.monotonic()
+            call_log = logger.bind(agent="vision", call_id=call_id, parent_call_id=CURRENT_CALL_ID.get())
+            call_log.info(
+                "视觉请求开始 model={} base_url={} attempt={}/{} timeout={}s temperature={} max_tokens={}",
+                self.cfg.model, self.cfg.base_url, attempt + 1, self.cfg.max_retries + 1,
+                self.cfg.timeout, self.cfg.temperature, self.cfg.max_tokens,
+            )
             try:
                 async with self._semaphore:
-                    response = await self._model.ainvoke([message])
+                    wait_ms = int((time.monotonic() - started) * 1000)
+                    response = await self._model.ainvoke([message], config={"run_id": UUID(call_id)})
                 result = extract_message_text(response.content).strip()
                 if result:
+                    call_log.info("视觉请求完成 elapsed_ms={} queue_ms={} output_chars={}",
+                                  int((time.monotonic() - started) * 1000), wait_ms, len(result))
                     return result
-                last = ModelAPIError("视觉模型未返回有效内容")
-            except RETRY_ERRORS as exc:
+                raise ModelAPIError("视觉模型未返回有效内容")
+            except Exception as exc:
+                retry = isinstance(exc, RETRY_ERRORS) and attempt < self.cfg.max_retries
+                delay = min(0.5 * 2 ** attempt, 4) if retry else 0
+                log_exception(
+                    exc, "视觉请求失败 model={} attempt={}/{} elapsed_ms={} retry={} retry_delay={}s；原因：{}",
+                    self.cfg.model, attempt + 1, self.cfg.max_retries + 1,
+                    int((time.monotonic() - started) * 1000), retry, delay, error_reason(exc),
+                    level="WARNING" if retry else "ERROR", agent="vision", call_id=call_id,
+                    parent_call_id=CURRENT_CALL_ID.get(),
+                )
+                if not isinstance(exc, RETRY_ERRORS):
+                    raise
                 last = exc
             if attempt < self.cfg.max_retries:
-                await asyncio.sleep(min(0.5 * 2 ** attempt, 4))
+                await asyncio.sleep(delay)
 
         assert last is not None
-        if note_target is not None:
-            last.add_note(
-                f"{note_target} 视觉解析使用 {self.cfg.model}，时限 {self.cfg.timeout:g} 秒"
-            )
+        last.add_note(f"视觉解析使用 {self.cfg.model}，时限 {self.cfg.timeout:g} 秒")
         raise last
-
-    async def analyze_image(self, data: bytes, mime: str, filename: str) -> str:
-        """生成不绑定特定问题的通用图片描述，结果可缓存到附件记录。"""
-        if not data:
-            raise ValueError("图片内容为空")
-        prompt = (
-            load_prompt("tasks/vision").body
-            + "\n"
-            + build_xml_block("image_context", filename=filename)
-        )
-        return await self._invoke_with_retry(
-            _encode_image_bytes(data, mime),
-            prompt,
-            note_target=filename,
-        )
 
     async def review_image(self, image_url: str, prompt: str) -> str:
         """按给定审核标准检查工作区图片或远程图片，并返回审核结论。"""

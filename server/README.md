@@ -70,10 +70,10 @@ python -m app.main               # 单进程，不监听文件变化
 |----|------|
 | `agent.llm` | 文本模型端点、密钥、模型名、上下文窗口、输出上限、超时、重试、`extra_body` / `thinking_extra_body` |
 | `agent.vision` | 视觉模型；凭据留空则不注册审核工具；`max_concurrency` 独立限制视觉并发 |
-| `agent.execution` | `max_steps`、`max_concurrency`、`run_timeout`、`shell_timeout`、`shell_env_passthrough` |
+| `agent.execution` | `max_steps`、`max_concurrency`、`shell_timeout`、`shell_env_passthrough` |
 | `agent.context` | `working_tokens`（Tutor/Worker 共用）、Explorer 独立预算、工具历史裁剪与摘要阈值 |
 | `search` | Tavily；`api_key` 留空自动禁用 |
-| `paths` / `logging` / `chat` / `attachments` | 目录、日志、心跳与附件限制 |
+| `paths` / `logging` / `attachments` | 目录、日志与附件限制 |
 
 Swagger UI：<http://127.0.0.1:9999/docs>；健康检查：`/healthz`、`/readyz`。
 

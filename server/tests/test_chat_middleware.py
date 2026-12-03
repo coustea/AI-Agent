@@ -42,7 +42,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.chat.agent import AgentRunContext
 from app.chat.middleware.filesystem import WorkspaceFilesystemMiddleware
-from app.chat.middleware.multimodal import MultimodalInputMiddleware
+from app.chat.messages import prepare_model_messages
 from app.chat.middleware.tokens import (
     count_context_tokens,
     emit_context_metrics,
@@ -89,17 +89,20 @@ def test_context_counter_counts_both_vendor_reasoning_fields(field: str) -> None
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_search_tool_registration_obeys_configuration(enabled: bool) -> None:
-    """搜索工具由构建函数按配置显式提供，缺少配置时返回 None。"""
-    from app.chat.tools.search import build_web_search
+    """搜索工具按配置由 TutorAgent 显式注册，缺少凭据时拒绝调用。"""
+    from app.chat.agent.tutor import TutorAgent
+    from app.chat.tools.search import get_search_client
 
     cfg = replace(settings, search=replace(
         settings.search, api_key="test-only" if enabled else "",
     ))
-    tool = build_web_search(cfg)
+    agent = TutorAgent(model=FakeMessagesListChatModel(responses=[]), cfg=cfg)
     if enabled:
-        assert tool is not None and tool.name == "web_search"
+        assert agent.web_search is not None and agent.web_search.name == "web_search"
     else:
-        assert tool is None
+        assert agent.web_search is None
+        with pytest.raises(ToolException, match="联网搜索未配置"):
+            get_search_client(cfg.search)
 
 
 async def test_disabled_agent_does_not_build_tutor_agent(
@@ -434,7 +437,7 @@ async def test_token_stream_preserves_other_middleware_commands(
         model=BoundModel(messages=iter([AIMessage(content="完成")])),
         middleware=[
             MarkState(),
-            ModelTraceMiddleware("tutor", result=RunResult(), principal=principal),
+            ModelTraceMiddleware("tutor", result=RunResult(), principal=principal, cfg=settings),
         ],
     )
     output = await graph.ainvoke({"messages": [HumanMessage(content="问题")]})
@@ -603,7 +606,7 @@ async def test_trace_lifecycle_wait_cleanup_and_single_terminal(
     principal = ChatPrincipal("u", "c", tmp_path, tmp_path / "mem")
     run_result = RunResult()
     trace = (
-        module.ModelTraceMiddleware("worker", result=run_result, principal=principal)
+        module.ModelTraceMiddleware("worker", result=run_result, principal=principal, cfg=settings)
         if phase == "model"
         else module.ToolTraceMiddleware("worker", result=run_result, principal=principal)
     )
@@ -894,10 +897,10 @@ async def test_production_agent_reuses_host_toolchain(
     for cmd, data, (name, _, start_detail), (_, action, detail) in zip(
         commands, progress, start_logs, terminal_logs
     ):
-        assert name == agent_name and cmd in start_detail
+        assert name == agent_name and cmd not in start_detail and "argument_keys=" in start_detail
         assert start_detail.startswith("参数：")
         assert trace_module.duration(data["elapsed_ms"]) in action
-        assert data["result"] in detail
+        assert data["result"] not in detail and "output_chars=" in detail
     assert (principal.workspace_dir / "output/verified.txt").read_text() == "dependency-ready\n"
     assert result.final_message.content == "已复用系统工具并完成验证"
     assert not (principal.workspace_dir / ".home").exists()
@@ -951,7 +954,7 @@ async def test_production_stack_uses_official_context_order(
     )
     expected_search = {"web_search"} if settings.search.api_key else set()
     assert tools_by_name["tutor"] == {*expected_search, "review"}
-    assert tools_by_name["explorer"] == expected_search
+    assert tools_by_name["explorer"] == {*expected_search, "review"}
     assert tools_by_name["worker"] == {"review", "fake_mcp"}
     delegation = next(m for m in stacks["tutor"] if m.name == "SubAgentMiddleware")
     task_tool = next(t for t in delegation.tools if t.name == "task")
@@ -986,9 +989,7 @@ async def test_production_stack_uses_official_context_order(
             "RequestContextEditingMiddleware",
             "WorkingSummarizationMiddleware",
             "ModelRetryMiddleware",
-            "MultimodalInputMiddleware",
             "ModelTraceMiddleware",
-            "ModelProtocolMiddleware",
             "ModelRefusalMiddleware",
         ]
         if name in ("tutor", "worker"):
@@ -1224,9 +1225,10 @@ async def test_trace_shell_failure_keeps_original_head_and_tail(
     assert result.status == "error" and result.artifact == {"exit_code": 7}
     summary = frames[-1]["result"]
     assert frames[-1]["state"] == "failed"
-    for text in [summary, logs[-1]]:
-        assert "exit_code=7" in text and "START" in text and "MODULE_NOT_FOUND" in text
-        assert str(tmp_path) in text and "password=secret" in text
+    assert "exit_code=7" in summary and "START" in summary and "MODULE_NOT_FOUND" in summary
+    assert str(tmp_path) in summary and "password=secret" in summary
+    assert "exit_code=7" in logs[-1]
+    assert "START" not in logs[-1] and "password=secret" not in logs[-1]
 
 
 def test_trace_compact_and_bounded() -> None:
@@ -1288,6 +1290,7 @@ async def test_trace_error_keeps_model_context_and_protocol_ids(
         "tutor",
         result=RunResult(),
         principal=ChatPrincipal("u", "c", tmp_path, tmp_path / "mem"),
+        cfg=settings,
     )
 
     def capture(action: str, detail: str = "", **kwargs: Any) -> None:
@@ -1385,21 +1388,23 @@ async def test_tool_terminal_log_matches_progress(
         and action == f"完成 {module.duration(end['elapsed_ms'])}"
     )
     assert fields["name"] == name and fields["phase"] == "tool"
-    assert detail == f"结果：{end['result']}"
+    assert end["result"] not in detail
     if name == "write_todos":
         assert start["args"]["todos"] == args["todos"]
         assert end["result"].startswith("任务计划已更新，共 1 项")
-        assert "todos=" in start_detail and "完整任务" in start_detail
+        assert "todos" in start_detail and "完整任务" not in start_detail
+        assert detail == "todo_count=1"
     elif name == "custom_tool":
-        assert start_detail == "参数：无"
+        assert start_detail == "参数：argument_keys=[]"
     else:
         for key in start["args"]:
-            assert f"{key}=" in start_detail
+            if key not in {"characters", "bytes"}:
+                assert key in start_detail
         assert start["args"]["content"].endswith("…") and len(start["args"]["content"]) == 301
         skills_path = str(tmp_path / "custom-skills" / "SKILL.md")
         assert start["args"]["nested"] == {"api-key": "private", "path": skills_path}
-        assert str(tmp_path)[:60] in start_detail and "private" in start_detail
-        assert "结果" in detail
+        assert str(tmp_path)[:60] not in start_detail and "private" not in start_detail
+        assert "output_chars=" in detail
     assert "call-hidden" not in start_detail and "call-hidden" not in detail
     assert end["call_id"] == "call-hidden" and end["parent_call_id"] == "parent"
     assert run_result.transcript[-1].artifact == message.artifact
@@ -1443,7 +1448,7 @@ async def test_shell_no_output_has_explicit_result(
         ),
         handler,
     )
-    assert frames[-1]["result"] == "无输出" and "无输出" in logs[-1]
+    assert frames[-1]["result"] == "无输出" and "output_chars=" in logs[-1]
     assert run_result.transcript[-1].content == content
 
 
@@ -1532,14 +1537,17 @@ async def test_actual_bash_trace_has_one_complete_terminal(
         "sudo_required": "failed",
         "download_failed": "failed",
     }.get(outcome, outcome)
-    assert command in logs[0]
+    assert command not in logs[0] and "argument_keys=" in logs[0]
     assert module.duration(end["elapsed_ms"]) in logs[-1]
     if outcome == "cancelled":
         assert "取消信号" in logs[-1]
+    elif end["state"] == "failed":
+        assert "execution_id" in logs[-1] or "完整日志" in logs[-1]
+        assert "exit_code=" in logs[-1] or "TimeoutError" in logs[-1]
     else:
-        assert logs[-1].endswith(end["result"])
+        assert "output_chars=" in logs[-1]
     if outcome == "timeout":
-        assert "0.05 秒" in end["result"] and "开始" in end["result"]
+        assert "0.05 秒" in end["result"] and "完整日志" in end["result"]
     elif outcome == "cancelled":
         assert "取消信号" in end["result"]
     elif outcome == "failed":
@@ -1552,18 +1560,6 @@ async def test_actual_bash_trace_has_one_complete_terminal(
     else:
         assert "开始" in end["result"] and "完成" in end["result"]
     assert not backend.default.executions
-
-
-class _ImageRequest:
-    """只实现图片中间件所需的 messages 与 override。"""
-
-    def __init__(self, messages: list[Any]) -> None:
-        """保存本次请求的消息副本。"""
-        self.messages = messages
-
-    def override(self, *, messages: list[Any], **kwargs: Any) -> "_ImageRequest":
-        """返回替换消息后的新请求。"""
-        return _ImageRequest(messages)
 
 
 def _write_png(root: Path) -> list[dict[str, str]]:
@@ -1582,45 +1578,40 @@ def _has_image(message: Any) -> bool:
 
 
 async def test_text_model_never_receives_attachment_images(tmp_path: Path) -> None:
-    """纯文本模型只得到降级提示，当轮与历史图片引用都不展开。"""
+    """文本模型只得到图片路径与工具提示，原始历史引用保持不变。"""
     root = tmp_path / "ws"
     root.mkdir()
     refs = _write_png(root)
-    captured: list[Any] = []
-
-    async def handler(request: _ImageRequest) -> None:
-        """记录实际发送给模型的消息。"""
-        captured.extend(request.messages)
-
-    middleware = MultimodalInputMiddleware(root, 1024, enabled=False)
+    cfg = replace(settings, agent=replace(settings.agent, llm=replace(
+        settings.agent.llm, input_modalities=("text",),
+    )))
     messages = [
         SystemMessage(content="规则"),
         HumanMessage(content="旧问题", additional_kwargs={"attachment_refs": refs}),
         AIMessage(content="旧回答"),
         HumanMessage(content="新问题", additional_kwargs={"attachment_refs": refs}),
+        ToolMessage(content=[{"type": "image", "base64": "AA==", "mime_type": "image/png"}],
+                    name="read_file", tool_call_id="r1"),
     ]
-    await middleware.awrap_model_call(_ImageRequest(messages), handler)
+    captured = await prepare_model_messages(messages, workspace_root=root, cfg=cfg)
     assert not any(_has_image(message) for message in captured)
     assert all("attachment_refs" not in message.additional_kwargs for message in captured)
-    assert "视觉审核工具" in captured[-1].content[-1]["text"]
+    assert "review" in captured[-2].content[-1]["text"]
+    assert messages[-2].additional_kwargs["attachment_refs"] == refs
+    assert _has_image(messages[-1])
 
 
-async def test_vision_model_expands_current_turn_and_reuses_cache(tmp_path: Path) -> None:
-    """视觉模型只展开最新一轮原图，历史图片降级，编码结果在本轮内复用。"""
+async def test_vision_model_expands_current_turn_without_mutating_history(tmp_path: Path) -> None:
+    """发送时只展开当前轮原图，历史始终保留轻量引用。"""
     root = tmp_path / "ws"
     root.mkdir()
     refs = _write_png(root)
-    seen: list[list[Any]] = []
-
-    async def handler(request: _ImageRequest) -> None:
-        """记录每次实际发送给模型的消息。"""
-        seen.append(request.messages)
-
-    middleware = MultimodalInputMiddleware(root, 1024, enabled=True)
+    cfg = replace(settings, agent=replace(settings.agent, llm=replace(
+        settings.agent.llm, input_modalities=("text", "image"),
+    )))
     old_tool_image = ToolMessage(
         content=[{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}],
-        name="read_file",
-        tool_call_id="r1",
+        name="read_file", tool_call_id="r1",
     )
     messages = [
         SystemMessage(content="规则"),
@@ -1629,18 +1620,11 @@ async def test_vision_model_expands_current_turn_and_reuses_cache(tmp_path: Path
         AIMessage(content="旧回答"),
         HumanMessage(content="新问题", additional_kwargs={"attachment_refs": refs}),
     ]
-    await middleware.awrap_model_call(_ImageRequest(messages), handler)
-    first = seen[0]
-    assert not _has_image(first[1])
-    assert "视觉审核工具" in first[1].content[-1]["text"]
-    assert not _has_image(first[2])
-    assert _has_image(first[4])
-    assert "data:image/png;base64," in first[4].content[1]["image_url"]["url"]
-
-    # 文件删除后仍能命中本轮缓存，说明没有重复读取与编码同一图片。
-    (root / "a.png").unlink()
-    await middleware.awrap_model_call(_ImageRequest(messages), handler)
-    assert _has_image(seen[1][4])
+    prepared = await prepare_model_messages(messages, workspace_root=root, cfg=cfg)
+    assert not _has_image(prepared[1]) and not _has_image(prepared[2])
+    assert _has_image(prepared[4]) and prepared[4].content[1]["base64"]
+    assert messages[4].content == "新问题" and messages[4].additional_kwargs["attachment_refs"] == refs
+    assert _has_image(messages[2])
 
 
 def test_preview_args_and_trace_redact_inline_base64() -> None:
@@ -1812,18 +1796,9 @@ async def test_multimodal_image_retained_during_intermediate_tool_calls(tmp_path
     sha = hashlib.sha256(raw).hexdigest()
     ref = {"stored": "attachments/chart.png", "mime": "image/png", "sha256": sha}
 
-    middleware = MultimodalInputMiddleware(
-        workspace_root=workspace,
-        max_image_bytes=1024 * 1024,
-        enabled=True,
-    )
-    seen: list[list[Any]] = []
-
-    async def capture(req: ModelRequest) -> ModelResponse:
-        """收集每次送往模型的消息，核对 image_url 保留时机。"""
-        seen.append(list(req.messages))
-        return ModelResponse(result=[AIMessage(content="ok")])
-
+    cfg = replace(settings, agent=replace(settings.agent, llm=replace(
+        settings.agent.llm, input_modalities=("text", "image"),
+    )))
     during_tools = ModelRequest(
         model=BoundModel(messages=iter([])),
         messages=[
@@ -1837,10 +1812,10 @@ async def test_multimodal_image_retained_during_intermediate_tool_calls(tmp_path
         state={},
         runtime=None,
     )
-    await middleware.awrap_model_call(during_tools, capture)
-    first_blocks = seen[0][0].content
+    first = await prepare_model_messages(during_tools.messages, workspace_root=workspace, cfg=cfg)
+    first_blocks = first[0].content
     assert isinstance(first_blocks, list) and any(
-        isinstance(b, dict) and b.get("type") == "image_url" for b in first_blocks
+        isinstance(b, dict) and b.get("type") == "image" for b in first_blocks
     )
 
     after_answer = ModelRequest(
@@ -1853,10 +1828,10 @@ async def test_multimodal_image_retained_during_intermediate_tool_calls(tmp_path
         state={},
         runtime=None,
     )
-    await middleware.awrap_model_call(after_answer, capture)
-    second_blocks = seen[1][0].content
+    second = await prepare_model_messages(after_answer.messages, workspace_root=workspace, cfg=cfg)
+    second_blocks = second[0].content
     assert not any(
-        isinstance(b, dict) and b.get("type") == "image_url" for b in second_blocks
+        isinstance(b, dict) and b.get("type") == "image" for b in second_blocks
     )
 
 
@@ -2126,7 +2101,7 @@ async def test_model_trace_captures_first_output_without_child_task(
 
     monkeypatch.setattr(trace_module._TraceEmitter, "log", capture_log)
     principal = ChatPrincipal("u", "c", tmp_path / "ws", tmp_path / "mem")
-    mw = ModelTraceMiddleware("tutor", result=RunResult(), principal=principal)
+    mw = ModelTraceMiddleware("tutor", result=RunResult(), principal=principal, cfg=settings)
     graph = create_agent(model=StreamingProbeModel(), tools=[], middleware=[mw])
     async for _ in graph.astream({"messages": [HumanMessage(content="hi")]}, stream_mode=["messages", "values"]):
         pass
@@ -2226,3 +2201,41 @@ async def test_chat_service_events_wakes_immediately_on_notify(
     elapsed_ms = (time.perf_counter() - started) * 1000
     assert [name for _, name, _ in received] == ["done", "end"]
     assert elapsed_ms < 80
+
+
+async def test_search_failure_preserves_cause_and_error_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    """搜索 SDK 的错误载荷变成带原始原因的失败回执，不再伪装成无结果。"""
+    from app.chat.tools import search
+    from langchain_core.tools import ToolException
+
+    cause = ConnectionRefusedError("test search endpoint unavailable")
+
+    class FailedSearch:
+        """替代网络搜索 SDK，按当前依赖契约返回错误载荷。"""
+
+        def __init__(self, **kwargs: Any) -> None:
+            """确认内部工具不会先把异常转换成成功字符串。"""
+            assert kwargs["handle_tool_error"] is False
+
+        async def ainvoke(self, payload: dict[str, str]) -> dict[str, Any]:
+            """返回 SDK 的实际错误结构。"""
+            return {"error": cause}
+
+    monkeypatch.setattr(search, "TavilySearch", FailedSearch)
+    monkeypatch.setattr(
+        search,
+        "settings",
+        replace(settings, search=replace(settings.search, api_key="test")),
+    )
+    with pytest.raises(ToolException) as raised:
+        await search.web_search.ainvoke({"query": "test query"})
+    assert raised.value.__cause__ is cause
+    request = ToolCallRequest(tool_call={"name": "web_search", "id": "search-failure", "args": {}},
+                              tool=None, state={}, runtime=None)
+
+    async def execute(request: ToolCallRequest) -> ToolMessage:
+        """将搜索错误交给现有官方工具边界。"""
+        raise raised.value
+
+    result = await build_tool_error_middleware().awrap_tool_call(request, execute)
+    assert result.status == "error" and "联网搜索服务调用失败" in result.content

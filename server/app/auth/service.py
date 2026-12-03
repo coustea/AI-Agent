@@ -69,7 +69,7 @@ async def register(session: AsyncSession, req: RegisterReq) -> LoginResp:
     )
     session.add(user)
     await session.commit()
-    logger.info("用户注册成功 user_id={}", user.id)
+    logger.bind(user_id=user.id).info("用户注册成功")
     return LoginResp(token=create_token(user), user=_to_user_resp(user))
 
 
@@ -78,12 +78,10 @@ async def login(session: AsyncSession, req: LoginReq) -> LoginResp:
     email = req.email.strip().lower()
     user = (await session.exec(select(User).where(User.email == email))).first()
     if user is None or not verify_password(req.password, user.password_hash):
-        logger.warning("用户登录失败：邮箱或密码错误")
         raise InvalidCredentialsError("邮箱或密码错误")
     if user.status != 1:
-        logger.warning("用户登录被拒绝：账号已禁用 user_id={}", user.id)
         raise UserDisabledError("当前账号已被禁用")
-    logger.info("用户登录成功 user_id={}", user.id)
+    logger.bind(user_id=user.id).info("用户登录成功")
     return LoginResp(token=create_token(user), user=_to_user_resp(user))
 
 

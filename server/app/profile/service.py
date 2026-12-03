@@ -153,7 +153,7 @@ async def sync_memory_from_disk(
         profile.updated_at = utcnow()
         session.add(profile)
         await session.commit()
-        logger.info("同步长期记忆至数据库 user_id={} chars={}", user_id, len(notes))
+        logger.bind(user_id=user_id).info("同步长期记忆至数据库 chars={}", len(notes))
     return profile, path
 
 

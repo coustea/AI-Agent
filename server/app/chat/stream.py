@@ -16,7 +16,6 @@ from langchain_core.exceptions import (
     ModelTimeoutError,
 )
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
-from langchain_openai import StreamChunkTimeoutError
 from langgraph.errors import GraphRecursionError
 from langgraph.graph.state import CompiledStateGraph
 
@@ -27,7 +26,7 @@ from app.chat.messages import (
     validate_messages,
 )
 from app.chat.middleware.summary import effective_messages
-from app.chat.model import ModelOutputTruncatedError, ModelProtocolError
+from app.chat.model import ModelCapabilityError, ModelOutputTruncatedError, ModelProtocolError
 from app.chat.schemas import AgentEvent, RunResult
 from app.chat.workspace import ChatPrincipal, ExecutionUnavailableError
 from app.config import AppSettings
@@ -36,6 +35,8 @@ from app.config import AppSettings
 def format_run_error(exc: BaseException) -> tuple[str, bool]:
     """将底层异常转换为面向用户的脱敏提示及重试建议。"""
     if isinstance(exc, ContextDataError):
+        return str(exc), False
+    if isinstance(exc, ModelCapabilityError):
         return str(exc), False
     if isinstance(exc, ModelCallLimitExceededError):
         return (
@@ -46,10 +47,6 @@ def format_run_error(exc: BaseException) -> tuple[str, bool]:
         return "已达到本轮图执行步骤保护上限，已有文件保留在工作区", False
     if isinstance(exc, ExecutionUnavailableError):
         return "执行环境不可用，请检查 Bash 和进程清理能力；已有文件保留在工作区", False
-    if isinstance(exc, StreamChunkTimeoutError):
-        if exc.chunks_received == 0:
-            return "等待上游模型首个分片超时，已有文件保留，可重试继续任务", True
-        return "上游模型长时间未返回新分片，已有文件保留，可重试继续任务", True
     if isinstance(exc, ModelTimeoutError):
         return "模型请求超时，已有文件保留，可重试继续任务", True
     if isinstance(exc, asyncio.TimeoutError):

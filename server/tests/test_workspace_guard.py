@@ -443,14 +443,17 @@ def test_attachment_hardlink_cannot_be_used_as_editable_copy(backend: WorkspaceB
     assert original.read_text() == "original"
 
 
-async def test_shell_timeout_reports_limit_command_and_output(backend: WorkspaceBackend) -> None:
-    """命令超时带真实时限和已排空的输出，仍保留原异常链。"""
+async def test_shell_timeout_reports_limit_and_execution_log(backend: WorkspaceBackend) -> None:
+    """命令超时带真实时限和日志路径，完整输出留在执行记录并保留异常链。"""
     from app.logger import error_reason
 
     with pytest.raises(TimeoutError) as raised:
         await backend.aexecute("printf 'BEFORE_TIMEOUT\\n'; sleep 10", timeout=0.03)
     reason = error_reason(raised.value)
     assert "Shell 命令在 0.03 秒内未结束" in reason
-    assert "实际耗时" in reason and "BEFORE_TIMEOUT" in reason
+    assert "实际耗时" in reason and "完整日志" in reason
+    assert "BEFORE_TIMEOUT" not in reason
+    logs = list((backend.default.cwd / ".executions").glob("*.log"))
+    assert len(logs) == 1 and "BEFORE_TIMEOUT" in logs[0].read_text()
     assert raised.value.__cause__ is not None
     assert not backend.default.executions

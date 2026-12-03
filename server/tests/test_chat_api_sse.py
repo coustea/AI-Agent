@@ -7,7 +7,6 @@ import json
 import shutil
 import subprocess
 from collections.abc import AsyncIterator, Iterator
-from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +23,6 @@ from app.chat.schemas import RunResult, AgentEvent
 from app.chat.service import ChatService, ConversationBusyError
 from app.chat.workspace import WorkspaceBackend
 from app.models import Conversation, Message
-from app.response import HEARTBEAT_FRAME, sse_with_heartbeat
 from tests.conftest import make_test_client, run_to_end
 
 
@@ -410,32 +408,11 @@ async def test_disconnected_observer_does_not_cancel_and_explicit_stop_saves(
         assert (await session.get(Conversation, conv.id)).context_messages[-1]["type"] == "human"
 
 
-async def test_sse_with_heartbeat_preserves_contextvars_and_emits_heartbeat() -> None:
-    """心跳不改变业务事件或生产协程的上下文，关闭时回收生产任务。"""
-    ctx = ContextVar("test", default=None)
-
-    async def source() -> AsyncIterator[AgentEvent]:
-        """提供跨等待和 yield 的运行作用域。"""
-        token = ctx.set("run")
-        try:
-            yield "message", {"text": "第一段"}
-            await asyncio.sleep(0.03)
-            assert ctx.get() == "run"
-            yield "done", {"status": "completed"}
-        finally:
-            ctx.reset(token)
-
-    frames = [frame async for frame in sse_with_heartbeat(source(), heartbeat_seconds=0.01)]
-    assert HEARTBEAT_FRAME in frames and ctx.get() is None
-
-
-@pytest.mark.parametrize("timeout", [False, True])
 async def test_profile_sync_failure_does_not_reclassify_committed_answer(
     test_engine: Any,
     temp_roots: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
     log_messages: list[str],
-    timeout: bool,
 ) -> None:
     """对话提交后画像失败只记录独立错误，不把已保存消息标为失败。"""
     from app.profile import service as profile
@@ -453,17 +430,8 @@ async def test_profile_sync_failure_does_not_reclassify_committed_answer(
 
     async def fail(*args: Any, **kwargs: Any) -> Any:
         """模拟独立画像数据库故障。"""
-        if timeout:
-            await asyncio.sleep(10)
         raise RuntimeError("profile unavailable")
 
-    original_timeout = asyncio.timeout
-
-    def short_timeout(delay: float | None) -> asyncio.Timeout:
-        """缩短画像等待上限，清理仍即时完成。"""
-        return original_timeout(0.02 if timeout and delay == 5 else delay)
-
-    monkeypatch.setattr(asyncio, "timeout", short_timeout)
     monkeypatch.setattr(profile, "sync_memory_from_disk", fail)
     async with make_test_client(
         agent=Updating(), workspace_root=temp_roots[0], memory_root=temp_roots[1]
@@ -472,7 +440,7 @@ async def test_profile_sync_failure_does_not_reclassify_committed_answer(
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
         events = parse_sse(
             (
-                await run_to_end(client, 
+                await run_to_end(client,
                     f"/api/v1/conversations/{conv}/runs",
                     headers=headers,
                     json={"content": "问题"},
@@ -483,51 +451,7 @@ async def test_profile_sync_failure_does_not_reclassify_committed_answer(
 
     text = "\n".join(log_messages)
     assert "画像同步未完成，已提交的对话结果保留" in text
-    assert ("画像同步达到 5 秒上限" if timeout else "profile unavailable") in text
-
-
-async def test_run_timeout_includes_attachment_preparation(
-    test_engine: Any, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """准备阶段已经处于 SSE 内，并且纳入整轮超时。"""
-    from dataclasses import replace
-
-    from app.chat import service as module
-
-    agent = ScriptAgent()
-
-    async def slow(*args: Any, **kwargs: Any) -> Any:
-        """模拟附件外呼阻塞。"""
-        await asyncio.sleep(10)
-
-    monkeypatch.setattr(module, "prepare_turn", slow)
-    monkeypatch.setattr(
-        module,
-        "settings",
-        replace(module.settings, agent=replace(
-            module.settings.agent,
-            execution=replace(module.settings.agent.execution, run_timeout=0.2),
-        )),
-    )
-    async with make_test_client(
-        agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]
-    ) as client:
-        headers = await login(client)
-        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
-        events = parse_sse(
-            (
-                await run_to_end(client, 
-                    f"/api/v1/conversations/{conv}/runs",
-                    headers=headers,
-                    json={"content": "问题"},
-                )
-            ).text
-        )
-        assert events[0][0] == "progress" and events[0][1]["phase"] == "prepare"
-        assert events[-1][0] == "done" and events[-1][1]["status"] == "failed"
-        assert not agent.inputs
-        async with AsyncSession(test_engine) as session:
-            assert (await session.get(Conversation, conv)).context_messages == []
+    assert "profile unavailable" in text
 
 
 async def test_failed_regeneration_save_rolls_back_original_answer(
@@ -552,57 +476,6 @@ async def test_failed_regeneration_save_rolls_back_original_answer(
         events = parse_sse((await run_to_end(client, url + "/runs", headers=headers)).text)
         assert events[-1][0] == "error" and all(name != "done" for name, _ in events)
         assert (await client.get(url + "/messages", headers=headers)).json()["data"] == before
-
-
-async def test_closing_heartbeat_stream_releases_backpressured_producer() -> None:
-    """慢消费不会无限堆积事件，关闭时生产协程仍能退出。"""
-    emitted = 0
-    closed = False
-
-    async def source() -> AsyncIterator[AgentEvent]:
-        """模拟持续输出但前端停止消费。"""
-        nonlocal emitted, closed
-        try:
-            for i in range(10000):
-                emitted += 1
-                yield "message", {"text": str(i)}
-        finally:
-            closed = True
-
-    stream = sse_with_heartbeat(source())
-    await anext(stream)
-    await stream.aclose()
-    assert emitted < 40 and closed
-
-
-async def test_asgi_cancel_scope_waits_for_source_finalizer() -> None:
-    """ASGI 持续取消也必须等待源流的清理作用域完成。"""
-    import anyio
-
-    started = asyncio.Event()
-    closed = False
-
-    async def source() -> AsyncIterator[AgentEvent]:
-        """取消后仍有异步保存或资源回收。"""
-        nonlocal closed
-        try:
-            yield "message", {"text": "片段"}
-            started.set()
-            await asyncio.sleep(10)
-        finally:
-            await asyncio.sleep(0.02)
-            closed = True
-
-    async def consume() -> None:
-        """在真实 AnyIO 取消作用域中消费响应。"""
-        async for _ in sse_with_heartbeat(source()):
-            pass
-
-    async with anyio.create_task_group() as group:
-        group.start_soon(consume)
-        await started.wait()
-        group.cancel_scope.cancel()
-    assert closed
 
 
 async def test_preparation_failure_keeps_existing_context_metrics(
@@ -639,91 +512,24 @@ def log_messages() -> Iterator[list[str]]:
         logger.remove(sink)
 
 
-@pytest.mark.parametrize("outer_timeout", [False, True])
-async def test_turn_timeout_reason_distinguishes_scope(
-    test_engine: Any,
-    temp_roots: tuple[Path, Path],
-    monkeypatch: pytest.MonkeyPatch,
-    log_messages: list[str],
-    outer_timeout: bool,
-) -> None:
-    """只有整轮期限到期才能归因整轮超时，内部超时保留原原因和阶段。"""
-    from dataclasses import replace
-
-    from app.chat import service as module
-
-    async def prepare(*args: Any, **kwargs: Any) -> Any:
-        """分别模拟整轮到期与附件请求自身超时。"""
-        if outer_timeout:
-            await asyncio.sleep(10)
-        raise TimeoutError("附件连接读取超时")
-
-    monkeypatch.setattr(module, "prepare_turn", prepare)
-    monkeypatch.setattr(
-        module,
-        "settings",
-        replace(
-            module.settings,
-            agent=replace(
-                module.settings.agent,
-                execution=replace(module.settings.agent.execution, run_timeout=0.1 if outer_timeout else 10),
-            ),
-        ),
-    )
-    async with make_test_client(
-        agent=ScriptAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1]
-    ) as client:
-        headers = await login(client)
-        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
-        events = parse_sse(
-            (
-                await run_to_end(client, 
-                    f"/api/v1/conversations/{conv}/runs",
-                    headers=headers,
-                    json={"content": "问题"},
-                )
-            ).text
-        )
-    text = "\n".join(log_messages)
-    assert "发生阶段：附件准备" in text
-    if outer_timeout:
-        assert "整轮执行达到 0.1 秒上限" in text
-    else:
-        assert "附件连接读取超时" in text and "整轮执行达到" not in text
-    assert events[-1][0] == "done" and events[-1][1]["status"] == "failed"
-
-
-@pytest.mark.parametrize(("stage", "timeout"), [("资源清理", False), ("结果保存", False), ("结果保存", True)])
+@pytest.mark.parametrize("stage", ["资源清理", "结果保存"])
 async def test_finalization_errors_report_exact_operation(
     test_engine: Any,
     temp_roots: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch,
     log_messages: list[str],
     stage: str,
-    timeout: bool,
 ) -> None:
     """清理与保存异常分别显示来源和真实原因，始终不发送保存成功终态。"""
-    from app.chat import service as module
-
-    original_timeout = asyncio.timeout
-
-    def short_timeout(delay: float | None) -> asyncio.Timeout:
-        """仅缩短待测收尾阶段时限，保持整轮与其他操作的原限额。"""
-        expected = 5 if stage == "资源清理" else 10
-        return original_timeout(0.02 if timeout and delay == expected else delay)
 
     async def fail(*args: Any, **kwargs: Any) -> None:
-        """触发待测步骤的超时或具体数据库、磁盘异常。"""
-        if timeout:
-            await asyncio.sleep(0.1)
-        else:
-            raise (
-                PermissionError("目标文件权限不足")
-                if stage == "资源清理"
-                else ConnectionRefusedError("数据库拒绝连接")
-            )
+        """触发待测步骤的具体数据库或磁盘异常。"""
+        raise (
+            PermissionError("目标文件权限不足")
+            if stage == "资源清理"
+            else ConnectionRefusedError("数据库拒绝连接")
+        )
 
-    monkeypatch.setattr(module.asyncio, "timeout", short_timeout)
     if stage == "资源清理":
         monkeypatch.setattr(WorkspaceBackend, "close", fail)
     else:
@@ -735,23 +541,38 @@ async def test_finalization_errors_report_exact_operation(
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
         events = parse_sse(
             (
-                await run_to_end(client, 
+                await run_to_end(client,
                     f"/api/v1/conversations/{conv}/runs",
                     headers=headers,
                     json={"content": "问题"},
                 )
             ).text
         )
-        # 清理超时时等待仍受监管的后台任务结束，避免测试退出时遗留任务。
-        await asyncio.sleep(0.11 if timeout and stage == "资源清理" else 0)
     text = "\n".join(log_messages)
     assert stage + "未完成" in text
-    if timeout:
-        assert stage + "达到" in text and "等待上限" in text
-    else:
-        assert ("目标文件权限不足" if stage == "资源清理" else "数据库拒绝连接") in text
+    assert ("目标文件权限不足" if stage == "资源清理" else "数据库拒绝连接") in text
     if stage == "资源清理":
         # 资源清理异常记录警告日志，但保留已保存回答的正常完成终态。
         assert events[-1][0] == "done" and events[-1][1]["status"] == "completed"
     else:
         assert events[-1][0] == "error" and not any(kind == "done" for kind, _ in events)
+
+
+@pytest.mark.parametrize("failed", [False, True])
+async def test_message_reload_keeps_run_diagnostics(
+    test_engine: Any, temp_roots: tuple[Path, Path], failed: bool,
+) -> None:
+    """运行结束后重新读取消息，运行编号和错误说明仍能关联后台日志。"""
+    agent = ScriptAgent()
+    agent.fail = failed
+    async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
+        headers = await login(client)
+        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        await run_to_end(client, f"/api/v1/conversations/{conv}/runs", headers=headers, json={"content": "测试运行定位"})
+        run = (await client.get(f"/api/v1/conversations/{conv}/runs/latest", headers=headers)).json()["data"]
+        messages = (await client.get(f"/api/v1/conversations/{conv}/messages", headers=headers)).json()["data"]
+    answer = messages[-1]
+    assert answer["run_id"] == run["id"]
+    assert answer["status"] == ("failed" if failed else "completed")
+    assert answer["error"] == run["error"]
+    assert bool(answer["error"]) is failed
