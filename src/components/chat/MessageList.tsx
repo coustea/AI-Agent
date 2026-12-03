@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { AlertCircle, ArrowDown, Loader2, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
 
@@ -16,7 +16,13 @@ import {
   previewModeOf,
 } from "@/lib/files";
 import { extractCopyText } from "@/lib/messageBlocks";
-import type { AttachmentBrief, ChatMessageItem, MessageBlock, PreviewableFile } from "@/types/api";
+import type {
+  AttachmentBrief,
+  ChatMessageItem,
+  MessageBlock,
+  PreviewableFile,
+  ProgressEventData,
+} from "@/types/api";
 
 interface MessageListProps {
   messages: ChatMessageItem[];
@@ -24,6 +30,68 @@ interface MessageListProps {
   streaming: boolean;
   onRetry: (assistantClientId: string) => void;
   onPreviewAttachment: (file: PreviewableFile) => void;
+}
+
+const AGENT_LABELS: Record<string, string> = {
+  explorer: "Explorer",
+  worker: "Worker",
+};
+
+function StreamingStatusPill({ calls }: { calls: ProgressEventData[] }) {
+  const [now, setNow] = useState<number | null>(null);
+  const hasLiveStart = calls.some((c) => c.startedAt !== undefined);
+
+  useEffect(() => {
+    if (!hasLiveStart || calls.length === 0) {
+      setNow(null);
+      return;
+    }
+    setNow(Date.now());
+    const id = window.setInterval(() => setNow(Date.now()), 250);
+    return () => window.clearInterval(id);
+  }, [hasLiveStart, calls.length]);
+
+  return (
+    <div className="space-y-1">
+      {calls.map((call) => {
+        const liveMs =
+          now !== null && call.startedAt !== undefined
+            ? Math.max(call.elapsed_ms, now - call.startedAt)
+            : call.elapsed_ms;
+        const agentLabel =
+          call.agent !== "tutor" && call.name !== "summary"
+            ? `${AGENT_LABELS[call.agent] ?? call.agent} · `
+            : "";
+        const phaseLabel =
+          call.name === "summary" || call.phase === "summary"
+            ? "正在整理上下文"
+            : call.phase === "prepare"
+              ? call.name
+              : "等待模型响应";
+        const attemptLabel = call.attempt && call.attempt > 1 ? ` · 第 ${call.attempt} 次重试` : "";
+
+        return (
+          <div
+            key={`${call.agent}:${call.parent_call_id ?? ""}:${call.call_id}`}
+            role="status"
+            className="inline-flex items-center gap-2 rounded-lg border border-border/70 bg-sidebar/80 px-2.5 py-1 text-xs text-muted-foreground"
+          >
+            <Loader2
+              className="size-3.5 shrink-0 animate-spin text-foreground motion-reduce:[animation-duration:6s]"
+              aria-hidden="true"
+            />
+            <span>
+              {agentLabel}
+              {phaseLabel}
+              {attemptLabel}
+              {` · 已用时 ${formatElapsed(liveMs)}`}
+              {liveMs >= 60_000 && " · 调用仍在进行，可继续等待或停止"}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 function MessageAttachmentItem({
@@ -71,6 +139,191 @@ function MessageAttachmentItem({
   );
 }
 
+interface MessageRowProps {
+  msg: ChatMessageItem;
+  isLastMessage: boolean;
+  hasPrevUser: boolean;
+  globalStreaming: boolean;
+  onRetry: (assistantClientId: string) => void;
+  onPreviewAttachment: (file: PreviewableFile) => void;
+}
+
+const MessageRow = memo(function MessageRow({
+  msg,
+  isLastMessage,
+  hasPrevUser,
+  globalStreaming,
+  onRetry,
+  onPreviewAttachment,
+}: MessageRowProps) {
+  if (msg.role === "user") {
+    return (
+      <article className="group msg-settled flex flex-col items-end gap-1.5">
+        {msg.attachments && msg.attachments.length > 0 && (
+          <div className="flex max-w-[90%] flex-wrap justify-end gap-2">
+            {msg.attachments.map((att) => (
+              <MessageAttachmentItem
+                key={att.id}
+                item={att}
+                onPreview={onPreviewAttachment}
+              />
+            ))}
+          </div>
+        )}
+        <div className="max-w-[84%] rounded-2xl border border-border/70 bg-muted/80 px-4 py-2.5 text-[14.5px] leading-relaxed whitespace-pre-wrap break-words text-foreground">
+          {msg.content}
+        </div>
+        <div className="msg-actions-hover">
+          <CopyButton text={msg.content} label="复制提问" />
+        </div>
+      </article>
+    );
+  }
+
+  const isStreamingMsg = msg.status === "streaming";
+  const blocks: MessageBlock[] =
+    msg.blocks ?? (msg.content ? [{ type: "text", text: msg.content }] : []);
+  const lastBlock = blocks[blocks.length - 1];
+  const hasActiveThinking = lastBlock?.type === "thinking" && Boolean(lastBlock.streaming);
+  const hasRunningTool =
+    lastBlock?.type === "tools" && lastBlock.steps.some((s) => s.status === "running");
+  const progress = isStreamingMsg ? Object.values(msg.progress ?? {}) : [];
+  const showPendingSpinner =
+    isStreamingMsg &&
+    progress.length === 0 &&
+    !hasActiveThinking &&
+    !hasRunningTool &&
+    lastBlock?.type !== "text";
+  const copyText = extractCopyText(blocks, msg.content);
+
+  const usageTooltipParts = [
+    "供应商已返回的累计消耗，包含主代理、子代理和摘要；缺失 usage 的调用未计入",
+  ];
+  if (msg.cachedTokens && msg.cachedTokens > 0) {
+    usageTooltipParts.push(`含缓存命中 ${msg.cachedTokens.toLocaleString()} tokens`);
+  }
+  if (msg.modelCalls && msg.modelCalls > 1) {
+    usageTooltipParts.push(`共 ${msg.modelCalls} 次模型调用`);
+  }
+
+  return (
+    <article className={isStreamingMsg ? "group flex items-start gap-3" : "group msg-settled flex items-start gap-3"}>
+      <div
+        className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg border border-border bg-sidebar text-foreground"
+        aria-hidden="true"
+      >
+        <BrandMark className={isStreamingMsg ? "size-3.5 animate-pulse" : "size-3.5"} />
+      </div>
+
+      <div className="min-w-0 flex-1 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-foreground">Mentorly</span>
+          <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums text-muted-foreground">
+            {msg.usage?.total_tokens != null && (
+              <span title={usageTooltipParts.join("；")}>
+                {msg.usage.total_tokens.toLocaleString()} tokens
+                {msg.usage.complete === false ? "（部分已知）" : ""}
+              </span>
+            )}
+            {msg.elapsedMs !== undefined && msg.elapsedMs > 0 && (
+              <span>{formatElapsed(msg.elapsedMs)}</span>
+            )}
+            {msg.status === "cancelled" && (
+              <span className="rounded-md bg-muted px-1.5 py-0.5 font-sans text-[10px]">
+                已停止
+              </span>
+            )}
+          </div>
+        </div>
+
+        {blocks.map((block, blockIdx) => {
+          if (block.type === "thinking") {
+            return (
+              <ThinkingBlock
+                key={`${msg.clientId}-think-${blockIdx}`}
+                thinking={block.text}
+                thinkingMs={block.elapsedMs}
+                startedAt={block.startedAt}
+                streaming={Boolean(block.streaming)}
+              />
+            );
+          }
+          if (block.type === "tools") {
+            return (
+              <ToolExecutionLedger
+                key={`${msg.clientId}-tools-${block.steps[0]?.callId ?? blockIdx}`}
+                steps={block.steps}
+              />
+            );
+          }
+          return (
+            <MarkdownContent
+              key={`${msg.clientId}-text-${blockIdx}`}
+              content={block.text}
+              streaming={isStreamingMsg && blockIdx === blocks.length - 1}
+            />
+          );
+        })}
+
+        {progress.length > 0 && <StreamingStatusPill calls={progress} />}
+
+        {showPendingSpinner && (
+          <div className="flex items-center gap-2 py-1.5 text-xs text-muted-foreground">
+            <Loader2 className="size-3.5 animate-spin text-foreground" aria-hidden="true" />
+            <span>正在生成回答…</span>
+          </div>
+        )}
+
+        {msg.errorMessage && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/40 bg-destructive-subtle px-3.5 py-2.5 text-xs text-destructive"
+          >
+            <span className="flex items-center gap-2">
+              <AlertCircle className="size-4 shrink-0" aria-hidden="true" />
+              <span>{msg.errorMessage}</span>
+            </span>
+            {isLastMessage && msg.retryable && hasPrevUser && !globalStreaming && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => onRetry(msg.clientId)}
+                className="h-7 gap-1 border-destructive/50 bg-background px-2.5 text-xs text-destructive hover:bg-destructive hover:text-destructive-foreground"
+              >
+                <RotateCcw className="size-3" aria-hidden="true" />
+                <span>重试</span>
+              </Button>
+            )}
+          </div>
+        )}
+
+        {!isStreamingMsg && copyText && (
+          <div
+            className={
+              isLastMessage
+                ? "flex items-center gap-1 pt-0.5"
+                : "msg-actions-hover flex items-center gap-1 pt-0.5"
+            }
+          >
+            <CopyButton text={copyText} label="复制回答" />
+            {isLastMessage && hasPrevUser && !globalStreaming && (
+              <button
+                type="button"
+                onClick={() => onRetry(msg.clientId)}
+                className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                <RotateCcw className="size-3" aria-hidden="true" />
+                <span>重新生成</span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    </article>
+  );
+});
+
 export function MessageList({
   messages,
   loading,
@@ -79,6 +332,7 @@ export function MessageList({
   onPreviewAttachment,
 }: MessageListProps) {
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
   const [showScrollBtn, setShowScrollBtn] = useState(false);
 
@@ -95,6 +349,19 @@ export function MessageList({
     if (!el || !stickToBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
   }, [messages, streaming]);
+
+  useEffect(() => {
+    const contentEl = contentRef.current;
+    if (!contentEl || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      const scroller = scrollerRef.current;
+      if (scroller && stickToBottomRef.current) {
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+    });
+    observer.observe(contentEl);
+    return () => observer.disconnect();
+  }, [loading]);
 
   const scrollToBottom = () => {
     const el = scrollerRef.current;
@@ -117,182 +384,29 @@ export function MessageList({
     );
   }
 
+  let seenUser = false;
+
   return (
     <div className="relative min-h-0 flex-1">
       <div
         ref={scrollerRef}
         onScroll={handleScroll}
-        className="h-full overflow-y-auto px-4 pt-6 pb-8 sm:px-6"
+        className="h-full overflow-y-auto px-4 pt-6 pb-8 sm:px-6 thin-scrollbar"
       >
-        <div className="mx-auto w-full max-w-[760px] space-y-8">
+        <div ref={contentRef} className="mx-auto w-full max-w-[760px] space-y-8">
           {messages.map((msg, idx) => {
-            if (msg.role === "user") {
-              return (
-                <article key={msg.clientId} className="group flex flex-col items-end gap-1.5">
-                  {msg.attachments && msg.attachments.length > 0 && (
-                    <div className="flex max-w-[90%] flex-wrap justify-end gap-2">
-                      {msg.attachments.map((att) => (
-                        <MessageAttachmentItem
-                          key={att.id}
-                          item={att}
-                          onPreview={onPreviewAttachment}
-                        />
-                      ))}
-                    </div>
-                  )}
-                  <div className="max-w-[84%] rounded-2xl border border-border/70 bg-muted/80 px-4 py-2.5 text-[14.5px] leading-relaxed whitespace-pre-wrap break-words text-foreground">
-                    {msg.content}
-                  </div>
-                  <div className="opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-                    <CopyButton text={msg.content} label="复制提问" />
-                  </div>
-                </article>
-              );
-            }
-
-            const isStreamingMsg = msg.status === "streaming";
-            const hasPrevUser = messages.slice(0, idx).some((m) => m.role === "user");
-            const isLastMessage = idx === messages.length - 1;
-            const blocks: MessageBlock[] =
-              msg.blocks ?? (msg.content ? [{ type: "text", text: msg.content }] : []);
-            const lastBlock = blocks[blocks.length - 1];
-            const hasActiveThinking =
-              lastBlock?.type === "thinking" && Boolean(lastBlock.streaming);
-            const hasRunningTool =
-              lastBlock?.type === "tools" &&
-              lastBlock.steps.some((s) => s.status === "running");
-            const progress = isStreamingMsg ? Object.values(msg.progress ?? {}) : [];
-            const showPendingSpinner =
-              isStreamingMsg &&
-              progress.length === 0 &&
-              !hasActiveThinking &&
-              !hasRunningTool &&
-              lastBlock?.type !== "text";
-            const copyText = extractCopyText(blocks, msg.content);
-
+            const hasPrevUser = seenUser;
+            if (msg.role === "user") seenUser = true;
             return (
-              <article key={msg.clientId} className="group flex items-start gap-3">
-                <div
-                  className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg border border-border bg-sidebar text-foreground"
-                  aria-hidden="true"
-                >
-                  <BrandMark className={isStreamingMsg ? "size-3.5 animate-pulse" : "size-3.5"} />
-                </div>
-
-                <div className="min-w-0 flex-1 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-foreground">Mentorly</span>
-                    <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums text-muted-foreground">
-                      {msg.usage?.total_tokens != null && (
-                        <span title="供应商已返回的累计消耗，包含主代理、子代理和摘要；缺失 usage 的调用未计入">
-                          {msg.usage.total_tokens.toLocaleString()} tokens{msg.usage.complete === false ? "（部分已知）" : ""}
-                        </span>
-                      )}
-                      {msg.elapsedMs !== undefined && msg.elapsedMs > 0 && (
-                        <span>{formatElapsed(msg.elapsedMs)}</span>
-                      )}
-                      {msg.status === "cancelled" && (
-                        <span className="rounded-md bg-muted px-1.5 py-0.5 font-sans text-[10px]">
-                          已停止
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  {blocks.map((block, blockIdx) => {
-                    if (block.type === "thinking") {
-                      return (
-                        <ThinkingBlock
-                          key={`${msg.clientId}-think-${blockIdx}`}
-                          thinking={block.text}
-                          thinkingMs={block.elapsedMs}
-                          streaming={Boolean(block.streaming)}
-                        />
-                      );
-                    }
-                    if (block.type === "tools") {
-                      return (
-                        <ToolExecutionLedger
-                          key={`${msg.clientId}-tools-${block.steps[0]?.callId ?? blockIdx}`}
-                          steps={block.steps}
-                        />
-                      );
-                    }
-                    return (
-                      <MarkdownContent
-                        key={`${msg.clientId}-text-${blockIdx}`}
-                        content={block.text}
-                        streaming={isStreamingMsg && blockIdx === blocks.length - 1}
-                      />
-                    );
-                  })}
-
-                  {progress.map((call) => (
-                    <div key={`${call.agent}:${call.parent_call_id ?? ""}:${call.call_id}`} role="status" className="flex items-center gap-2 py-1.5 text-xs text-muted-foreground">
-                      <Loader2 className="size-3.5 animate-spin motion-reduce:[animation-duration:6s] text-foreground" aria-hidden="true" />
-                      <span>
-                        {call.agent !== "tutor" && call.name !== "summary" && `${call.agent} · `}
-                        {call.name === "summary" ? "正在整理上下文" : call.phase === "prepare" ? call.name : call.phase === "tool" ? `正在执行 ${call.name}` : "等待模型响应"}
-                        {` · 已用时 ${formatElapsed(call.elapsed_ms)}`}
-                        {call.elapsed_ms >= 60_000 && " · 调用仍在进行，可继续等待或停止"}
-                      </span>
-                    </div>
-                  ))}
-
-                  {showPendingSpinner && (
-                    <div className="flex items-center gap-2 py-1.5 text-xs text-muted-foreground">
-                      <Loader2 className="size-3.5 animate-spin text-foreground" aria-hidden="true" />
-                      <span>正在生成回答…</span>
-                    </div>
-                  )}
-
-                  {msg.errorMessage && (
-                    <div
-                      role="alert"
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/40 bg-destructive-subtle px-3.5 py-2.5 text-xs text-destructive"
-                    >
-                      <span className="flex items-center gap-2">
-                        <AlertCircle className="size-4 shrink-0" aria-hidden="true" />
-                        <span>{msg.errorMessage}</span>
-                      </span>
-                      {isLastMessage && msg.retryable && hasPrevUser && !streaming && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          onClick={() => onRetry(msg.clientId)}
-                          className="h-7 gap-1 border-destructive/50 bg-background px-2.5 text-xs text-destructive hover:bg-destructive hover:text-destructive-foreground"
-                        >
-                          <RotateCcw className="size-3" aria-hidden="true" />
-                          <span>重试</span>
-                        </Button>
-                      )}
-                    </div>
-                  )}
-
-                  {!isStreamingMsg && copyText && (
-                    <div
-                      className={
-                        isLastMessage
-                          ? "flex items-center gap-1 pt-0.5"
-                          : "flex items-center gap-1 pt-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100"
-                      }
-                    >
-                      <CopyButton text={copyText} label="复制回答" />
-                      {isLastMessage && hasPrevUser && !streaming && (
-                        <button
-                          type="button"
-                          onClick={() => onRetry(msg.clientId)}
-                          className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                        >
-                          <RotateCcw className="size-3" aria-hidden="true" />
-                          <span>重新生成</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </article>
+              <MessageRow
+                key={msg.clientId}
+                msg={msg}
+                isLastMessage={idx === messages.length - 1}
+                hasPrevUser={hasPrevUser}
+                globalStreaming={streaming}
+                onRetry={onRetry}
+                onPreviewAttachment={onPreviewAttachment}
+              />
             );
           })}
         </div>

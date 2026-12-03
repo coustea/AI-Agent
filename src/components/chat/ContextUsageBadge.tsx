@@ -14,6 +14,8 @@ interface ContextUsageBadgeProps {
 
 const RING_RADIUS = 5.5;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+const TOOL_CLEAR_RATIO = 0.72;
+const SUMMARY_TRIGGER_RATIO = 0.85;
 
 const BREAKDOWN_META: Array<{
   key: keyof ContextBreakdown;
@@ -48,8 +50,8 @@ export function ContextUsageBadge({
   const ratio = Math.min(1, safeTokens / windowSize);
   const pct = (safeTokens / windowSize) * 100;
   const pctText = pct > 0 && pct < 0.1 ? "<0.1%" : `${pct.toFixed(1).replace(/\.0$/, "")}%`;
-  const isDanger = ratio >= 0.8;
-  const isElevated = ratio >= 0.65 && !isDanger;
+  const isDanger = ratio >= SUMMARY_TRIGGER_RATIO;
+  const isElevated = ratio >= TOOL_CLEAR_RATIO && !isDanger;
 
   const rows = breakdown
     ? BREAKDOWN_META.map((item) => ({
@@ -127,7 +129,7 @@ export function ContextUsageBadge({
           {safeTokens.toLocaleString()} / {windowSize.toLocaleString()} tokens
         </div>
 
-        <div className="mt-2.5 flex h-1.5 w-full overflow-hidden rounded-full bg-muted">
+        <div className="relative mt-2.5 flex h-1.5 w-full overflow-hidden rounded-full bg-muted">
           {rows.length > 0 && safeTokens > 0 ? (
             rows.map((item) => {
               if (item.value <= 0) return null;
@@ -149,6 +151,16 @@ export function ContextUsageBadge({
               )}
             />
           )}
+          <span
+            aria-hidden="true"
+            style={{ left: `${TOOL_CLEAR_RATIO * 100}%` }}
+            className="pointer-events-none absolute inset-y-0 w-px bg-background/80"
+          />
+          <span
+            aria-hidden="true"
+            style={{ left: `${SUMMARY_TRIGGER_RATIO * 100}%` }}
+            className="pointer-events-none absolute inset-y-0 w-px bg-destructive/70"
+          />
         </div>
 
         {rows.length > 0 && safeTokens > 0 ? (
@@ -184,7 +196,7 @@ export function ContextUsageBadge({
         )}
 
         <div className="mt-3 space-y-0.5 border-t border-border/70 pt-2 text-[10.5px] text-muted-foreground">
-          <div>工具清理 45% · 滚动压缩 80%</div>
+          <div>工具清理 72% · 滚动压缩 85%</div>
           {rows.length > 0 && safeTokens > 0 && (
             <div>总计优先取模型 usage，构成按内容估算分摊</div>
           )}

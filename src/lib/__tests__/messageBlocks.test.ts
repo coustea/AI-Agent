@@ -127,4 +127,38 @@ describe("messageBlocks chronological timeline reducer", () => {
       { type: "text", text: "最终结论" },
     ]);
   });
+
+  it("tracks startedAt and parentCallId across live tool updates", () => {
+    let blocks = updateTool([], {
+      type: "progress",
+      agent: "tutor",
+      call_id: "task-1",
+      phase: "tool",
+      name: "task",
+      args: { subagent_type: "explorer", description: "检查目录" },
+      state: "running",
+      elapsed_ms: 0,
+    }, 1000);
+    blocks = updateTool(blocks, {
+      type: "progress",
+      agent: "explorer",
+      parent_call_id: "task-1",
+      call_id: "glob-1",
+      phase: "tool",
+      name: "glob",
+      args: { pattern: "**/*.ts" },
+      state: "completed",
+      result: "src/App.tsx",
+      elapsed_ms: 25,
+    }, 1050);
+    expect(blocks).toMatchObject([
+      {
+        type: "tools",
+        steps: [
+          { callId: "task-1", agent: "tutor", startedAt: 1000, status: "running" },
+          { callId: "glob-1", agent: "explorer", parentCallId: "task-1", status: "completed", elapsedMs: 25 },
+        ],
+      },
+    ]);
+  });
 });

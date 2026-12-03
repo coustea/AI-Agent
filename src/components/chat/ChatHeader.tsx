@@ -1,9 +1,11 @@
 import {
   Loader2,
   Menu,
+  Moon,
   PanelLeftOpen,
   PanelRight,
   SquarePen,
+  Sun,
 } from "lucide-react";
 
 import { ContextUsageBadge } from "@/components/chat/ContextUsageBadge";
@@ -22,6 +24,8 @@ interface ChatHeaderProps {
   hasNewFiles: boolean;
   sidebarOpen: boolean;
   workspaceOpen: boolean;
+  isDark?: boolean;
+  onToggleTheme?: () => void;
   onOpenMobileSidebar: () => void;
   onOpenDesktopSidebar: () => void;
   onCreateConversation: () => void;
@@ -39,6 +43,8 @@ export function ChatHeader({
   hasNewFiles,
   sidebarOpen,
   workspaceOpen,
+  isDark = false,
+  onToggleTheme,
   onOpenMobileSidebar,
   onOpenDesktopSidebar,
   onCreateConversation,
@@ -98,6 +104,24 @@ export function ChatHeader({
       </div>
 
       <div className="flex shrink-0 items-center gap-1">
+        {onToggleTheme && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label={isDark ? "切换到白色主题" : "切换到黑色主题"}
+            title={isDark ? "切换到白色主题" : "切换到黑色主题"}
+            onClick={onToggleTheme}
+            className="size-8 text-muted-foreground hover:text-foreground"
+          >
+            {isDark ? (
+              <Sun className="size-3.5" aria-hidden="true" />
+            ) : (
+              <Moon className="size-3.5" aria-hidden="true" />
+            )}
+          </Button>
+        )}
+
         <ContextUsageBadge
           tokens={contextTokens}
           windowSize={contextWindow}

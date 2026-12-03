@@ -150,23 +150,22 @@ export interface ProgressEventData {
   type: "progress";
   agent: string;
   call_id: string;
-  phase: "model" | "tool" | "prepare";
+  phase: "model" | "tool" | "prepare" | "summary";
   parent_call_id?: string | null;
   step?: number;
+  attempt?: number;
   args?: Record<string, unknown>;
   result?: string;
   name: string;
   state: "running" | "completed" | "failed" | "cancelled";
   elapsed_ms: number;
+  startedAt?: number;
 }
 
 export interface ContextEventData {
   context_tokens: number;
   context_window: number;
   context_breakdown?: ContextBreakdown | null;
-  input_tokens?: number | null;
-  output_tokens?: number | null;
-  total_tokens?: number | null;
 }
 
 export interface UsageEventData {
@@ -193,6 +192,9 @@ export interface DoneEventData {
   total_tokens?: number | null;
   usage_complete?: boolean;
   thinking_ms?: number;
+  cached_tokens?: number;
+  model_calls?: number;
+  peak_concurrency?: number;
   tool_calls?: string[];
 }
 
@@ -201,6 +203,7 @@ export interface ToolStep {
   name: string;
   args?: Record<string, unknown>;
   result?: string;
+  startedAt?: number;
   elapsedMs?: number;
   agent: string;
   parentCallId?: string | null;
@@ -226,6 +229,8 @@ export interface ChatMessageItem extends Omit<Message, "blocks" | "status"> {
   errorMessage?: string;
   retryable?: boolean;
   elapsedMs?: number;
+  cachedTokens?: number;
+  modelCalls?: number;
   usage?: UsageEventData["cumulative_usage"];
   localOnly?: boolean;
   progress?: Record<string, ProgressEventData>;

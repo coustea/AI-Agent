@@ -59,3 +59,21 @@ export function useTheme() {
 
   return { theme, setTheme };
 }
+
+/** 订阅文档根节点的 `.dark` 类名，供第三方预览库及图表组件同步深浅色主题。 */
+export function useDocumentDarkMode(): boolean {
+  const [dark, setDark] = useState(() =>
+    typeof document !== "undefined" ? document.documentElement.classList.contains("dark") : false,
+  );
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const sync = () => setDark(root.classList.contains("dark"));
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(root, { attributes: true, attributeFilter: ["class"] });
+    return () => observer.disconnect();
+  }, []);
+
+  return dark;
+}

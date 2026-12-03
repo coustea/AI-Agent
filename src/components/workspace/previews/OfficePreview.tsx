@@ -3,7 +3,7 @@ import FileViewer from "@file-viewer/react";
 import { registerFileViewerRtfLoader } from "@file-viewer/renderer-word";
 import "virtual:file-viewer-renderers";
 
-import { useDocumentDarkMode } from "@/components/workspace/previews/PreviewStatus";
+import { useDocumentDarkMode } from "@/hooks/useTheme";
 
 registerFileViewerRtfLoader(() => import("rtf.js"));
 

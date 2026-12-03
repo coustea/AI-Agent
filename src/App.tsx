@@ -14,7 +14,7 @@ import { ArtifactPreviewDialog } from "@/components/workspace/ArtifactPreviewDia
 import { WorkspacePanel } from "@/components/workspace/WorkspacePanel";
 import { AuthProvider, useAuth } from "@/hooks/useAuth";
 import { useChat } from "@/hooks/useChat";
-import { useTheme } from "@/hooks/useTheme";
+import { useDocumentDarkMode, useTheme } from "@/hooks/useTheme";
 import type { Attachment, PreviewableFile, WorkspaceFile } from "@/types/api";
 
 const TOAST_CLASS_NAMES = {
@@ -26,6 +26,7 @@ const TOAST_CLASS_NAMES = {
 function WorkspaceApp() {
   const { user, logout } = useAuth();
   const { theme, setTheme } = useTheme();
+  const isDark = useDocumentDarkMode();
   const [draft, setDraft] = useState("");
   const [pendingAttachments, setPendingAttachments] = useState<Attachment[]>([]);
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
@@ -171,6 +172,8 @@ function WorkspaceApp() {
           hasNewFiles={chat.newOutputPaths.size > 0}
           sidebarOpen={desktopSidebarOpen}
           workspaceOpen={isDesktopXl ? desktopWorkspaceOpen : mobileWorkspaceOpen}
+          isDark={isDark}
+          onToggleTheme={() => setTheme(isDark ? "light" : "dark")}
           onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
           onOpenDesktopSidebar={() => setDesktopSidebarOpen(true)}
           onCreateConversation={() => {

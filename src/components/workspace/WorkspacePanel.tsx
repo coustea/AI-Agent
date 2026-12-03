@@ -4,7 +4,6 @@ import { toast } from "sonner";
 
 import { FileCard } from "@/components/files/FileCard";
 import { Button } from "@/components/ui/button";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   classifyFile,
@@ -137,7 +136,7 @@ export function WorkspacePanel({
         ))}
       </div>
 
-      <ScrollArea className="min-h-0 flex-1">
+      <div className="min-h-0 flex-1 overflow-y-auto thin-scrollbar">
         <div className="p-3">
           {!hasConversation ? (
             <div className="rounded-2xl border border-dashed border-border px-4 py-10 text-center text-xs leading-relaxed text-muted-foreground">
@@ -183,7 +182,7 @@ export function WorkspacePanel({
             </ul>
           )}
         </div>
-      </ScrollArea>
+      </div>
     </aside>
   );
 }

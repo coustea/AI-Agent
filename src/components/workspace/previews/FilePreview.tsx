@@ -60,12 +60,13 @@ class PreviewErrorBoundary extends Component<
 }
 
 export function supportsDualView(mode: PreviewMode): boolean {
-  return mode === "markdown" || mode === "html" || mode === "svg";
+  return mode === "markdown" || mode === "mermaid" || mode === "html" || mode === "svg";
 }
 
 function isTextBasedMode(mode: PreviewMode): boolean {
   return (
     mode === "markdown" ||
+    mode === "mermaid" ||
     mode === "html" ||
     mode === "svg" ||
     mode === "code" ||
@@ -162,7 +163,7 @@ export function FilePreview({
 
     if (mode === "svg" && textContent !== null) {
       return dualView === "rendered" && objectUrl ? (
-        <ImagePreview src={objectUrl} alt={file.name} />
+        <ImagePreview src={objectUrl} alt={file.name} surface="light" />
       ) : (
         <CodePreview code={textContent} filename={file.name} />
       );
@@ -182,10 +183,20 @@ export function FilePreview({
 
     if (mode === "markdown" && textContent !== null) {
       return dualView === "rendered" ? (
-        <div className="h-full overflow-auto rounded-xl border border-border bg-card p-6">
+        <div className="h-full overflow-auto rounded-xl border border-border bg-card p-6 thin-scrollbar">
           <div className="mx-auto max-w-[74ch]">
             <MarkdownContent content={textContent} />
           </div>
+        </div>
+      ) : (
+        <CodePreview code={textContent} filename={file.name} />
+      );
+    }
+
+    if (mode === "mermaid" && textContent !== null) {
+      return dualView === "rendered" ? (
+        <div className="h-full overflow-auto rounded-xl border border-border bg-card p-6 thin-scrollbar">
+          <MarkdownContent content={`\`\`\`mermaid\n${textContent}\n\`\`\``} />
         </div>
       ) : (
         <CodePreview code={textContent} filename={file.name} />
