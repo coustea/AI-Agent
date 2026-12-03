@@ -98,7 +98,8 @@ async def test_irreducible_current_user_is_rejected_without_truncation(tmp_path:
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
     cfg = replace(settings, skills_dir=skills, agent=replace(
         settings.agent,
-        context=replace(settings.agent.context, working_tokens=12000, summary_trigger_ratio=0.5, summary_target_ratio=0.3),
+        context=replace(settings.agent.context, context_window=16000, summary_trigger_ratio=0.7, summary_target_ratio=0.3),
+        llm=replace(settings.agent.llm, max_output_tokens=512),
     ))
     current = HumanMessage(content="不可删除的用户条件" * 10000)
     agent = TutorAgent(model=BoundModel(responses=[AIMessage(content="摘要")]), cfg=cfg)
@@ -238,19 +239,27 @@ async def test_summary_usage_is_counted_with_main_usage(tmp_path: Path) -> None:
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
     # 工作预算压到历史长度以下，确保本轮真实触发一次官方摘要。
-    cfg = replace(settings, skills_dir=skills, agent=replace(settings.agent, context=replace(settings.agent.context, working_tokens=20000)))
-    main = BoundModel(responses=[AIMessage(content="完成", usage_metadata={"input_tokens": 10, "output_tokens": 2, "total_tokens": 12})])
-    summary = BoundModel(responses=[AIMessage(content="保留用户目标与约束", usage_metadata={"input_tokens": 101, "output_tokens": 10, "total_tokens": 111})])
+    cfg = replace(settings, skills_dir=skills, agent=replace(
+        settings.agent,
+        context=replace(settings.agent.context, context_window=32768),
+        llm=replace(settings.agent.llm, max_output_tokens=8192),
+    ))
+    model = BoundModel(responses=[
+        AIMessage(content="保留用户目标与约束", usage_metadata={"input_tokens": 101, "output_tokens": 10, "total_tokens": 111}),
+        AIMessage(content="完成", usage_metadata={"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}),
+    ])
     history = [HumanMessage(content="重要旧约束" * 2000), AIMessage(content="已确认"),
                HumanMessage(content="后续资料" * 2000), AIMessage(content="已读取"), HumanMessage(content="继续")]
     result = RunResult()
-    graph = build_tutor_agent(main, summary, backend=backend, principal=principal, result=result, cfg=cfg)
+    graph = build_tutor_agent(model, backend=backend, principal=principal, result=result, cfg=cfg)
     try:
-        async for _ in stream_graph(graph, history, result, max_steps=40,
+        async for _ in stream_graph(graph, history, result, max_model_calls=40,
                                     context_window=cfg.agent.context.context_window, principal=principal):
             pass
         assert result.total_tokens == 123 and result.model_calls == 2
         assert result.model_usage["tutor_summary"]["total_tokens"] == 111
+        assert result.model_usage["tutor"]["total_tokens"] == 12
+        assert result.final_message.content == "完成"
         assert result.context_messages[0].additional_kwargs["lc_source"] == "summarization"
     finally:
         await backend.close()

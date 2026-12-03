@@ -32,7 +32,6 @@ from app.config import AppSettings
 
 def build_explorer_agent(
     model: BaseChatModel,
-    summary_model: BaseChatModel,
     *,
     backend: WorkspaceBackend,
     principal: ChatPrincipal,
@@ -40,7 +39,7 @@ def build_explorer_agent(
     cfg: AppSettings,
     paths: str,
 ) -> SubAgent:
-    """创建只读检索智能体，负责文件检索、联网搜索与信息归纳。"""
+    """使用本轮模型创建只读检索智能体及其摘要。"""
 
     budget = get_context_budget(cfg)
     prompt = load_prompt("agents/explorer")
@@ -87,7 +86,7 @@ def build_explorer_agent(
         ),
 
         build_summary_middleware(
-            summary_model,
+            model,
             name="explorer",
             backend=summary_backend,
             cfg=cfg,

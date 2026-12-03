@@ -18,6 +18,7 @@ from pydantic import Field
 
 from app.chat.agent.tutor import TutorAgent, build_tutor_agent
 from app.chat.context import PreparedTurn
+from app.chat.middleware.summary import get_context_budget
 from app.chat.middleware.tool_result import format_tool_error
 from app.chat.model import (
     ModelOutputTruncatedError,
@@ -191,10 +192,11 @@ async def test_cancelling_the_run_cancels_every_subtask(tmp_path: Path) -> None:
 
 
 async def test_worker_and_tutor_share_the_same_budget() -> None:
-    """检查统一输入预算同时受工作上限、输出预留和安全比例约束。"""
+    """检查主子 Agent 的统一输入预算扣除了输出预留与安全空间。"""
     cfg = settings.agent
-    assert cfg.input_budget == min(cfg.context.working_tokens,
-        int(cfg.context.context_window * (1 - cfg.context.safety_ratio)) - cfg.llm.max_output_tokens)
+    assert get_context_budget(settings) == (
+        int(cfg.context.context_window * (1 - cfg.context.safety_ratio)) - cfg.llm.max_output_tokens
+    )
 
 
 @pytest.mark.parametrize("truncated", [True, False])
@@ -301,7 +303,7 @@ async def test_build_tutor_agent_registers_tools_explicitly(tmp_path: Path) -> N
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
     model = Model(responses=[AIMessage(content="完成")])
     graph = build_tutor_agent(
-        model, model, backend=backend, principal=principal, result=RunResult(),
+        model, backend=backend, principal=principal, result=RunResult(),
         cfg=replace(settings, skills_dir=skills),
     )
     try:
@@ -376,7 +378,11 @@ async def test_snapshot_keeps_messages_created_after_summarization(tmp_path: Pat
     (principal.memory_dir / "AGENTS.md").write_text("")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5)
     # 工作预算压到历史长度以下，强制本轮先摘要再继续。
-    cfg = replace(settings, skills_dir=skills, agent=replace(settings.agent, context=replace(settings.agent.context, working_tokens=24000)))
+    cfg = replace(settings, skills_dir=skills, agent=replace(
+        settings.agent,
+        context=replace(settings.agent.context, context_window=32768),
+        llm=replace(settings.agent.llm, max_output_tokens=8192),
+    ))
     history: list[BaseMessage] = [HumanMessage(content="最初约束：必须保留")]
     for index in range(4):
         history += [
@@ -388,17 +394,17 @@ async def test_snapshot_keeps_messages_created_after_summarization(tmp_path: Pat
         ]
     history.append(HumanMessage(content="现在写新文件"))
     model = Model(responses=[
+        AIMessage(content="摘要：保留最初约束"),
         AIMessage(content="", tool_calls=[{"id": "new", "name": "write_file", "args": {
             "file_path": str(principal.workspace_dir / "new.md"), "content": "新内容",
         }}]),
         AIMessage(content="最终回答：已完成"),
     ])
-    summary = Model(responses=[AIMessage(content="摘要：保留最初约束")])
     result = RunResult()
-    graph = build_tutor_agent(model, summary, backend=backend, principal=principal,
+    graph = build_tutor_agent(model, backend=backend, principal=principal,
                               result=result, cfg=cfg)
     try:
-        async for _ in stream_graph(graph, history, result, max_steps=20,
+        async for _ in stream_graph(graph, history, result, max_model_calls=20,
                                     context_window=cfg.agent.context.context_window,
                                     principal=principal):
             pass

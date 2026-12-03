@@ -33,7 +33,6 @@ from app.config import AppSettings
 
 def build_worker_agent(
     model: BaseChatModel,
-    summary_model: BaseChatModel,
     *,
     backend: WorkspaceBackend,
     principal: ChatPrincipal,
@@ -42,7 +41,7 @@ def build_worker_agent(
     mcp_tools: list[BaseTool],
     paths: str,
 ) -> SubAgent:
-    """创建局部模块执行智能体，按委派边界完成实现和模块验证。"""
+    """使用本轮模型创建局部模块执行智能体及其摘要。"""
 
     budget = get_context_budget(cfg)
     prompt = load_prompt("agents/worker")
@@ -101,7 +100,7 @@ def build_worker_agent(
         ),
 
         build_summary_middleware(
-            summary_model,
+            model,
             name="worker",
             backend=worker_backend,
             cfg=cfg,

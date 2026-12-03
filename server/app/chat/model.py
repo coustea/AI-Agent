@@ -361,8 +361,8 @@ def build_chat_model(
         stream_usage=True,
         use_responses_api=False,
         stream_chunk_timeout=config.stream_chunk_timeout,
-        # 基础客户端用于摘要/附件规划等内部任务，默认关闭思考；
-        # 每轮用户对话会在 configure_model_thinking 中按前端开关显式覆盖。
+        # 基础客户端默认关闭思考，供附件规划等内部任务复用；
+        # 每轮 Agent 与摘要共用 configure_model_thinking 按前端开关配置的模型。
         extra_body=thinking_parameters(config.provider, config.model, False),
         model_source=config.source_id,
     )
