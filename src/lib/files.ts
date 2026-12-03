@@ -25,6 +25,7 @@ export type PreviewMode =
   | "video"
   | "audio"
   | "markdown"
+  | "mermaid"
   | "html"
   | "code"
   | "text"
@@ -68,6 +69,8 @@ const FILE_TYPES: Record<string, FileTypeSpec> = {
   ".odp": { category: "slides", preview: "office" },
   // 图解
   ".excalidraw": { category: "diagram", preview: "code", label: "Excalidraw" },
+  ".mmd": { category: "diagram", preview: "mermaid", label: "Mermaid" },
+  ".mermaid": { category: "diagram", preview: "mermaid", label: "Mermaid" },
   ".svg": { category: "diagram", preview: "svg" },
   // 音视频
   ".mp4": { category: "video", preview: "video" },

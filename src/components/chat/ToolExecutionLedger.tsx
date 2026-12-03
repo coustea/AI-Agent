@@ -1,38 +1,71 @@
-import { useState } from "react";
-import * as CollapsiblePrimitive from "@radix-ui/react-collapsible";
+import { useEffect, useState } from "react";
 import {
+  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Circle,
   CircleAlert,
+  Eye,
+  FileCode2,
+  FilePen,
+  FilePlus2,
+  FileText,
+  FolderOpen,
+  FolderSearch,
+  Globe,
+  ListTodo,
   Loader2,
+  Search,
+  Terminal,
+  Trash2,
+  Wrench,
+  type LucideIcon,
 } from "lucide-react";
 
 import { CopyButton } from "@/components/chat/CopyButton";
-import { formatElapsed } from "@/lib/files";
+import { formatBytes, formatElapsed } from "@/lib/files";
 import { cn } from "@/lib/utils";
 import type { ToolStep } from "@/types/api";
 
-const TOOL_META: Record<string, { shortName: string; verb: string }> = {
-  execute: { shortName: "Bash", verb: "运行命令" },
-  read_file: { shortName: "Read", verb: "读取文件" },
-  write_file: { shortName: "Write", verb: "创建文件" },
-  append_file: { shortName: "Append", verb: "追加文件" },
-  edit_file: { shortName: "Edit", verb: "编辑文件" },
-  ls: { shortName: "List", verb: "浏览目录" },
-  glob: { shortName: "Glob", verb: "匹配文件" },
-  grep: { shortName: "Grep", verb: "检索内容" },
-  write_todos: { shortName: "Todos", verb: "更新计划" },
-  web_search: { shortName: "WebSearch", verb: "联网搜索" },
-  task: { shortName: "SubAgent", verb: "委派子代理" },
+interface ToolMeta {
+  shortName: string;
+  verb: string;
+  icon: LucideIcon;
+}
+
+const TOOL_META: Record<string, ToolMeta> = {
+  execute: { shortName: "Bash", verb: "运行命令", icon: Terminal },
+  read_file: { shortName: "Read", verb: "读取文件", icon: FileText },
+  write_file: { shortName: "Write", verb: "创建文件", icon: FilePlus2 },
+  append_file: { shortName: "Append", verb: "追加文件", icon: FilePen },
+  edit_file: { shortName: "Edit", verb: "编辑文件", icon: FileCode2 },
+  delete: { shortName: "Delete", verb: "删除文件", icon: Trash2 },
+  ls: { shortName: "List", verb: "浏览目录", icon: FolderOpen },
+  glob: { shortName: "Glob", verb: "匹配文件", icon: FolderSearch },
+  grep: { shortName: "Grep", verb: "检索内容", icon: Search },
+  write_todos: { shortName: "Todos", verb: "更新计划", icon: ListTodo },
+  web_search: { shortName: "WebSearch", verb: "联网搜索", icon: Globe },
+  review: { shortName: "Review", verb: "图像审阅", icon: Eye },
+  task: { shortName: "SubAgent", verb: "委派子代理", icon: Bot },
 };
 
-function getToolMeta(name: string) {
+const AGENT_LABELS: Record<string, string> = {
+  explorer: "Explorer",
+  worker: "Worker",
+};
+
+function getToolMeta(name: string): ToolMeta & { runningVerb: string } {
   const entry = TOOL_META[name];
   if (entry) return { ...entry, runningVerb: `正在${entry.verb}` };
-  return { shortName: name, verb: name, runningVerb: `正在调用 ${name}` };
+  const display = name.includes("__") ? name.split("__").slice(-1)[0]! : name;
+  return {
+    shortName: display,
+    verb: display,
+    runningVerb: `正在调用 ${display}`,
+    icon: Wrench,
+  };
 }
 
 function pickStringField(obj: Record<string, unknown> | null, ...keys: string[]): string {
@@ -49,12 +82,23 @@ function extractTargetSummary(name: string, rawArgs?: Record<string, unknown>): 
   const obj = rawArgs;
 
   if (name === "execute") return pickStringField(obj, "command");
-  if (name === "read_file" || name === "write_file" || name === "append_file" || name === "edit_file") {
-    return pickStringField(obj, "file_path");
+  if (name === "read_file" || name === "edit_file" || name === "delete") {
+    return pickStringField(obj, "file_path", "path");
+  }
+  if (name === "write_file" || name === "append_file") {
+    const filePath = pickStringField(obj, "file_path", "path");
+    const sizeHint =
+      typeof obj.bytes === "number"
+        ? formatBytes(obj.bytes)
+        : typeof obj.characters === "number"
+          ? `${obj.characters} 字符`
+          : "";
+    return filePath && sizeHint ? `${filePath} (${sizeHint})` : filePath || sizeHint;
   }
   if (name === "ls") return pickStringField(obj, "path");
   if (name === "grep" || name === "glob") return pickStringField(obj, "pattern");
   if (name === "web_search") return pickStringField(obj, "query");
+  if (name === "review") return pickStringField(obj, "prompt", "image_url");
   if (name === "write_todos" && Array.isArray(obj.todos)) return `${obj.todos.length} 项任务`;
   if (name === "task") {
     const kind = pickStringField(obj, "subagent_type");
@@ -92,21 +136,39 @@ function extractTodos(rawArgs?: Record<string, unknown>): TodoEntry[] | null {
 
 function ToolRailRow({
   step,
+  childSteps,
+  now,
   defaultExpanded,
 }: {
   step: ToolStep;
+  childSteps?: ToolStep[];
+  now: number | null;
   defaultExpanded: boolean;
 }) {
   const meta = getToolMeta(step.name);
+  const ToolIcon = meta.icon;
   const target = extractTargetSummary(step.name, step.args);
   const todos = step.name === "write_todos" ? extractTodos(step.args) : null;
   const isBash = step.name === "execute";
   const hasOutputBlock = Boolean((isBash && (target || step.result)) || (!todos && step.result));
   const [expanded, setExpanded] = useState(defaultExpanded && hasOutputBlock);
 
+  useEffect(() => {
+    if (step.status === "failed" && hasOutputBlock) {
+      setExpanded(true);
+    }
+  }, [step.status, hasOutputBlock]);
+
   const detailText = isBash
     ? [target ? `$ ${target}` : "", step.result?.trim() ?? ""].filter(Boolean).join("\n")
     : (step.result?.trim() ?? "");
+
+  const liveElapsedMs =
+    step.status === "running" && now !== null && step.startedAt !== undefined
+      ? Math.max(step.elapsedMs ?? 0, now - step.startedAt)
+      : step.elapsedMs;
+
+  const agentBadge = step.agent !== "tutor" ? (AGENT_LABELS[step.agent] ?? step.agent) : null;
 
   return (
     <div className="relative pl-4">
@@ -130,17 +192,23 @@ function ToolRailRow({
         disabled={!hasOutputBlock}
         onClick={() => hasOutputBlock && setExpanded((v) => !v)}
         className={cn(
-          "group/step flex w-full items-baseline gap-2 py-0.5 text-left text-[13px] leading-snug transition-colors",
+          "group/step flex w-full items-baseline gap-1.5 py-0.5 text-left text-[13px] leading-snug transition-colors",
           hasOutputBlock ? "cursor-pointer hover:text-foreground" : "cursor-default",
         )}
       >
+        <ToolIcon className="mt-0.5 size-3.5 shrink-0 self-center text-muted-foreground" aria-hidden="true" />
         <span className="shrink-0 font-medium text-foreground/90">{meta.verb}</span>
+        {agentBadge && (
+          <span className="shrink-0 rounded border border-border bg-muted/70 px-1.5 py-px font-mono text-[10px] font-medium text-muted-foreground">
+            {agentBadge}
+          </span>
+        )}
         {target && (
           <span
             title={target}
             className={cn(
               "min-w-0 flex-1 truncate text-[12.5px] text-muted-foreground",
-              step.name !== "web_search" && step.name !== "write_todos" && "font-mono",
+              step.name !== "web_search" && step.name !== "write_todos" && step.name !== "review" && "font-mono",
             )}
           >
             {target}
@@ -148,7 +216,9 @@ function ToolRailRow({
         )}
         <span className="ml-auto flex shrink-0 items-center gap-1 font-mono text-[11.5px] tabular-nums text-muted-foreground">
           {step.status === "running" ? (
-            <span className="font-sans">运行中</span>
+            <span className={liveElapsedMs !== undefined ? "" : "font-sans"}>
+              {liveElapsedMs !== undefined ? formatElapsed(liveElapsedMs) : "运行中"}
+            </span>
           ) : step.status === "failed" ? (
             <span className="font-sans text-destructive">失败</span>
           ) : step.status === "cancelled" ? (
@@ -169,14 +239,25 @@ function ToolRailRow({
         <ul className="mt-1.5 space-y-1 text-[12.5px]">
           {todos.map((item, i) => {
             const done = item.status === "completed";
+            const inProgress = item.status === "in_progress";
             return (
               <li key={`${item.content}-${i}`} className="flex items-start gap-1.5">
                 {done ? (
                   <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-foreground" aria-hidden="true" />
+                ) : inProgress ? (
+                  <Loader2 className="mt-0.5 size-3.5 shrink-0 animate-spin text-foreground" aria-hidden="true" />
                 ) : (
                   <Circle className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                 )}
-                <span className={cn(done ? "text-muted-foreground line-through" : "text-foreground/90")}>
+                <span
+                  className={cn(
+                    done
+                      ? "text-muted-foreground line-through"
+                      : inProgress
+                        ? "font-medium text-foreground"
+                        : "text-foreground/90",
+                  )}
+                >
                   {item.content}
                 </span>
               </li>
@@ -186,11 +267,16 @@ function ToolRailRow({
       )}
 
       {expanded && detailText && (
-        <div className="relative mt-1.5 mb-1 overflow-hidden rounded-lg border border-border/80 bg-sidebar/80">
+        <div
+          className={cn(
+            "relative mt-1.5 mb-1 overflow-hidden rounded-lg border bg-sidebar/80",
+            step.status === "failed" ? "border-destructive/40 bg-destructive-subtle/40" : "border-border/80",
+          )}
+        >
           <div className="absolute top-1.5 right-1.5">
             <CopyButton text={detailText} label="复制输出" iconOnly />
           </div>
-          <pre className="max-h-52 overflow-auto py-2.5 pr-9 pl-3 font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-words text-foreground/90">
+          <pre className="max-h-52 overflow-auto py-2.5 pr-9 pl-3 font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-words text-foreground/90 thin-scrollbar">
             {isBash && target ? (
               <>
                 <span className="select-all text-muted-foreground">$ {target}</span>
@@ -202,17 +288,60 @@ function ToolRailRow({
           </pre>
         </div>
       )}
+
+      {childSteps && childSteps.length > 0 && (
+        <div className="mt-1.5 ml-1.5 space-y-1.5 border-l border-border/70 py-0.5">
+          {childSteps.map((child) => (
+            <ToolRailRow
+              key={`${child.agent}:${child.parentCallId ?? ""}:${child.callId}`}
+              step={child}
+              now={now}
+              defaultExpanded={child.status === "failed"}
+            />
+          ))}
+        </div>
+      )}
     </div>
   );
 }
 
 export function ToolExecutionLedger({ steps }: { steps: ToolStep[] }) {
   const hasRunning = steps.some((s) => s.status === "running");
-  const [open, setOpen] = useState(hasRunning);
+  const hasFailed = steps.some((s) => s.status === "failed");
+  const [open, setOpen] = useState(hasRunning || hasFailed);
+  const [now, setNow] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (hasRunning) setOpen(true);
+  }, [hasRunning]);
+
+  useEffect(() => {
+    if (!hasRunning) {
+      setNow(null);
+      return;
+    }
+    setNow(Date.now());
+    const id = window.setInterval(() => setNow(Date.now()), 250);
+    return () => window.clearInterval(id);
+  }, [hasRunning]);
 
   if (steps.length === 0) return null;
 
+  const callIds = new Set(steps.map((s) => s.callId));
+  const childrenByParent = new Map<string, ToolStep[]>();
+  const topLevel: ToolStep[] = [];
+  for (const step of steps) {
+    if (step.parentCallId && callIds.has(step.parentCallId)) {
+      const bucket = childrenByParent.get(step.parentCallId);
+      if (bucket) bucket.push(step);
+      else childrenByParent.set(step.parentCallId, [step]);
+    } else {
+      topLevel.push(step);
+    }
+  }
+
   const activeStep = steps.findLast((s) => s.status === "running");
+  const failedCount = steps.filter((s) => s.status === "failed").length;
   const totalElapsed = steps.reduce((sum, s) => sum + (s.elapsedMs ?? 0), 0);
   const uniqueShortNames = Array.from(new Set(steps.map((s) => getToolMeta(s.name).shortName)));
 
@@ -220,57 +349,62 @@ export function ToolExecutionLedger({ steps }: { steps: ToolStep[] }) {
   const activeVerb = activeStep ? getToolMeta(activeStep.name).runningVerb : "";
 
   return (
-    <CollapsiblePrimitive.Root open={open} onOpenChange={setOpen} className="my-1.5">
-      <CollapsiblePrimitive.CollapsibleTrigger asChild>
-        <button
-          type="button"
-          className="group/trigger inline-flex max-w-full items-center gap-2 rounded-lg py-1 text-left text-[13px] text-muted-foreground transition-colors hover:text-foreground"
-        >
-          {activeStep ? (
-            <>
-              <Loader2 className="size-3.5 shrink-0 animate-spin text-foreground" aria-hidden="true" />
-              <span className="shrink-0 font-medium text-foreground">{activeVerb}</span>
-              {activeTarget && (
-                <span className="truncate font-mono text-[12.5px] text-muted-foreground">
-                  {activeTarget}
-                </span>
-              )}
-            </>
-          ) : (
-            <>
-              <span className="font-medium text-foreground/85 group-hover/trigger:text-foreground">
-                已调用 {steps.length} 个工具
+    <details className="disclosure my-1.5" open={open}>
+      <summary
+        onClick={(e) => {
+          e.preventDefault();
+          setOpen((v) => !v);
+        }}
+        className="group/trigger inline-flex max-w-full select-none items-center gap-2 rounded-lg py-1 text-left text-[13px] text-muted-foreground transition-colors hover:text-foreground"
+      >
+        {activeStep ? (
+          <>
+            <Loader2 className="size-3.5 shrink-0 animate-spin text-foreground" aria-hidden="true" />
+            <span className="shrink-0 font-medium text-foreground">{activeVerb}</span>
+            {activeTarget && (
+              <span className="truncate font-mono text-[12.5px] text-muted-foreground">
+                {activeTarget}
               </span>
-              <span className="hidden truncate font-mono text-[12px] text-muted-foreground sm:inline">
-                · {uniqueShortNames.slice(0, 3).join(", ")}
-                {uniqueShortNames.length > 3 ? ` +${uniqueShortNames.length - 3}` : ""}
+            )}
+          </>
+        ) : (
+          <>
+            <span className="font-medium text-foreground/85 group-hover/trigger:text-foreground">
+              已调用 {steps.length} 个工具
+            </span>
+            {failedCount > 0 && (
+              <span className="shrink-0 text-[12px] font-medium text-destructive">
+                · {failedCount} 项失败
               </span>
-              {totalElapsed > 0 && (
-                <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-muted-foreground">
-                  · {formatElapsed(totalElapsed)}
-                </span>
-              )}
-              {open ? (
-                <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-              ) : (
-                <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-              )}
-            </>
-          )}
-        </button>
-      </CollapsiblePrimitive.CollapsibleTrigger>
+            )}
+            <span className="hidden truncate font-mono text-[12px] text-muted-foreground sm:inline">
+              · {uniqueShortNames.slice(0, 3).join(", ")}
+              {uniqueShortNames.length > 3 ? ` +${uniqueShortNames.length - 3}` : ""}
+            </span>
+            {totalElapsed > 0 && (
+              <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-muted-foreground">
+                · {formatElapsed(totalElapsed)}
+              </span>
+            )}
+          </>
+        )}
+        <ChevronRight
+          className="disclosure-chevron size-3.5 shrink-0 text-muted-foreground"
+          aria-hidden="true"
+        />
+      </summary>
 
-      <CollapsiblePrimitive.CollapsibleContent>
-        <div className="mt-1.5 ml-[6px] space-y-2 border-l border-border/80 py-0.5">
-          {steps.map((step, index) => (
-            <ToolRailRow
-              key={`${step.agent}:${step.parentCallId ?? ""}:${step.callId}`}
-              step={step}
-              defaultExpanded={steps.length === 1 && index === 0}
-            />
-          ))}
-        </div>
-      </CollapsiblePrimitive.CollapsibleContent>
-    </CollapsiblePrimitive.Root>
+      <div className="mt-1.5 ml-[6px] space-y-2 border-l border-border/80 py-0.5">
+        {topLevel.map((step, index) => (
+          <ToolRailRow
+            key={`${step.agent}:${step.parentCallId ?? ""}:${step.callId}`}
+            step={step}
+            childSteps={childrenByParent.get(step.callId)}
+            now={now}
+            defaultExpanded={step.status === "failed" || (topLevel.length === 1 && index === 0)}
+          />
+        ))}
+      </div>
+    </details>
   );
 }

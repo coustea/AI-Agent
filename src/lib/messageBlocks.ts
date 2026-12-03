@@ -7,15 +7,17 @@ import type {
   ToolStep,
 } from "@/types/api";
 
-/** 按 Agent 和调用 ID 更新进度，某个并行调用结束时只移除自身。 */
+/** 按 Agent 和调用 ID 更新非工具阶段进度（工具阶段由 ToolExecutionLedger 统一展示）。 */
 export function updateProgress(
   current: Record<string, ProgressEventData> | undefined,
   event: ProgressEventData,
+  now = Date.now(),
 ): Record<string, ProgressEventData> {
+  if (event.phase === "tool") return current ?? {};
   const next = { ...current };
   const key = `${event.agent}:${event.parent_call_id ?? ""}:${event.call_id}`;
   if (event.state === "running") {
-    next[key] = event;
+    next[key] = { ...event, startedAt: current?.[key]?.startedAt ?? now };
   } else {
     delete next[key];
   }
@@ -124,21 +126,43 @@ export function appendText(
 }
 
 /** 以唯一调用标识更新工具生命周期；实时与历史使用相同状态和结构化参数。 */
-export function updateTool(blocks: MessageBlock[], data: ProgressEventData): MessageBlock[] {
+export function updateTool(
+  blocks: MessageBlock[],
+  data: ProgressEventData,
+  now = Date.now(),
+): MessageBlock[] {
   if (data.phase !== "tool") return blocks;
-  const base = closeOpenThinking(blocks);
+  const base = closeOpenThinking(blocks, now);
   for (let i = 0; i < base.length; i += 1) {
     const block = base[i];
     if (block.type !== "tools") continue;
-    const index = block.steps.findIndex(s => s.callId === data.call_id && s.agent === data.agent && (s.parentCallId ?? null) === (data.parent_call_id ?? null));
+    const index = block.steps.findIndex(
+      (s) =>
+        s.callId === data.call_id &&
+        s.agent === data.agent &&
+        (s.parentCallId ?? null) === (data.parent_call_id ?? null),
+    );
     if (index < 0) continue;
     const steps = [...block.steps];
-    steps[index] = { ...steps[index], status: data.state, elapsedMs: data.elapsed_ms,
-      ...(data.result !== undefined ? { result: data.result } : {}) };
-    return base.map((item, idx) => idx === i ? { type: "tools", steps } : item);
+    steps[index] = {
+      ...steps[index],
+      status: data.state,
+      elapsedMs: data.elapsed_ms,
+      ...(data.result !== undefined ? { result: data.result } : {}),
+    };
+    return base.map((item, idx) => (idx === i ? { type: "tools", steps } : item));
   }
-  const step: ToolStep = { callId: data.call_id, agent: data.agent, parentCallId: data.parent_call_id,
-    name: data.name, args: data.args, result: data.result, status: data.state, elapsedMs: data.elapsed_ms };
+  const step: ToolStep = {
+    callId: data.call_id,
+    agent: data.agent,
+    parentCallId: data.parent_call_id,
+    name: data.name,
+    args: data.args,
+    result: data.result,
+    startedAt: data.state === "running" ? now : undefined,
+    status: data.state,
+    elapsedMs: data.elapsed_ms,
+  };
   const last = base[base.length - 1];
   return last?.type === "tools"
     ? [...base.slice(0, -1), { type: "tools", steps: [...last.steps, step] }]

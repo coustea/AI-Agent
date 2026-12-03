@@ -19,7 +19,7 @@ import jsonIcon from "@iconify-icons/vscode-icons/file-type-json";
 import kotlinIcon from "@iconify-icons/vscode-icons/file-type-kotlin";
 import lessIcon from "@iconify-icons/vscode-icons/file-type-less";
 import logIcon from "@iconify-icons/vscode-icons/file-type-log";
-import markdownIcon from "@iconify-icons/vscode-icons/file-type-markdown";
+import mermaidIcon from "@iconify-icons/vscode-icons/file-type-mermaid";
 import pdfIcon from "@iconify-icons/vscode-icons/file-type-pdf2";
 import phpIcon from "@iconify-icons/vscode-icons/file-type-php";
 import powerpointIcon from "@iconify-icons/vscode-icons/file-type-powerpoint";
@@ -49,13 +49,14 @@ const EXT_ICON_MAP: Record<string, typeof defaultFileIcon> = {
   ".pdf": pdfIcon,
   ".doc": wordIcon,
   ".docx": wordIcon,
-  ".md": markdownIcon,
   ".pptx": powerpointIcon,
   ".potx": powerpointIcon,
   ".xlsx": excelIcon,
   ".csv": csvIcon,
   ".tsv": csvIcon,
   ".excalidraw": excalidrawIcon,
+  ".mmd": mermaidIcon,
+  ".mermaid": mermaidIcon,
   ".svg": svgIcon,
   ".mp4": videoIcon,
   ".webm": videoIcon,
@@ -119,12 +120,33 @@ export function FileIcon({
   className?: string;
 }) {
   const ext = getExtension(filename);
+  if (ext === ".md" || ext === ".mdx") {
+    return (
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        className={cn("text-foreground", className)}
+        aria-hidden="true"
+      >
+        <rect
+          x="2"
+          y="4"
+          width="20"
+          height="16"
+          rx="3"
+          stroke="currentColor"
+          strokeWidth="1.75"
+        />
+        <path
+          d="M5.5 15V9l3 3.5L11.5 9v6M16.5 9v6m0 0-2.2-2.2m2.2 2.2 2.2-2.2"
+          stroke="currentColor"
+          strokeWidth="1.65"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
   const icon = EXT_ICON_MAP[ext] ?? defaultFileIcon;
-  return (
-    <Icon
-      icon={icon}
-      className={cn(className, ext === ".md" && "dark:brightness-[1.9]")}
-      aria-hidden="true"
-    />
-  );
+  return <Icon icon={icon} className={className} aria-hidden="true" />;
 }

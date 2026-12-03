@@ -20,6 +20,8 @@ import type {
   ContextEventData,
   Conversation,
   Message,
+  MessageEventData,
+  ThinkingEventData,
 } from "@/types/api";
 
 let clientIdSeq = 0;
@@ -300,6 +302,59 @@ export function useChat() {
         );
       };
 
+      type StreamChunk =
+        | { kind: "thinking"; data: ThinkingEventData }
+        | { kind: "message"; data: MessageEventData };
+      let pendingChunks: StreamChunk[] = [];
+      let rafId: number | null = null;
+
+      const flushChunks = () => {
+        if (rafId !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(rafId);
+        }
+        rafId = null;
+        if (pendingChunks.length === 0) return;
+        const batch = pendingChunks;
+        pendingChunks = [];
+        updateAssistant((m) => {
+          let blocks = m.blocks ?? [];
+          let hasText = false;
+          for (const chunk of batch) {
+            if (chunk.kind === "thinking") {
+              blocks = appendThinking(blocks, chunk.data);
+            } else {
+              blocks = appendText(blocks, chunk.data);
+              hasText = true;
+            }
+          }
+          return hasText ? { ...m, blocks, content: extractCopyText(blocks) } : { ...m, blocks };
+        });
+      };
+
+      const scheduleChunk = (chunk: StreamChunk) => {
+        if (chunk.data.reset) {
+          flushChunks();
+          updateAssistant((m) => {
+            const blocks =
+              chunk.kind === "thinking"
+                ? appendThinking(m.blocks ?? [], chunk.data)
+                : appendText(m.blocks ?? [], chunk.data);
+            return chunk.kind === "message"
+              ? { ...m, blocks, content: extractCopyText(blocks) }
+              : { ...m, blocks };
+          });
+          return;
+        }
+        pendingChunks.push(chunk);
+        if (typeof requestAnimationFrame !== "function") {
+          flushChunks();
+          return;
+        }
+        if (rafId === null) {
+          rafId = requestAnimationFrame(flushChunks);
+        }
+      };
+
       try {
         await executeStream(
           {
@@ -314,24 +369,18 @@ export function useChat() {
               options.onOpen?.();
             },
             onProgress(data) {
-              updateAssistant((m) => ({ ...m, progress: updateProgress(m.progress, data),
-                blocks: updateTool(m.blocks ?? [], data) }));
-            },
-            onThinking(data) {
+              flushChunks();
               updateAssistant((m) => ({
                 ...m,
-                blocks: appendThinking(m.blocks ?? [], data),
+                progress: updateProgress(m.progress, data),
+                blocks: updateTool(m.blocks ?? [], data),
               }));
             },
+            onThinking(data) {
+              scheduleChunk({ kind: "thinking", data });
+            },
             onMessage(data) {
-              updateAssistant((m) => {
-                const blocks = appendText(m.blocks ?? [], data);
-                return {
-                  ...m,
-                  blocks,
-                  content: extractCopyText(blocks),
-                };
-              });
+              scheduleChunk({ kind: "message", data });
             },
             onUsage(data) {
               // 服务端累计值可直接替换；重复 SSE 投递不会再次相加。
@@ -341,6 +390,7 @@ export function useChat() {
               patchConversationContext(data);
             },
             onError(data) {
+              flushChunks();
               streamError = data.message;
               updateAssistant((m) => ({
                 ...m,
@@ -351,9 +401,11 @@ export function useChat() {
               }));
             },
             onEnd(data) {
+              flushChunks();
               if (data.status === "cancelled") receivedDone = true;
             },
             onDone(data) {
+              flushChunks();
               receivedDone = true;
               patchConversationContext(data);
               updateAssistant((m) => {
@@ -366,9 +418,14 @@ export function useChat() {
                   id: data.message_id || m.id,
                   status: data.status || "completed",
                   elapsedMs: data.elapsed_ms,
-                  usage: { input_tokens: data.input_tokens ?? null,
-                    output_tokens: data.output_tokens ?? null, total_tokens: data.total_tokens ?? null,
-                    complete: data.usage_complete },
+                  cachedTokens: data.cached_tokens,
+                  modelCalls: data.model_calls,
+                  usage: {
+                    input_tokens: data.input_tokens ?? null,
+                    output_tokens: data.output_tokens ?? null,
+                    total_tokens: data.total_tokens ?? null,
+                    complete: data.usage_complete,
+                  },
                   localOnly: false,
                   progress: undefined,
                   blocks,
@@ -417,6 +474,7 @@ export function useChat() {
         void refreshOutputs(convId, true);
         return false;
       } finally {
+        flushChunks();
         updateAssistant((m) => ({ ...m, progress: undefined }));
         if (streamAbortRef.current === ctrl) {
           streamAbortRef.current = null;

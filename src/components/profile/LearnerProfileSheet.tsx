@@ -5,7 +5,6 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
@@ -194,7 +193,7 @@ export function LearnerProfileSheet({ open, onOpenChange }: LearnerProfileSheetP
                 </TabsList>
               </div>
 
-              <ScrollArea className="min-h-0 flex-1">
+              <div className="min-h-0 flex-1 overflow-y-auto thin-scrollbar">
                 <TabsContent value="profile" className="m-0 space-y-4 p-4">
                   <div className="space-y-1.5">
                     <Label htmlFor="lp-bg" className="text-xs font-medium">
@@ -310,7 +309,7 @@ export function LearnerProfileSheet({ open, onOpenChange }: LearnerProfileSheetP
                     />
                   </div>
                 </TabsContent>
-              </ScrollArea>
+              </div>
             </Tabs>
 
             <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border px-4 py-3">

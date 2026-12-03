@@ -142,7 +142,7 @@ export function ArtifactPreviewDialog({
               <Tabs value={dualView} onValueChange={(v) => setDualView(v as DualViewMode)}>
                 <TabsList className="h-8">
                   <TabsTrigger value="rendered" className="h-6 px-2.5 text-xs">
-                    {mode === "svg" ? "视图" : "渲染"}
+                    {mode === "svg" || mode === "mermaid" ? "视图" : "渲染"}
                   </TabsTrigger>
                   <TabsTrigger value="source" className="h-6 px-2.5 text-xs">
                     源码

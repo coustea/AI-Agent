@@ -46,7 +46,6 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { ThemePreference } from "@/hooks/useTheme";
 import { cn } from "@/lib/utils";
@@ -246,7 +245,7 @@ export function ConversationSidebar({
       </div>
 
       {/* 按时间分组的会话列表 */}
-      <ScrollArea className="min-h-0 flex-1">
+      <div className="min-h-0 flex-1 overflow-y-auto thin-scrollbar">
         <nav aria-label="会话历史" className="px-2 pb-4">
           {loading ? (
             <div className="space-y-1.5 px-1 pt-2">
@@ -325,7 +324,7 @@ export function ConversationSidebar({
             </div>
           )}
         </nav>
-      </ScrollArea>
+      </div>
 
       {/* 底部用户与主题菜单 */}
       <div className="shrink-0 border-t border-border/70 p-2.5">

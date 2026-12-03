@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { PDFViewer } from "@embedpdf/viewer-react";
 
-import { useDocumentDarkMode } from "@/components/workspace/previews/PreviewStatus";
+import { useDocumentDarkMode } from "@/hooks/useTheme";
 
 export interface PdfPreviewProps {
   file: File;

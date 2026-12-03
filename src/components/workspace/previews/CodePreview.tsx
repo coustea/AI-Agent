@@ -4,7 +4,7 @@ import { githubDark, githubLight } from "@uiw/codemirror-theme-github";
 import CodeMirror, { EditorView, type Extension } from "@uiw/react-codemirror";
 
 import { CopyButton } from "@/components/chat/CopyButton";
-import { useDocumentDarkMode } from "@/components/workspace/previews/PreviewStatus";
+import { useDocumentDarkMode } from "@/hooks/useTheme";
 
 export interface CodePreviewProps {
   code: string;
