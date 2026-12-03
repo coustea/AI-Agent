@@ -164,6 +164,8 @@ def setup_logger(
     for name in _UVICORN_LOGGERS:
         lib_logger = logging.getLogger(name)
         lib_logger.handlers.clear()
+        lib_logger.setLevel(logging.NOTSET)
+        lib_logger.disabled = False
         lib_logger.propagate = True
     for name in _NOISY_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)

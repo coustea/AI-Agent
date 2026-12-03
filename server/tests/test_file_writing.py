@@ -23,6 +23,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from langchain_core.outputs import ChatResult
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
+from app.chat.agent import AgentRunContext
 from app.chat.agent.tutor import build_tutor_agent
 from app.chat.messages import dump_messages, load_messages
 from app.chat.middleware.filesystem import (
@@ -31,7 +32,7 @@ from app.chat.middleware.filesystem import (
     WriteFileSchema,
 )
 from app.chat.middleware.tool_guard import check_command, guard_tool_call
-from app.chat.middleware.tool_result import ToolResultMiddleware
+from app.chat.middleware.tool_result import build_tool_error_middleware
 from app.chat.middleware.trace import model_result
 from app.chat.schemas import RunResult
 from app.chat.workspace import ChatPrincipal, WorkspaceBackend, build_backend, clean_shell_env
@@ -72,7 +73,7 @@ def write_call(path: Path, content: Any, *, offset: Any = None, call_id: str = "
 async def run_tools(backend: WorkspaceBackend, calls: list[AIMessage]) -> list[ToolMessage]:
     """经过真实参数校验、冲突保护和文件工具执行测试决策。"""
     graph = create_agent(FileModel(responses=[*calls, AIMessage(content="完成")]), middleware=[
-        WorkspaceFilesystemMiddleware(backend=backend), ToolResultMiddleware(), guard_tool_call,
+        build_tool_error_middleware(), WorkspaceFilesystemMiddleware(backend=backend), guard_tool_call,
     ])
     output = await graph.ainvoke({"messages": [HumanMessage(content="编写文件")]})
     return [m for m in output["messages"] if isinstance(m, ToolMessage)]
@@ -303,7 +304,8 @@ async def test_six_short_writes_remain_real_and_editable(
     model = FileModel(responses=responses)
     result = RunResult()
     cfg = replace(settings, skills_dir=backend.default.cwd.parent / "skills")
-    graph = build_tutor_agent(model, backend=backend, principal=principal, result=result, cfg=cfg)
+    run_ctx = AgentRunContext(principal=principal, backend=backend, result=result, cfg=cfg)
+    graph = build_tutor_agent(model, run_ctx)
     await graph.ainvoke({"messages": [HumanMessage(content="生成六段讲解")]}, context=principal)
     for i, path in enumerate(paths):
         assert path.read_text() == contents[i] + ("已校验。" if i < 4 else "")
@@ -334,11 +336,11 @@ async def test_production_worker_uses_same_create_append_chain(backend: Workspac
     model = FileModel(responses=responses)
     result = RunResult()
     cfg = replace(settings, skills_dir=backend.default.cwd.parent / "skills")
-    graph = build_tutor_agent(model, backend=backend, principal=principal, result=result, cfg=cfg)
+    run_ctx = AgentRunContext(principal=principal, backend=backend, result=result, cfg=cfg)
+    graph = build_tutor_agent(model, run_ctx)
     from app.chat.stream import stream_graph
     async for _ in stream_graph(graph, [HumanMessage(content="委派生成完整示例")], result,
-                                max_model_calls=100, context_window=cfg.agent.context.context_window,
-                                principal=principal):
+                                principal=principal, cfg=cfg):
         pass
     assert path.read_text() == "".join(pieces) and len(ast.parse(path.read_text()).body) == 10
     assert result.final_message.content == "全部完成"

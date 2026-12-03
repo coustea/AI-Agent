@@ -4,33 +4,47 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 from itertools import chain
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
+from weakref import finalize, ref
 
-from loguru import logger
-
-from langchain.agents.middleware.types import (
-    AgentMiddleware,
-    ModelRequest,
-    ModelResponse,
-)
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.outputs import ChatGeneration, LLMResult
 from langchain_core.messages import (
-    BaseMessage,
     AIMessage,
+    BaseMessage,
     HumanMessage,
     SystemMessage,
     ToolMessage,
     convert_to_messages,
 )
 from langchain_core.messages.utils import MessageLikeRepresentation
+from langchain_core.outputs import ChatGeneration, LLMResult
 from langchain_core.tools import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
-from langgraph.config import get_stream_writer, get_config
+from langgraph.config import get_config, get_stream_writer
+from loguru import logger
+
 from app.chat.messages import REASONING_CONTEXT, REASONING_FIELDS, project_reasoning
+
+_TOOL_SCHEMA_TOKENS: dict[int, tuple[ref[BaseTool], int]] = {}
+
+
+def estimate_tool_tokens(tool: BaseTool | dict[str, Any]) -> int:
+    """估算单个工具完整 JSON Schema 的 Token 数，并对静态工具实例缓存结果。"""
+    if isinstance(tool, BaseTool):
+        key = id(tool)
+        entry = _TOOL_SCHEMA_TOKENS.get(key)
+        if entry is not None and entry[0]() is tool:
+            return entry[1]
+        schema = convert_to_openai_tool(tool)
+        tokens = estimate_text_tokens(json.dumps(schema, ensure_ascii=False))
+        _TOOL_SCHEMA_TOKENS[key] = (ref(tool), tokens)
+        finalize(tool, _TOOL_SCHEMA_TOKENS.pop, key, None)
+        return tokens
+    schema = convert_to_openai_tool(tool)
+    return estimate_text_tokens(json.dumps(schema, ensure_ascii=False))
 
 
 def estimate_text_tokens(text: str) -> int:
@@ -131,8 +145,7 @@ def estimate_context(
 
     breakdown["assistant"] += current_reasoning_tokens
     for tool in tools or ():
-        schema = convert_to_openai_tool(tool)
-        breakdown["tools"] += estimate_text_tokens(json.dumps(schema, ensure_ascii=False))
+        breakdown["tools"] += estimate_tool_tokens(tool)
     return breakdown
 
 
@@ -176,74 +189,62 @@ class AuxiliaryModelTokens(BaseCallbackHandler):
                                     run_id, usage.get("input_tokens"), usage.get("output_tokens"))
 
 
-class TokenMiddleware(AgentMiddleware):
-    """只观测最终模型请求与真实消耗，不向 Agent State 写入展示数据。"""
+def emit_context_metrics(
+    agent_name: str,
+    messages: Iterable[MessageLikeRepresentation],
+    *,
+    call_id: str,
+    system_message: SystemMessage | None = None,
+    tools: Sequence[BaseTool | dict[str, Any]] = (),
+    attempt: int | None = None,
+) -> None:
+    """使用统一估算口径记录本次模型请求，并推送给事件流（无状态纯函数）。"""
+    details: dict[str, int] = {}
+    breakdown = estimate_context(messages, system_message=system_message, tools=tools, details=details)
+    logger.info(
+        "模型输入估算 agent={} call={} tokens={} breakdown={} subsets={}",
+        agent_name,
+        call_id,
+        sum(breakdown.values()),
+        breakdown,
+        details,
+    )
+    metadata = get_config().get("metadata", {})
+    payload: dict[str, Any] = {
+        "type": "context",
+        "agent": agent_name,
+        "call_id": call_id,
+        "parent_call_id": metadata.get("lc_subagent_tool_call_id"),
+        "attempt": attempt if attempt is not None else metadata.get("model_attempt"),
+        "estimated": True,
+        "context_tokens": sum(breakdown.values()),
+        "context_breakdown": breakdown,
+    }
+    if details:
+        # 附件与图片是估算子项，已包含在所属消息分类中，不重复计入总量。
+        payload["context_subsets"] = details
+    get_stream_writer()(payload)
 
-    def __init__(self, agent_name: str) -> None:
-        """保存统计标签；并行调用由框架 metadata 中的调用 ID 区分。"""
-        self.agent_name = agent_name
 
-    def record_context(
-        self,
-        messages: Iterable[MessageLikeRepresentation],
-        *,
-        call_id: str,
-        system_message: SystemMessage | None = None,
-        tools: Sequence[BaseTool | dict[str, Any]] = (),
-    ) -> None:
-        """使用统一估算口径记录本次模型请求（包括直接调用的摘要模型）。"""
-        details: dict[str, int] = {}
-        breakdown = estimate_context(messages, system_message=system_message, tools=tools, details=details)
-        logger.info("模型输入估算 agent={} call={} tokens={} breakdown={} subsets={}",
-                    self.agent_name, call_id, sum(breakdown.values()), breakdown, details)
-        metadata = get_config().get("metadata", {})
-        payload: dict[str, Any] = {
-            "type": "context",
-            "agent": self.agent_name,
-            "call_id": call_id,
-            "parent_call_id": metadata.get("lc_subagent_tool_call_id"),
-            "attempt": metadata.get("model_attempt"),
-            "estimated": True,
-            "context_tokens": sum(breakdown.values()),
-            "context_breakdown": breakdown,
-        }
-        if details:
-            # 附件与图片是估算子项，已包含在所属消息分类中，不重复计入总量。
-            payload["context_subsets"] = details
-        get_stream_writer()(payload)
-
-    def record_usage(self, usage: dict[str, Any] | None, *, call_id: str) -> None:
-        """原样上报供应商 usage；没有 usage 时不伪造实际消耗。"""
-        if usage is not None:
-            logger.info("模型实际 usage agent={} call={} input={} output={}", self.agent_name, call_id,
-                        usage.get("input_tokens"), usage.get("output_tokens"))
-            get_stream_writer()({
-                "type": "usage",
-                "agent": self.agent_name,
-                "call_id": call_id,
-                "usage": dict(usage),
-            })
-
-    async def awrap_model_call(
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    ) -> ModelResponse:
-        """在裁剪、摘要及动态注入后估算输入，并记录真实响应消耗。"""
-        metadata = get_config().get("metadata", {})
-        call_id = metadata.get("model_call_id") or uuid4().hex
-        self.record_context(
-            request.messages,
-            call_id=call_id,
-            system_message=request.system_message,
-            tools=request.tools,
-        )
-        try:
-            response = await handler(request)
-        except Exception as exc:
-            self.record_usage(getattr(exc, "usage_metadata", None), call_id=call_id)
-            raise
-        for message in response.result:
-            if isinstance(message, AIMessage):
-                self.record_usage(message.usage_metadata, call_id=call_id)
-        return response
+def emit_usage_metrics(
+    agent_name: str,
+    usage: dict[str, Any] | None,
+    *,
+    call_id: str,
+) -> None:
+    """原样上报供应商真实 usage；没有 usage 时不伪造实际消耗。"""
+    if usage is None:
+        return
+    logger.info(
+        "模型实际 usage agent={} call={} input={} output={}",
+        agent_name,
+        call_id,
+        usage.get("input_tokens"),
+        usage.get("output_tokens"),
+    )
+    get_stream_writer()({
+        "type": "usage",
+        "agent": agent_name,
+        "call_id": call_id,
+        "usage": dict(usage),
+    })

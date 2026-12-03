@@ -36,6 +36,9 @@ agent:
     model: "gemma-4"       # 后端固定使用的模型 ID。
     input_modalities: ["text","image"]     # 模型输入能力；视觉模型改为 ["text", "image"]，必须与实际模型能力一致。
     temperature: 0.2               # 默认采样温度；DeepSeek 思考模式可能忽略此参数。
+    summary_enable_thinking: false  # 摘要思考开关，独立于前端本轮设置。
+    planner_enable_thinking: false  # 长文档检索规划思考开关。
+    reasoning_effort: "high"        # llama.cpp 非 Qwen3 模板启用思考时的强度。
     max_output_tokens: 8192        # 单次模型响应最大输出 Token；Tutor/Explorer/Worker/摘要共用。
     request_timeout: 120.0         # HTTP 传输层连接、读取、写入和连接池等待上限（秒）。
     total_timeout: 900.0           # 单次模型调用从开始到结束的总时限（秒）。
@@ -66,6 +69,7 @@ agent:
     base_url: "https://open.bigmodel.cn/api/paas/v4/"  # 视觉模型 OpenAI 兼容 API 地址。
     api_key: "REPLACE_WITH_GLM_API_KEY"                 # 服务端视觉模型凭据。
     model: "glm-4.6v-flash"                              # 视觉审核模型 ID。
+    temperature: 0.2              # 图片描述与审核共用的生成温度。
     max_tokens: 2048                                     # 单次图片审核最大输出 Token。
     timeout: 60.0                                        # 单次视觉请求超时（秒）。
     max_retries: 1                                       # 视觉请求失败后的额外重试次数。

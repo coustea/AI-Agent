@@ -352,10 +352,22 @@ class _FileBackend(FilesystemBackend):
                 return FileWriteResult(error=f"目标路径不是常规文件: '{file_path}'")
             size = path.stat().st_size
             if offset != size:
-                return FileWriteResult(error=(
-                    f"追加位置冲突：offset={offset}，当前 size_bytes={size}。未写入；"
-                    "请先读取文件尾部确认进度，不要仅更新 offset 后重放原片段。"
-                ), size_bytes=size)
+                tail_preview = ""
+                if size > 0:
+                    read_size = min(size, 2048)
+                    with path.open("rb") as handle:
+                        handle.seek(size - read_size)
+                        tail_lines = handle.read(read_size).decode("utf-8", errors="replace").splitlines()[-5:]
+                    if tail_lines:
+                        tail_preview = "\n文件末尾预览：\n" + "\n".join(tail_lines)
+                return FileWriteResult(
+                    error=(
+                        f"追加位置冲突：offset={offset}，当前 size_bytes={size}。未写入；"
+                        "请先核对当前进度，不要仅更新 offset 后重放原片段。"
+                        + tail_preview
+                    ),
+                    size_bytes=size,
+                )
             data = content.encode("utf-8")
             size = self._commit_file(path, data, append=True)
         return FileWriteResult(path=file_path, written_bytes=len(data), size_bytes=size)
@@ -624,6 +636,16 @@ class WorkspaceBackend(CompositeBackend):
         if result.path is not None:
             result.path = file_path
         return result
+
+    def file_size(self, file_path: str) -> int | None:
+        """按挂载规则返回授权常规文件的字节数，不存在或无权访问时返回 None。"""
+        try:
+            backend, path = self._get_backend_and_key(file_path)
+            assert isinstance(backend, _FileBackend)
+            resolved = backend._resolve_path(path)
+            return resolved.stat().st_size if resolved.is_file() else None
+        except (OSError, UnsafePathError):
+            return None
 
     async def close(self) -> None:
         """等候本轮已开始的磁盘任务，不能让取消后的线程失去监管。"""

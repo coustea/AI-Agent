@@ -50,8 +50,12 @@ class MultimodalInputMiddleware(AgentMiddleware):
     ) -> ModelResponse:
         """仅在需要视觉信息时展开原图，历史分析可通过后续助手消息复用。"""
         last_answer = next(
-            (i for i, msg in reversed(list(enumerate(request.messages)))
-             if isinstance(msg, AIMessage) and msg.text.strip()), -1,
+            (
+                i
+                for i, msg in reversed(list(enumerate(request.messages)))
+                if isinstance(msg, AIMessage) and msg.text.strip() and not msg.tool_calls
+            ),
+            -1,
         )
         messages = []
         changed = False

@@ -17,13 +17,18 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from langchain_core.exceptions import ModelTimeoutError
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_openai import StreamChunkTimeoutError
 
+from app.chat.agent import AgentRunContext
 from app.chat.agent.tutor import build_tutor_agent
+from app.chat.attachments import pipeline
+from app.chat.attachments.vision import get_vision_client
 from app.chat.model import build_chat_model, configure_model_thinking
 from app.chat.schemas import RunResult
 from app.chat.stream import format_run_error, stream_graph
+from app.chat.tools import vision as vision_tools
+from app.chat.tools.vision import review
 from app.chat.workspace import ChatPrincipal, build_backend
 from app.config import AppSettings, settings
 
@@ -42,6 +47,13 @@ async def model_server(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
         mode = payload["model"]
         state.attempts[mode] = state.attempts.get(mode, 0) + 1
         attempt = state.attempts[mode]
+        if not payload.get("stream") and mode == "complete":
+            return JSONResponse({
+                "id": "reply", "object": "chat.completion", "created": 1, "model": mode,
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                    "role": "assistant", "content": "完成",
+                }}],
+            })
         if not payload.get("stream") and mode == "reasoning-tool":
             return JSONResponse({
                 "id": "reply", "object": "chat.completion", "created": 1, "model": mode,
@@ -63,6 +75,16 @@ async def model_server(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
                 }) + "\n\n"
 
             try:
+                if mode == "planner":
+                    yield frame({"role": "assistant", "content": "", "tool_calls": [{
+                        "index": 0, "id": "plan", "type": "function", "function": {
+                            "name": "SearchPlan",
+                            "arguments": json.dumps({"keywords": ["并发"], "chunk_ids": [1]}),
+                        },
+                    }]})
+                    yield frame({}, "tool_calls")
+                    yield "data: [DONE]\n\n"
+                    return
                 if mode == "reasoning-tool":
                     yield frame({"role": "assistant", "reasoning": "选择", "content": ""})
                     yield frame({"reasoning": "工具", "tool_calls": [{
@@ -163,6 +185,10 @@ async def test_model_wire_parameters(
     cfg = replace(cfg, agent=replace(cfg.agent, llm=replace(cfg.agent.llm, provider=provider)))
     base = build_chat_model(cfg)
     assert base is not None
+    assert build_chat_model(replace(cfg)) is base
+    assert build_chat_model(replace(
+        cfg, agent=replace(cfg.agent, llm=replace(cfg.agent.llm, temperature=0.61)),
+    )) is not base
     client = configure_model_thinking(base, cfg, enable_thinking=thinking)
     assert client is not base
     assert client.client is base.client and client.async_client is base.async_client
@@ -171,6 +197,97 @@ async def test_model_wire_parameters(
     payload = model_server.requests[-1]
     assert payload["thinking"] == ({"type": "enabled"} if thinking else {"type": "disabled"})
     assert {key: payload[key] for key in ("max_tokens", "max_completion_tokens") if key in payload} == {"max_tokens": 137}
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+async def test_planner_wire_parameters_follow_config(
+    model_server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, thinking: bool,
+) -> None:
+    """规划模型内部加载并按配置发送温度、输出上限与思考强度。"""
+    cfg = local_config(model_server, "planner", total=5, idle=5)
+    cfg = replace(cfg, agent=replace(cfg.agent, llm=replace(
+        cfg.agent.llm, provider="llamacpp", planner_enable_thinking=thinking,
+        reasoning_effort="low", temperature=0.63, max_output_tokens=137,
+    )))
+    monkeypatch.setattr(pipeline, "build_chat_model", build_chat_model)
+    base = build_chat_model(cfg)
+    plan = await pipeline.plan_document_search(
+        cfg, filename="并发.md", question="并发", doc_map="[C1] 并发", chunk_count=1,
+    )
+    assert plan.keywords == ("并发",) and plan.chunk_ids == (1,)
+    payload = model_server.requests[-1]
+    assert payload["temperature"] == 0.63 and payload["max_tokens"] == 137
+    assert payload["reasoning_effort"] == ("low" if thinking else "none")
+    assert build_chat_model(cfg) is base
+    assert base.extra_body == {"reasoning_effort": "none"}
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+async def test_summary_wire_parameters_follow_config(
+    model_server: SimpleNamespace, tmp_path: Path, thinking: bool,
+) -> None:
+    """真实摘要请求按配置独立切换思考，普通请求与基础客户端不被修改。"""
+    cfg = local_config(model_server, "complete", total=5, idle=5)
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    cfg = replace(cfg, skills_dir=skills, agent=replace(cfg.agent, llm=replace(
+        cfg.agent.llm, provider="deepseek", summary_enable_thinking=thinking,
+        temperature=0.71, max_output_tokens=257,
+    )))
+    base = build_chat_model(cfg)
+    model = configure_model_thinking(base, cfg, enable_thinking=not thinking)
+    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    result = RunResult()
+    graph = build_tutor_agent(model, AgentRunContext(principal, backend, result, cfg))
+    history = [HumanMessage(content="历史约束" * 10000), AIMessage(content="已确认"),
+               HumanMessage(content="继续")]
+    try:
+        async for _ in stream_graph(graph, history, result, principal=principal, cfg=cfg):
+            pass
+    finally:
+        await backend.close()
+    assert result.final_message.content == "完成"
+    assert result.context_messages[0].additional_kwargs["lc_source"] == "summarization"
+    summary_request, main_request = model_server.requests
+    assert summary_request["thinking"]["type"] == ("enabled" if thinking else "disabled")
+    assert main_request["thinking"]["type"] == ("disabled" if thinking else "enabled")
+    for payload in model_server.requests:
+        assert payload["temperature"] == 0.71 and payload["max_tokens"] == 257
+    assert base.extra_body == {"thinking": {"type": "disabled"}}
+
+
+async def test_vision_wire_parameters_follow_config(
+    model_server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """附件描述和图片审核共享配置与客户端，真实请求使用视觉生成参数。"""
+    vision_cfg = replace(
+        settings.agent.vision, base_url=model_server.url, api_key="test-only", model="complete",
+        temperature=0.57, max_tokens=79, timeout=0.5, max_retries=0,
+    )
+    cfg = replace(settings, agent=replace(settings.agent, vision=vision_cfg))
+    monkeypatch.setattr(vision_tools, "settings", cfg)
+    assert get_vision_client.cache_info().currsize == 0
+    client = get_vision_client(vision_cfg)
+    assert get_vision_client(replace(vision_cfg)) is client
+    assert get_vision_client(replace(vision_cfg, temperature=0.59)) is not client
+    assert await client.analyze_image(b"image", "image/png", "样例.png") == "完成"
+    assert await review.ainvoke({"image_url": "data:image/png;base64,aW1hZ2U=", "prompt": "审核"}) == "完成"
+    assert len(model_server.requests) == 2
+    for payload in model_server.requests:
+        assert payload["temperature"] == 0.57
+        assert payload.get("max_tokens", payload.get("max_completion_tokens")) == 79
+
+
+async def test_vision_wire_timeout_uses_config(model_server: SimpleNamespace) -> None:
+    """视觉请求使用配置中的短超时且关闭额外重试，不等待服务端延迟结束。"""
+    client = get_vision_client(replace(
+        settings.agent.vision, base_url=model_server.url, api_key="test-only", model="headers",
+        timeout=0.05, max_retries=0,
+    ))
+    with pytest.raises(ModelTimeoutError):
+        await client.analyze_image(b"image", "image/png", "超时.png")
+    assert model_server.attempts["headers"] == 1
 
 
 @pytest.mark.parametrize("stream,field,other_field", [
@@ -273,11 +390,11 @@ async def test_production_retry_never_executes_partial_tool_arguments(
 
     logs: list[str] = []
 
-    def capture(action: str, detail: str = "", **kwargs: Any) -> None:
+    def capture(self: Any, action: str, detail: str = "", **kwargs: Any) -> None:
         """收集尝试编号，不记录请求正文。"""
         logs.append(action + " " + detail)
 
-    monkeypatch.setattr(trace, "log", capture)
+    monkeypatch.setattr(trace._TraceEmitter, "log", capture)
     skills = tmp_path / "skills"
     skills.mkdir()
     cfg = replace(local_config(model_server, mode, total=0.3, idle=0.1), skills_dir=skills)
@@ -286,13 +403,13 @@ async def test_production_retry_never_executes_partial_tool_arguments(
     model = build_chat_model(cfg)
     assert model is not None
     result = RunResult()
-    graph = build_tutor_agent(model, backend=backend, principal=principal, result=result, cfg=cfg)
+    run_ctx = AgentRunContext(principal=principal, backend=backend, result=result, cfg=cfg)
+    graph = build_tutor_agent(model, run_ctx)
     events = []
     try:
         try:
             async for event in stream_graph(
-                graph, [HumanMessage(content="测试")], result, max_model_calls=5,
-                context_window=cfg.agent.context.context_window, principal=principal,
+                graph, [HumanMessage(content="测试")], result, principal=principal, cfg=cfg,
             ):
                 events.append(event)
         except StreamChunkTimeoutError:
@@ -365,13 +482,12 @@ async def test_truncated_protocol_never_commits_or_executes_tools(
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
     model = build_chat_model(cfg)
     result = RunResult()
-    graph = build_tutor_agent(model, backend=backend, principal=principal,
-                              result=result, cfg=cfg)
+    run_ctx = AgentRunContext(principal=principal, backend=backend, result=result, cfg=cfg)
+    graph = build_tutor_agent(model, run_ctx)
     try:
         with pytest.raises(ModelConnectionError if mode == "eof" else ModelProtocolError):
             async for _ in stream_graph(graph, [HumanMessage(content="测试协议")], result,
-                                        max_model_calls=5, context_window=cfg.agent.context.context_window,
-                                        principal=principal):
+                                        principal=principal, cfg=cfg):
                 pass
         assert model_server.attempts[mode] == (2 if mode == "eof" else 1)
         assert not model_server.target.exists()
@@ -396,12 +512,11 @@ async def test_missing_tool_call_index_never_produces_empty_arguments(
     model = build_chat_model(cfg)
     assert model is not None
     result = RunResult()
-    graph = build_tutor_agent(model, backend=backend, principal=principal,
-                              result=result, cfg=cfg)
+    run_ctx = AgentRunContext(principal=principal, backend=backend, result=result, cfg=cfg)
+    graph = build_tutor_agent(model, run_ctx)
     try:
         async for _ in stream_graph(graph, [HumanMessage(content="写文件")], result,
-                                    max_model_calls=5, context_window=cfg.agent.context.context_window,
-                                    principal=principal):
+                                    principal=principal, cfg=cfg):
             pass
         assert result.final_message is not None
         assert model_server.target.read_text() == "完整正文"

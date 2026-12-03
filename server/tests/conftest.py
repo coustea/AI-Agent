@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
 from pathlib import Path
 import sys
 from typing import Any
@@ -20,7 +20,32 @@ if str(SERVER_ROOT) not in sys.path:
 
 from app import db as db_mod  # noqa: E402
 from app import models as _models  # noqa: E402, F401
+from app.chat.attachments import pipeline  # noqa: E402
+from app.chat.attachments.vision import VisionClient, get_vision_client  # noqa: E402
+from app.chat.model import build_chat_model  # noqa: E402
+from app.config import AppSettings, VisionSettings  # noqa: E402
 from app.main import create_app  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def isolate_auxiliary_models(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """隔离附件默认模型入口并清理缓存，防止外部调用与跨事件循环复用。"""
+    build_chat_model.cache_clear()
+    get_vision_client.cache_clear()
+
+    def no_planner(_cfg: AppSettings) -> None:
+        """默认不启用文档规划，专项测试自行替换加载入口。"""
+        return None
+
+    def no_vision(_cfg: VisionSettings) -> VisionClient:
+        """默认返回未配置的视觉客户端，专项测试自行替换加载入口。"""
+        return get_vision_client(VisionSettings())
+
+    monkeypatch.setattr(pipeline, "build_chat_model", no_planner)
+    monkeypatch.setattr(pipeline, "get_vision_client", no_vision)
+    yield
+    build_chat_model.cache_clear()
+    get_vision_client.cache_clear()
 
 
 @pytest_asyncio.fixture()

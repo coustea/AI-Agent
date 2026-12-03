@@ -19,6 +19,7 @@ from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.chat import repo
+from app.chat.agent import AgentRunContext
 from app.chat.agent.tutor import build_tutor_agent
 from app.chat.messages import dump_messages, load_messages, validate_messages
 from app.chat.schemas import RunResult
@@ -178,11 +179,9 @@ async def test_official_summary_snapshot_is_actual_request_not_raw_graph_state(
                 )
             ]
         )
-        graph = build_tutor_agent(
-            model, backend=backend, principal=principal, result=result, cfg=cfg
-        )
-        async for _ in stream_graph(graph, history, result, max_model_calls=40,
-                                    context_window=cfg.agent.context.context_window, principal=principal):
+        run_ctx = AgentRunContext(principal=principal, backend=backend, result=result, cfg=cfg)
+        graph = build_tutor_agent(model, run_ctx)
+        async for _ in stream_graph(graph, history, result, principal=principal, cfg=cfg):
             pass
         assert result.context_messages[0].additional_kwargs.get("lc_source") == "summarization"
         assert len(result.context_messages) <= len(history) + 1
@@ -221,17 +220,15 @@ async def test_large_tool_result_is_saved_at_real_workspace_path(tmp_path: Path)
         ]
     )
     result = RunResult()
+    cfg = replace(settings, skills_dir=skills)
+    run_ctx = AgentRunContext(principal=principal, backend=backend, result=result, cfg=cfg)
     graph = build_tutor_agent(
         model,
-        backend=backend,
-        principal=principal,
-        result=result,
-        cfg=replace(settings, skills_dir=skills),
+        run_ctx,
         mcp_tools=[long_output],
     )
     async for _ in stream_graph(graph, [HumanMessage(content="读取工具结果")], result,
-                                max_model_calls=40, context_window=settings.agent.context.context_window,
-                                principal=principal):
+                                principal=principal, cfg=cfg):
         pass
     files = list((principal.workspace_dir / "large_tool_results").rglob("*"))
     saved = next(file for file in files if file.is_file())

@@ -750,4 +750,8 @@ async def test_finalization_errors_report_exact_operation(
         assert stage + "达到" in text and "等待上限" in text
     else:
         assert ("目标文件权限不足" if stage == "资源清理" else "数据库拒绝连接") in text
-    assert events[-1][0] == "error" and not any(kind == "done" for kind, _ in events)
+    if stage == "资源清理":
+        # 资源清理异常记录警告日志，但保留已保存回答的正常完成终态。
+        assert events[-1][0] == "done" and events[-1][1]["status"] == "completed"
+    else:
+        assert events[-1][0] == "error" and not any(kind == "done" for kind, _ in events)

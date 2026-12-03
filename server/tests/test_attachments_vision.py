@@ -8,11 +8,13 @@ from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from docx import Document as DocxDocument
 from langchain_core.exceptions import ModelTimeoutError
 from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableLambda
 from PIL import Image
 from pydantic import ValidationError
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -25,6 +27,7 @@ from app.chat.context import prepare_turn
 from app.chat.messages import dump_messages, load_messages
 from app.chat.service import ChatService
 from app.chat.workspace import ChatPrincipal
+from app.config import VisionSettings, settings
 from app.models import Attachment
 
 
@@ -111,10 +114,10 @@ class _FakePlannerModel:
         self._fail = fail
         self.prompts: list[str] = []
 
-    def with_structured_output(self, schema: Any, *, method: str) -> _FakePlannerModel:
+    def with_structured_output(self, schema: Any, *, method: str) -> RunnableLambda:
         """验证生产路径明确选择工具调用结构化输出。"""
         assert schema is pipeline_mod.SearchPlan and method == "function_calling"
-        return self
+        return RunnableLambda(self.ainvoke)
 
     async def ainvoke(self, messages: list[Any], **kwargs: Any) -> pipeline_mod.SearchPlan:
         """记录提示词并返回经过真实 Schema 校验的规划。"""
@@ -124,14 +127,60 @@ class _FakePlannerModel:
         return pipeline_mod.SearchPlan.model_validate_json(self._payload)
 
 
-async def test_planner_rejects_ids_outside_actual_input_map() -> None:
+async def test_planner_rejects_ids_outside_actual_input_map(monkeypatch: pytest.MonkeyPatch) -> None:
     """即使编号属于文档总范围，也不能引用本次地图中没有的片段。"""
     model = _FakePlannerModel('{"keywords": ["模型关键词"], "chunk_ids": [2]}')
+    monkeypatch.setattr(pipeline_mod, "build_chat_model", Mock(return_value=model))
     plan = await pipeline_mod.plan_document_search(
-        model, filename="sample.md", question="local", doc_map="[C1] 开始\n[C3] 结束",
+        settings, filename="sample.md", question="local", doc_map="[C1] 开始\n[C3] 结束",
         chunk_count=3,
     )
     assert plan.keywords == ("local",) and plan.chunk_ids == (1, 3)
+
+
+@pytest.mark.parametrize("failed", [False, True])
+async def test_planner_unavailable_uses_local_keywords(
+    monkeypatch: pytest.MonkeyPatch, failed: bool,
+) -> None:
+    """规划模型未配置或加载失败时仍按本地关键词完成检索规划。"""
+    loader = Mock(return_value=None, side_effect=RuntimeError("无法加载模型") if failed else None)
+    monkeypatch.setattr(pipeline_mod, "build_chat_model", loader)
+    plan = await pipeline_mod.plan_document_search(
+        settings, filename="笔记.md", question="local", doc_map="[C1] 概述", chunk_count=1,
+    )
+    assert plan.keywords == ("local",) and plan.chunk_ids == (1,)
+    loader.assert_called_once_with(settings)
+
+
+@pytest.mark.parametrize("mode", ["native", "cached"])
+async def test_image_bypass_does_not_load_auxiliary_models(
+    db_session: AsyncSession, temp_roots: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    """原生图片输入和描述缓存命中均不加载视觉或规划客户端。"""
+    ws, mem = temp_roots
+    conv = await repo.create_conversation(db_session, "u")
+    attachment = await upload_attachment(
+        db_session, user_id="u", conversation_id=conv.id, filename="图片.png",
+        data=_make_png_bytes(), workspace_root=ws,
+    )
+    if mode == "cached":
+        attachment.text = pipeline_mod._IMAGE_DESCRIPTION_PREFIX + "已缓存图片描述"
+    cfg = replace(settings, agent=replace(settings.agent, llm=replace(
+        settings.agent.llm, input_modalities=("text", "image") if mode == "native" else ("text",),
+    )))
+    loader = Mock(side_effect=AssertionError("不应加载辅助模型"))
+    monkeypatch.setattr(pipeline_mod, "get_vision_client", loader)
+    monkeypatch.setattr(pipeline_mod, "build_chat_model", loader)
+    block, update = await pipeline_mod._prepare_attachment(
+        attachment, principal=ChatPrincipal("u", conv.id, ws / "u" / conv.id, mem / "u"),
+        question="描述图片", cfg=cfg, text_budget=4000,
+    )
+    assert block.status == "available" and update is None
+    assert block.image_input is (mode == "native")
+    if mode == "cached":
+        assert block.body == "已缓存图片描述"
+    loader.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -164,11 +213,14 @@ def test_document_selection_preserves_ranking_and_budget(
 async def test_turn_driven_vision_and_multi_turn_history_without_tools(
     db_session: AsyncSession,
     temp_roots: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """验证图片上传不调视觉模型，发送消息时按问题解析并回写，二轮追问自动复用且零附件工具。"""
     ws, mem = temp_roots
     conv = await repo.create_conversation(db_session, "u1", "无工具附件测试")
     fake_vision = _FakeVision()
+    loader = Mock(return_value=fake_vision)
+    monkeypatch.setattr(pipeline_mod, "get_vision_client", loader)
 
     # 上传 DOCX（保留标题）与 PNG（仅落盘与读尺寸，不调视觉模型）。
     docx_att = await upload_attachment(
@@ -181,6 +233,14 @@ async def test_turn_driven_vision_and_multi_turn_history_without_tools(
     )
     assert docx_att.kind == att_mod.KIND_DOCX
     assert docx_att.text == ""
+    from app.config import settings
+    text_only_cfg = replace(
+        settings,
+        agent=replace(
+            settings.agent,
+            llm=replace(settings.agent.llm, input_modalities=("text",)),
+        ),
+    )
     parsed = await prepare_turn(
         db_session,
         principal=ChatPrincipal(
@@ -189,7 +249,7 @@ async def test_turn_driven_vision_and_multi_turn_history_without_tools(
         history=[],
         question="解析文档",
         attachments=[docx_att],
-        workspace_root=ws,
+        cfg=text_only_cfg,
     )
     assert (
         "# 第一章 并发基础" in str(parsed.messages[-1].content)
@@ -208,6 +268,7 @@ async def test_turn_driven_vision_and_multi_turn_history_without_tools(
     assert img_att.width == 64 and img_att.height == 32
     assert img_att.text == ""
     assert fake_vision.calls == []
+    loader.assert_not_called()
 
     # 3. 首轮提问触发问题驱动视觉解析并写回 DB
     turn1 = await prepare_turn(
@@ -218,8 +279,7 @@ async def test_turn_driven_vision_and_multi_turn_history_without_tools(
         history=[],
         question="这个报错截图第 2 行怎么修？",
         attachments=[img_att],
-        workspace_root=ws,
-        vision=fake_vision,
+        cfg=text_only_cfg,
     )
     assert len(fake_vision.calls) == 1
     assert fake_vision.calls[0] == "err.png"
@@ -247,10 +307,10 @@ async def test_turn_driven_vision_and_multi_turn_history_without_tools(
         ),
         question="能给一段修复后的代码示例吗？",
         attachments=[],
-        workspace_root=ws,
-        vision=fake_vision,
+        cfg=text_only_cfg,
     )
     assert len(fake_vision.calls) == 1
+    loader.assert_called_once_with(text_only_cfg.agent.vision)
     history_contents = "\n".join(str(m.content) for m in turn2.messages[:-1])
     assert "<attachment" in history_contents
     assert "第 2 行空指针异常" in history_contents
@@ -263,14 +323,9 @@ async def test_long_doc_ai_keyword_planning_and_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """验证超长文档不被硬拒，由 AI 规划器决定关键词与章节后精准召回，且规划异常时平滑兜底。"""
+    from app.config import settings
     ws, mem = temp_roots
-    monkeypatch.setattr(
-        pipeline_mod,
-        "settings",
-        replace(
-            pipeline_mod.settings, chat=replace(pipeline_mod.settings.chat, max_extract_chars=4000)
-        ),
-    )
+    cfg = replace(settings, chat=replace(settings.chat, max_extract_chars=4000))
     conv = await repo.create_conversation(db_session, "u2", "长文档检索测试")
 
     filler = "这是操作系统基础背景铺垫段落用于填充上下文长度。" * 90
@@ -296,6 +351,7 @@ async def test_long_doc_ai_keyword_planning_and_fallback(
     planner = _FakePlannerModel(
         '{"keywords": ["银行家算法", "循环等待", "安全序列"], "chunk_ids": [3]}'
     )
+    monkeypatch.setattr(pipeline_mod, "build_chat_model", Mock(return_value=planner))
     prepared = await prepare_turn(
         db_session,
         principal=ChatPrincipal(
@@ -304,8 +360,7 @@ async def test_long_doc_ai_keyword_planning_and_fallback(
         history=[],
         question="第三部分里提到的卡死现象是怎么避免的？",
         attachments=[doc_att],
-        workspace_root=ws,
-        planner_model=planner,  # type: ignore[arg-type]
+        cfg=cfg,
     )
     assert len(planner.prompts) == 1
     assert "第 3 章 死锁与银行家算法" in planner.prompts[0]
@@ -315,6 +370,8 @@ async def test_long_doc_ai_keyword_planning_and_fallback(
     assert "银行家算法通过安全性检查寻找安全序列" in injected
 
     # 验证规划器超时/失败时的兜底路径不会中断对话
+    failed_planner = _FakePlannerModel(fail=True)
+    monkeypatch.setattr(pipeline_mod, "build_chat_model", Mock(return_value=failed_planner))
     fallback_turn = await prepare_turn(
         db_session,
         principal=ChatPrincipal(
@@ -323,10 +380,10 @@ async def test_long_doc_ai_keyword_planning_and_fallback(
         history=[],
         question="帮我概览这份文档",
         attachments=[doc_att],
-        workspace_root=ws,
-        planner_model=_FakePlannerModel(fail=True),  # type: ignore[arg-type]
+        cfg=cfg,
     )
     fallback_text = str(fallback_turn.messages[-1].content)
+    assert len(failed_planner.prompts) == cfg.agent.execution.model_retries + 1
     assert "相关章节" in fallback_text and "第 1 章 进程概述" in fallback_text
     original = att_mod.get_attachment_path(doc_att, ws)
     assert original.read_text() == long_md
@@ -372,6 +429,7 @@ async def test_vision_error_keeps_actual_client_configuration() -> None:
 async def test_attachment_explanations_and_cache_writeback(
     db_session: AsyncSession,
     temp_roots: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
     case: str,
     status: str,
     explanation: str,
@@ -407,13 +465,23 @@ async def test_attachment_explanations_and_cache_writeback(
                 raise ModelTimeoutError("isolated vision timeout")
             return ""
 
+    from app.config import settings
+    text_only_cfg = replace(
+        settings,
+        agent=replace(
+            settings.agent,
+            llm=replace(settings.agent.llm, input_modalities=("text",)),
+            vision=VisionSettings() if case == "no_vision" else settings.agent.vision,
+        ),
+    )
+    principal = ChatPrincipal("u", conv.id, ws / "u" / conv.id, mem / "u")
     vision = Vision() if case in {"empty_vision", "failed_vision"} else None
+    monkeypatch.setattr(pipeline_mod, "get_vision_client", Mock(return_value=vision))
     item, update = await pipeline_mod._prepare_attachment(
         att,
+        principal=principal,
         question="分析附件",
-        workspace_root=ws,
-        vision=vision,
-        planner_model=None,
+        cfg=text_only_cfg,
         text_budget=4000,
     )
     assert att.text == att.extract_error == ""
@@ -421,12 +489,11 @@ async def test_attachment_explanations_and_cache_writeback(
     assert item.filename == filename and item.path == str(att_mod.get_attachment_path(att, ws))
     prepared = await prepare_turn(
         db_session,
-        principal=ChatPrincipal("u", conv.id, ws / "u" / conv.id, mem / "u"),
+        principal=principal,
         history=[],
         question="分析附件",
         attachments=[att],
-        workspace_root=ws,
-        vision=vision,
+        cfg=text_only_cfg,
     )
     prompt = str(prepared.messages[-1].content)
     assert f'status="{status}"' in prompt and explanation in prompt

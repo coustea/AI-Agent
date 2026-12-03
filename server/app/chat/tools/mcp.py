@@ -32,6 +32,9 @@ async def load_mcp_tools(
     path: Path = DEFAULT_MCP_CONFIG,
 ) -> AsyncIterator[list[BaseTool]]:
     """读取配置、发现工具，并在上下文内维持 MCP 连接。"""
+    if path == DEFAULT_MCP_CONFIG and not path.exists():
+        yield []
+        return
     config = _expand_env(json.loads(path.read_text(encoding="utf-8")))
 
     if not isinstance(config, dict) or not isinstance(config.get("mcpServers"), dict):

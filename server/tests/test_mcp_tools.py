@@ -50,7 +50,7 @@ async def test_application_closes_tasks_before_mcp(
             raise RuntimeError("close failed")
 
     monkeypatch.setattr(main, "load_mcp_tools", connect)
-    monkeypatch.setattr(main, "setup_logger", lambda: tmp_path / "app.log")
+    monkeypatch.setattr(main, "setup_logger", lambda *_args: tmp_path / "app.log")
     monkeypatch.setattr(ChatService, "start", start)
     monkeypatch.setattr(ChatService, "close", close)
     application = main.create_app(
@@ -274,7 +274,7 @@ async def test_antv_protocol_error_is_model_visible() -> None:
     """AntV 实际返回的 JSON-RPC 错误应成为可修正的 ToolMessage。"""
     from langchain.agents.middleware.types import ToolCallRequest
 
-    from app.chat.middleware.tool_result import ToolResultMiddleware
+    from app.chat.middleware.tool_result import build_tool_error_middleware
 
     request = ToolCallRequest(tool_call={"id": "bad", "name": "generate_flow_diagram", "args": {}}, tool=None, state={}, runtime=None)
 
@@ -282,7 +282,7 @@ async def test_antv_protocol_error_is_model_visible() -> None:
         """模拟实测的 AntV 缺失 data 参数错误。"""
         raise MCPError(code=-32603, message="Cannot read properties of undefined (reading nodes)")
 
-    message = await ToolResultMiddleware().awrap_tool_call(request, fail)
+    message = await build_tool_error_middleware().awrap_tool_call(request, fail)
     assert message.status == "error"
     assert message.tool_call_id == "bad"
     assert "nodes" in str(message.content)

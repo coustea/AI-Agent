@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from pathlib import Path
@@ -77,21 +78,13 @@ async def test_run_deadline_reports_task_timeout_and_keeps_completed_files(
 async def test_run_passes_configured_environment_to_shell(
     test_engine: Any, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """经 HTTP 启动的实际任务使用部署配置的变量和宿主 HOME，不继承未知凭据。"""
-    host_home = temp_roots[0].parent / "host-home"
-    host_home.mkdir()
-    monkeypatch.setenv("HOME", str(host_home))
-    monkeypatch.setenv("TOOLCHAIN_ROOT", "/deployed/toolchain")
+    """经 HTTP 启动的实际任务只保留宿主 PATH 与最小环境，不泄漏无关服务密钥。"""
+    toolchain = temp_roots[0].parent / "toolchain"
+    toolchain.mkdir()
+    monkeypatch.setenv("PATH", f"{toolchain}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("SERVICE_ONLY_SECRET", "do-not-leak")
-    cfg = service_module.settings
-    monkeypatch.setattr(service_module, "settings", replace(
-        cfg, agent=replace(
-            cfg.agent,
-            execution=replace(cfg.agent.execution, shell_env_passthrough=["TOOLCHAIN_ROOT"]),
-        ),
-    ))
     agent = CommandAgent(
-        'test "$TOOLCHAIN_ROOT" = /deployed/toolchain && '
+        'test "${PATH%%:*}" = "' + str(toolchain) + '" && '
         'test -z "${SERVICE_ONLY_SECRET+x}" && '
         'printf "%s" "$HOME" > output/home.txt',
     )
@@ -107,7 +100,7 @@ async def test_run_passes_configured_environment_to_shell(
         )).text)
         assert events[-1][0] == "done"
         output = next(temp_roots[0].rglob("output/home.txt"))
-        assert output.read_text() == str(host_home)
+        assert output.read_text() == str(Path.home())
         assert not (output.parent.parent / ".home").exists()
 
 
