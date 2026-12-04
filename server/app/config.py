@@ -6,9 +6,10 @@ import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
+from urllib.parse import urlsplit
 
 import yaml
-from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, model_validator
+from pydantic import AfterValidator, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 SERVER_DIR = Path(__file__).resolve().parents[1]
 CONFIG_FILE = SERVER_DIR / "config.yaml"
@@ -35,7 +36,20 @@ RetryCount = Annotated[int, Field(strict=True, ge=0)]
 Seconds = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
 Ratio = Annotated[float, Field(strict=True, gt=0, lt=1)]
 Temperature = Annotated[float, Field(strict=True, ge=0, le=2, allow_inf_nan=False)]
-ModelProvider = Literal["spark", "deepseek", "llamacpp"]
+ModelProvider = Literal["spark", "deepseek", "llamacpp", "minimax", "openai"]
+
+
+def validate_model_base_url(value: str) -> str:
+    """拒绝完整聊天端点，避免 SDK 重复追加请求路径。"""
+    if urlsplit(value).path.rstrip("/").endswith("/chat/completions"):
+        raise ValueError(
+            "base_url 必须填写 API 基础地址，不能包含 /chat/completions；"
+            "SDK 会自动追加该路径（例如填写 https://api.example.com/v1）"
+        )
+    return value
+
+
+ModelBaseUrl = Annotated[str, AfterValidator(validate_model_base_url)]
 
 
 class AgentSection:
@@ -46,35 +60,28 @@ class AgentSection:
 
 @dataclass(frozen=True)
 class ModelSettings(AgentSection):
-    """主对话与辅助调用共用的模型连接、生成参数和内部任务思考策略。"""
+    """主对话与辅助调用共用的模型连接和生成参数。"""
 
-    # 模型供应商：目前仅支持 Spark、DeepSeek 和 llama.cpp。
+    # 模型供应商：Spark、DeepSeek、llama.cpp 或 NVIDIA 上的 MiniMax。
     provider: ModelProvider = "llamacpp"
-    # OpenAI 兼容接口地址，不允许前端覆盖。
-    base_url: str = ""
+    # OpenAI 兼容 API 基础地址，不含 /chat/completions，不允许前端覆盖。
+    base_url: ModelBaseUrl = ""
     # 服务端保存的供应商凭据，不允许返回给前端。
     api_key: str = field(default="", repr=False)
     # 服务端固定使用的模型 ID，不允许用户逐轮切换。
     model: str = ""
-    # 模型实际支持的输入模态；纯文本模型使用 ("text",)，视觉模型使用 ("text", "image")。
-    input_modalities: tuple[Literal["text", "image"], ...] = ("text",)
+    # 主模型是否支持原生图片；文本模型通过独立 review 工具处理图片。
+    image_inputs: bool = False
     # 默认生成温度；DeepSeek 思考模式可能忽略该参数。
     temperature: Temperature = 0.2
-    # 滚动摘要是否启用思考，独立于前端本轮开关。
-    summary_enable_thinking: bool = False
-    # 长文档检索规划是否启用思考，独立于前端本轮开关。
-    planner_enable_thinking: bool = False
-    # llama.cpp 非 Qwen3 模板启用思考时使用的强度。
+    # 核采样概率上限；留空时使用供应商默认值。
+    top_p: Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)] | None = None
+    # llama.cpp 非 Qwen3 模板与 MiniMax 启用思考时使用的强度。
     reasoning_effort: Annotated[str, Field(min_length=1)] = "high"
     # 单次模型响应允许生成的最大 Token 数，主 Agent、子 Agent 和摘要共用。
     max_output_tokens: PositiveInt = 8192
     # HTTP 请求超时（连接、读取、写入与连接池等待，秒）。
     timeout: Seconds = 120
-
-    @property
-    def supports_images(self) -> bool:
-        """当前主模型是否声明支持图片输入。"""
-        return "image" in self.input_modalities
 
     @property
     def source_id(self) -> str:
@@ -84,12 +91,7 @@ class ModelSettings(AgentSection):
 
     @model_validator(mode="after")
     def validate_model(self) -> Self:
-        """校验模型连接信息与输入模态声明。"""
-        if (
-            "text" not in self.input_modalities
-            or len(set(self.input_modalities)) != len(self.input_modalities)
-        ):
-            raise ValueError("agent.llm.input_modalities 必须包含 text，且不能重复")
+        """校验模型连接信息。"""
         connection = (self.base_url, self.api_key, self.model)
         if any(connection) and not all(connection):
             raise ValueError("主模型必须完整配置 base_url、api_key 和 model")
@@ -98,24 +100,32 @@ class ModelSettings(AgentSection):
 
 @dataclass(frozen=True)
 class VisionSettings(AgentSection):
-    """独立视觉模型连接与审核限制，不参与主模型思考模式切换。"""
+    """独立 OpenAI 兼容视觉模型连接与审核限制，不参与主模型思考模式切换。"""
 
-    # 视觉模型 OpenAI 兼容 API 地址。
-    base_url: str = ""
+    # 视觉模型供应商（统一走 OpenAI 兼容协议）。
+    provider: Literal["openai"] = "openai"
+    # 视觉服务 OpenAI 兼容 API 基础地址，不含 /chat/completions。
+    base_url: ModelBaseUrl = ""
     # 视觉服务凭据，仅保存在后端。
     api_key: str = field(default="", repr=False)
     # 视觉模型 ID。
     model: str = ""
     # 视觉描述与图片审核共用的生成温度。
-    temperature: Temperature = 0.2
+    temperature: Temperature = 1.0
+    # 核采样概率上限；留空时使用供应商默认值。
+    top_p: Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)] | None = 0.95
     # 单次图片审核允许生成的最大 Token 数。
-    max_tokens: PositiveInt = 2048
+    max_tokens: PositiveInt = 4096
+    # 图片分析使用的随机种子；仅显式配置时发送。
+    seed: Annotated[int, Field(strict=True, ge=0)] | None = None
+    # 思考强度；仅当确认托管端点支持并显式配置时发送。
+    reasoning_effort: Annotated[str, Field(min_length=1)] | None = None
     # 单次视觉请求超时（秒）。
-    timeout: Seconds = 60
+    timeout: Seconds = 120
     # 视觉服务临时失败后的额外重试次数。
-    max_retries: RetryCount = 1
+    max_retries: RetryCount = 2
     # 当前进程允许同时执行的视觉请求数。
-    max_concurrency: PositiveInt = 2
+    max_concurrency: PositiveInt = 3
 
     @model_validator(mode="after")
     def validate_connection(self) -> Self:
@@ -195,9 +205,6 @@ class AgentSettings(AgentSection):
     @model_validator(mode="after")
     def validate_context_budget(self) -> Self:
         """确保共享上下文窗口能够容纳输入预算和最大输出预算。"""
-        if self.llm.max_output_tokens >= self.context.context_window:
-            raise ValueError("agent.llm.max_output_tokens 必须小于 agent.context.context_window")
-
         if self.input_budget <= 0:
             raise ValueError("上下文窗口不足以容纳最大输出 Token，请调大 context_window 或调低 max_output_tokens")
 

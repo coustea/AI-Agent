@@ -50,7 +50,6 @@ A crossfade is two clips on different tracks that overlap, each with a fade.
 - Order is signal order. `id` is what automation targets (`fx.n2.gain`); give every node one, and a `label` when it does a named job. `enabled: false` bypasses a node.
 - Effects: `gain`, `highpass`, `lowpass`, `peaking`, `lowshelf`, `highshelf`, `compressor`, `limiter`, `gate`, `saturate`, `delay`, `reverb`, `chorus`, `phaser`, `bitcrush`.
 - `compressor`, `limiter`, `gate` and `bitcrush` can't be automated; a lane on them does nothing. Automate a `gain` before them instead.
-- Never set `fromCarve` by hand.
 - `reverb` and `delay` make the rendered track longer than its source; that is expected.
 
 | It sounds like              | Reach for                                   |
@@ -64,8 +63,33 @@ A crossfade is two clips on different tracks that overlap, each with a fade.
 
 ## Music under a voice
 
-Duck the bed with a `volume` lane on the music: full level before the voice, down to about 0.3–0.4 while anyone speaks (word timings from `npx hyperframes transcribe` or the voiceover give the times), back up after. Then carve the bed, which dips only the bands the voice uses: `node <SKILL_DIR>/audio/scripts/carve.mjs --comp index.html` (needs `ffmpeg` and `@hyperframes/core` in the project; `--dry-run` to see the plan). It is the same analysis as Studio's carve panel. It reads only double-quoted attributes (JSON quotes as `&quot;`), so write the bed's chain and lanes that way or it overwrites them. Never put a carve on a voice track.
+Use the generated voice spans for timing. The assembly script lowers the BGM automation gain to `0.25` during narration and restores it afterwards; the base BGM volume is `0.12`. Caption timings from Kokoro are sentence-level.
 
 ## Group buses
 
 Give clips the same `data-audio-group="<id>"` to treat them as one group. An `<hf-audio-group id="<id>">` element with that id makes the group a submix bus with one `data-fx-chain`, one volume and one automation clock for every member. Keep one role per group: `voiceover`, `music`, `sfx`.
+
+## Assembly and verification (this project)
+
+Do not hand-write the `<audio>` block. The project scripts own it:
+
+```bash
+# TTS + Stable Audio BGM + bundled SFX → audio_meta.json, then mount <audio>
+node "$SKILLS_DIR/media-use/scripts/audio-pipeline.mjs" --project <project> \
+  --request audio_request.json --starts 0,10.8,22.9
+
+# After render: fail if narration/BGM is missing or not mixed
+node "$SKILLS_DIR/media-use/scripts/audio-verify.mjs" \
+  --meta <project>/audio_meta.json --video <project>/renders/<file>.mp4 --comp <project>/index.html
+```
+
+`audio-assemble.mjs` writes one idempotent block between
+`<!-- hf-audio:begin -->` and `<!-- hf-audio:end -->`:
+
+- `vo-<id>` voice clips at `data-volume="1"`, group `voiceover`.
+- `#bgm` at `data-volume="0.12"`, group `music`, with a `volume` automation lane
+  that ducks to `0.25` under every voice span.
+- `sfx-<id>-<n>` at `data-volume="0.35"`, group `sfx`.
+
+`video-finalize.mjs` runs both steps plus `hyperframes render` and copies the file
+to `output/` only when verification passes.

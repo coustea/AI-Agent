@@ -6,7 +6,8 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.sse import EventSourceResponse, ServerSentEvent
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.auth.security import get_current_user
@@ -19,9 +20,9 @@ from app.chat.schemas import (
 )
 from app.chat.service import ChatService
 from app.chat.workspace import UnsafePathError
-from app.config import settings
 from app.db import get_session
-from app.response import SSE_HEADERS, encode_sse, fail, ok
+from app.models import AgentRun
+from app.response import fail, ok
 
 router = APIRouter()
 
@@ -134,37 +135,25 @@ async def get_run(run_id: str, service: ChatService = Depends(get_chat_service))
 
 @router.post("/runs/{run_id}/cancel")
 async def cancel_run(run_id: str, service: ChatService = Depends(get_chat_service)) -> JSONResponse:
-    """等待显式停止及资源清理，断开观察连接不会进入此接口。"""
+    """取消图执行并保存终态，断开观察连接不会进入此接口。"""
     return ok(await service.cancel_run(get_current_user().user_id, run_id))
 
 
-@router.get("/runs/{run_id}/events")
+async def get_event_run(
+    run_id: str, service: ChatService = Depends(get_chat_service),
+) -> AgentRun:
+    """在 SSE 响应头发送前完成运行归属校验，确保越权请求返回 404。"""
+    return await service.get_run(get_current_user().user_id, run_id)
+
+
+@router.get("/runs/{run_id}/events", response_class=EventSourceResponse)
 async def run_events(
-    run_id: str, after: int = Query(default=0, ge=0),
+    run: AgentRun = Depends(get_event_run), after: int = Query(default=0, ge=0),
     service: ChatService = Depends(get_chat_service),
-) -> StreamingResponse:
-    """订阅持久事件；每帧携带游标，用于重连补发和去重。"""
-    user_id = get_current_user().user_id
-    run = await service.get_run(user_id, run_id)
-    async def stream() -> AsyncIterator[str]:
-        """只消费并编码事件记录，不持有或取消 Agent 执行。"""
-        async for cursor, name, data in service.events(run, after):
-            yield encode_sse(name, {**data, "cursor": cursor})
-
-    return StreamingResponse(
-        stream(),
-        media_type="text/event-stream",
-        headers=SSE_HEADERS,
-    )
-
-
-@router.get("/executions/{execution_id}/logs")
-async def execution_logs(
-    execution_id: str, offset: int = Query(default=0, ge=0),
-    service: ChatService = Depends(get_chat_service),
-) -> JSONResponse:
-    """读取本人命令的有限日志窗口，不接受任意文件路径。"""
-    return ok(await service.execution_logs(get_current_user().user_id, execution_id, offset))
+) -> AsyncIterator[ServerSentEvent]:
+    """订阅持久事件并使用框架原生保活，断开订阅不影响后台 Agent。"""
+    async for cursor, name, data in service.events(run, after):
+        yield ServerSentEvent(event=name, data={**data, "cursor": cursor})
 
 
 @router.post("/attachments/lookup")
@@ -195,7 +184,7 @@ async def upload_attachment(
     """上传文档或图片附件到指定会话工作区。"""
     identity = get_current_user()
     # 多读取一个字节即可识别超限附件，无需先把任意大小的上传文件全部读入内存。
-    data = await file.read(settings.chat.max_attachment_bytes + 1)
+    data = await file.read(service.cfg.chat.max_attachment_bytes + 1)
     attachment = await service.upload_attachment(
         session,
         user_id=identity.user_id,
@@ -257,7 +246,7 @@ async def output_content(
 ) -> FileResponse | JSONResponse:
     """鉴权后按路径传输 output 成品，复用 FileResponse 的 MIME、Range 和下载支持。"""
     try:
-        path, mime = await service.get_output_file(
+        path = await service.get_output_file(
             session, user_id=get_current_user().user_id,
             conversation_id=conversation_id, file_path=file_path,
         )
@@ -266,6 +255,6 @@ async def output_content(
     except FileNotFoundError:
         return fail(404, "产物不存在或文件已丢失")
     return FileResponse(
-        path, media_type=mime, filename=path.name,
+        path, filename=path.name,
         headers={"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox"},
     )

@@ -34,6 +34,19 @@ export function updateProgress(
   return next;
 }
 
+/** 主 Agent 收到对应调用的思考或正文分片后，清除其“等待模型响应”占位状态，保留子代理及其他阶段进度。 */
+export function clearModelProgress(
+  current: Record<string, ProgressEventData> | undefined,
+  callId: string | undefined,
+): Record<string, ProgressEventData> | undefined {
+  if (!current || !callId) return current;
+  const key = `tutor::${callId}`;
+  if (current[key]?.phase !== "model") return current;
+  const next = { ...current };
+  delete next[key];
+  return next;
+}
+
 /**
  * 将后端返回的历史消息还原为前端有序时间线块（历史不含思考过程）。
  */

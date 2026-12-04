@@ -11,7 +11,7 @@ HyperFrames renders HTML to video by seeking a paused timeline frame by frame, s
 
 `index.html` is the root composition: it declares the video's variables and mounts one scene per sub-composition from `compositions/`. Media and fonts live in `assets/`. A new project: `npx hyperframes init <dir> --skip-skills`. A website as the subject: `npx hyperframes capture <url> --json`.
 
-Build what was asked: no voiceover or captions and no new aspect ratio unless the request or the source calls for them; a film over ~15 s that tells something gets music and sound on its visible actions unless the person asked for silence (`references/sound.md`). A new video is 1920×1080 at 30 fps. A question, a hold or a loose idea gets an answer or a proposal, not an edit. Before hand-writing a named effect, transition, caption style, chart or card, search the registry (`/hyperframes-registry`). Any media (a presenter or avatar, footage, voice, music): `/media-use`, which says when HeyGen is needed and what is free. Show real things from their source (the product's screens, the brand's logo, a real place's imagery); draw only what has none.
+Build what was asked. This project's default for any explainer/tutorial/demo over ~15 s is a **voiceover + music bed + sound effects on visible actions**; only an explicit "silent" request may skip them (`references/sound.md`). A BGM or narration failure stops delivery: use `media-use/scripts/video-finalize.mjs` (audio → render → verify → output) instead of a bare `npx hyperframes render`. A new video is 1920×1080 at 30 fps. A question, a hold or a loose idea gets an answer or a proposal, not an edit. Before hand-writing a named effect, transition, caption style, chart or card, search the registry (`/hyperframes-registry`). For narration, music, offline sound effects and verified video delivery, use `/media-use`. Images, footage, avatars and grading are outside that skill. Show real things from their source (the product's screens, the brand's logo, a real place's imagery); draw only what has none.
 
 ## Contract
 
@@ -27,7 +27,7 @@ Build what was asked: no voiceover or captions and no new aspect ratio unless th
 8. Every `<audio>` has an `id` or it is left out of the mix. No `crossorigin` on media. Time a `<video>` or its wrapper, never both.
 9. Only the bundled fonts (`references/format.md`) resolve by name; any other family needs `@font-face` to a file in `assets/fonts/`.
 10. Asset paths: `assets/...` (no leading `/`), in sub-compositions too.
-11. Grades, grain, blur and vignettes on footage go through `npx hyperframes media-treatment` (`/media-use`), never CSS filters.
+11. Grades, grain, blur and vignettes on footage go through `npx hyperframes media-treatment`, never CSS filters.
 12. A scene file puts its styles, markup and scripts inside `<template>` and styles its root as `#root`. Intended overflow or overlap: `data-layout-allow-overflow`, `data-layout-allow-overlap`.
 
 ## Keep it editable

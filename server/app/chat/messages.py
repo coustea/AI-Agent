@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
 import re
 from collections.abc import Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +19,10 @@ from langchain_core.messages import (
     messages_from_dict,
 )
 
+from app.chat.attachments.storage import load_image_data_url
 from app.chat.workspace import safe_join
 from app.config import AppSettings
+from app.logger import redact_log
 
 
 REASONING_FIELDS = ("reasoning_content", "reasoning")
@@ -30,69 +31,85 @@ REASONING_CONTEXT: ContextVar[str | None] = ContextVar("reasoning_context", defa
 _DATA_URL_RE = re.compile(r"(data:[^;,\s]+;base64,)[A-Za-z0-9+/=]{16,}")
 
 
-def _read_image(path: Path, mime: str, sha256: str, max_bytes: int) -> dict[str, str]:
-    """校验本地图片原件并构造标准图片内容块。"""
-    if path.stat().st_size > max_bytes:
-        raise ValueError("图片附件超过配置的大小限制")
-    data = path.read_bytes()
-    if not data or len(data) > max_bytes:
-        raise ValueError("图片为空或超过配置的大小限制")
-    if hashlib.sha256(data).hexdigest() != sha256:
-        raise ValueError("图片原件 SHA-256 校验失败")
-    return {"type": "image", "base64": base64.b64encode(data).decode("ascii"), "mime_type": mime}
+@dataclass
+class TurnImageState:
+    """单轮图片编码缓存，任务结束释放。"""
+
+    workspace_dir: Path
+    encoded: dict[tuple[str, int, int, str | None, str], str] = field(default_factory=dict)
+
+    def clear(self) -> None:
+        self.encoded.clear()
+
+
+TURN_IMAGE_STATE: ContextVar[TurnImageState | None] = ContextVar("turn_image_state", default=None)
+_IMAGE_TYPES = {"image", "image_url"}
+
+
+def has_image_inputs(messages: Sequence[BaseMessage]) -> bool:
+    return any(
+        (isinstance(message, HumanMessage) and message.additional_kwargs.get("attachment_refs"))
+        or (isinstance(message.content, list) and any(
+            isinstance(block, dict) and block.get("type") in _IMAGE_TYPES
+            for block in message.content
+        ))
+        for message in messages
+    )
 
 
 async def prepare_model_messages(
-    messages: list[BaseMessage], *, workspace_root: Path, cfg: AppSettings,
+    messages: list[BaseMessage],
+    *,
+    workspace_root: Path,
+    cfg: AppSettings,
+    allow_images: bool = False,
 ) -> list[BaseMessage]:
-    """按模型能力展开本轮图片引用，仅修改发送副本，历史继续保留文件引用。"""
-    last_answer = next(
-        (i for i, msg in reversed(list(enumerate(messages)))
-         if isinstance(msg, AIMessage) and msg.text.strip() and not msg.tool_calls),
-        -1,
-    )
-    prepared: list[BaseMessage] = []
+    """仅在发送模型前展开当前轮图片，历史和原始消息保持不变。"""
+    if not has_image_inputs(messages):
+        return messages
+
+    last_answer = next((
+        i for i in range(len(messages) - 1, -1, -1)
+        if isinstance(messages[i], AIMessage)
+        and messages[i].text.strip() and not messages[i].tool_calls
+    ), -1)
     notice = (
-        "需要查看原图时，按附件路径调用 review，并提供需要分析的具体问题。"
-        if cfg.agent.vision.model else "当前请求未附原图，且未配置视觉分析工具。"
+        "需要查看图片时，请按附件路径调用 review，不能根据文件名猜测内容。"
+        if cfg.agent.vision.model else "当前消息未发送原图，且未配置视觉分析工具。"
     )
+    state = TURN_IMAGE_STATE.get()
+    prepared = []
     for index, message in enumerate(messages):
-        original = (
-            [{"type": "text", "text": message.content}]
-            if isinstance(message.content, str) else list(message.content)
-        )
-        content = list(original)
-        if not cfg.agent.llm.supports_images or index < last_answer:
-            content = [
-                block for block in content
-                if not isinstance(block, dict) or block.get("type") not in {"image", "image_url"}
-            ]
-            if content != original:
-                content.append({"type": "text", "text": notice})
-        refs = message.additional_kwargs.get("attachment_refs")
-        if isinstance(message, HumanMessage) and isinstance(refs, list) and refs:
-            if cfg.agent.llm.supports_images and index > last_answer:
-                for ref in refs:
-                    if (
-                        not isinstance(ref, dict)
-                        or not isinstance(ref.get("stored"), str) or not ref["stored"]
-                        or not isinstance(ref.get("mime"), str) or not ref["mime"].startswith("image/")
-                        or not isinstance(ref.get("sha256"), str)
-                        or not re.fullmatch(r"[a-f0-9]{64}", ref["sha256"])
-                    ):
-                        raise ValueError("图片附件引用格式无效")
-                    content.append(await asyncio.to_thread(
-                        _read_image, safe_join(workspace_root, ref["stored"]),
-                        ref["mime"], ref["sha256"], cfg.chat.max_attachment_bytes,
-                    ))
-            else:
-                content.append({"type": "text", "text": notice})
-        extra = {key: value for key, value in message.additional_kwargs.items()
-                 if key != "attachment_refs"}
-        prepared.append(message.model_copy(update={
-            "content": message.content if content == original else content,
-            "additional_kwargs": extra,
-        }))
+        refs = message.additional_kwargs.get("attachment_refs") if isinstance(message, HumanMessage) else None
+        blocks = message.content if isinstance(message.content, list) else []
+        native = allow_images and index > last_answer
+        has_inline = any(isinstance(block, dict) and block.get("type") in _IMAGE_TYPES for block in blocks)
+        if not refs and (not has_inline or native):
+            prepared.append(message)
+            continue
+
+        content = list(blocks) if isinstance(message.content, list) else [
+            {"type": "text", "text": message.content}
+        ]
+        if native and refs:
+            # 引用来自内部消息，直接取必填字段；路径及文件摘要仍由存储层检查。
+            for ref in refs:
+                data_url = await asyncio.to_thread(
+                    load_image_data_url,
+                    safe_join(workspace_root, ref["stored"]),
+                    mime=ref["mime"], sha256=ref["sha256"],
+                    max_bytes=cfg.chat.max_attachment_bytes, cache=state,
+                )
+                content.append({"type": "image_url", "image_url": {"url": data_url}})
+        elif not native:
+            content = [block for block in content if not (
+                isinstance(block, dict) and block.get("type") in _IMAGE_TYPES
+            )]
+            content.append({"type": "text", "text": notice})
+
+        extras = dict(message.additional_kwargs)
+        extras.pop("attachment_refs", None)
+        prepared.append(message.model_copy(update={"content": content, "additional_kwargs": extras}))
     return prepared
 
 
@@ -107,6 +124,8 @@ def project_reasoning(
     """保留最近用户消息之后、同源工具调用的思考，不修改历史原件。"""
     last_user = max((i for i, msg in enumerate(messages) if msg.type == "human"
                      and msg.additional_kwargs.get("lc_source") != "summarization"), default=-1)
+    if last_user < 0:
+        last_user = max((i for i, msg in enumerate(messages) if msg.type == "human"), default=-1)
     projected: list[BaseMessage] = []
     for i, msg in enumerate(messages):
         if not isinstance(msg, AIMessage):
@@ -249,10 +268,15 @@ def preview_args(
     def clean(value: Any) -> Any:
         """保留参数结构，仅截短长文本值。"""
         if isinstance(value, str):
-            value = redact_data_url(value)
+            value = redact_log(redact_data_url(value))
             return value if name == "write_todos" or len(value) <= 300 else value[:300] + "…"
         if isinstance(value, dict):
-            return {key: clean(item) for key, item in value.items()}
+            return {
+                key: "[redacted]" if str(key).lower().replace("-", "_") in {
+                    "api_key", "apikey", "password", "passwd", "authorization", "access_token", "refresh_token", "secret", "token",
+                } else clean(item)
+                for key, item in value.items()
+            }
         if isinstance(value, list):
             return [clean(item) for item in value]
         return value

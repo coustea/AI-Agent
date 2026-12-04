@@ -24,6 +24,7 @@ from app.chat.agent.tutor import TutorAgent
 from app.chat.context import PreparedTurn
 from app.chat.messages import validate_messages
 from app.chat.middleware.tokens import count_context_tokens
+from app.chat.model import set_image_capability
 from app.chat.schemas import RunResult
 from app.chat.tools import vision as vision_tools
 from app.chat.workspace import ChatPrincipal, build_backend
@@ -41,16 +42,17 @@ async def test_text_agent_analyzes_image_only_through_review(
     principal.workspace_dir.mkdir()
     path = principal.workspace_dir / "image.png"
     path.write_bytes(b"image")
-    analyze = AsyncMock(return_value="图中第 2 行缺少空值检查")
-    loader = Mock(return_value=SimpleNamespace(review_image=analyze))
+    analyze = AsyncMock(return_value=AIMessage(content="图中第 2 行缺少空值检查"))
+    loader = Mock(return_value=(SimpleNamespace(ainvoke=analyze), asyncio.Semaphore(3)))
     monkeypatch.setattr(vision_tools, "get_vision_client", loader)
     cfg = replace(settings, skills_dir=skills, agent=replace(
-        settings.agent, llm=replace(settings.agent.llm, input_modalities=("text",)),
+        settings.agent,
         vision=VisionSettings(base_url="http://127.0.0.1:1/v1", api_key="test", model="test"),
     ))
+    set_image_capability(cfg.agent.llm, "unsupported")
     agent = TutorAgent(model=BoundModel(responses=[
         AIMessage(content="", tool_calls=[{
-            "id": "look", "name": "review", "args": {"image_url": str(path), "prompt": "分析报错"},
+            "id": "look", "name": "review", "args": {"image_url": "/image.png", "prompt": "分析报错"},
         }]),
         AIMessage(content="请在第 2 行增加空值检查。"),
     ]), cfg=cfg)
@@ -58,19 +60,38 @@ async def test_text_agent_analyzes_image_only_through_review(
         "stored": "image.png", "mime": "image/png", "sha256": hashlib.sha256(b"image").hexdigest(),
     }]})
     result = RunResult()
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     loader.assert_not_called()
-    try:
-        async for _ in agent.stream_run(PreparedTurn(principal, [message]), result, backend):
-            pass
-    finally:
-        await backend.close()
-    analyze.assert_awaited_once_with(str(path), "分析报错")
-    loader.assert_called_once()
+    async for _ in agent.stream_run(PreparedTurn(principal, [message]), result):
+        pass
+    analyze.assert_awaited_once()
+    content = analyze.call_args.args[0][0].content
+    assert content[0] == {"type": "text", "text": "分析报错"}
+    assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")
+    loader.assert_called_once_with()
     assert result.final_message.content == "请在第 2 行增加空值检查。"
     assert any(isinstance(item, ToolMessage) and "空值检查" in item.content
                for item in result.context_messages)
     assert result.context_messages[0].additional_kwargs["attachment_refs"]
+
+
+async def test_explorer_archives_large_results_without_granting_write_tools(tmp_path: Path) -> None:
+    """只读 Explorer 的大检索结果可归档，模型仍无法调用文件修改或命令工具。"""
+    from app.chat.agent import AgentRunContext
+    from app.chat.agent.explorer import build_explorer_agent
+    from app.chat.middleware.filesystem import WorkspaceFilesystemMiddleware
+
+    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
+    backend = build_backend(principal, skills_dir=tmp_path / 'skills', shell_timeout=2, role='tutor')
+    spec = build_explorer_agent(BoundModel(responses=[]), AgentRunContext(principal, RunResult(), settings))
+    filesystem = next(item for item in spec["middleware"] if isinstance(item, WorkspaceFilesystemMiddleware))
+    original = ToolMessage(content="大检索结果" * 10000, tool_call_id="large", name="grep")
+    result = await filesystem._aintercept_large_tool_result(original)
+    assert len(result.content) < len(original.content)
+    assert any(path.read_text() == original.content for path in principal.workspace_dir.rglob("large"))
+    assert {tool.name for tool in filesystem.tools} == {"ls", "read_file", "glob", "grep"}
+    assert not (principal.workspace_dir / "forbidden.txt").exists()
+    assert "/memory/" not in filesystem.backend.routes
 
 
 def test_official_edit_clears_completed_code_without_changing_protocol() -> None:
@@ -103,7 +124,7 @@ async def test_failure_keeps_known_usage_and_complete_tool_checkpoint(tmp_path: 
     def responses() -> Any:
         """先写文件，再模拟网络中断。"""
         yield AIMessage(content="", tool_calls=[{"id": "saved", "name": "write_file", "args": {
-            "file_path": str(tmp_path / "work" / "saved.txt"), "content": "已完成",
+            "file_path": "/saved.txt", "content": "已完成",
         }}], usage_metadata={"input_tokens": 10, "output_tokens": 2, "total_tokens": 12})
         raise ModelConnectionError("模拟断连")
 
@@ -119,21 +140,18 @@ async def test_failure_keeps_known_usage_and_complete_tool_checkpoint(tmp_path: 
     skills = tmp_path / "skills"
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     cfg = replace(settings, skills_dir=skills, agent=replace(settings.agent, execution=replace(settings.agent.execution, model_retries=0)))
     agent = TutorAgent(model=Model(messages=responses()), cfg=cfg)
     result = RunResult()
-    try:
-        with pytest.raises(ModelConnectionError):
-            async for _ in agent.stream_run(PreparedTurn(principal, [HumanMessage(content="生成")]), result, backend):
-                pass
-        assert result.total_tokens == 12 and result.model_calls == 2
-        assert result.final_message is None
-        validate_messages(result.context_messages)
-        assert any(isinstance(m, ToolMessage) and m.tool_call_id == "saved" for m in result.context_messages)
-        assert (principal.workspace_dir / "saved.txt").read_text() == "已完成"
-    finally:
-        await backend.close()
+    with pytest.raises(ModelConnectionError):
+        async for _ in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='生成')]), result):
+            pass
+    assert result.total_tokens == 12 and result.model_calls == 2
+    assert result.final_message is None
+    validate_messages(result.context_messages)
+    assert any(isinstance(m, ToolMessage) and m.tool_call_id == "saved" for m in result.context_messages)
+    assert (principal.workspace_dir / "saved.txt").read_text() == "已完成"
 
 
 async def test_irreducible_current_user_is_rejected_without_truncation(tmp_path: Path) -> None:
@@ -141,7 +159,7 @@ async def test_irreducible_current_user_is_rejected_without_truncation(tmp_path:
     skills = tmp_path / "skills"
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     cfg = replace(settings, skills_dir=skills, agent=replace(
         settings.agent,
         context=replace(settings.agent.context, context_window=16000, summary_trigger_ratio=0.7, summary_target_ratio=0.3),
@@ -149,39 +167,21 @@ async def test_irreducible_current_user_is_rejected_without_truncation(tmp_path:
     ))
     current = HumanMessage(content="不可删除的用户条件" * 10000)
     agent = TutorAgent(model=BoundModel(responses=[AIMessage(content="摘要")]), cfg=cfg)
-    try:
-        with pytest.raises(ContextOverflowError):
-            async for _ in agent.stream_run(PreparedTurn(principal, [current]), RunResult(), backend):
-                pass
-        assert current.content == "不可删除的用户条件" * 10000
-    finally:
-        await backend.close()
+    with pytest.raises(ContextOverflowError):
+        async for _ in agent.stream_run(PreparedTurn(principal, [current]), RunResult()):
+            pass
+    assert current.content == "不可删除的用户条件" * 10000
 
 
-async def test_overwrite_failure_preserves_original_and_append_checks_real_size(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """覆盖原子发布失败仍保留原件，追加从真实文件状态恢复位置。"""
+async def test_native_edit_failure_preserves_original_then_allows_overwrite(tmp_path: Path) -> None:
+    """原生编辑未匹配时返回真实失败，后续完整写入支持覆盖。"""
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=tmp_path / "skills", shell_timeout=2)
-    target = principal.workspace_dir / "file.txt"
-    try:
-        await backend.awrite(str(target), "原件")
-        assert (await backend.awrite(str(target), "拒绝")).error
-        await backend.awrite(str(target), "覆盖", True)
-        assert target.read_text() == "覆盖"
-        size = target.stat().st_size
-        assert (await backend.aappend(str(target), "尾部", size)).size_bytes == size + 6
-        assert (await backend.aappend(str(target), "重复", size)).error
-        before = target.read_bytes()
-        def fail_replace(source: Any, destination: Any) -> None:
-            """注入发布阶段磁盘故障。"""
-            raise OSError("模拟磁盘失败")
-        monkeypatch.setattr(os, "replace", fail_replace)
-        with pytest.raises(OSError):
-            await backend.awrite(str(target), "不可发布", True)
-        assert target.read_bytes() == before
-        assert not list(target.parent.glob(".write-*"))
-    finally:
-        await backend.close()
+    backend = build_backend(principal, skills_dir=tmp_path / "skills", shell_timeout=2, role="tutor")
+    await backend.awrite("/file.txt", "原件")
+    rejected = await backend.aedit("/file.txt", "未出现", "不应写入")
+    assert rejected.error and (principal.workspace_dir / "file.txt").read_text() == "原件"
+    updated = await backend.awrite("/file.txt", "覆盖")
+    assert updated.error is None and (principal.workspace_dir / "file.txt").read_text() == "覆盖"
 
 
 async def test_scripted_agent_delivers_real_code_docx_pptx_and_sixty_second_video(tmp_path: Path) -> None:
@@ -191,7 +191,7 @@ async def test_scripted_agent_delivers_real_code_docx_pptx_and_sixty_second_vide
     skills = tmp_path / "skills"
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=60)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=60, role='tutor')
     script = '''from docx import Document
 from pptx import Presentation
 from pathlib import Path
@@ -211,29 +211,29 @@ subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
     "testsrc2=size=320x180:rate=10:duration=60", "-c:v", "libx264", "-preset", "ultrafast",
     "-pix_fmt", "yuv420p", "-y", str(out / "animation.mp4")], check=True)
 '''
+    script = script.replace('["ffmpeg",', "[" + repr(shutil.which("ffmpeg")) + ",")
     code = principal.workspace_dir / "generate.py"
     responses = [
-        AIMessage(content="", tool_calls=[{"id": "write", "name": "write_file", "args": {"file_path": str(code), "content": script}}]),
+        AIMessage(content="", tool_calls=[{"id": "write", "name": "write_file", "args": {"file_path": "/generate.py", "content": script}}]),
         AIMessage(content="", tool_calls=[{"id": "run", "name": "execute", "args": {"command": shlex.quote(sys.executable) + " generate.py"}}]),
         AIMessage(content="代码、文档、幻灯片和视频已生成"),
     ]
     agent = TutorAgent(model=BoundModel(responses=responses), cfg=replace(settings, skills_dir=skills))
     result = RunResult()
-    try:
-        async for _ in agent.stream_run(PreparedTurn(principal, [HumanMessage(content="生成测试产物")]), result, backend):
-            pass
-        from docx import Document
-        from pptx import Presentation
-        output = principal.workspace_dir / "output"
-        assert "三次握手" in Document(output / "lesson.docx").paragraphs[0].text
-        assert len(Presentation(output / "lesson.pptx").slides) == 1
-        verify = await backend.aexecute(shlex.quote(sys.executable) + " output/module_b.py")
-        assert verify.exit_code == 0
-        probe = await backend.aexecute("ffprobe -v error -show_entries format=duration -of json output/animation.mp4")
-        assert abs(float(json.JSONDecoder().raw_decode(probe.output)[0]["format"]["duration"]) - 60) < 0.1
-        assert result.model_calls == 3 and result.final_message is not None
-    finally:
-        await backend.close()
+    async for _ in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='生成测试产物')]), result):
+        pass
+    from docx import Document
+    from pptx import Presentation
+    output = principal.workspace_dir / "output"
+    assert all(m.artifact["exit_code"] == 0 for m in result.transcript if isinstance(m, ToolMessage) and m.name == "execute")
+    assert "三次握手" in Document(output / "lesson.docx").paragraphs[0].text
+    assert len(Presentation(output / "lesson.pptx").slides) == 1
+    verify = await backend.aexecute(shlex.quote(sys.executable) + " output/module_b.py")
+    assert verify.exit_code == 0
+    probe = await backend.aexecute(shlex.quote(shutil.which("ffprobe")) + " -v error -show_entries format=duration -of json output/animation.mp4")
+    assert probe.exit_code == 0
+    assert abs(float(json.JSONDecoder().raw_decode(probe.output)[0]["format"]["duration"]) - 60) < 0.1
+    assert result.model_calls == 3 and result.final_message is not None
 
 
 async def test_failed_run_persists_known_usage_in_sse_and_message_history(
@@ -242,7 +242,7 @@ async def test_failed_run_persists_known_usage_in_sse_and_message_history(
     """HTTP 失败终态与重新加载历史均保留已知消耗，并标明统计不完整。"""
     from collections.abc import AsyncIterator
     from app.chat.schemas import AgentEvent
-    from app.chat.workspace import WorkspaceBackend
+    from deepagents.backends import CompositeBackend
     from tests.conftest import make_test_client
     from tests.test_chat_api_sse import ScriptAgent, login, parse_sse
 
@@ -250,13 +250,13 @@ async def test_failed_run_persists_known_usage_in_sse_and_message_history(
         """在失败前模拟已获得一次完整供应商 usage。"""
 
         async def stream_run(
-            self, prepared: PreparedTurn, result: RunResult, backend: WorkspaceBackend,
+            self, prepared: PreparedTurn, result: RunResult,
         ) -> AsyncIterator[AgentEvent]:
             """保留真实 Service 持久化，只隔离模型外呼。"""
             result.input_tokens, result.output_tokens, result.total_tokens = 10, 2, 12
             result.model_calls = 2
             result.model_usage = {"tutor": {"calls": 2, "usage_calls": 1}}
-            async for event in super().stream_run(prepared, result, backend):
+            async for event in super().stream_run(prepared, result):
                 yield event
 
     agent = MeteredFailure()
@@ -284,7 +284,7 @@ async def test_summary_usage_is_counted_with_main_usage(tmp_path: Path) -> None:
     skills = tmp_path / "skills"
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     # 工作预算压到历史长度以下，确保本轮真实触发一次官方摘要。
     cfg = replace(settings, skills_dir=skills, agent=replace(
         settings.agent,
@@ -298,18 +298,15 @@ async def test_summary_usage_is_counted_with_main_usage(tmp_path: Path) -> None:
     history = [HumanMessage(content="重要旧约束" * 2000), AIMessage(content="已确认"),
                HumanMessage(content="后续资料" * 2000), AIMessage(content="已读取"), HumanMessage(content="继续")]
     result = RunResult()
-    run_ctx = AgentRunContext(principal=principal, backend=backend, result=result, cfg=cfg)
+    run_ctx = AgentRunContext(principal=principal, result=result, cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
-    try:
-        async for _ in stream_graph(graph, history, result, principal=principal, cfg=cfg):
-            pass
-        assert result.total_tokens == 123 and result.model_calls == 2
-        assert result.model_usage["tutor_summary"]["total_tokens"] == 111
-        assert result.model_usage["tutor"]["total_tokens"] == 12
-        assert result.final_message.content == "完成"
-        assert result.context_messages[0].additional_kwargs["lc_source"] == "summarization"
-    finally:
-        await backend.close()
+    async for _ in stream_graph(graph, history, result, principal=principal, cfg=cfg):
+        pass
+    assert result.total_tokens == 123 and result.model_calls == 2
+    assert result.model_usage["tutor_summary"]["total_tokens"] == 111
+    assert result.model_usage["tutor"]["total_tokens"] == 12
+    assert result.final_message.content == "完成"
+    assert result.context_messages[0].additional_kwargs["lc_source"] == "summarization"
 
 
 async def test_service_saves_completed_checkpoint_before_next_model_finishes(
@@ -328,7 +325,7 @@ async def test_service_saves_completed_checkpoint_before_next_model_finishes(
         """只隔离模型等待，保留后台运行与数据库提交链路。"""
 
         async def stream_run(
-            self, prepared: PreparedTurn, result: RunResult, backend: Any,
+            self, prepared: PreparedTurn, result: RunResult,
         ) -> AsyncIterator[AgentEvent]:
             """发布新模型边界后暂停，让测试读取尚未完成运行的检查点。"""
             result.context_messages = [*prepared.messages,

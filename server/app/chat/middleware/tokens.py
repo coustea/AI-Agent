@@ -26,10 +26,16 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.config import get_config, get_stream_writer
 from loguru import logger
 
-from app.chat.messages import REASONING_CONTEXT, REASONING_FIELDS, project_reasoning
+from app.chat.messages import (
+    REASONING_CONTEXT,
+    REASONING_FIELDS,
+    project_reasoning,
+    redact_data_url,
+)
 from app.logger import CURRENT_CALL_ID, error_reason, log_exception
 
 _TOOL_SCHEMA_TOKENS: dict[int, tuple[ref[BaseTool], int]] = {}
+IMAGE_TOKEN_ESTIMATE = 512
 
 
 def estimate_tool_tokens(tool: BaseTool | dict[str, Any]) -> int:
@@ -104,18 +110,22 @@ def estimate_context(
         image_count = 0
         for block in blocks:
             if isinstance(block, str):
-                tokens += estimate_text_tokens(block)
+                cleaned = redact_data_url(block)
+                tokens += estimate_text_tokens(cleaned)
+                image_count += cleaned.count("[omitted]")
             elif isinstance(block, dict) and block.get("type") in {"image", "image_url"}:
-                # 仅按低分辨率图片估算；高分辨率裁剪和供应商差异由真实 usage 校正。
+                # 使用保守常量估算视觉 Token，不把 Base64 按普通文本计算。
                 image_count += 1
             else:
-                tokens += estimate_text_tokens(json.dumps(block, ensure_ascii=False))
-        if isinstance(message, HumanMessage):
-            # 图片尚未在模型调用中间件展开时，按引用数量提前计入上下文预算。
+                cleaned = redact_data_url(json.dumps(block, ensure_ascii=False))
+                tokens += estimate_text_tokens(cleaned)
+                image_count += cleaned.count("[omitted]")
+        if isinstance(message, HumanMessage) and image_count == 0:
+            # 图片尚未在模型调用前展开时，按引用数量计入上下文预算，避免展开后重复计数。
             refs = message.additional_kwargs.get("attachment_refs")
             if isinstance(refs, list):
                 image_count += len(refs)
-        image_tokens = 85 * image_count
+        image_tokens = IMAGE_TOKEN_ESTIMATE * image_count
         tokens += image_tokens
         if details is not None:
             details["multimodal"] = details.get("multimodal", 0) + image_tokens

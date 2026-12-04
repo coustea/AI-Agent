@@ -103,3 +103,7 @@ server/static/
 
 # Server config with secrets
 server/config.yaml
+
+# graphify knowledge-graph outputs (local artifacts, not versioned)
+graphify-out/
+server/graphify-out/

@@ -110,6 +110,7 @@ export interface Message {
   attachments?: AttachmentBrief[];
   blocks?: ApiMessageBlock[] | null;
   run_id?: string | null;
+  error?: string;
   created_at: string;
 }
 

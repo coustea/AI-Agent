@@ -27,7 +27,7 @@ export interface ParsedSseFrame {
 }
 
 /**
- * 解析单段 SSE 文本流（支持跨 chunk 粘包、CRLF 与 : ping 心跳注释行）。
+ * 解析单段 SSE 文本流（支持跨 chunk 粘包、CRLF 与标准 SSE `:` 注释行）。
  */
 export function extractSseFrames(buffer: string): {
   frames: ParsedSseFrame[];
@@ -44,7 +44,7 @@ export function extractSseFrames(buffer: string): {
     const dataLines: string[] = [];
 
     for (const rawLine of block.split("\n")) {
-      if (rawLine.startsWith(":")) continue; // 心跳注释如 ": ping"
+      if (rawLine.startsWith(":")) continue; // 遵循 W3C SSE 规范忽略注释行
       if (rawLine.startsWith("event:")) {
         eventName = rawLine.slice(6).trim();
       } else if (rawLine.startsWith("data:")) {
@@ -104,7 +104,7 @@ async function consumeSseStream(
     headers: authHeaders({ Accept: "text/event-stream" }), signal,
   });
   if (!res.ok) throw await parseErrorResponse(res);
-  if (!res.body) throw new ApiError(res.status, 50000, "服务端未返回事件流");
+  if (!res.body) throw new ApiError(res.status, 50000, "服务端未返回事件流", res.headers.get("X-Request-ID"));
   const reader = res.body.getReader();
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let buffer = "";

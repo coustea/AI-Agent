@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import codecs
 import re
 import time
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
-from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -55,16 +53,14 @@ from app.chat.schemas import (
 from app.chat.stream import format_run_error
 from app.chat.workspace import (
     ChatPrincipal,
-    build_backend,
     guess_mime,
     list_output_files,
     resolve_output_file,
     safe_join,
 )
-from app.config import settings
 from app.db import session_scope, utcnow
-from app.logger import CURRENT_CALL_ID, error_reason, log_exception, logged_error_id
-from app.models import AgentRun, Attachment, CommandExecution, Conversation, Message, RunEvent
+from app.logger import error_reason, log_exception, redact_log
+from app.models import AgentRun, Attachment, Conversation, Message, RunEvent
 from app.profile import service as profile_service
 
 
@@ -175,16 +171,13 @@ class ChatService:
     def __init__(
         self,
         *,
-        agent: TutorAgent | None,
-        workspace_root: Path | None = None,
-        memory_root: Path | None = None,
+        agent: TutorAgent,
     ) -> None:
         """保存业务依赖、配置及当前进程负责的后台任务；会话占用由数据库约束保证。"""
         self._agent = agent
-        self.cfg = getattr(agent, "cfg", None) or settings
-        self._workspace_root = (workspace_root or self.cfg.chat_workspace_dir).resolve()
-        self._memory_root = (memory_root or self.cfg.memory_dir).resolve()
-        self._max_attachments = self.cfg.chat.max_attachments_per_message
+        self.cfg = agent.cfg
+        self._workspace_root = self.cfg.chat_workspace_dir
+        self._memory_root = self.cfg.memory_dir
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._run_signals: dict[str, asyncio.Event] = {}
         self._closing = False
@@ -335,18 +328,21 @@ class ChatService:
         native["data"]["additional_kwargs"]["run_id"] = result.run_id
         native["data"]["additional_kwargs"]["run_error"] = result.error
         answer_row.model_message = native
+        messages = result.transcript
+        final_index = next((
+            i for i in range(len(messages) - 1, -1, -1)
+            if isinstance(messages[i], AIMessage)
+            and messages[i].additional_kwargs.get("agent") == "tutor"
+            and not messages[i].tool_calls
+            and answer_message is not None
+            and (messages[i].id == answer_message.id if answer_message.id is not None
+                 else messages[i].content == answer_message.content)
+        ), None) if result.status == STATUS_COMPLETED else None
         transcript = [
-            repo.to_message_row(
-                message, message.additional_kwargs.get("state", STATUS_COMPLETED), visible=False
-            )
-            for message in result.transcript
-            if not (
-                answer_message is not None
-                and message.id == answer_message.id
-                and isinstance(message, AIMessage)
-                and message.additional_kwargs.get("agent") == "tutor"
-            )
+            repo.to_message_row(message, message.additional_kwargs.get("state", STATUS_COMPLETED), visible=False)
+            for i, message in enumerate(messages) if i != final_index
         ]
+
         async with session_scope() as session:
             current = await repo.get_conversation(session, conversation.id, conversation.user_id)
             if result.context_messages is None:
@@ -379,7 +375,7 @@ class ChatService:
         enable_thinking: bool,
     ) -> AgentRun:
         """在同一事务中校验会话、保存提问并注册运行，提交后启动后台任务。"""
-        if self._closing or self._agent is None or not self._agent.enabled:
+        if self._closing or not self._agent.enabled:
             raise AgentUnavailableError("对话能力未启用")
         # 行锁串行化“检查占用 + 保存提问”，active_key 唯一约束再兜住数据库层竞争。
         conversation = await repo.get_conversation(session, conversation_id, user_id, lock=True)
@@ -394,8 +390,8 @@ class ChatService:
             attachment_ids = user_message.attachment_ids or []
         question = question or ""
         attachment_ids = list(dict.fromkeys(item.strip() for item in attachment_ids if item.strip()))
-        if len(attachment_ids) > self._max_attachments:
-            raise InvalidUploadError(f"单条消息最多附带 {self._max_attachments} 个附件")
+        if len(attachment_ids) > self.cfg.chat.max_attachments_per_message:
+            raise InvalidUploadError(f"单条消息最多附带 {self.cfg.chat.max_attachments_per_message} 个附件")
         if not question.strip():
             if not attachment_ids:
                 raise EmptyQuestionError("问题内容或附件至少提供一项")
@@ -457,14 +453,6 @@ class ChatService:
                 run.status, run.active_key, run.finished_at = "interrupted", None, utcnow()
                 run.error = "服务已重启；请检查工作区和日志后继续，未自动重放命令"
                 session.add(run)
-            commands = (await session.exec(select(CommandExecution).where(CommandExecution.status == "running"))).all()
-            for command in commands:
-                command.status = "interrupted"
-                session.add(command)
-                session.add(RunEvent(run_id=command.run_id, name="execution", data={
-                    "id": command.id, "command": command.command, "status": "interrupted",
-                    "elapsed_ms": command.elapsed_ms, "exit_code": command.exit_code,
-                }))
 
     async def close(self) -> None:
         """取消并等待应用持有的任务，尚未开始的运行也通过统一入口提交中断状态。"""
@@ -531,9 +519,9 @@ class ChatService:
         started = last_flush
         last_checkpoint = 0.0
         prepare_ms = 0
+        error_emitted = False
         # 上下文快照只在工具阶段完成时保存，且不必每次工具返回都写一遍完整上下文。
         checkpoint_interval = 2.0
-        backend = None
         memory_path = None
         memory_before = None
         stage, stage_started = "会话初始化", started
@@ -575,12 +563,6 @@ class ChatService:
                 conversation.user_id, conversation.id,
                 safe_join(self._workspace_root, conversation.user_id, conversation.id), memory_path.parent,
             )
-            backend = build_backend(
-                principal,
-                skills_dir=self.cfg.skills_dir,
-                shell_timeout=self.cfg.agent.execution.shell_timeout,
-                record_execution=partial(self.record_execution, run_id),
-            )
             stage, stage_started = "附件准备", time.monotonic()
             async with session_scope() as session:
                 prepared = await prepare_turn(
@@ -601,7 +583,7 @@ class ChatService:
             prepare_ms = int((stage_started - started) * 1000)
             run_log.info("上下文准备完成 elapsed_ms={} messages={} attachments={}",
                          prepare_ms, len(prepared.messages), len(attachments))
-            async with aclosing(self._agent.stream_run(prepared, result, backend)) as stream:
+            async with aclosing(self._agent.stream_run(prepared, result)) as stream:
                 async for name, data in stream:
                     if (
                         not regenerate
@@ -617,7 +599,8 @@ class ChatService:
                             current.context_tokens = result.context_tokens
                             current.context_breakdown = result.context_breakdown
                             session.add(current)
-                    await emit(name, data)
+                    if name != "checkpoint":
+                        await emit(name, data)
             if result.final_message is None or not extract_message_text(result.final_message.content).strip():
                 raise ValueError("Agent 未返回有效的最终回答")
             result.status = STATUS_COMPLETED
@@ -627,30 +610,17 @@ class ChatService:
         except Exception as exc:
             result.status = STATUS_FAILED
             result.error, retryable = format_run_error(exc)
-            reason = error_reason(exc)
-            if logged_error_id(exc):
-                run_log.bind(error_id=logged_error_id(exc)).error(
-                    "对话执行终止 stage={} elapsed_ms={} stage_ms={}", stage,
-                    int((time.monotonic() - started) * 1000), int((time.monotonic() - stage_started) * 1000),
-                )
-            else:
-                log_exception(
-                    exc, "对话执行终止\n    原因：{}\n    发生阶段：{}\n    整轮耗时：{:.2f} 秒\n    阶段耗时：{:.2f} 秒\n    异常类型：{}",
-                    reason, stage, time.monotonic() - started, time.monotonic() - stage_started, type(exc).__name__,
-                )
+            log_exception(
+                exc, "对话执行终止 stage={} elapsed_ms={} stage_ms={}；原因：{}",
+                stage, int((time.monotonic() - started) * 1000),
+                int((time.monotonic() - stage_started) * 1000), error_reason(exc),
+            )
             await emit("error", {"message": result.error, "retryable": retryable})
+            error_emitted = True
         finally:
             async def finalize() -> None:
-                """等待实际资源释放与回答保存，再原子发布终态。"""
-                if backend is not None:
-                    try:
-                        await backend.close()
-                    except Exception as exc:
-                        # 清理失败不能阻止已有回答和上下文快照落库。
-                        log_exception(
-                            exc, "工作区资源清理未完成；原因：{}", error_reason(exc)
-                        )
-
+                """等待回答保存，再原子发布终态。"""
+                nonlocal error_emitted
                 try:
                     await self.save_result(
                         conversation,
@@ -660,10 +630,11 @@ class ChatService:
                     )
                 except Exception as exc:
                     log_exception(exc, "结果保存未完成；原因：{}", error_reason(exc))
+                    error_emitted = False
                     result.status, result.message_id, result.error = (
                         STATUS_FAILED,
                         0,
-                        "保存对话结果失败",
+                        f"保存对话结果失败：{redact_log(error_reason(exc))}",
                     )
                 if memory_path is not None and memory_before is not None:
                     try:
@@ -688,7 +659,7 @@ class ChatService:
                         "tool_calls": result.tool_calls or None,
                         "usage_complete": result.usage_complete,
                     }))
-                elif result.error:
+                elif result.error and not error_emitted:
                     pending.append(RunEvent(run_id=run_id, name="error", data={"message": result.error, "retryable": False}))
                 error = "服务已关闭；未自动重放命令" if status == "interrupted" else result.error
                 if status == STATUS_CANCELLED:
@@ -706,7 +677,7 @@ class ChatService:
 
             cleanup = asyncio.create_task(finalize())
             try:
-                # 显式停止先等待文件线程、子进程和持久化收尾，之后才释放会话占用。
+                # 显式停止先等待图执行退出和持久化收尾，之后才释放会话占用。
                 await asyncio.shield(cleanup)
             except asyncio.CancelledError:
                 await cleanup
@@ -731,46 +702,6 @@ class ChatService:
                 return
             if not rows:
                 await signal.wait()
-
-    async def record_execution(self, run_id: str, data: dict[str, Any]) -> None:
-        """记录通用命令起止信息，并发布可读取日志的执行标识。"""
-        async with session_scope() as session:
-            execution = await session.get(CommandExecution, data["id"])
-            if execution is None:
-                execution = CommandExecution(id=data["id"], run_id=run_id, command=data["command"])
-            execution.status = data["status"]
-            execution.exit_code = data.get("exit_code")
-            execution.elapsed_ms = data.get("elapsed_ms", 0)
-            session.add(execution)
-            session.add(RunEvent(run_id=run_id, name="execution", data=data))
-        self._notify_run(run_id)
-        logger.bind(run_id=run_id, execution_id=data["id"], call_id=CURRENT_CALL_ID.get()).log(
-            "WARNING" if data["status"] in {"failed", "timed_out"} else "INFO",
-            "命令执行 status={} exit_code={} elapsed_ms={}；完整输出见执行日志接口",
-            data["status"], data.get("exit_code"), data.get("elapsed_ms", 0),
-        )
-
-    async def execution_logs(self, user_id: str, execution_id: str, offset: int) -> dict[str, Any]:
-        """验证执行归属后按字节游标读取有限日志，避免整文件加载。"""
-        async with session_scope() as session:
-            execution = await session.get(CommandExecution, execution_id)
-            if execution is None:
-                raise repo.ConversationNotFoundError()
-        run = await self.get_run(user_id, execution.run_id)
-        path = safe_join(self._workspace_root, user_id, run.conversation_id, ".executions", execution_id + ".log")
-        def read() -> bytes:
-            """读取一个有界日志窗口。"""
-            with path.open("rb") as file:
-                file.seek(offset)
-                return file.read(65536)
-        content = await asyncio.to_thread(read)
-        decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        output = decoder.decode(content, final=execution.status != "running" and len(content) < 65536)
-        offset += len(content) - len(decoder.getstate()[0])
-        elapsed = execution.elapsed_ms if execution.status != "running" else int((utcnow() - execution.created_at).total_seconds() * 1000)
-        return {"id": execution_id, "status": execution.status, "elapsed_ms": elapsed,
-                "output": output, "offset": offset}
-
 
     async def lookup_attachment(
         self, session: AsyncSession, *, user_id: str, conversation_id: str, sha256: str, size: int
@@ -813,7 +744,10 @@ class ChatService:
             repo.ConversationNotFoundError: 会话不存在或不属于当前用户。
         """
         await repo.get_conversation(session, conversation_id, user_id)
-        ext = await asyncio.to_thread(validate_upload, filename, data, sha256)
+        ext = await asyncio.to_thread(
+            validate_upload, filename, data, sha256,
+            max_bytes=self.cfg.chat.max_attachment_bytes,
+        )
         attachment = await repo.find_attachment_by_hash(session, user_id, conversation_id, sha256)
         await session.commit()  # 结束读取事务，磁盘操作不占用数据库连接。
         if attachment is not None:
@@ -901,8 +835,7 @@ class ChatService:
 
     async def get_output_file(
         self, session: AsyncSession, *, user_id: str, conversation_id: str, file_path: str,
-    ) -> tuple[Path, str]:
-        """校验会话归属与安全路径后返回成品物理路径与推断的 MIME。"""
+    ) -> Path:
+        """校验会话归属与安全路径后返回成品物理路径。"""
         await repo.get_conversation(session, conversation_id, user_id)
-        path = resolve_output_file(self._workspace_root, user_id, conversation_id, file_path)
-        return path, guess_mime(path.name)
+        return resolve_output_file(self._workspace_root, user_id, conversation_id, file_path)

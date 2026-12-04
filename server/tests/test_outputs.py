@@ -27,40 +27,46 @@ def make_session_dir(root: Path, user: str, conversation: str) -> Path:
 
 
 def test_list_output_files_filters_hidden_and_symlinks(tmp_path: Path) -> None:
-    """只列举 output 内非隐藏、非链接的常规文件，路径相对 output。"""
+    """只列举 output 顶层非隐藏、非链接的常规文件，跳过嵌套目录与中间目录。"""
     session = make_session_dir(tmp_path, "u", "c")
     output = session / "output"
+    (output / "报告.md").write_text("a")
+    (output / "讲义.pdf").write_bytes(b"%PDF")
     (output / "第一份").mkdir()
-    (output / "第一份" / "报告.md").write_text("a")
-    (output / "第二份").mkdir()
-    (output / "第二份" / "报告.md").write_text("bb")
+    (output / "第一份" / "报告.md").write_text("bb")
+    (output / "video").mkdir()
+    (output / "video" / "index.html").write_text("<html></html>")
     (output / ".hidden").mkdir()
     (output / ".hidden" / "raw.md").write_text("hidden")
     (output / ".dotfile").write_text("dot")
-    (output / "link.md").symlink_to(output / "第一份" / "报告.md")
-    (output / "linkdir").symlink_to(output / "第二份")
+    (output / "link.md").symlink_to(output / "报告.md")
+    (output / "linkdir").symlink_to(output / "第一份")
+    (session / ".temp" / "video").mkdir(parents=True)
+    (session / ".temp" / "video" / "index.html").write_text("temp")
     (session / "attachments").mkdir()
     (session / "attachments" / "原件.md").write_text("attachment")
     (session / "script.cjs").write_text("script")
 
     entries = list_output_files(tmp_path, "u", "c")
-    assert {entry.path for entry in entries} == {"第一份/报告.md", "第二份/报告.md"}
-    assert {entry.name for entry in entries} == {"报告.md"}
+    assert {entry.path for entry in entries} == {"报告.md", "讲义.pdf"}
+    assert {entry.name for entry in entries} == {"报告.md", "讲义.pdf"}
     assert {entry.path: entry.size for entry in entries} == {
-        "第一份/报告.md": 1,
-        "第二份/报告.md": 2,
+        "报告.md": 1,
+        "讲义.pdf": 4,
     }
 
 
 def test_resolve_output_file_enforces_scope_and_size(tmp_path: Path) -> None:
-    """下载路径必须位于 output 内，拒绝穿越、隐藏项、符号链接、空文件与超限文件。"""
+    """下载路径必须位于 output 顶层，拒绝嵌套子目录、隐藏项、符号链接、空文件与超限文件。"""
     session = make_session_dir(tmp_path, "u", "c")
     output = session / "output"
     (output / "ok.md").write_text("ok")
+    (output / "第一份").mkdir()
+    (output / "第一份" / "报告.md").write_text("nested")
     assert resolve_output_file(tmp_path, "u", "c", "ok.md") == output / "ok.md"
 
     (tmp_path / "secret.md").write_text("secret")
-    for bad in ("../secret.md", ".dot", ".hidden/raw.md", "/etc/passwd"):
+    for bad in ("../secret.md", ".dot", ".hidden/raw.md", "/etc/passwd", "第一份/报告.md", "assets/audio.wav", "a\\b.txt"):
         with pytest.raises(UnsafePathError):
             resolve_output_file(tmp_path, "u", "c", bad)
 
@@ -85,7 +91,7 @@ def test_resolve_output_file_enforces_scope_and_size(tmp_path: Path) -> None:
 async def test_outputs_http_listing_download_and_permissions(
     test_engine: Any, temp_roots: tuple[Path, Path]
 ) -> None:
-    """按路径列举并下载中文嵌套成品；其他用户与删除后的文件返回 404。"""
+    """只列举并下载 output 顶层中文成品；忽略嵌套工程目录、.temp，其他用户与删除后返回 404。"""
     async with make_test_client(
         agent=ScriptAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1]
     ) as client:
@@ -93,24 +99,29 @@ async def test_outputs_http_listing_download_and_permissions(
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
         async with AsyncSession(test_engine, expire_on_commit=False) as session:
             row = await session.get(repo.Conversation, conv)
-        output = temp_roots[0] / row.user_id / conv / "output"
-        (output / "第一份").mkdir(parents=True)
-        (output / "第一份" / "报告.md").write_text("第一份正文")
+        session_dir = temp_roots[0] / row.user_id / conv
+        output = session_dir / "output"
+        (output / "工程").mkdir(parents=True)
+        (output / "工程" / "index.html").write_text("<html></html>")
+        (session_dir / ".temp" / "video").mkdir(parents=True)
+        (session_dir / ".temp" / "video" / "index.html").write_text("<html></html>")
+        (output / "报告.md").write_text("第一份正文")
         (output / "讲义.pdf").write_bytes(b"%PDF")
         other = await client.post("/api/v1/auth/register", json={"username": "Other", "email": "other@example.com", "password": "password123"})
         other_headers = {"Authorization": "Bearer " + other.json()["data"]["token"]}
 
         files = (await client.get(f"/api/v1/conversations/{conv}/outputs", headers=headers)).json()["data"]
-        assert {item["path"] for item in files} == {"第一份/报告.md", "讲义.pdf"}
+        assert {item["path"] for item in files} == {"报告.md", "讲义.pdf"}
         for item in files:
             response = await client.get(item["download_url"], headers=headers)
             assert response.status_code == 200 and len(response.content) == item["size"]
             assert (await client.get(item["download_url"], headers=other_headers)).status_code == 404
         assert (await client.get(f"/api/v1/conversations/{conv}/outputs", headers=other_headers)).status_code == 404
+        assert (await client.get(f"/api/v1/conversations/{conv}/outputs/file?path=%E5%B7%A5%E7%A8%8B/index.html", headers=headers)).status_code in {400, 403, 404}
 
-        target = next(item for item in files if item["path"] == "第一份/报告.md")
+        target = next(item for item in files if item["path"] == "报告.md")
         assert (await client.get(target["download_url"], headers=headers)).text == "第一份正文"
-        (output / "第一份" / "报告.md").unlink()
+        (output / "报告.md").unlink()
         assert (await client.get(target["download_url"], headers=headers)).status_code == 404
         remaining = (await client.get(f"/api/v1/conversations/{conv}/outputs", headers=headers)).json()["data"]
         assert {item["path"] for item in remaining} == {"讲义.pdf"}

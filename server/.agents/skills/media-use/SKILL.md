@@ -1,60 +1,46 @@
 ---
 name: media-use
-description: Get or make any media for a HyperFrames video - music, sound effects, images, icons, logos, voiceover, avatar and generated video, transcripts, cutouts, colour grades and looks - with HeyGen or free local tools, and mix placed audio. Also for footage that looks dark, flat or dull, or should be stylized or hidden.
+description: 为 HyperFrames 视频生成并装配音频：Kokoro 本地旁白、Stable Audio 3 背景音乐、随包离线音效，完成渲染、音轨校验和成品交付。
 ---
 
-**Plugin installs:** Before setup or freshness commands, follow [plugin execution rules](../hyperframes/references/plugin-installation.md) when this skill is inside a HyperFrames plugin.
+# 视频音频制作
 
-# Media in HyperFrames
+当前技能负责固定音频管线和视频交付。画面使用 HTML/CSS/SVG + GSAP，渲染只使用本地 HyperFrames。旁白只能来自本地 Kokoro，不接受其他 TTS 或浏览器语音作为替代。
 
-Media lands as a local file in the project's `assets/` with a ledger record; renders never fetch. One verb finds or makes it:
+`hyperframes`、`hyperframes-cli`、`hyperframes-registry` 是只读的官方技能；本项目的固定流程在本技能中维护，不修改官方脚本、模板和参考文件。官方提供的其他运行时或配音方案不用于本项目。命令使用预装 CLI：`npx --no-install hyperframes`；本地 GSAP 准备见 [pipeline.md](audio/references/pipeline.md#本地-gsap)。
+
+| 能力 | 唯一实现 | 按需阅读 |
+| --- | --- | --- |
+| 旁白 | 本地 Kokoro，调用 `kokoro-tts/scripts/kokoro_tts.py` | [tts.md](audio/references/tts.md) |
+| BGM | 本地 Stable Audio 3，独立 uv 环境 | [bgm.md](audio/references/bgm.md) |
+| 音效 | 随包 19 个离线 SFX | [sfx.md](audio/references/sfx.md) |
+| 请求、时间轴、渲染与验收 | 项目音频管线 | [pipeline.md](audio/references/pipeline.md) |
+| 音量、淡入淡出、自动压低 BGM | HyperFrames 音频属性 | [mixing.md](references/mixing.md) |
+
+## 执行流程
+
+Shell 原生继承宿主机系统 `PATH` 与 `HOME`，后端不在代码中注入业务环境变量；执行音频与渲染管线时可导出 `WORKSPACE` 或传递 `--output "$WORKSPACE/output"` 指定成品目录（当 `--project` 位于 `$WORKSPACE/.temp/...` 下且未传 `--output`/`WORKSPACE` 时，`video-finalize.mjs` 会自动交付到 `$WORKSPACE/output`；`media-preflight.py`、`bgm.mjs` 与 `tts.mjs` 在未显式设置时也会自动推导随包 `server/` 与 `skills/` 路径）。
+
+### 端到端直出 MP4 与目录隔离
+- 覆盖官方 `hyperframes` 中关于“给出 3 个剧情提案等待选择”及“停在 Studio 预览等待审批”的桌面端交互规则：本平台用户没有 Studio 预览入口，只要要求生成视频，就必须直接完成全流程并交付包含 Kokoro 旁白 + Stable Audio 3 BGM + 离线音效的完整 `.mp4` 视频。
+- 工程目录一律放在 `$WORKSPACE/.temp/video/<slug>`（例如 `$WORKSPACE/.temp/video/demo`）；**严禁**将 `index.html`、`compositions/`、`assets/`、`preview/`、`renders/` 等中间源码写入 `$WORKSPACE/output/`，只允许由 `video-finalize.mjs` 将通过全部校验的最终 `.mp4` 复制到 `$WORKSPACE/output/<name>.mp4`。
+
+复杂视频由主智能体 Tutor 使用 `write_todos` 跟踪分镜、局部场景、音频、集成与验收，通过 `task` 委派至少一个独立场景或审核模块，保留方案、共享时间轴与交付职责。续轮复用已有 Todo 与子任务成果；Worker 只执行委派的局部模块，不重建全局计划或递归委派。
+
+1. 先运行预检：确认工具（`ffmpeg`/`ffprobe`/`node`/`npx`/`hyperframes`/`uv`）、Kokoro、Stable Audio 3 与离线 SFX 均就绪；若任一关键依赖或模型缺失，报告真实阻塞并停止（安装属于部署工作，见[项目 README](../../../../README.md#2-一键安装脚本)，生成任务不下载模型或安装依赖）。
+2. 在 `$WORKSPACE/.temp/video/<slug>` 编写 `audio_request.json` 与分镜规划；先运行 `audio-pipeline.mjs` 或 `kokoro_tts.py` 取得真实旁白时长，再据此确定各场景起点（`--starts`）与总时长，避免画面截断语音。
+3. 复制本地 GSAP（见 [pipeline.md](audio/references/pipeline.md#本地-gsap)），编写 `index.html` 与 `compositions/`，执行 `npx --no-install hyperframes check --json` 及关键帧自查。
+4. 运行 `video-finalize.mjs` 一键完成音频装配、HyperFrames 渲染、FFmpeg/ffprobe 音轨与响度校验，并自动将成品复制到 `$WORKSPACE/output/<name>.mp4`。详细请求结构与分步命令见 [pipeline.md](audio/references/pipeline.md)。
 
 ```bash
-npx hyperframes media-use resolve --type <type> --intent "<what you need>" --project <dir>
+"$SERVER_PYTHON" "$SKILLS_DIR/media-use/scripts/media-preflight.py" --pretty
+
+node "$SKILLS_DIR/media-use/scripts/video-finalize.mjs" \
+  --project "$WORKSPACE/.temp/video/<slug>" --name "video.mp4" --starts 0,10.8,22.9
 ```
 
-It prints one line, `resolved <id> → <path> (<type>, <metadata>)`. List reusable assets first with `--candidates` and judge the fit yourself; reuse, ingest (`--from`) and adopt are in `references/resolve.md`.
-
-## Two ways to get it
-
-| Need | HeyGen (best quality) | Free, no account |
-| --- | --- | --- |
-| Music (`bgm`) | Catalog of 10k+ tracks | Local MusicGen (`audio/references/bgm.md`) |
-| Sound effects (`sfx`) | | Openverse; 21 bundled offline |
-| Images, icons | Asset search, 75k+ | Local FLUX (mflux), if installed |
-| Logos (`logo`) | | theSVG, GitHub avatar, favicon; never redrawn |
-| Voiceover (`voice`) | HeyGen voices, voice cloning | Project `kokoro-tts` skill: `$SKILLS_DIR/kokoro-tts/scripts/kokoro_tts.py` (do not run `npx hyperframes tts` or other TTS) |
-| A presenter speaking | Avatar video (`--type video`) | Local LTX for generic clips, if installed |
-| Transcripts | | `npx hyperframes transcribe` (Parakeet or whisper) |
-| Cutouts | `heygen background-removal` | `npx hyperframes remove-background` |
-| Grades, LUTs, looks | | `npx hyperframes media-treatment` |
-
-**Host apps.** Inside an app that gives you its own media tools, use those first. When `HEYGEN_API_BASE` is set, the host pays for HeyGen: don't ask for the `heygen` CLI or a sign-in, and when a call is refused, relay the host's message as written and stop.
-
-**HeyGen.** Install the [`heygen` CLI](https://developers.heygen.com/cli) and sign in with `heygen auth login --oauth`: the OAuth session carries a free allowance on subscription credits; an API key (`--api-key`) bills API credits. Check setup with `npx hyperframes media-use resolve --doctor`. When a request needs HeyGen (a presenter or avatar, a HeyGen voice, catalog music) and `heygen` is missing or signed out, tell the person how to get it: the install link, `heygen auth login --oauth` for the free allowance, or an API key for credits. Then offer the free path or wait. Beyond `resolve`, the same CLI makes text-to-video (`heygen video-agent create`), avatar videos with a recorded track (`heygen video create`), cloned voices (`heygen voice clone create`), dubbing (`heygen lipsync`), translated videos (`heygen video-translate`) and short clips from a long video (`heygen ai-clipping`): recipes in `references/operations.md`.
-
-**Free.** Every tool in the free column needs no account; local models are opt-in installs (`references/setup-providers.md`). Without `heygen`, `resolve` for music, images and icons fails and says so; credit CC BY sounds (`audio/references/sfx.md`). `--local-only` skips every network provider.
-
-**Cost.** Confirm before a paid call you chose to make (an avatar video counts); one the person asked for just runs. `--provider <name>` pins one generator when the person names it.
-
-## Looks on real footage
-
-Feedback that footage is dark, flat or dull, should feel retro or printed, needs a face hidden, or needs a reveal is media intent: read `references/media-treatments.md`. Inspect the real `<img>`/`<video>`, pick one intent, start from `npx hyperframes media-treatment --capabilities --json`, then `--capability <id>`; never `--all`. Persist the final treatment with `npx hyperframes media-treatment`; no CSS or SVG stand-ins for supported effects, and no generated `.cube` just to encode exposure or warmth.
-
-## Offer once, never add silently
-
-When you build or review a piece, scan once for concrete gaps (on-screen text with no voiceover, emoji standing in for icons, placeholder images, silent cuts, 10 s+ with no music, a colour cast) and offer the specific fixes in one ask. No signal, no suggestion; respect "leave it".
-
-## Where to look
-
-| Task | Read |
-| --- | --- |
-| Resolve, reuse, adopt, ingest, flags | `references/resolve.md` |
-| Grading, LUTs, `grade-compare` | `references/grading.md` |
-| Voiceover, music, sound effects, captions, transcription | `references/audio.md` |
-| Cut, reframe or transform media; HeyGen recipes | `references/operations.md` |
-| Treatments, realtime effects, overlays, reveals | `references/media-treatments.md` |
-| Install, sign-in, providers, RAM ladders | `references/setup-providers.md` |
-| Fades, gain, ducking, automation, effects, buses on placed tracks | `references/mixing.md` |
-| Local commands: grade, cutout, loudness, beats | `references/local.md` |
-| Remembered preferences | `references/memory.md` |
+- 大于约 15 秒的讲解、教学、演示视频默认包含中文旁白、BGM，以及与可见动作对应的音效。
+- 旁白或 BGM 生成失败就停止交付，不切换供应商、不使用兜底曲库、不把失败改为静音。
+- 只有用户明确要求静音时才传 `--silent`，交付时说明；成品必须没有音轨。
+- 成品通过校验后复制到 `$WORKSPACE/output/`。不要绕过管线直接交付 `renders/` 中的文件。
+- 图像、Logo、抠像、转写、调色和 LUT 不属于本技能。

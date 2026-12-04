@@ -27,6 +27,7 @@ import {
 } from "@/components/workspace/previews/FilePreview";
 import {
   downloadAuthenticatedFile,
+  fileFormatLabel,
   formatBytes,
   previewModeOf,
   type PreviewMode,
@@ -84,6 +85,9 @@ export function ArtifactPreviewDialog({
     <Dialog open={Boolean(file)} onOpenChange={(o) => !o && onClose()}>
       <DialogContent
         showCloseButton={false}
+        onEscapeKeyDown={(event) => {
+          if (document.fullscreenElement) event.preventDefault();
+        }}
         className={cn(
           "flex flex-col gap-0 overflow-hidden p-0 transition-[width,height,max-width] duration-150",
           fullscreen
@@ -100,8 +104,8 @@ export function ArtifactPreviewDialog({
               </DialogTitle>
               {file && (
                 <p className="mt-0.5 truncate font-mono text-[11px] tabular-nums text-muted-foreground">
-                  {file.path ? `${file.path} · ` : ""}
-                  {formatBytes(file.size)}
+                  {file.path && file.path !== file.name ? `${file.path} · ` : ""}
+                  {fileFormatLabel(file.name)} · {formatBytes(file.size)}
                 </p>
               )}
             </div>

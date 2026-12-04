@@ -12,7 +12,7 @@ from pathlib import Path
 from string import Formatter
 
 import yaml
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage
 
 from app.chat.workspace import ChatPrincipal
 from app.config import AppSettings
@@ -39,6 +39,7 @@ class AttachmentBlockInput:
     path: str
     status: str
     body: str
+    attachment_id: str = ""
     mime: str = ""
     stored: str = ""
     sha256: str = ""
@@ -131,7 +132,7 @@ def load_prompt(name: str, *, variables: tuple[str, ...] = ()) -> Prompt:
 def build_execution_paths(
     principal: ChatPrincipal, cfg: AppSettings, *, include_memory: bool = False,
 ) -> str:
-    """按角色注入真实路径，长期记忆位置仅提供给 Tutor。
+    """区分文件工具虚拟路径与 Shell 真实路径，长期记忆仅提供给 Tutor。
 
     Args:
         principal: 已认证身份和目录。
@@ -143,11 +144,17 @@ def build_execution_paths(
     """
     return build_xml_block(
         "execution_paths",
-        workspace=principal.workspace_dir.resolve(),
-        attachments=(principal.workspace_dir / "attachments").resolve(),
-        output=(principal.workspace_dir / "output").resolve(),
-        skills=cfg.skills_dir.resolve(),
-        memory=(principal.memory_dir / "AGENTS.md").resolve() if include_memory else None,
+        files_workspace="/",
+        files_attachments="/attachments/",
+        files_temp="/.temp/",
+        files_output="/output/",
+        files_skills="/skills/",
+        files_memory="/memory/AGENTS.md" if include_memory else None,
+        shell_workspace=principal.workspace_dir.resolve(),
+        shell_attachments=(principal.workspace_dir / "attachments").resolve(),
+        shell_temp=(principal.workspace_dir / ".temp").resolve(),
+        shell_output=(principal.workspace_dir / "output").resolve(),
+        shell_skills=cfg.skills_dir.resolve(),
         project=Path(__file__).resolve().parents[2],
         os=platform.system(),
         arch=platform.machine(),
@@ -172,9 +179,11 @@ def build_user_message(
                 build_xml_block(
                     "attachment",
                     item.body,
+                    id=item.attachment_id or None,
                     name=item.filename,
                     kind=item.kind,
-                    path=item.path,
+                    mime=item.mime or None,
+                    path="/" + item.stored.lstrip("/") if item.stored else item.path,
                     status=item.status,
                 )
             )
@@ -182,6 +191,8 @@ def build_user_message(
                 if not (item.stored and item.mime and item.sha256):
                     raise ValueError(f"图片附件引用信息不完整：{item.filename}")
                 image_refs.append({
+                    "attachment_id": item.attachment_id,
+                    "filename": item.filename,
                     "stored": item.stored,
                     "mime": item.mime,
                     "sha256": item.sha256,
@@ -194,32 +205,3 @@ def build_user_message(
     if image_refs:
         extra["attachment_refs"] = image_refs
     return HumanMessage(content=join_blocks(*blocks), additional_kwargs=extra)
-
-
-def build_doc_planner_messages(
-    *,
-    filename: str,
-    question: str,
-    doc_map: str,
-) -> list[BaseMessage]:
-    """构造超长文档 Stage-1 关键词规划器的输入消息。"""
-    user_content = join_blocks(
-        # 规划器仅接收紧凑目录地图，在长文档全文进入主模型前先确定相关章节和检索词。
-        build_xml_block(
-            "document_info",
-            f"文件名：{filename}",
-        ),
-        build_xml_block(
-            "user_question",
-            question,
-        ),
-        build_xml_block(
-            "document_map",
-            doc_map,
-        ),
-    )
-
-    return [
-        SystemMessage(content=load_prompt("tasks/doc_planner").body),
-        HumanMessage(content=user_content),
-    ]

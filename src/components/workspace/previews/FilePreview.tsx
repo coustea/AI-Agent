@@ -7,6 +7,7 @@ import {
   fetchAuthenticatedBlob,
   fetchAuthenticatedText,
   formatBytes,
+  isPptxExtension,
   MAX_INLINE_TEXT_PREVIEW_BYTES,
   previewModeOf,
   type PreviewMode,
@@ -16,6 +17,7 @@ import type { PreviewableFile } from "@/types/api";
 const CodePreview = lazy(() => import("@/components/workspace/previews/CodePreview"));
 const PdfPreview = lazy(() => import("@/components/workspace/previews/PdfPreview"));
 const OfficePreview = lazy(() => import("@/components/workspace/previews/OfficePreview"));
+const PresentationPreview = lazy(() => import("@/components/workspace/previews/PresentationPreview"));
 const MediaPreview = lazy(() => import("@/components/workspace/previews/MediaPreview"));
 const ImagePreview = lazy(() => import("@/components/workspace/previews/ImagePreview"));
 
@@ -176,7 +178,11 @@ export function FilePreview({
     }
 
     if (mode === "office" && fileData) {
-      return <OfficePreview file={fileData} />;
+      return isPptxExtension(file.name) ? (
+        <PresentationPreview file={fileData} onDownload={onDownload} />
+      ) : (
+        <OfficePreview file={fileData} />
+      );
     }
 
     if (mode === "markdown" && textContent !== null) {

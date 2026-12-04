@@ -154,7 +154,7 @@ async def test_agents_load_skills_and_call_real_mcp(
     )
     responses = [
         AIMessage(content="", tool_calls=[{
-            "id": "read-skill", "name": "read_file", "args": {"file_path": str(skill)},
+            "id": "read-skill", "name": "read_file", "args": {"file_path": "/skills/metric-reader/SKILL.md"},
         }]),
         AIMessage(content="", tool_calls=[{
             "id": "metric", "name": "external_metric", "args": {"value": 42},
@@ -172,40 +172,35 @@ async def test_agents_load_skills_and_call_real_mcp(
         responses.append(AIMessage(content="数值已获取"))
     model = BoundModel(messages=iter(responses))
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     cfg = replace(settings, skills_dir=skills, agent=replace(
         settings.agent, tutor_mcp_tools=("external_metric",) if agent_name == "tutor" else (),
     ))
     agent = TutorAgent(model=model, cfg=cfg)
     result = RunResult()
-    try:
-        async with MCPAdapter(server) as adapter:
-            agent.mcp_tools = await adapter.list_tools()
-            events = [event async for event in agent.stream_run(
-                PreparedTurn(principal, [HumanMessage(content="获取外部指标")]), result, backend,
-            )]
-        assert received == [42]
-        assert result.final_message.content == "数值已获取"
-        expected_parent = "delegate" if agent_name == "worker" else None
-        assert any(
-            name == "progress" and payload["name"] == "read_file"
-            and payload["agent"] == agent_name and payload["state"] == "completed"
-            and payload["parent_call_id"] == expected_parent
-            for name, payload in events
-        )
-        assert any(
-            name == "progress" and payload["name"] == "external_metric"
-            and payload["agent"] == agent_name and payload["state"] == "completed"
-            and payload["parent_call_id"] == expected_parent
-            for name, payload in events
-        )
-        assert any(
-            isinstance(message, ToolMessage) and message.name == "external_metric"
-            and message.status == "success"
-            for message in result.transcript
-        )
-    finally:
-        await backend.close()
+    async with MCPAdapter(server) as adapter:
+        agent.mcp_tools = await adapter.list_tools()
+        events = [event async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='获取外部指标')]), result)]
+    assert received == [42]
+    assert result.final_message.content == "数值已获取"
+    expected_parent = "delegate" if agent_name == "worker" else None
+    assert any(
+        name == "progress" and payload["name"] == "read_file"
+        and payload["agent"] == agent_name and payload["state"] == "completed"
+        and payload["parent_call_id"] == expected_parent
+        for name, payload in events
+    )
+    assert any(
+        name == "progress" and payload["name"] == "external_metric"
+        and payload["agent"] == agent_name and payload["state"] == "completed"
+        and payload["parent_call_id"] == expected_parent
+        for name, payload in events
+    )
+    assert any(
+        isinstance(message, ToolMessage) and message.name == "external_metric"
+        and message.status == "success"
+        for message in result.transcript
+    )
 
 
 @pytest.mark.skipif(os.getenv("RUN_MCP_INTEGRATION") != "1", reason="显式启用真实 npm/AntV 渲染集成")
@@ -220,11 +215,11 @@ async def test_antv_real_stdio_flow_and_pie_tools() -> None:
             "generate_line_chart": {"data": [{"time": "2022", "value": 10}, {"time": "2023", "value": 12}, {"time": "2024", "value": 15}], "title": "MCP integration test"},
         }
         for name, args in inputs.items():
-            tool = by_name[name]
+            tool = by_name[f"antv_chart_{name}"]
             message = await tool.ainvoke({"type": "tool_call", "id": name, "name": name, "args": args})
             assert message.status == "success"
         with pytest.raises(MCPError, match="nodes"):
-            await by_name["generate_flow_diagram"].ainvoke({"type": "tool_call", "id": "invalid", "name": "generate_flow_diagram", "args": {}})
+            await by_name["antv_chart_generate_flow_diagram"].ainvoke({"type": "tool_call", "id": "invalid", "name": "antv_chart_generate_flow_diagram", "args": {}})
 
 
 @pytest.mark.asyncio

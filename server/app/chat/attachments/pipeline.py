@@ -7,17 +7,13 @@ import math
 import re
 from collections import Counter
 from dataclasses import dataclass, replace
-from pathlib import Path
 from subprocess import TimeoutExpired
 
 from loguru import logger
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.chat.attachments import storage
-from app.chat.middleware.tokens import AuxiliaryModelTokens
-from app.chat.model import RETRY_ERRORS, build_chat_model, configure_model_thinking
-from app.chat.prompt import AttachmentBlockInput, build_doc_planner_messages
+from app.chat.prompt import AttachmentBlockInput
 from app.chat.workspace import ChatPrincipal, UnsafePathError
 from app.config import AppSettings
 from app.logger import error_reason, log_exception
@@ -43,18 +39,6 @@ class DocumentChunk:
     chunk_id: int
     heading: str
     body: str
-
-
-class SearchPlan(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    keywords: tuple[str, ...] = Field(max_length=8)
-    chunk_ids: tuple[StrictInt, ...] = Field(max_length=6)
-
-    @field_validator("keywords")
-    @classmethod
-    def clean_keywords(cls, values: tuple[str, ...]) -> tuple[str, ...]:
-        return tuple(dict.fromkeys(value.strip() for value in values if value.strip()))
 
 
 def split_document(text: str, chunk_chars: int = 1500) -> list[DocumentChunk]:
@@ -98,96 +82,12 @@ def split_document(text: str, chunk_chars: int = 1500) -> list[DocumentChunk]:
     return chunks
 
 
-def build_document_map(chunks: list[DocumentChunk], max_chars: int = 3200) -> str:
-    lines: list[str] = []
-    used = 0
-
-    for chunk in chunks:
-        preview = re.sub(r"\s+", " ", chunk.body)[:80]
-        line = f"[C{chunk.chunk_id}] {chunk.heading} — {preview}"
-        if used + len(line) > max_chars:
-            lines.append(f"…（共 {len(chunks)} 个片段）")
-            break
-        lines.append(line)
-        used += len(line) + 1
-
-    return "\n".join(lines)
-
-
-def _fallback_keywords(question: str) -> tuple[str, ...]:
-    parts = [
-        part.strip().lower()
-        for part in re.split(r"[\s，。！？；、,.!?;:]+", question)
-        if part.strip()
-    ]
-    keywords: list[str] = []
-    for part in parts:
-        if re.fullmatch(r"[\u4e00-\u9fff]+", part) and len(part) > 2:
-            keywords.extend(part[index:index + 2] for index in range(len(part) - 1))
-        else:
-            keywords.append(part)
-    return tuple(dict.fromkeys(keywords))[:8]
-
-
-async def plan_document_search(
-    cfg: AppSettings,
-    *,
-    filename: str,
-    question: str,
-    doc_map: str,
-    chunk_count: int,
-) -> SearchPlan:
-    """按配置获取规划模型生成文档关键词，失败时使用本地关键词。"""
-    try:
-        planner_model = build_chat_model(cfg)
-        if planner_model is not None:
-            planner_model = configure_model_thinking(
-                planner_model,
-                cfg,
-                enable_thinking=cfg.agent.llm.planner_enable_thinking,
-            )
-            plan = await planner_model.with_structured_output(
-                SearchPlan, method="function_calling"
-            ).with_retry(
-                retry_if_exception_type=RETRY_ERRORS,
-                stop_after_attempt=cfg.agent.execution.model_retries + 1,
-            ).ainvoke(
-                build_doc_planner_messages(
-                    filename=filename,
-                    question=question,
-                    doc_map=doc_map,
-                ),
-                config={"callbacks": [AuxiliaryModelTokens("doc_planner")]},
-            )
-            valid_ids = {
-                int(value)
-                for value in re.findall(r"^\[C(\d+)\]", doc_map, re.MULTILINE)
-            }
-            if (
-                any(chunk_id not in valid_ids for chunk_id in plan.chunk_ids)
-                or not plan.keywords and not plan.chunk_ids
-            ):
-                raise ValueError("文档检索规划无效")
-            return plan
-    except Exception as exc:
-        log_exception(exc,
-            "文档检索规划失败 filename={} reason={}，改用本地关键词",
-            filename,
-            error_reason(exc), level="WARNING",
-        )
-
-    return SearchPlan(
-        keywords=_fallback_keywords(question),
-        chunk_ids=(1,) if chunk_count <= 1 else (1, chunk_count),
-    )
-
-
 def select_chunks(
     chunks: list[DocumentChunk],
-    plan: SearchPlan,
+    question: str,
     budget_chars: int,
 ) -> list[DocumentChunk]:
-    """用轻量 BM25 和规划章节权重选择片段。"""
+    """使用问题词项进行本地 BM25 检索，不额外请求大模型。"""
     if not chunks:
         return []
 
@@ -197,17 +97,15 @@ def select_chunks(
     ]
     lengths = [sum(counts.values()) for counts in documents]
     average_length = sum(lengths) / len(lengths) or 1
-    terms = [term for keyword in plan.keywords for term in _tokenize(keyword)]
+    terms = set(_tokenize(question))
     document_frequency = Counter(
-        term for term in set(terms)
+        term for term in terms
         for counts in documents
         if counts.get(term, 0)
     )
-    preferred = set(plan.chunk_ids)
     ranked: list[tuple[float, int]] = []
 
-    for index, chunk in enumerate(chunks):
-        counts = documents[index]
+    for index, counts in enumerate(documents):
         length = lengths[index] or 1
         score = 0.0
         for term in terms:
@@ -218,10 +116,6 @@ def select_chunks(
                 score += inverse_frequency * frequency * 2.5 / (
                     frequency + 1.5 * (0.25 + 0.75 * length / average_length)
                 )
-        content = f"{chunk.heading}\n{chunk.body}".lower()
-        score += sum(3 for keyword in plan.keywords if keyword.lower() in content)
-        if chunk.chunk_id in preferred:
-            score += 6
         ranked.append((score, index))
 
     selected: list[int] = []
@@ -243,11 +137,11 @@ async def _prepare_attachment(
     *,
     principal: ChatPrincipal,
     question: str,
-    cfg: AppSettings,
     text_budget: int,
 ) -> tuple[AttachmentBlockInput, tuple[str, str] | None]:
     """准备当前附件的有界预览及按需阅读入口。"""
     block = AttachmentBlockInput(
+        attachment_id=attachment.id,
         filename=attachment.filename,
         kind=attachment.kind,
         path="",
@@ -265,7 +159,7 @@ async def _prepare_attachment(
     try:
         path = storage.get_attachment_path(attachment, workspace_root)
         stored = path.relative_to(conversation_root).as_posix()
-        block = replace(block, path=str(path), stored=stored)
+        block = replace(block, path="/" + stored, stored=stored)
         if not path.is_file():
             logger.warning("附件原件缺失 attachment_id={} filename={} path={}", attachment.id, attachment.filename, path)
             return replace(
@@ -340,20 +234,12 @@ async def _prepare_attachment(
     if not extracted.exists():
         indexed = "\n\n".join(f"### [C{chunk.chunk_id}] {chunk.heading}\n{chunk.body}" for chunk in chunks)
         await asyncio.to_thread(storage.write_atomic, extracted, indexed.encode("utf-8"))
-    doc_map = build_document_map(chunks)
-    plan = await plan_document_search(
-        cfg,
-        filename=attachment.filename,
-        question=question,
-        doc_map=doc_map,
-        chunk_count=len(chunks),
-    )
-    selected = select_chunks(chunks, plan, text_budget)
+    selected = select_chunks(chunks, question, text_budget)
     anchors = "、".join(f"[C{chunk.chunk_id}] {chunk.heading}" for chunk in selected)
     location = extracted.relative_to(conversation_root).as_posix()
     intro = f"全文 {len(text)} 字，{len(chunks)} 个片段。用 grep 定位章节、read_file 分段阅读 {location}。"
     excerpt = "\n".join(f"[C{chunk.chunk_id}] {chunk.body}" for chunk in selected)
-    body = intro + "\n" + (f"相关章节：{anchors}\n{excerpt}")[:text_budget]
+    body = intro + "\n" + (f"相关章节：{anchors}\n{excerpt}")[:max(0, text_budget - len(intro) - 1)]
     return replace(block, body=body), update
 
 
@@ -377,7 +263,6 @@ async def prepare_attachments(
                     attachment,
                     principal=principal,
                     question=question,
-                    cfg=cfg,
                     text_budget=text_budget,
                 )
             )

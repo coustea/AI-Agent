@@ -6,6 +6,7 @@ import {
   appendText,
   appendThinking,
   blocksFromApiMessage,
+  clearModelProgress,
   closeOpenThinking,
   extractCopyText,
   finalizeBlocks,
@@ -37,6 +38,7 @@ function toClientMessages(rows: Message[]): ChatMessageItem[] {
       ...rest,
       clientId: `msg-${m.id}`,
       blocks: blocksFromApiMessage(m),
+      errorMessage: m.error || undefined,
     };
   });
 }
@@ -324,8 +326,12 @@ export function useChat() {
         pendingChunks = [];
         updateAssistant((m) => {
           let blocks = m.blocks ?? [];
+          let progress = m.progress;
           let hasText = false;
           for (const chunk of batch) {
+            if (chunk.data.text) {
+              progress = clearModelProgress(progress, chunk.data.call_id);
+            }
             if (chunk.kind === "thinking") {
               blocks = appendThinking(blocks, chunk.data);
             } else {
@@ -333,7 +339,9 @@ export function useChat() {
               hasText = true;
             }
           }
-          return hasText ? { ...m, blocks, content: extractCopyText(blocks) } : { ...m, blocks };
+          return hasText
+            ? { ...m, blocks, progress, content: extractCopyText(blocks) }
+            : { ...m, blocks, progress };
         });
       };
 
@@ -345,9 +353,12 @@ export function useChat() {
               chunk.kind === "thinking"
                 ? appendThinking(m.blocks ?? [], chunk.data)
                 : appendText(m.blocks ?? [], chunk.data);
+            const progress = chunk.data.text
+              ? clearModelProgress(m.progress, chunk.data.call_id)
+              : m.progress;
             return chunk.kind === "message"
-              ? { ...m, blocks, content: extractCopyText(blocks) }
-              : { ...m, blocks };
+              ? { ...m, blocks, progress, content: extractCopyText(blocks) }
+              : { ...m, blocks, progress };
           });
           return;
         }
@@ -454,16 +465,7 @@ export function useChat() {
       } catch (err) {
         if (ctrl.signal.aborted) return true;
 
-        const errMsg =
-          err instanceof ApiError
-            ? err.status === 503
-              ? "对话服务暂时不可用，请联系管理员"
-              : err.status === 409
-                ? err.message || "当前会话正在生成回答，请等待本轮完成后再发送"
-                : err.message
-            : err instanceof Error
-              ? err.message
-              : options.fallbackError;
+        const errMsg = err instanceof Error ? err.message : options.fallbackError;
 
         if (options.restoreOnPreOpenError && !control.id) {
           const snapshot = options.restoreOnPreOpenError;

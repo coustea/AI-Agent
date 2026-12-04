@@ -3,7 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MessageList } from "@/components/chat/MessageList";
 import { dispatchSseFrame, extractSseFrames } from "@/lib/sse";
-import { updateProgress, updateTool } from "@/lib/messageBlocks";
+import { clearModelProgress, updateProgress, updateTool } from "@/lib/messageBlocks";
 import type { ProgressEventData } from "@/types/api";
 
 describe("SSE frame parser and dispatcher", () => {
@@ -18,7 +18,7 @@ describe("SSE frame parser and dispatcher", () => {
   });
 
   it.each([
-    ["model", "model", 60_000, "等待模型响应", "调用仍在进行", undefined],
+    ["model", "model", 60_000, "等待模型响应", "60.0 s", undefined],
     ["prepare", "正在检索历史记忆", 1200, "正在检索历史记忆", "1.2 s", undefined],
     ["summary", "summary", 3500, "正在整理上下文", "3.5 s", undefined],
     ["model", "model", 2000, "等待模型响应", "第 2 次重试", 2],
@@ -116,6 +116,30 @@ describe("SSE frame parser and dispatcher", () => {
     calls = updateProgress(calls, { ...second, state: "cancelled", elapsed_ms: 200 });
     expect(calls).toEqual({});
     expect(updateProgress(calls, { ...first, state: "failed" })).toEqual({});
+  });
+
+  it("clears tutor model waiting state once text or thinking arrives while keeping other progress", () => {
+    const tutorModel: ProgressEventData = {
+      type: "progress", agent: "tutor", call_id: "m1", phase: "model", name: "model", state: "running", elapsed_ms: 0,
+    };
+    const tutorSummary: ProgressEventData = {
+      type: "progress", agent: "tutor", call_id: "s1", phase: "summary", name: "summary", state: "running", elapsed_ms: 0,
+    };
+    const workerModel: ProgressEventData = {
+      type: "progress", agent: "worker", parent_call_id: "t1", call_id: "m2", phase: "model", name: "model", state: "running", elapsed_ms: 0,
+    };
+    let calls = updateProgress(undefined, tutorModel, 100);
+    calls = updateProgress(calls, tutorSummary, 100);
+    calls = updateProgress(calls, workerModel, 100);
+
+    // 收到其他调用 ID 的分片或摘要进度时，不应清除对应等待状态
+    expect(Object.keys(clearModelProgress(calls, "other") ?? {})).toHaveLength(3);
+    expect(Object.keys(clearModelProgress(calls, "s1") ?? {})).toHaveLength(3);
+
+    const afterChunk = clearModelProgress(calls, "m1");
+    expect(afterChunk?.["tutor::m1"]).toBeUndefined();
+    expect(afterChunk?.["tutor::s1"]).toBeDefined();
+    expect(afterChunk?.["worker:t1:m2"]).toBeDefined();
   });
 
   it("keeps repeated tool IDs in different subagent invocations separate", () => {

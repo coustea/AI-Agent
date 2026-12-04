@@ -35,7 +35,7 @@ Other useful flags:
 - Write complete class tokens in the HTML. The runtime only sees classes it can scan, so never build a render-critical class name at seek time (`bg-${color}-500`); vary items through CSS variables (`style="--i: 2"`) or data variants.
 - Tailwind is for static layout and style; timing stays in GSAP or another seekable runtime.
 
-When `--audio` or `--video` is supplied, `init` transcribes the file with Whisper. For voice/model selection see the `media-use` skill.
+When `--audio` or `--video` is supplied, `init` transcribes the file with Whisper. This transcription step is separate from the project Kokoro narration pipeline.
 
 ## capture
 

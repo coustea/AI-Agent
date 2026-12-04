@@ -3,14 +3,24 @@
 All application agents load skills from this directory. Install dependencies during deployment, not during generation.
 
 - `pptx`: https://github.com/anthropics/skills/tree/fa0fa64bdc967915dc8399e803be67759e1e62b8/skills/pptx (complete upstream directory, including LICENSE.txt). Replace the directory from a pinned revision to update; run the PPT smoke test afterwards.
-- `hyperframes`, `hyperframes-cli`, `hyperframes-registry`, `media-use`: shared HyperFrames skills.
+- `hyperframes`, `hyperframes-cli`, `hyperframes-registry`: official HyperFrames skills; keep their instructions, scripts, templates and references read-only. Project adaptations belong in agent prompts and the project-maintained `media-use` and `kokoro-tts` skills.
+- `media-use`: project-maintained audio and video delivery pipeline: Kokoro narration, Stable Audio 3 BGM, bundled offline SFX, render and verification. Its instructions and scripts are maintained together; it is not the upstream media acquisition skill.
 - `kokoro-tts`: project-maintained skill for the fixed local Kokoro implementation. The runner is bundled at `kokoro-tts/scripts/kokoro_tts.py`; model files live in `server/models/kokoro/` and are installed by the user, never downloaded by a normal agent task.
 
-Project output conventions belong in agent prompts, not upstream skill files.
+Project output conventions belong in agent prompts and project-maintained workflows.
+
+## Video workflow
+
+Video tasks use only HyperFrames, HTML/CSS/SVG, GSAP, local Kokoro narration,
+Stable Audio 3 music, bundled offline SFX and FFmpeg/ffprobe verification.
+Read `hyperframes/SKILL.md` and `media-use/SKILL.md` before choosing commands.
+Use `media-use/scripts/video-finalize.mjs` to check, render, verify and deliver.
+Do not install another animation runtime or substitute a TTS provider when a dependency is missing.
+The owning agent uses `write_todos` and delegates bounded subtasks with `task` for complex work, then integrates and verifies the result.
 
 ## TTS override
 
-All voiceover and narration use the project Kokoro script described by `kokoro-tts`. HyperFrames `media-use` and CLI help mention `npx hyperframes tts` / Kokoro-ONNX; those instructions are overridden here. Do not run the built-in TTS, Edge-TTS, gTTS, HeyGen, ElevenLabs, Gemini TTS or browser SpeechSynthesis.
+All voiceover and narration use the project Kokoro script described by `kokoro-tts`. The project `media-use` pipeline calls that script directly; the upstream CLI TTS is not part of this workflow. Do not run the built-in TTS, Edge-TTS, gTTS, HeyGen, ElevenLabs, Gemini TTS or browser SpeechSynthesis.
 
 ## PPT runtime
 

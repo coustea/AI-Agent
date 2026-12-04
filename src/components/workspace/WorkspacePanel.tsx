@@ -158,7 +158,12 @@ export function WorkspacePanel({
                       size={file.size}
                       variant="workspace"
                       isNew={newPaths.has(file.path)}
-                      meta={[file.path, formatShortDateTime(file.modified_at)].filter(Boolean).join(" · ")}
+                      meta={[
+                        file.path !== file.name ? file.path : "",
+                        formatShortDateTime(file.modified_at),
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
                       busy={downloading === file.path}
                       onPrimaryAction={() =>
                         canPreview ? onPreview(file) : void handleDownload(file)

@@ -197,19 +197,6 @@ class RunEvent(SQLModel, table=True):
     data: dict[str, Any] = Field(sa_column=Column(JSON, nullable=False))
 
 
-class CommandExecution(SQLModel, table=True):
-    """通用命令执行记录，完整输出存放在所属工作区。"""
-
-    __tablename__ = "command_executions"
-    id: str = Field(primary_key=True, max_length=36)
-    run_id: str = Field(max_length=36, index=True)
-    command: str = Field(sa_column=Column(Text, nullable=False))
-    status: str = Field(default="running", max_length=16)
-    exit_code: int | None = None
-    elapsed_ms: int = 0
-    created_at: datetime = Field(default_factory=utcnow, sa_column=Column(UtcDateTime(), nullable=False))
-
-
 class Attachment(SQLModel, table=True):
     """聊天附件表，统一承载文档附件与图片附件的元数据与提取文本/视觉索引。"""
 

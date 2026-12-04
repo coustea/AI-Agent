@@ -2,277 +2,300 @@
 
 Mentorly 是一个通用 AI 学习辅导系统：前端为 React 19 + TypeScript + Vite 单页应用，后端为 FastAPI + SQLModel + MySQL 异步服务。核心是 DeepAgents / LangGraph 驱动的 Tutor、Worker、Explorer 多智能体，支持 Skills、MCP、联网检索、文件与命令操作、视觉审核，并可把 PPT、文档、视频、图表等产物直接写入会话工作区。
 
+> **本文档聚焦 Agent 产物生成所需的外部依赖**：系统库、Python 包、Kokoro TTS 模型、Stable Audio 3 BGM 环境与权重、HyperFrames 视频渲染 CLI 与浏览器。
+>
+> 所有依赖必须在**启动服务前**由部署者手动安装完成；Agent 在生成任务期间不安装依赖、不下载模型。请先自行安装 Python ≥3.13、uv、Node.js ≥22、git、curl、MySQL，再运行安装脚本。
+
 ---
 
 ## 目录
 
-- [技术栈](#技术栈)
-- [环境与依赖清单](#环境与依赖清单)
-- [安装与配置](#安装与配置)
-- [启动服务](#启动服务)
-- [Agent 架构](#agent-架构)
-- [目录结构](#目录结构)
-- [API 概览](#api-概览)
-- [运行测试](#运行测试)
+- [一键安装脚本](#一键安装脚本)
+- [依赖总览](#依赖总览)
+- [基础运行时（自行安装）](#基础运行时自行安装)
+- [系统级外部库](#系统级外部库)
+- [Kokoro TTS 配置与模型](#kokoro-tts-配置与模型)
+- [BGM 背景音乐（Stable Audio 3）](#bgm-背景音乐stable-audio-3)
+- [视频渲染（HyperFrames）](#视频渲染hyperframes)
+- [Python 依赖](#python-依赖)
+- [安装后验收](#安装后验收)
+- [PATH 与服务环境](#path-与服务环境)
 - [常见问题](#常见问题)
 
 ---
 
-## 技术栈
+## 一键安装脚本
 
-| 分类 | 选型 |
-|------|------|
-| 前端 | React 19 · TypeScript · Vite · Tailwind CSS · Radix UI · CodeMirror · KaTeX · 文件预览组件 |
-| 后端 | Python ≥ 3.13 · FastAPI · SQLModel · SQLAlchemy 2.0 Async · aiomysql · Pydantic v2 · Loguru |
-| 鉴权 | PyJWT（HS256）· Passlib/bcrypt · 全局 `JWTAuthMiddleware` |
-| Agent | DeepAgents 0.7 · LangGraph 1.2 · LangChain 1.8（OpenAI 兼容端点 · MCP · Tavily） |
-| 文件与视觉 | PyMuPDF · python-docx · python-pptx · Pillow · OpenAI 兼容视觉模型 |
-| 数据库 | MySQL 8.0+（`server/docker-compose.yml` 提供 8.4 容器） |
-| 技能工具链（可选） | LibreOffice · Poppler · Playwright · HyperFrames CLI · Kokoro 本地 TTS · FFmpeg |
-| 工程化 | `uv`（后端）· `pnpm`/`npm`（前端）· pytest · Vitest |
+仓库根目录 `script/` 下的脚本会在启动前一次性安装所有产物生成依赖（系统库 + Python 包 + Kokoro 模型 + BGM 环境/权重 + HyperFrames CLI + Chromium）：
 
-后端依赖与版本锁定在 `server/pyproject.toml` 和 `server/uv.lock`。
+| 操作系统 | 脚本 | 前置 |
+|----------|------|------|
+| macOS | [`script/install_system_deps_macos.sh`](script/install_system_deps_macos.sh) | Homebrew、Python ≥3.13、uv、Node.js ≥22、git、curl |
+| Debian / Ubuntu | [`script/install_system_deps.sh`](script/install_system_deps.sh) | Python ≥3.13、uv、Node.js ≥22、git、curl、sudo |
+
+```bash
+# macOS（仓库根目录执行）
+bash script/install_system_deps_macos.sh
+
+# Debian / Ubuntu
+sudo bash script/install_system_deps.sh
+```
+
+按需开关（两个脚本参数一致）：
+
+```bash
+# 只装系统库，不装 Python 依赖/模型/BGM/视频 CLI
+bash script/install_system_deps_macos.sh --system-only
+sudo bash script/install_system_deps.sh --system-only
+
+# 安装全部可选项（含 OCR、ImageMagick）
+bash script/install_system_deps_macos.sh --all
+sudo bash script/install_system_deps.sh --all
+
+# 只装运行环境，不下载 Kokoro/BGM 模型权重
+bash script/install_system_deps_macos.sh --skip-model-downloads
+sudo bash script/install_system_deps.sh --skip-model-downloads
+```
+
+> 脚本只会下载模型、同步 uv 环境和安装 npm 包；不会启动服务，也不会修改项目代码。Agent 运行时仍保持离线：TTS 脚本固定 `HF_HUB_OFFLINE=1`，BGM 脚本固定 `uv run --no-sync --offline`。
 
 ---
 
-## 环境与依赖清单
+## 依赖总览
 
-按能力分层：基础能力必须安装；文档 / PPT / 视频 / TTS 工具按需安装，缺失时对应技能报明确错误，不影响对话、文件与代码任务。
+| 能力 | 需要的依赖 | 来源 / 安装方式 |
+|------|-----------|-----------------|
+| 音视频转码与探测 | `ffmpeg`、`ffprobe` | 系统包（brew / apt） |
+| Office 转 PDF / XLSX 公式重算 | `soffice`（LibreOffice） | 系统包 |
+| PDF 转图 / 文本提取 / 合并 | `pdftoppm`、`pdftotext`、`qpdf` | 系统包（Poppler、qpdf） |
+| 文档格式转换 | `pandoc`、`antiword`（Linux）/ `textutil`（macOS） | 系统包 |
+| SVG 栅格化 | Cairo 动态库 | 系统包（Cairo / libcairo2） |
+| 中文字体 | Noto Sans CJK | 系统字体包 |
+| 扫描件 OCR（可选） | `tesseract` + `chi_sim` / `eng` | 系统包（`--ocr`） |
+| 特殊图片格式（可选） | ImageMagick `magick` | 系统包（`--extra-images`） |
+| 后端 Python 包 | `torch`、`kokoro`、`misaki[zh]`、`soundfile`、`numpy`、`huggingface-hub` 等 | `uv sync --locked --inexact` |
+| ppt-master 进阶 Python 包（锁文件外） | `skia-pathops`、`uharfbuzz`、`cairosvg`、`edge-tts` | 脚本用 `uv pip install` 补充；`--inexact` 保证不被同步删除 |
+| PPT 视觉评审浏览器 | Playwright Chromium | `playwright install chromium`（Linux 另跑 `playwright install-deps chromium`） |
+| PPT 技能 Node 运行时 | `pptxgenjs`、`react`、`react-dom`、`react-icons`、`sharp` | 仓库根 `npm ci` |
+| 图表 MCP Server | `@antv/mcp-server-chart@0.9.10` | `npx -y` 预取进 npm 缓存（版本与 `server/config/mcp.json` 一致） |
+| Kokoro TTS 模型 | `config.json`、`kokoro-v1_1-zh.pth`、`voices/*.pt` | Hugging Face `hexgrad/Kokoro-82M-v1.1-zh`，脚本下载到 `server/models/kokoro/` |
+| BGM 背景音乐 | Stable Audio 3 独立环境 + `small-music` / `medium` 权重 | `server/.tools/stable-audio-3`，权重缓存 `server/models/hf`（Linux 有 ≥12GB NVIDIA 显卡时脚本自动下载 medium） |
+| 视频渲染 | HyperFrames CLI + Chromium | `npm install -g hyperframes` 与 `npx hyperframes doctor` |
 
-### 1. 必备运行环境
+---
 
-| 依赖 | 版本 | 用途 |
-|------|------|------|
-| Python | ≥ 3.13 | 后端运行时（`server/pyproject.toml` 声明 `requires-python >=3.13`） |
-| uv | 最新版 | 后端依赖与虚拟环境（`uv sync` / `uv run`） |
+## 基础运行时（自行安装）
+
+脚本**不安装**以下基础运行时，请部署者提前安装：
+
+| 运行时 | 版本 | 用途 |
+|--------|------|------|
+| Python | ≥ 3.13 | 后端与技能脚本（`server/pyproject.toml` 要求） |
+| uv | 最新版 | 后端依赖与 Stable Audio 3 独立环境（<https://docs.astral.sh/uv/>） |
+| Node.js / npm / npx | ≥ 22 | HyperFrames CLI 与 MCP Server |
 | MySQL | ≥ 8.0 | 业务数据库；`server/docker-compose.yml` 提供 8.4 容器 |
-| Node.js 与 npm/npx | ≥ 22 | 前端构建；MCP Server 与 HyperFrames CLI 通过 `npx` 启动 |
-| Bash | 系统自带 | Agent 的 `execute` 工具以服务账户权限执行非交互命令 |
+| git / curl | 系统自带 | 下载模型与克隆 Stable Audio 3 |
+| Homebrew | 最新版 | macOS 系统包安装 |
 
-### 2. 后端 Python 库（由 `uv sync` 安装）
+---
+
+## 系统级外部库
+
+下表是 Agent 直接调用的系统命令。macOS 使用 Homebrew，Linux 脚本仅支持 Debian/Ubuntu 的 `apt-get`。
+
+| 能力 | 系统命令 | macOS | Debian / Ubuntu |
+|------|----------|-------|-----------------|
+| 音视频转码 / 校验 | `ffmpeg`、`ffprobe` | `brew install ffmpeg` | `apt install ffmpeg` |
+| Office / 公式重算 | `soffice` | `brew install --cask libreoffice` | `apt install libreoffice` |
+| PDF 转图 / 文本 | `pdftoppm`、`pdftotext` | `brew install poppler` | `apt install poppler-utils` |
+| PDF 合并 / 旋转 | `qpdf` | `brew install qpdf` | `apt install qpdf` |
+| 文档转换 | `pandoc` | `brew install pandoc` | `apt install pandoc` |
+| 旧 `.doc` 解析 | `textutil` / `antiword` | 系统自带 | `apt install antiword` |
+| 压缩包 / HTTP | `zip`、`curl` | 系统自带 | `apt install zip curl` |
+| SVG 动态库 | Cairo / libffi | `brew install cairo libffi pkg-config` | `apt install libcairo2 libffi-dev` |
+| 中文字体 | Noto Sans CJK | `brew install --cask font-noto-sans-cjk-sc` | `apt install fonts-noto-cjk fontconfig` |
+| OCR（可选） | `tesseract` | `brew install tesseract tesseract-lang` | `apt install tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-eng` |
+| 特殊图片（可选） | `magick` | `brew install imagemagick` | `apt install imagemagick` |
+
+> 说明：`misaki` 通过 Python 包 `espeakng-loader` 使用随 wheel 附带的 `libespeak-ng` 与 `espeak-ng-data`，`soundfile` 自带 `libsndfile`，因此命令行 `espeak-ng` 不是 TTS 必需项。
+
+---
+
+## Kokoro TTS 配置与模型
+
+项目唯一语音合成实现是 [`server/.agents/skills/kokoro-tts/scripts/kokoro_tts.py`](server/.agents/skills/kokoro-tts/scripts/kokoro_tts.py)，使用本地 `hexgrad/Kokoro-82M-v1.1-zh` 模型，禁止改用在线 TTS。
+
+### 安装内容
+
+- Python 库：`torch`、`kokoro`、`misaki[zh]`、`en_core_web_sm`、`soundfile`、`numpy`、`huggingface-hub`（由 `uv sync` 安装）。
+- 模型目录：`server/models/kokoro/`（不入库）：
+  - `config.json`
+  - `kokoro-v1_1-zh.pth`（约 327 MB）
+  - `voices/*.pt`（音色，默认 `zf_001`）
+- 脚本已设置 `HF_HUB_OFFLINE=1` 与 `PYTORCH_ENABLE_MPS_FALLBACK=1`，运行时不会联网。
+
+### 安装命令
+
+安装脚本已自动下载；如需手动执行：
+
+```bash
+cd server
+uv sync --locked --inexact
+mkdir -p models/kokoro
+uv run --no-sync hf download hexgrad/Kokoro-82M-v1.1-zh \
+  --include "config.json" "kokoro-v1_1-zh.pth" "voices/*.pt" \
+  --local-dir models/kokoro
+```
+
+### 验证
+
+```bash
+cd server
+"$PWD/.venv/bin/python" .agents/skills/kokoro-tts/scripts/kokoro_tts.py --list-voices
+"$PWD/.venv/bin/python" .agents/skills/kokoro-tts/scripts/kokoro_tts.py \
+  --text "今天我们来学习 Worker Pool。" --output /tmp/kokoro-check.wav
+```
+
+输出固定为 24 kHz / 16-bit / 单声道 WAV；需要 MP3 时用 FFmpeg 转码。
+
+---
+
+## BGM 背景音乐（Stable Audio 3）
+
+BGM 唯一来源是 Stable Audio 3，独立 uv 环境位于 `server/.tools/stable-audio-3`，避免其 torch 栈污染后端虚拟环境。项目脚本强制 `uv run --no-sync --offline` + `HF_HUB_OFFLINE=1`，不会在运行时安装依赖或下载权重。
+
+### 模型与设备
+
+| 模型 | 设备 | 单次最长 | 选型 |
+|------|------|----------|------|
+| `small-music` | CPU / Apple Silicon | 120 秒 | 默认；macOS arm64、无 NVIDIA GPU 的机器 |
+| `medium` | CUDA | 380 秒 | NVIDIA GPU 显存 ≥ 12 GB |
+
+> 超过单次时长上限时，脚本用 FFmpeg 把短音乐循环并淡入淡出到整片时长。
+
+### 安装命令
+
+安装脚本已自动完成；如需手动执行：
+
+```bash
+cd server
+mkdir -p .tools models/hf
+
+# 1. 克隆官方项目并建立独立环境
+git clone https://github.com/Stability-AI/stable-audio-3.git .tools/stable-audio-3
+cd .tools/stable-audio-3
+uv sync --inexact
+cd ../..
+
+# 2. 下载权重（需先在 Hugging Face 网页接受 Stability AI Community License）
+HF_HOME="$PWD/models/hf" uv run --no-sync --project .tools/stable-audio-3 \
+  hf download stabilityai/stable-audio-3-small-music
+
+# 3. CUDA 显存 >=12GB 时可额外下载 medium
+HF_HOME="$PWD/models/hf" uv run --no-sync --project .tools/stable-audio-3 \
+  hf download stabilityai/stable-audio-3-medium
+```
+
+权重缓存固定为 `server/models/hf/hub/models--stabilityai--stable-audio-3-*`，部署与运行时必须一致。
+
+### 验证
+
+```bash
+cd server
+test -f .tools/stable-audio-3/pyproject.toml && echo "Stable Audio 3 环境已就绪"
+find models/hf/hub -path '*/models--stabilityai--stable-audio-3-small-music/snapshots/*/model_config.json'
+```
+
+若生成失败，脚本会明确报缺失的模型或 CLI，不会切换到兜底曲库或静音。
+
+---
+
+## 视频渲染（HyperFrames）
+
+视频技术栈固定为 HyperFrames 渲染、HTML/CSS/SVG 画面、GSAP 动画、Kokoro 配音、Stable Audio 3 BGM、离线音效、FFmpeg/ffprobe 校验。Agent 不自行换库；依赖与模型缺失时报告部署问题。
+
+项目 `media-use` 技能的唯一交付入口是 `video-finalize.mjs`：生成音频 → 装配音轨 → HyperFrames 检查 → 渲染 → FFmpeg/ffprobe 校验 → 成品写入 `output/`。复杂视频任务先用 Todo 规划，委派有明确文件范围的局部工作，主 Agent 负责集成和最终验收。
+
+### 安装命令
+
+安装脚本已预装；如需手动执行：
+
+```bash
+npm install --global hyperframes
+npx --yes hyperframes doctor
+```
+
+`doctor` 会检查并尽可能安装 Chromium；如输出未通过，按提示修复。硬件编码（`nvenc` / `videotoolbox` / `vaapi` / `qsv`）取决于本机 FFmpeg 构建，不是必需项。
+
+### 验收
+
+```bash
+npx --yes hyperframes --version
+npx --yes hyperframes doctor --json
+```
+
+---
+
+## Python 依赖
+
+后端所有 Python 库锁定在 `server/uv.lock`，不要逐项用系统 `pip` 安装。
+
+```bash
+cd server
+uv sync --locked
+# 安装 Stable Audio 3 等锁文件外依赖后，用 --inexact 保留
+uv sync --locked --inexact
+```
+
+服务与技能执行使用 `"$SERVER_PYTHON" -m app.main` 或 `uv run --no-sync`，避免 `uv run` 默认同步删除独立环境。关键库：
 
 | 类别 | 主要库 |
 |------|--------|
-| Web / ORM | `fastapi[standard]`、`uvicorn`、`sqlmodel`、`SQLAlchemy 2.0`（经 SQLModel）、`aiomysql`、测试用 `aiosqlite` |
-| 鉴权与配置 | `pyjwt`、`passlib[bcrypt]`、`pyyaml`、`pydantic v2`（经 FastAPI/SQLModel） |
-| Agent 运行时 | `deepagents==0.7.38`、`langgraph==1.2.22`、`langchain-core==1.8.0`、`langchain-openai==1.8.0`、`langchain[mcp]`、`langchain-tavily` |
-| 日志与网络 | `loguru`、`httpx`、`requests`、`mutagen` |
-| 文档解析 | `PyMuPDF`、`python-docx`、`python-pptx`、`markitdown[pptx]`、`pypdf`、`openpyxl`、`pandas`、`xlrd`、`beautifulsoup4`、`lxml`、`markdown`、`defusedxml` |
-| 图片与多媒体 | `Pillow`、`fonttools`、`pygments`、`mutagen`、`soundfile` |
-| TTS 推理 | `torch`、`kokoro`、`misaki[zh]`、`en_core_web_sm`、`numpy`、`huggingface-hub` |
-| 视觉与浏览器 | `playwright`（Python 包，Chromium 二进制需单独安装）、`google-genai`、`anthropic` |
-| 测试 | `pytest`、`pytest-asyncio`、`python-jose`、`vulture` |
-
-版本与传递依赖锁定在 `server/uv.lock`，不要用系统 pip 逐项安装替代。
-
-### 3. 前端 Node 依赖（由 `pnpm install` 安装）
-
-| 类别 | 主要包 |
-|------|--------|
-| 框架与 UI | `react`、`react-dom`、`@radix-ui/*`、`sonner`、`lucide-react`、`tailwindcss`、`@tailwindcss/vite` |
-| 构建与测试 | `vite`、`typescript`、`vitest`、`@vitejs/plugin-react`、`vite-plugin-static-copy` |
-| Markdown 与代码展示 | `streamdown`、`@streamdown/cjk`、`@streamdown/code`、`@streamdown/math`、`@uiw/react-codemirror`、`@codemirror/language-data`、`katex` |
-| 文件预览 | `@embedpdf/viewer-react`、`@file-viewer/react`、`@file-viewer/vite-plugin` 及 `renderer-word/presentation/spreadsheet`、`@libmedia/avplayer-ui`、`yet-another-react-lightbox`、`rtf.js` |
-| 工具类 | `clsx`、`tailwind-merge`、`@iconify/react`、`@iconify-icons/vscode-icons` |
-
-`@file-viewer/vite-plugin` 在 dev/build 时从锁定依赖生成 `public/flyfish-viewer-assets.json` 与 `public/vendor/` 下的渲染资源（已 gitignore），renderer 包必须保留。
-
-### 4. 系统工具（按能力可选）
-
-| 能力 | 需要的系统工具 | 安装示例 |
-|------|----------------|----------|
-| TTS 语音合成 | `espeak-ng`、`libsndfile` | macOS `brew install espeak-ng libsndfile`；Ubuntu `apt install espeak-ng libsndfile1` |
-| TTS / 视频转码 | `ffmpeg`、`ffprobe`（≥ 4.0） | macOS `brew install ffmpeg`；Ubuntu `apt install ffmpeg` |
-| PPT / Office 转 PDF、Excel 公式重算 | LibreOffice (`soffice`) | macOS `brew install libreoffice`；Ubuntu `apt install libreoffice` |
-| PDF 转图片逐页审核 | Poppler (`pdftoppm`) | macOS `brew install poppler`；Ubuntu `apt install poppler-utils` |
-| 文档格式转换 | `pandoc`（处理 `.doc`/`.odt`/`.rtf`/`.tex` 等小众格式） | macOS `brew install pandoc`；Ubuntu `apt install pandoc` |
-| PPT 页面视觉审核 | Playwright 的 Chromium 二进制 | `cd server && uv run python -m playwright install chromium` |
-| 中文渲染 | 中文字体（如 Noto Sans CJK） | 系统字体包或手动安装 |
-| 图表 MCP | Node/npx（启动 `@antv/mcp-server-chart@0.9.10`） | 随 Node.js 安装 |
-
-### 5. TTS 所需环境与模型
-
-语音合成由 `server/.agents/skills/kokoro-tts/scripts/kokoro_tts.py` 使用本地模型完成，不使用在线 TTS：
-
-- Python 库（已由 `uv sync` 安装）：`kokoro`、`torch`、`misaki[zh]`、`en_core_web_sm`（英文 G2P）、`soundfile`、`numpy`、`huggingface-hub`。
-- 系统库：`espeak-ng`（OOV 后备）、`libsndfile`（WAV 读写）。
-- 模型权重放 `server/models/kokoro/`（约 344 MiB，不入库）：`config.json`、`kokoro-v1_1-zh.pth`、`voices/*.pt`；下载命令见 [server/README.md](server/README.md#环境安装与验证)。
-- 输出为 24 kHz / 16-bit / 单声道 WAV；需要 MP3 时用 FFmpeg 转码。
-
-### 6. 视频渲染所需环境
-
-- HyperFrames CLI：`npx hyperframes <command>`，需要 Node.js ≥ 22；版本与参数以 `npx hyperframes --help` 为准。
-- FFmpeg / `ffprobe`：视频编码与音视频校验；硬件编码（`nvenc` / `videotoolbox` / `vaapi` / `qsv`）取决于本机 FFmpeg 构建，不是必需。
-- 浏览器：HyperFrames 逐帧渲染依赖 Chromium / Playwright 浏览器环境。
-- 配音：使用上节 Kokoro TTS，不是 `npx hyperframes tts` 或其他 TTS 方案。
-- 素材处理：`media-use` 技能可调用 HeyGen（需环境变量与账号）或本地 FFmpeg、图片处理工具；具体见技能文档。
-
-### 7. PPT 生成所需环境
-
-- `ppt-master` 技能以 Python 标准库 + SVG/模板为主；其 `requirements.txt` 列出按需安装的可选库：`PyYAML`、`python-pptx`、`XlsxWriter`、`skia-pathops`、`uharfbuzz`、`PyMuPDF`、`mammoth`、`markdownify`、`ebooklib`、`nbconvert`、`openpyxl`、`Pillow`、`numpy`、`requests`、`beautifulsoup4`、`curl_cffi`、`google-genai`、`flask`、`edge-tts` 等。后端 `pyproject.toml` 已包含其中一部分，其余按需安装。
-- 页面视觉审核：`playwright` Python 包 + Chromium 二进制（见上表）。
-- PPTX 转 PDF / 图片：LibreOffice (`soffice`) 与 Poppler (`pdftoppm`)。
-- 上游 `pptx`、`docx`、`xlsx` 技能按各自 SKILL.md 使用 `pptxgenjs`、`docx` 等 npm 包（技能文档标注为预装，缺失时才安装），并依赖 LibreOffice 做转换与公式重算。
-- 中文字体与 SVG 图标素材需预先具备；技能自带模板与图标库。
-
-### 8. 配置与环境注入
-
-Agent 的 Shell 由后端注入运行环境，保留真实 `PATH`、`HOME`、区域设置与 `NODE_PATH`，并提供：
-
-| 变量 | 含义 |
-|------|------|
-| `$WORKSPACE` | 当前会话工作区 |
-| `$SKILLS_DIR` | 技能目录（`server/.agents/skills`） |
-| `$SERVER_DIR` | 后端项目目录 |
-| `$SERVER_PYTHON` | 后端虚拟环境的 Python 解释器绝对路径 |
-
-额外的宿主环境变量需在 `agent.execution.shell_env_passthrough` 按名称列出；不要放入服务凭据。Shell 使用服务账户权限，不提供操作系统级沙箱。
+| Agent 运行时 | `deepagents`、`langgraph`、`langchain-core`、`langchain-openai` |
+| TTS | `torch`、`kokoro`、`misaki[zh]`、`en_core_web_sm`、`soundfile`、`numpy` |
+| 文档 / 图片 | `PyMuPDF`、`python-docx`、`python-pptx`、`openpyxl`、`Pillow`、`CairoSVG`（技能按需） |
+| 浏览器自动化 | `playwright` + Chromium（PPT 视觉评审用 Playwright Chromium；HyperFrames 渲染用自带 chrome-headless-shell） |
 
 ---
 
-## 安装与配置
+## 安装后验收
+
+先用项目自带探针检查音视频生成能力：
 
 ```bash
-# 后端依赖
-cd server && uv sync
-
-# 前端依赖（仓库根目录）
-cd .. && pnpm install     # 或 npm install
-
-# 数据库
-cd server && docker compose up -d mysql
-```
-
-服务启动时 `init_db()` 用 `SQLModel.metadata.create_all` 创建缺失的表；它不会修改已有表结构，开发期改字段后需重建数据库。
-
-后端唯一配置源是 `server/config.yaml`（已被 `.gitignore` 忽略），从模板复制：
-
-```bash
-cd server && cp config.example.yaml config.yaml
-```
-
-主要配置项：
-
-| 配置键 | 说明 |
-|--------|------|
-| `app.host` / `app.port` | 监听地址，默认 `127.0.0.1:9999` |
-| `database.url` | `mysql+aiomysql://user:password@127.0.0.1:3306/agent` |
-| `jwt.secret_key` | JWT 签名密钥，建议 ≥ 32 位随机字符 |
-| `agent.llm` | 文本模型：`base_url`、`api_key`、`model`、`context_window`、输出上限（按端点选 `max_tokens`）、超时、重试；`extra_body` / `thinking_extra_body` 控制供应商特有参数 |
-| `agent.vision` | 视觉模型；留空则视觉审核工具不注册，接口留空凭据时自动禁用 |
-| `agent.execution` | `max_steps`、`max_concurrency`（子任务并行上限）、`shell_timeout`、`shell_env_passthrough` |
-| `agent.context` | Tutor/Worker 共用工作预算、Explorer 独立预算、工具历史裁剪与摘要触发阈值 |
-| `search` | Tavily 联网搜索；`api_key` 留空自动禁用 |
-| `paths` | 工作区、技能目录、日志目录 |
-| `attachments` | 单附件大小、文档解析字符上限、单轮附件数 |
-
-`server/config/mcp.json` 声明 MCP Server。应用启动时由 `MCPAdapter` 建立连接并发现工具，工具在应用生命周期内复用；`${VAR}` 引用启动环境变量，缺失即报错。系统代码不预设任何固定 MCP 工具名。
-
----
-
-## 启动服务
-
-```bash
-# 后端：端口 9999
 cd server
-source .venv/bin/activate
-python -m app.main
-
-# 前端：端口 5173（仓库根目录）
-pnpm dev
+"$PWD/.venv/bin/python" .agents/skills/media-use/scripts/media-preflight.py --pretty
 ```
 
-Vite 把 `/api`、`/healthz`、`/readyz` 代理到 `http://127.0.0.1:9999`，可用 `VITE_API_TARGET` 覆盖。健康检查：`/healthz`、`/readyz`；Swagger UI：<http://127.0.0.1:9999/docs>。
+`ok: true` 表示 ffmpeg / node / uv、Stable Audio 3 与推荐模型、Kokoro 模型、离线音效均齐备。
 
-服务不监听源码变化，改代码后需手动重启。
-
----
-
-## Agent 架构
-
-| 角色 | 职责 | 主要工具 |
-|------|------|----------|
-| Tutor | 理解需求、判断复杂度、制定计划、委派独立任务、集成与最终验收；简单任务直接完成 | 文件/命令工具、Skills、MCP、联网检索、视觉审核、`task` 委派 |
-| Worker | 完成边界明确的局部模块：写代码、生成文件、局部构建与验证 | 文件/命令工具、Skills、MCP、视觉审核 |
-| Explorer | 只读检索：本地源码、文档、联网查证与信息归纳 | `ls` / `read_file` / `glob` / `grep`、联网检索 |
-
-- 三个 Agent 在独立文件装配（`server/app/chat/agent/`），Prompt 全部为 Markdown（`server/app/chat/prompts/`）。
-- 无依赖的子任务由 Tutor 在同一次响应中批量提交多个 `task` 调用，由 LangGraph 原生工具节点并行执行；`agent.execution.max_concurrency` 控制上限，不自建调度器。
-- 工具历史裁剪、摘要压缩与 Token 观测全部由中间件负责；`ToolHistoryEdit` 在清理大段工具结果时保留参数摘要，避免历史中出现空参数调用。
-- 模型流式工具分片按调用 id 归属，无法判断归属时报协议错误，不静默合并；错误参数不会执行工具，参数错误返回明确回执供模型有限修复。
-- 视觉审核有独立并发上限与有限重试；局部子任务或外部服务失败不会无条件取消其他独立任务，已生成产物保留并如实说明审核状态。
-- 每轮运行保存原生消息与有效上下文快照；继续任务时先检查工作区已有产物，只补做未完成部分。
-
-产物统一写入会话工作区的 `output/` 目录，前端直接从产物列表接口读取，不做额外产物注册。
-
----
-
-## 目录结构
-
-```text
-.
-├── src/                         # React 前端
-│   ├── components/              # 组件（auth/chat/files/profile/workspace/ui）
-│   ├── hooks/                   # useAuth、useChat、useTheme
-│   ├── lib/                     # API、SSE、消息块、文件工具
-│   └── types/                   # 接口类型
-├── server/                      # FastAPI 后端
-│   ├── app/
-│   │   ├── chat/
-│   │   │   ├── agent/           # tutor.py / worker.py / explorer.py
-│   │   │   ├── middleware/      # 上下文、文件、摘要、Token、工具守卫与追踪
-│   │   │   ├── tools/           # MCP、联网搜索、视觉审核
-│   │   │   ├── prompts/         # agents/、middleware/、tasks/、workspace.md
-│   │   │   ├── attachments/     # 附件落盘、解析与视觉理解
-│   │   │   └── api.py / service.py / stream.py / model.py / workspace.py
-│   │   ├── auth/ profile/       # 鉴权与学习者画像
-│   │   ├── config.py / main.py / models.py / db.py / logger.py / response.py
-│   ├── .agents/skills/          # Agent 技能包
-│   ├── config/mcp.json          # MCP Server 配置
-│   ├── tests/                   # pytest 测试（扁平组织）
-│   ├── config.example.yaml      # 配置模板
-│   └── pyproject.toml / uv.lock # 依赖与锁定
-├── public/                      # 静态资源（预览库运行时生成部分已忽略）
-└── package.json / pnpm-lock.yaml / vite.config.ts
-```
-
----
-
-## API 概览
-
-业务接口统一返回 `{ "code": 200, "message": "...", "data": ... }`。除注册/登录外均需 `Authorization: Bearer <JWT>`。
-
-| 前缀 | 核心端点 |
-|------|----------|
-| `/api/v1/auth` | `POST /register`、`POST /login`、`GET /profile` |
-| `/api/v1` | `GET /learner-profile`、`PUT /learner-profile` |
-| `/api/v1/conversations` | `POST ""`、`GET ""`、`PATCH /{id}`、`DELETE /{id}` |
-| `/api/v1/conversations/{id}` | `GET /messages`、`POST /runs`（202 启动）、`GET /runs/latest` |
-| `/api/v1/runs/{id}` | `GET ""`、`POST /cancel`、`GET /events`（SSE，支持断线补发） |
-| `/api/v1/attachments` | `POST /lookup`、`POST ""`、`GET /{id}/download` |
-| `/api/v1/executions/{id}/logs` | 按字节游标读取命令日志 |
-| `/api/v1/conversations/{id}/outputs` | 产物列表与鉴权下载（支持视频 Range） |
-| `/healthz` `/readyz` | 存活与数据库就绪探测 |
-
-聊天在独立后台任务中执行：HTTP 断开不取消任务，停止需调用显式取消接口；SSE 事件持久化并可按 cursor 补发。
-
----
-
-## 运行测试
+再检查系统命令：
 
 ```bash
-# 后端（测试使用内存 SQLite，无需 MySQL）
-cd server
-uv run pytest -q
-
-# 前端
-cd ..
-pnpm typecheck
-pnpm test
-pnpm build
+for cmd in zip curl ffmpeg ffprobe soffice pdftoppm pdftotext qpdf pandoc; do
+  printf '%-12s ' "$cmd"; command -v "$cmd" || echo '缺失'
+done
 ```
 
-后端测试覆盖子 Agent 并发与取消、模型流协议、上下文裁剪、文件写入、SSE 与产物访问；前端测试覆盖消息块、附件、SSE 与文件工具。
+macOS 若 `soffice` 缺失：
+
+```bash
+export PATH="/Applications/LibreOffice.app/Contents/MacOS:$PATH"
+```
+
+基础部署（数据库、配置、启动）见 [server/README.md](server/README.md)。
+
+---
+
+## PATH 与服务环境
+
+Agent 的 Shell 使用 `LocalShellBackend(inherit_env=True)`，原生继承宿主系统环境变量（不在代码中注入自定义 `env=`）；`WORKSPACE`、`SKILLS_DIR`、`SERVER_PYTHON` 等业务变量可根据 `execution_paths` 在同一次命令中按需导出。
+
+因此：
+
+- 所有工具、模型、浏览器、字体必须安装在**同一服务账户**可读的固定位置。
+- Agent 根据 `execution_paths.shell_*` 在同一次 `execute` 中查询并设置 `PATH`、`NODE_PATH`、`SERVER_PYTHON` 等变量，变量不会跨调用保留。
+- macOS 的 `soffice` 不在默认 `PATH`，需在调用时加入 `/Applications/LibreOffice.app/Contents/MacOS`。
 
 ---
 
@@ -280,11 +303,30 @@ pnpm build
 
 | 现象 | 处理 |
 |------|------|
-| 启动报模型配置错误 | 检查 `agent.llm` 的 `base_url`、`api_key`、`model` 是否齐全，`context_window` 是否为正整数 |
-| 数据库连接失败 | 确认 `database.url` 使用 `mysql+aiomysql://`，且 MySQL 已启动 |
-| 表结构不匹配 | `create_all` 不迁移旧表，开发环境重建数据库后重启 |
-| 前端大量 500 | 确认后端在 9999 端口运行；必要时设置 `VITE_API_TARGET` |
-| 图片审核不生效 | `agent.vision` 未配置时工具不会注册；检查三项凭据 |
-| 视觉审核 429 | 工具有限退避重试并转为可恢复错误；产物保留，可稍后重试 |
-| 任务中断后重复执行 | 继续任务时先检查工作区已有产物，只补做缺失部分 |
-| `pytest` 报 `httpx.InvalidURL` | 本机 `NO_PROXY` 含 `[::1]` 时会触发，`unset NO_PROXY no_proxy` 后重跑 |
+| Kokoro 报“模型文件缺失” | 在 `server/` 执行安装脚本的 Kokoro 下载命令，确认 `models/kokoro/kokoro-v1_1-zh.pth` 存在 |
+| 英文 / 混合文本 TTS 报 `en_core_web_sm` 缺失 | 在 `server/` 执行 `uv sync --locked --inexact`，依赖已在 `pyproject.toml` 声明 |
+| BGM 报 Stable Audio 3 未安装 | 确认 `server/.tools/stable-audio-3/pyproject.toml` 存在；运行安装脚本 `--no-system` 重跑 BGM 部分 |
+| BGM 下载 401 / 许可错误 | 在 Hugging Face 网页登录并接受 `stabilityai/stable-audio-3-*` 的 Stability AI Community License |
+| 视频渲染失败 | 运行 `npx hyperframes doctor`；确认 Node ≥22、ffmpeg、Chromium 就绪 |
+| `soffice` 找不到（macOS） | 在调用命令中加入 `/Applications/LibreOffice.app/Contents/MacOS` 到 `PATH` |
+| OCR 不生效 | 用 `--ocr` 安装 Tesseract 与语言包，并确认 `chi_sim` / `eng` 可用 |
+| 字体渲染错乱 | 安装 Noto Sans CJK 并重启服务；PPT/HTML 中字体名必须真实存在 |
+
+---
+
+## 其他说明
+
+- [配置与数据库](server/README.md#92-配置与数据库)：`config.yaml`、MCP 与数据库。
+- [启动服务](server/README.md#93-启动服务)：后端与前端启动命令。
+- [API 与测试](server/README.md#94-api-与测试)：接口约定与测试命令。
+- [Workspace / Filesystem 适配记录](server/WORKSPACE_REFACTOR.md)。
+
+### 架构简述
+
+| 角色 | 职责 |
+|------|------|
+| Tutor | 理解需求、制定计划、委派任务、集成与最终验收 |
+| Worker | 完成边界明确的局部模块：写代码、生成文件、验证 |
+| Explorer | 只读检索：本地源码、文档、联网查证与信息归纳 |
+
+产物统一写入会话工作区的 `output/` 目录，前端直接从产物列表接口读取。

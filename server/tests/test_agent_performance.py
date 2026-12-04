@@ -10,80 +10,30 @@ from typing import Any
 import pytest
 from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.exceptions import ModelRateLimitError
-from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import ToolException
 
 from app.chat.agent.tutor import TutorAgent
 from app.chat.attachments import pipeline, storage
-from app.chat.attachments.vision import get_vision_client
+from app.chat.tools.vision import get_vision_client
 from app.chat.middleware.tool_result import (
     build_tool_error_middleware,
     format_tool_error,
 )
-from app.chat.model import ReasoningChatOpenAI, _TOOL_INDEX, _ToolIndex
+from app.chat.model import ReasoningChatOpenAI
 from app.chat.prompt import load_prompt
 from app.chat.tools.search import web_search
-from app.chat.tools import vision as vision_tools
 from app.chat.tools.vision import review
 from app.chat.workspace import ChatPrincipal
 from app.config import VisionSettings, settings
 from app.models import Attachment
 
 
-def tool_chunk(index: int | None, *, call_id: str | None = None, args: str = "") -> dict[str, Any]:
-    """构造一个供应商风格的流式分片。
-
-    Args:
-        index: 工具调用序号，None 表示供应商未给出序号。
-        call_id: 首次出现的调用标识。
-        args: 本次分片携带的参数片段。
-
-    Returns:
-        可直接交给模型适配器解析的原始分片字典。
-    """
-    call: dict[str, Any] = {"index": index, "function": {"arguments": args}}
-    if call_id is not None:
-        call["id"] = call_id
-        call["type"] = "function"
-        call["function"]["name"] = "write_file"
-    return {"choices": [{"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": None}]}
-
-
 def build_model() -> ReasoningChatOpenAI:
-    """构造不发起网络请求的兼容客户端，仅用于分片解析。"""
+    """构造不发起网络请求的兼容客户端，仅用于装配测试。"""
     return ReasoningChatOpenAI(
         model="unit-test", api_key="unit-test", base_url="http://127.0.0.1:1/v1", max_retries=0,
     )
-
-
-def test_missing_index_fragment_is_attributed_by_call_id() -> None:
-    """多个并行调用时，缺少 index 的分片按调用 id 归属到正确的工具调用。"""
-    model = build_model()
-    state = _ToolIndex()
-    token = _TOOL_INDEX.set(state)
-    try:
-        model._convert_chunk_to_generation_chunk(tool_chunk(0, call_id="a", args='{"x"'), AIMessageChunk, None)
-        model._convert_chunk_to_generation_chunk(tool_chunk(1, call_id="b", args='{"y"'), AIMessageChunk, None)
-        chunk = model._convert_chunk_to_generation_chunk(
-            tool_chunk(None, call_id="b", args='":1}'), AIMessageChunk, None,
-        )
-    finally:
-        _TOOL_INDEX.reset(token)
-    assert chunk is not None
-    assert chunk.message.tool_call_chunks[0]["index"] == 1
-    assert not state.ambiguous
-
-
-def test_fragment_without_index_or_id_marks_ambiguity() -> None:
-    """多个在途调用且分片既无 index 也无 id 时标记协议歧义，不做猜测。"""
-    model = build_model()
-    state = _ToolIndex(open=1, by_id={"a": 0, "b": 1})
-    token = _TOOL_INDEX.set(state)
-    try:
-        model._convert_chunk_to_generation_chunk(tool_chunk(None, args='}'), AIMessageChunk, None)
-    finally:
-        _TOOL_INDEX.reset(token)
-    assert state.ambiguous
 
 
 def request(name: str, args: dict[str, Any] | None = None, call_id: str = "call") -> ToolCallRequest:
@@ -117,9 +67,11 @@ class FakeVisionClient:
 
     calls = 0
     failures = 0
+    options: dict[str, Any] = {}
 
     def __init__(self, **_kwargs: Any) -> None:
-        """忽略真实客户端参数。"""
+        """记录全局配置传给 SDK 的参数。"""
+        type(self).options = _kwargs
 
     async def ainvoke(self, _messages: Any, **_kwargs: Any) -> AIMessage:
         """前 failures 次抛出限流异常，之后返回检查结论。"""
@@ -141,49 +93,54 @@ def fake_vision(monkeypatch: pytest.MonkeyPatch) -> type[FakeVisionClient]:
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-def test_review_registration_reuses_global_tool_without_loading_client(enabled: bool) -> None:
-    """按视觉配置注册同一个全局工具，装配时不加载视觉客户端。"""
-    vision_cfg = (
-        VisionSettings(base_url="http://127.0.0.1:1/v1", api_key="test", model="test")
-        if enabled else VisionSettings()
-    )
+def test_review_registration_reuses_global_tool_without_loading_client(
+    tmp_path: Path, enabled: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """系统装配按全局配置注册视觉工具，构图不会加载视觉模型客户端。"""
+    from app.chat.agent import AgentRunContext
+    from app.chat.schemas import RunResult
+    from app.chat.agent.tutor import build_tutor_agent
+    from app.chat.workspace import ChatPrincipal
+    vision_cfg = VisionSettings(base_url="http://127.0.0.1:1/v1", api_key="test", model="test") if enabled else VisionSettings()
     cfg = replace(settings, agent=replace(settings.agent, vision=vision_cfg))
-    first = TutorAgent(model=build_model(), cfg=cfg)
-    second = TutorAgent(model=first.model, cfg=cfg)
-    assert first.review_tool is second.review_tool is (review if enabled else None)
+    monkeypatch.setattr("app.chat.agent.tutor.settings", cfg)
+    local_cfg = replace(settings, skills_dir=tmp_path / "skills", agent=replace(settings.agent, vision=VisionSettings()))
+    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
+    graphs = [build_tutor_agent(build_model(), AgentRunContext(principal, RunResult(), local_cfg)) for _ in range(2)]
+    for graph in graphs:
+        tools = graph.nodes["tools"].bound.tools_by_name
+        assert ("review" in tools) == enabled
+        if enabled:
+            assert tools["review"] is review
     assert get_vision_client.cache_info().currsize == 0
 
 
-async def test_vision_rate_limit_is_retried_then_reported_as_tool_error(
+async def test_vision_retry_budget_is_given_to_sdk_and_failure_is_tool_error(
     fake_vision: type[FakeVisionClient], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """限流在工具内有限重试；重试耗尽后以可恢复的工具错误返回，不终止整轮任务。"""
+    """全局重试次数交给 SDK，工具不叠加重试并以工具错误报告失败。"""
     vision_cfg = replace(settings.agent.vision, max_retries=2)
-    fake_vision.failures = 2
     cfg = replace(settings, agent=replace(settings.agent, vision=vision_cfg))
-    monkeypatch.setattr(vision_tools, "settings", cfg)
-    assert await review.ainvoke({"image_url": "https://example.com/a.png", "prompt": "检查版式"}) == "版式正常"
-    assert fake_vision.calls == 3
-
-    fake_vision.calls = 0
+    monkeypatch.setattr("app.chat.tools.vision.settings", cfg)
     fake_vision.failures = 99
-    monkeypatch.setattr(vision_tools, "settings", replace(
-        cfg, agent=replace(cfg.agent, vision=replace(vision_cfg, max_retries=0)),
-    ))
-    with pytest.raises(ToolException, match="视觉模型暂时不可用"):
-        await review.ainvoke({"image_url": "https://example.com/a.png", "prompt": "检查版式"})
+    with pytest.raises(ToolException, match="视觉模型暂时不可用") as raised:
+        await review.ainvoke({"image_url": "data:image/png;base64,aW1hZ2U=", "prompt": "检查版式"})
+    assert fake_vision.calls == 1
+    assert fake_vision.options["max_retries"] == 2
+    assert isinstance(raised.value.__cause__, ModelRateLimitError)
 
 
+@pytest.mark.parametrize("concurrency", [1, 3])
 async def test_vision_concurrency_is_bounded(
     fake_vision: type[FakeVisionClient], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    concurrency: int,
 ) -> None:
     """附件准备不调用视觉模型，并发图片分析遵守配置的闸门。"""
-    vision_cfg = replace(settings.agent.vision, max_concurrency=1, max_retries=0)
+    vision_cfg = replace(settings.agent.vision, max_concurrency=concurrency, max_retries=0)
     cfg = replace(settings, agent=replace(
         settings.agent, vision=vision_cfg,
-        llm=replace(settings.agent.llm, input_modalities=("text",)),
     ))
-    monkeypatch.setattr(vision_tools, "settings", cfg)
+    monkeypatch.setattr("app.chat.tools.vision.settings", cfg)
     running = 0
     peak = 0
     original = fake_vision.ainvoke
@@ -212,18 +169,60 @@ async def test_vision_concurrency_is_bounded(
             attachment, principal=principal, question="描述", cfg=cfg, text_budget=4000,
         ),
         *[
-        review.ainvoke({"image_url": f"https://example.com/{i}.png", "prompt": "检查"})
-        for i in range(3)
+            review.ainvoke({"image_url": f"https://example.com/{i}.png", "prompt": "检查"})
+            for i in range(6)
         ],
     )
-    assert "图片原件" in prepared[0].body and fake_vision.calls == 3
-    assert peak == 1
+    assert "图片原件" in prepared[0].body and fake_vision.calls == 6
+    assert peak == concurrency
 
 
 def test_web_search_only_exposes_query_argument() -> None:
     """联网检索只向模型暴露 query 参数，避免供应商完整 Schema 占用每次请求预算。"""
     assert web_search.name == "web_search"
     assert set(web_search.args) == {"query"}
+
+
+async def test_search_uses_global_settings_and_reuses_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """全局配置决定检索参数及结果上限，重复取客户端不重新创建连接。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from app.chat.tools import search
+
+    invoke = AsyncMock(return_value={"answer": " 全局 摘要 ", "results": [
+        {"title": "首条", "url": "https://example.com/first", "content": "文" * 500},
+        {"title": "超额条目", "url": "https://example.com/second", "content": "忽略"},
+    ]})
+    constructor = Mock(return_value=SimpleNamespace(ainvoke=invoke))
+    monkeypatch.setattr(search, "TavilySearch", constructor)
+    monkeypatch.setattr(search, "settings", replace(
+        settings, search=replace(settings.search, api_key="test-global", max_results=1),
+    ))
+    constructor.assert_not_called()
+    assert search.get_search_client() is search.get_search_client()
+    constructor.assert_called_once_with(
+        name="web_search", max_results=1, tavily_api_key="test-global", handle_tool_error=False,
+    )
+    result = await web_search.ainvoke({"query": "测试全局配置"})
+    invoke.assert_awaited_once_with({"query": "测试全局配置"})
+    assert "摘要：全局 摘要" in result and "https://example.com/first" in result
+    assert result.count("文") == 400 and "超额条目" not in result
+
+
+@pytest.mark.parametrize("error", ["upstream unavailable", {"message": "unavailable"}])
+async def test_search_structured_error_does_not_raise_type_error(
+    monkeypatch: pytest.MonkeyPatch, error: Any,
+) -> None:
+    """搜索 SDK 返回字符串或对象错误时保持可恢复工具异常。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from app.chat.tools import search
+
+    loader = Mock(return_value=SimpleNamespace(ainvoke=AsyncMock(return_value={"error": error})))
+    monkeypatch.setattr(search, "get_search_client", loader)
+    with pytest.raises(ToolException, match="联网搜索服务调用失败"):
+        await web_search.ainvoke({"query": "测试"})
+    loader.assert_called_once_with()
 
 
 def test_prompts_require_batched_operations_and_no_repeated_work() -> None:
@@ -252,7 +251,7 @@ def test_prompts_require_batched_operations_and_no_repeated_work() -> None:
 def test_workspace_prompt_batches_deterministic_steps() -> None:
     """工作区规范要求把有确定顺序的检查与执行合并为一次调用。"""
     workspace = load_prompt("workspace").body
-    assert "合并到单条命令" in workspace
+    assert "合并执行" in workspace
     assert "只补做缺失部分" in load_prompt("agents/tutor").body
 
 

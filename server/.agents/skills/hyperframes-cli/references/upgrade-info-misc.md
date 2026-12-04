@@ -116,14 +116,13 @@ Events include two fingerprint properties used to distinguish managed-sandbox ru
 ## Asset Preprocessing
 
 ```bash
-npx hyperframes tts
 npx hyperframes transcribe
 npx hyperframes remove-background
 ```
 
-These produce assets (narration audio, word-level transcripts, transparent video) that get dropped into a composition. Each may download its own model on first run.
+These produce transcripts or transparent video. They are outside the project audio pipeline; install any required model during deployment.
 
-For voice selection, Whisper model rules, output format choice, and the TTS → transcript → captions chain, invoke the `media-use` skill. This skill stays focused on the dev loop.
+For project narration, BGM, offline SFX and verified delivery, invoke `media-use`; it calls the local Kokoro script and uses its real sentence timings directly. Do not run the CLI TTS for project narration.
 
 ## Remaining harness usage
 

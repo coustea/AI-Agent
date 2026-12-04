@@ -143,6 +143,12 @@ export function getExtension(filename: string): string {
   return idx >= 0 ? filename.slice(idx).toLowerCase() : "";
 }
 
+const PPTX_EXTENSIONS = new Set([".pptx", ".pptm", ".potx", ".potm", ".ppsx", ".ppsm"]);
+
+export function isPptxExtension(filename: string): boolean {
+  return PPTX_EXTENSIONS.has(getExtension(filename));
+}
+
 export function fileFormatLabel(filename: string): string {
   const ext = getExtension(filename);
   return FILE_TYPES[ext]?.label ?? (ext.replace(".", "").toUpperCase() || "FILE").slice(0, 6);

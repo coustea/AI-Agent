@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import mimetypes
 import os
-import re
 import shutil
 import subprocess
 import tempfile
 from io import BytesIO
 from pathlib import Path
+from typing import TYPE_CHECKING
 from zipfile import BadZipFile, ZipFile
 
 import fitz
@@ -21,6 +23,9 @@ from PIL import Image, UnidentifiedImageError
 from app.chat.workspace import safe_join
 from app.config import settings
 from app.models import Attachment
+
+if TYPE_CHECKING:
+    from app.chat.messages import TurnImageState
 
 KIND_DOC = "doc"
 KIND_DOCX = "docx"
@@ -67,6 +72,41 @@ def sanitize_filename(name: str) -> str:
 
 def get_attachment_path(attachment: Attachment, workspace_root: Path) -> Path:
     return safe_join(workspace_root, attachment.stored)
+
+
+def load_image_data_url(
+    path: Path,
+    *,
+    mime: str | None = None,
+    sha256: str | None = None,
+    max_bytes: int | None = None,
+    cache: TurnImageState | None = None,
+) -> str:
+    """统一读取本地图片原件并编码为 data URL，在有界单轮缓存内复用编码结果。"""
+    resolved = path.resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"图片不存在: {resolved}")
+    stat = resolved.stat()
+    limit = settings.chat.max_attachment_bytes if max_bytes is None else max_bytes
+    if stat.st_size <= 0 or stat.st_size > limit:
+        raise ValueError("图片为空或超过配置的大小限制")
+    resolved_mime = mime or mimetypes.guess_type(resolved.name)[0]
+    if not resolved_mime or not resolved_mime.startswith("image/"):
+        raise ValueError("目标文件不是支持的图片类型")
+    cache_key = (str(resolved), stat.st_mtime_ns, stat.st_size, sha256, resolved_mime)
+    if cache is not None and (cached := cache.encoded.get(cache_key)) is not None:
+        return cached
+    data = resolved.read_bytes()
+    if not data or len(data) > limit:
+        raise ValueError("图片为空或超过配置的大小限制")
+    if sha256 is not None and hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError("图片原件 SHA-256 校验失败")
+    data_url = f"data:{resolved_mime};base64,{base64.b64encode(data).decode('ascii')}"
+    if cache is not None:
+        if len(cache.encoded) >= 16:
+            cache.encoded.pop(next(iter(cache.encoded)), None)
+        cache.encoded[cache_key] = data_url
+    return data_url
 
 
 def _decode_text(data: bytes) -> str:
@@ -169,21 +209,13 @@ def extract_document_text(
         with tempfile.NamedTemporaryFile(suffix=".doc", delete=True) as tmp:
             tmp.write(data)
             tmp.flush()
-            converter = shutil.which("textutil")
-            command = [converter, "-convert", "txt", "-stdout", tmp.name] if converter else None
-            if command is None:
-                converter = shutil.which("antiword")
-                if converter is None:
-                    raise InvalidUploadError("缺少 DOC 转换工具，请转为 DOCX 或 PDF 后上传")
+            if converter := shutil.which("textutil"):
+                command = [converter, "-convert", "txt", "-stdout", tmp.name]
+            elif converter := shutil.which("antiword"):
                 command = [converter, tmp.name]
-
-            result = subprocess.run(
-                command, capture_output=True, text=True, timeout=timeout, check=False
-            )
-            if result.returncode:
-                raise subprocess.CalledProcessError(
-                    result.returncode, command, output=result.stdout, stderr=result.stderr,
-                )
+            else:
+                raise InvalidUploadError("缺少 DOC 转换工具，请转为 DOCX 或 PDF 后上传")
+            result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=True)
             return result.stdout.strip()
 
     raise InvalidUploadError(f"不支持的文档格式：{ext}")
@@ -216,7 +248,7 @@ def validate_upload(
         raise InvalidUploadError("附件内容为空")
     if len(data) > limit:
         raise InvalidUploadError(f"附件超过大小上限 {limit >> 20} MB")
-    if not re.fullmatch(r"[0-9a-f]{64}", sha256) or hashlib.sha256(data).hexdigest() != sha256:
+    if hashlib.sha256(data).hexdigest() != sha256:
         raise InvalidUploadError("附件 SHA-256 校验失败，请重新选择文件")
 
     _validate_content(ext, data)

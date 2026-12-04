@@ -7,7 +7,7 @@ description: Create Excalidraw diagram JSON files that make visual arguments. Us
 
 Generate `.excalidraw` JSON files that **argue visually**, not just display information.
 
-**Setup:** This skill is mounted read-only at `/skills/excalidraw-diagram` (`$SKILLS_DIR/excalidraw-diagram` in Shell) in Mentorly. Use `references/` for templates and color guidance; write final files to the current workspace root (`.` / `/`).
+**Setup:** This skill is mounted read-only at `/skills/excalidraw-diagram` (`$SKILLS_DIR/excalidraw-diagram` in Shell) in Mentorly. Use `references/` for templates and color guidance; write drafts/scripts to `/.temp/diagrams/` and save final verified `.excalidraw` files to `/output/<name>.excalidraw`.
 
 ## Customization
 
@@ -446,13 +446,13 @@ See `references/element-templates.md` for copy-paste JSON templates for each ele
 
 ## Validate in Mentorly (MANDATORY)
 
-The deliverable is an editable `.excalidraw` file in the current workspace root. The Shell has no external network access. The bundled PNG preview script loads a browser module from `esm.sh`, so it cannot run inside the Agent sandbox. Do not claim that you rendered or viewed a PNG unless you actually did.
+The deliverable is an editable `.excalidraw` file at the top level of `output/` (`/output/<name>.excalidraw`). Keep any drafts or helper scripts in `/.temp/diagrams/`, never in `output/`. The Shell has no external network access. The bundled PNG preview script loads a browser module from `esm.sh`, so it cannot run inside the Agent sandbox. Do not claim that you rendered or viewed a PNG unless you actually did.
 
-1. Save the complete Excalidraw JSON to a file in the workspace, such as `lesson.excalidraw`.
-2. Run `python3 -m json.tool lesson.excalidraw >/dev/null` with `execute` to check JSON syntax.
+1. Save the complete Excalidraw JSON to `output/<name>.excalidraw` (such as `output/lesson.excalidraw`).
+2. Run `python3 -m json.tool output/lesson.excalidraw >/dev/null` with `execute` to check JSON syntax.
 3. Check the top-level `type`, `version`, `elements`, `appState`, and `files` fields against `references/json-schema.md`.
 4. Inspect element IDs, text, positions, and arrow endpoints. Correct broken references and obvious overlaps before delivery.
-5. Confirm the file is nonempty with `ls`, then give the user its download path. Explain that the editable Excalidraw file is the verified artifact.
+5. Confirm the file is nonempty with `ls -l output/lesson.excalidraw`, then tell the user its filename in `output/`. Explain that the editable Excalidraw file is the verified artifact.
 
 If the user specifically requires PNG or SVG, explain that an image export needs a renderer outside the current sandbox. Do not substitute the removed `render diagram` command.
 

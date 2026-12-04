@@ -1,48 +1,29 @@
-# Sound effects (SFX)
+# 离线音效
 
-Named sound effects, produced by the shared audio engine (`scripts/audio.mjs` → `scripts/lib/sfx.mjs`). No account or key is needed:
+音效只来自随包的 [19 文件音效库](../assets/sfx/manifest.json)，由 `audio/scripts/lib/sfx.mjs` 复制到项目 `assets/sfx/`。不联网搜索或生成音效。
 
-- **Openverse first, per cue.** Each cue is searched on [Openverse](https://openverse.org)'s free audio API (most sound effects come from Freesound). Search-and-download, **not** generation.
-- **The bundled 21-file library is the fallback** (`assets/sfx/` + `manifest.json`): a cue Openverse has no usable match for, and every cue once Openverse is offline or rate limited, is matched against it and the file copied into the project.
+## 选择与放置
 
-There is no `npx hyperframes sfx` command. SFX is never generated — it is retrieved from Openverse (online) or taken from the bundled library (offline). `npx hyperframes media-use resolve --type sfx` follows the same order (`--local-only` skips Openverse).
+在 `audio_request.json` 的 `lines[].sfx` 中写音效名称，例如 `"sfx": ["whoosh", "click"]`。
+优先使用清单中的键：`click`、`click-soft`、`pop`、`chime`、`notification`、`ping`、`whoosh`、`whoosh-short`、`whoosh-cinematic`、`riser`、`impact-bass-1`、`impact-bass-2`、`glitch-1`、`glitch-2`、`glitch-3`、`typing`、`key-press`、`sparkle`、`error`。
 
-## Licences
+- 同一行重复的 `(id, name)` 只处理一次，多场景复用同一素材。
+- 音效与对应旁白的场景起点对齐，默认 `offset_s: 0`，音量 `0.35`。
+- 只给可见动作配音效，按清单中实际时长安排；如 `riser` 为 10.03 秒，应提前放置使高潮落在目标动作。
+- 找不到名称或素材缺失时记录 anomaly，不写悬空元数据；检查并改用有效键。单个音效缺失不阻止旁白和 BGM 管线。
 
-Only **CC0** and **CC BY** sounds are used: never NonCommercial, ShareAlike or NoDerivatives. Each CC BY sound is credited in the project's `assets/sfx/CREDITS.md` (title, creator, licence, source link; for `resolve`, in a `CREDITS.md` beside the sound files it saves) and its `audio_meta.sfx[]` entry carries `license` and `credit`. Tell the person to include those credits wherever the video is published.
+元数据示例：
 
-## Cues — request → meta
-
-Each line names the effects it wants: `lines[].sfx: ["whoosh", "ui click"]`. The engine flattens these into cues, resolves each, dedupes identical `(id, name)` pairs (the same effect named twice downloads/copies once), and writes `audio_meta.sfx[]`:
-
-```jsonc
+```json
 {
-  "id": "3",                       // joins the cue to the caller's model (frame / scene / segment)
+  "id": "01",
   "name": "whoosh",
-  "file": "assets/sfx/whoosh.mp3", // downloaded or copied, relative to project root
-  "source": "openverse" | "local", // which route resolved it
-  "offset_s": 0,                   // delay from the line's start
+  "file": "assets/sfx/whoosh.mp3",
+  "source": "local",
+  "offset_s": 0,
   "duration_s": 0.57,
-  "volume": 0.35,                  // SFX sit UNDER voice + BGM
-  "license": "by",                 // Openverse only: "cc0" or "by"
-  "credit": "\"Swoosh\" by Ana is licensed under CC BY 4.0. …" // Openverse only
+  "volume": 0.35
 }
 ```
 
-A cue that matches nothing is **skipped** (recorded as an anomaly); SFX never blocks a render. Neither route replaces a file of yours already at the output name: the cue gets the next free name (`whoosh-2.mp3`), reported as an anomaly, and `file` carries the real path.
-
-## Openverse
-
-One search per distinct effect name (20 results, `license=cc0,by`; each result's licence is checked again). The pick keeps Openverse's relevance order, prefers clips that fit a cue (15 s at most; past ~4 s ranks lower) and CC0 over CC BY when they are close. The file lands at `assets/sfx/<slug>.<ext>` and `duration_s` comes from the result. Name effects concretely (`glass shatter`, not `dramatic sound`); a vague query returns a poor match. Anonymous use allows 20 searches a minute and 200 a day: past that, the rest of the run uses the bundled library.
-
-## Bundled library (fallback)
-
-21 curated files in `assets/sfx/`, indexed by `manifest.json` — `{ file, duration, description }` per key (e.g. `whoosh`, `pop`, `click`, `chime`, `riser`, `impact-bass-1`, `glitch-1`, `typing`, …). A cue name resolves by **manifest key, file basename, or slug**, so `whoosh`, `whoosh.mp3`, or `"ui click"` (→ slug) all match. Matched files are copied into the project's `assets/sfx/`; `duration_s` comes from the manifest, so timing is known **offline** — e.g. `riser` is 10.03s, so trigger it at `climax − 10.03s`. The manifest's `description` field carries placement hints per effect; read `assets/sfx/manifest.json` for the full set and usage.
-
-## Rules
-
-- **Volume ~0.35.** SFX must sit under narration and BGM, not fight them.
-- **No match → skip, don't fail.** A missing effect logs an anomaly and moves on; never a render blocker.
-- **Retrieval (Openverse) or bundled library (offline) — never generation.**
-- **One asset per distinct name.** Reuse across lines is deduped to a single search and download, many cues.
-- **Credit CC BY sounds.** `CREDITS.md` lists them; keep it with the project.
+来源与许可随素材保留于 [CREDITS.md](../assets/sfx/CREDITS.md)。
