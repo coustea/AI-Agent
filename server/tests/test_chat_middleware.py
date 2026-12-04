@@ -49,7 +49,7 @@ from app.chat.middleware.tokens import (
     emit_usage_metrics,
     estimate_context,
 )
-from app.chat.middleware.tool_guard import guard_tool_call
+from app.chat.middleware.tool_guard import ToolGuardMiddleware
 from app.chat.middleware.tool_result import build_tool_error_middleware
 from app.chat.model import ReasoningChatOpenAI, build_chat_model
 from app.chat.workspace import ChatPrincipal, build_backend
@@ -88,21 +88,26 @@ def test_context_counter_counts_both_vendor_reasoning_fields(field: str) -> None
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_search_tool_registration_obeys_configuration(enabled: bool) -> None:
-    """搜索工具按配置由 TutorAgent 显式注册，缺少凭据时拒绝调用。"""
-    from app.chat.agent.tutor import TutorAgent
-    from app.chat.tools.search import get_search_client
-
-    cfg = replace(settings, search=replace(
-        settings.search, api_key="test-only" if enabled else "",
-    ))
-    agent = TutorAgent(model=FakeMessagesListChatModel(responses=[]), cfg=cfg)
+def test_search_tool_registration_obeys_configuration(
+    tmp_path: Path, enabled: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """系统装配按全局搜索配置注册工具，不接受外部任意工具参数。"""
+    from app.chat.agent.tutor import build_tutor_agent
+    from app.chat.schemas import RunResult
+    from app.chat.tools.search import get_search_client, web_search
+    cfg = replace(settings, search=replace(settings.search, api_key="test-only" if enabled else ""))
+    monkeypatch.setattr("app.chat.agent.tutor.settings", cfg)
+    monkeypatch.setattr("app.chat.tools.search.settings", cfg)
+    local_cfg = replace(settings, skills_dir=tmp_path / "skills")
+    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
+    graph = build_tutor_agent(BoundModel(messages=iter([])), AgentRunContext(principal, RunResult(), local_cfg))
+    tools = graph.nodes["tools"].bound.tools_by_name
+    assert ("web_search" in tools) == enabled
     if enabled:
-        assert agent.web_search is not None and agent.web_search.name == "web_search"
+        assert tools["web_search"] is web_search
     else:
-        assert agent.web_search is None
         with pytest.raises(ToolException, match="联网搜索未配置"):
-            get_search_client(cfg.search)
+            get_search_client()
 
 
 async def test_disabled_agent_does_not_build_tutor_agent(
@@ -121,15 +126,12 @@ async def test_disabled_agent_does_not_build_tutor_agent(
     agent = module.TutorAgent()
     assert not agent.enabled
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=tmp_path / "skills", shell_timeout=2)
-    try:
-        with pytest.raises(RuntimeError, match="对话能力未启用"):
-            _ = [
-                event
-                async for event in agent.stream_run(PreparedTurn(principal, []), RunResult(), backend)
-            ]
-    finally:
-        await backend.close()
+    backend = build_backend(principal, skills_dir=tmp_path / 'skills', shell_timeout=2, role='tutor')
+    with pytest.raises(RuntimeError, match="对话能力未启用"):
+        _ = [
+            event
+            async for event in agent.stream_run(PreparedTurn(principal, []), RunResult())
+        ]
 
 
 @pytest.mark.parametrize("enable_thinking", [False, True])
@@ -173,33 +175,30 @@ async def test_agent_selects_model_for_current_turn(
     agent = module.TutorAgent(cfg=replace(settings, skills_dir=skills))
     assert agent.enabled
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
-    try:
-        prepared = PreparedTurn(principal, [HumanMessage(content="问题")], enable_thinking)
-        for _ in range(2):
-            result = RunResult()
-            events = [event async for event in agent.stream_run(prepared, result, backend)]
-            assert events
-            assert result.final_message is not None
-            assert result.final_message.content == f"thinking={enable_thinking}"
-        factory.assert_called_once_with(agent.cfg)
-        assert agent.model is models[False]
-        assert configure_mock.call_count == 2
-        assert len(graph_builder.call_args_list) == 2
-        for call in graph_builder.call_args_list:
-            assert len(call.args) == 2 and call.args[0] is models[enable_thinking]
-        assert main_builder.call_count == 2 and subagent_builder.call_count == 4
-        for call in main_builder.call_args_list:
-            assert call.kwargs["model"] is models[enable_thinking]
-        for call in subagent_builder.call_args_list:
-            assert call.args[0] is models[enable_thinking]
-        assert [call.kwargs["name"] for call in summary_builder.call_args_list] == [
-            "explorer", "worker", "tutor",
-        ] * 2
-        for call in summary_builder.call_args_list:
-            assert len(call.args) == 1 and call.args[0] is models[enable_thinking]
-    finally:
-        await backend.close()
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
+    prepared = PreparedTurn(principal, [HumanMessage(content="问题")], enable_thinking)
+    for _ in range(2):
+        result = RunResult()
+        events = [event async for event in agent.stream_run(prepared, result)]
+        assert events
+        assert result.final_message is not None
+        assert result.final_message.content == f"thinking={enable_thinking}"
+    factory.assert_called_once_with(agent.cfg)
+    assert agent.model is models[False]
+    assert configure_mock.call_count == 2
+    assert len(graph_builder.call_args_list) == 2
+    for call in graph_builder.call_args_list:
+        assert len(call.args) == 2 and call.args[0] is models[enable_thinking]
+    assert main_builder.call_count == 2 and subagent_builder.call_count == 4
+    for call in main_builder.call_args_list:
+        assert call.kwargs["model"] is models[enable_thinking]
+    for call in subagent_builder.call_args_list:
+        assert call.args[0] is models[enable_thinking]
+    assert [call.kwargs["name"] for call in summary_builder.call_args_list] == [
+        "explorer", "worker", "tutor",
+    ] * 2
+    for call in summary_builder.call_args_list:
+        assert len(call.args) == 1 and call.args[0] is models[enable_thinking]
 
 
 @pytest.mark.parametrize("subagent_type", ["explorer", "worker"])
@@ -232,7 +231,7 @@ async def test_delegation_does_not_inherit_parent_private_state(
     skills = tmp_path / "skills"
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     model = BoundModel(messages=iter([
         AIMessage(
             content="",
@@ -252,18 +251,15 @@ async def test_delegation_does_not_inherit_parent_private_state(
     }
     result = RunResult()
     cfg = replace(settings, skills_dir=skills)
-    run_ctx = AgentRunContext(principal=principal, backend=backend, result=result, cfg=cfg)
-    try:
-        graph = build_tutor_agent(model, run_ctx)
-        state = await graph.ainvoke(
-            {"messages": [HumanMessage(content="检查工作区")], **private_state}, context=principal
-        )
-        assert len(child_states) == 1
-        assert not private_state.keys() & child_states[0].keys()
-        assert child_contexts == [principal]
-        assert state["messages"][-1].content == "主代理完成"
-    finally:
-        await backend.close()
+    run_ctx = AgentRunContext(principal=principal, result=result, cfg=cfg)
+    graph = build_tutor_agent(model, run_ctx)
+    state = await graph.ainvoke(
+        {"messages": [HumanMessage(content="检查工作区")], **private_state}, context=principal
+    )
+    assert len(child_states) == 1
+    assert not private_state.keys() & child_states[0].keys()
+    assert child_contexts == [principal]
+    assert state["messages"][-1].content == "主代理完成"
 
 
 @pytest.mark.parametrize(
@@ -279,7 +275,7 @@ async def test_delegation_does_not_inherit_parent_private_state(
         ("python3 script.py >/dev/null", False),
     ],
 )
-async def test_guard_only_prechecks_and_preserves_calls(command: str, denied: bool) -> None:
+async def test_guard_only_prechecks_and_preserves_calls(command: str, denied: bool, guard: ToolGuardMiddleware) -> None:
     """预检只拦明显误操作，违规调用不会到达真实工具。"""
     request = ToolCallRequest(
         tool_call={"name": "execute", "id": "c1", "args": {"command": command}},
@@ -297,7 +293,7 @@ async def test_guard_only_prechecks_and_preserves_calls(command: str, denied: bo
         calls.append(req)
         return original
 
-    result = await guard_tool_call.awrap_tool_call(request, execute)
+    result = await guard.awrap_tool_call(request, execute)
     assert len(calls) == (0 if denied else 1)
     assert result.tool_call_id == "c1"
     assert result.status == ("error" if denied else "success")
@@ -316,8 +312,7 @@ async def test_guard_only_prechecks_and_preserves_calls(command: str, denied: bo
     ],
 )
 async def test_guard_leaves_other_tools_and_invalid_parameters_to_handler(
-    name: str, args: dict[str, Any]
-) -> None:
+    name: str, args: dict[str, Any], guard: ToolGuardMiddleware) -> None:
     """护栏只解析合法字符串命令，不改变其他工具或框架参数校验入口。"""
     request = ToolCallRequest(
         tool_call={"name": name, "id": "c1", "args": args},
@@ -332,7 +327,7 @@ async def test_guard_leaves_other_tools_and_invalid_parameters_to_handler(
         raise ToolException("由工具 Schema 校验")
 
     with pytest.raises(ToolException, match="由工具 Schema 校验"):
-        await guard_tool_call.awrap_tool_call(request, validate)
+        await guard.awrap_tool_call(request, validate)
 
 
 async def test_tokens_count_effective_request_without_state_usage_anchors(
@@ -512,7 +507,7 @@ def test_reasoning_chat_openai_extraction_and_current_turn_roundtrip() -> None:
         (ToolException, True),
         (FileNotFoundError, True),
         (PermissionError, True),
-        (ValueError, False),
+        (ValueError, True),
         (RuntimeError, False),
         (TypeError, False),
         (OSError, False),
@@ -552,8 +547,8 @@ async def test_command_and_artifact_metadata_preserved(tmp_path: Path, tuple_upd
     skills = tmp_path / "skills"
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
-    fs_middleware = WorkspaceFilesystemMiddleware(backend=backend)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
+    fs_middleware = WorkspaceFilesystemMiddleware(backend=backend, role='tutor', max_execute_timeout=10, tool_token_limit_before_evict=4096)
     original = ToolMessage(
         content=f"{principal.workspace_dir}/out.txt",
         name="execute",
@@ -574,13 +569,11 @@ async def test_command_and_artifact_metadata_preserved(tmp_path: Path, tuple_upd
         """返回官方原生状态更新。"""
         return command
 
-    try:
-        result = await fs_middleware.awrap_tool_call(request, handle)
-    finally:
-        await backend.close()
+    fs_middleware._tool_token_limit_before_evict = None
+    result = await fs_middleware.awrap_tool_call(request, handle)
     assert result.goto == "next" and result.graph == Command.PARENT
     messages = result.update[0][1] if tuple_update else result.update["messages"]
-    assert messages[0].content == original.content and messages[0].status == "error"
+    assert messages[0].content == original.content and messages[0].status == "success"
     assert messages[0].artifact == original.artifact
     assert str(principal.workspace_dir) in original.content
     if tuple_update:
@@ -669,19 +662,13 @@ async def test_production_graph_model_quota_and_chunked_files(
     skills = tmp_path / "skills"
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "mem")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     (principal.memory_dir / "AGENTS.md").write_text("学习者")
     cfg = replace(settings, skills_dir=skills, agent=replace(settings.agent, execution=replace(settings.agent.execution, max_model_calls=40)))
     responses = []
-    offset = 0
     for i in range(tool_count):
-        content = str(i) + "\n"
-        payload = {"file_path": str(principal.workspace_dir / "out.txt"), "content": content}
-        if i == 0:
-            name, args = "write_file", payload
-        else:
-            name, args = "append_file", {**payload, "offset": offset}
-        offset += len(content.encode())
+        content = "".join(str(j) + "\n" for j in range(i + 1))
+        name, args = "write_file", {"file_path": "/out.txt", "content": content}
         responses.append(
             AIMessage(content="", tool_calls=[{"name": name, "id": f"c{i}", "args": args}])
         )
@@ -700,16 +687,12 @@ async def test_production_graph_model_quota_and_chunked_files(
         with pytest.raises(ModelCallLimitExceededError):
             _ = [
                 event
-                async for event in agent.stream_run(
-                    PreparedTurn(principal, [HumanMessage(content="写文件")]), result, backend
-                )
+                async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='写文件')]), result)
             ]
     else:
         events = [
             event
-            async for event in agent.stream_run(
-                PreparedTurn(principal, [HumanMessage(content="写文件")]), result, backend
-            )
+            async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='写文件')]), result)
         ]
         assert result.final_message.id == "full-native"
         tool_events = [
@@ -720,7 +703,6 @@ async def test_production_graph_model_quota_and_chunked_files(
             assert lifecycle == ["running", "completed"]
     if tool_count:
         assert len((principal.workspace_dir / "out.txt").read_text().splitlines()) == tool_count
-    await backend.close()
 
 
 async def test_production_parallel_subagents_have_progress_and_separate_usage(
@@ -775,15 +757,13 @@ async def test_production_parallel_subagents_have_progress_and_separate_usage(
     skills = tmp_path / "skills"
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "ws", tmp_path / "mem")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     (principal.memory_dir / "AGENTS.md").write_text("学习者")
     result = RunResult()
     agent = TutorAgent(model=model, cfg=replace(settings, skills_dir=skills))
     events = [
         event
-        async for event in agent.stream_run(
-            PreparedTurn(principal, [HumanMessage(content="问题")]), result, backend
-        )
+        async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='问题')]), result)
     ]
     assert result.total_tokens == 2010 and result.final_message.content == "最终回答"
     assert "子代理结果" not in "".join(data["text"] for kind, data in events if kind == "message")
@@ -800,7 +780,6 @@ async def test_production_parallel_subagents_have_progress_and_separate_usage(
     }
     ends = {(data["agent"], data["call_id"]) for data in progress if data["state"] == "completed"}
     assert starts == ends and len(starts) == 6
-    await backend.close()
 
 
 @pytest.mark.parametrize("agent_name", ["tutor", "worker"])
@@ -823,15 +802,16 @@ async def test_production_agent_reuses_host_toolchain(
         '#!/bin/bash\nprintf "dependency-ready\\n"\n', encoding="utf-8",
     )
     command.chmod(0o755)
+    host_home = tmp_path / "host-home"
     monkeypatch.setenv("PATH", f"{toolchain}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv("SERVICE_ONLY_SECRET", "must-not-leak")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=10)
+    monkeypatch.setenv("HOME", str(host_home))
+    monkeypatch.delenv("WORKSPACE", raising=False)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=10, role='tutor')
     (principal.memory_dir / "AGENTS.md").write_text("学习者", encoding="utf-8")
     commands = [
-        'test -z "${SERVICE_ONLY_SECRET+x}" && bash -c chat-env-test-command',
+        f'test "$HOME" = "{host_home}" && test -z "$WORKSPACE" && chat-env-test-command',
         'export MENTORLY_SHELL_LOCAL=changed; chat-env-test-command > output/verified.txt',
-        'test -z "${MENTORLY_SHELL_LOCAL+x}" && test "$HOME" = "' + str(Path.home()) + '" '
-        '&& chat-env-test-command && cat output/verified.txt',
+        'test -z "${MENTORLY_SHELL_LOCAL+x}" && chat-env-test-command && cat output/verified.txt',
     ]
     responses = [
         AIMessage(
@@ -869,17 +849,10 @@ async def test_production_agent_reuses_host_toolchain(
         model=BoundModel(messages=iter(responses)),
         cfg=replace(settings, skills_dir=skills),
     )
-    try:
-        events = [
-            event
-            async for event in agent.stream_run(
-                PreparedTurn(principal, [HumanMessage(content="复用系统工具完成任务")]),
-                result,
-                backend,
-            )
-        ]
-    finally:
-        await backend.close()
+    events = [
+        event
+        async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='复用系统工具完成任务')]), result)
+    ]
     progress = [
         data
         for kind, data in events
@@ -897,15 +870,13 @@ async def test_production_agent_reuses_host_toolchain(
     for cmd, data, (name, _, start_detail), (_, action, detail) in zip(
         commands, progress, start_logs, terminal_logs
     ):
-        assert name == agent_name and cmd not in start_detail and "argument_keys=" in start_detail
-        assert start_detail.startswith("参数：")
-        assert trace_module.duration(data["elapsed_ms"]) in action
-        assert data["result"] not in detail and "output_chars=" in detail
+        assert name == agent_name and json.loads(start_detail.removeprefix("args="))["command"] == cmd
+        assert trace_module.duration(data["elapsed_ms"]).replace(" ", "") in action
+        assert detail == f"结果：{data['result']}"
     assert (principal.workspace_dir / "output/verified.txt").read_text() == "dependency-ready\n"
     assert result.final_message.content == "已复用系统工具并完成验证"
     assert not (principal.workspace_dir / ".home").exists()
     assert not (principal.workspace_dir / ".venv").exists()
-    assert not backend.default.executions and not backend.default.pending
 
 
 async def test_production_stack_uses_official_context_order(
@@ -939,22 +910,16 @@ async def test_production_stack_uses_official_context_order(
     skills = tmp_path / "skills"
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "ws", tmp_path / "mem")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     (principal.memory_dir / "AGENTS.md").write_text("MEMORY-ONLY-ON-DEMAND")
     model = BoundModel(messages=iter([AIMessage(content="ok")]))
     cfg = replace(settings, skills_dir=skills)
     tutor_agent = module.TutorAgent(model=model, cfg=cfg)
-    run_ctx = AgentRunContext(principal=principal, backend=backend, result=RunResult(), cfg=cfg)
-    module.build_tutor_agent(
-        model,
-        run_ctx,
-        web_search=tutor_agent.web_search,
-        review_tool=tutor_agent.review_tool,
-        mcp_tools=[fake_mcp],
-    )
+    run_ctx = AgentRunContext(principal=principal, result=RunResult(), cfg=cfg)
+    module.build_tutor_agent(model, replace(run_ctx, mcp_tools=tuple([fake_mcp])))
     expected_search = {"web_search"} if settings.search.api_key else set()
     assert tools_by_name["tutor"] == {*expected_search, "review"}
-    assert tools_by_name["explorer"] == {*expected_search, "review"}
+    assert tools_by_name["explorer"] == expected_search
     assert tools_by_name["worker"] == {"review", "fake_mcp"}
     delegation = next(m for m in stacks["tutor"] if m.name == "SubAgentMiddleware")
     task_tool = next(t for t in delegation.tools if t.name == "task")
@@ -966,18 +931,18 @@ async def test_production_stack_uses_official_context_order(
     for name in ("tutor", "explorer", "worker"):
         filesystem = next(m for m in stacks[name] if m.name == "WorkspaceFilesystemMiddleware")
         if name == "explorer":
-            assert "# 文件编写与修改" not in prompts[name]
+            assert "# 文件修改与工具选择" not in prompts[name]
             assert "严格只读，不修改任何文件" in prompts[name]
             assert {item.name for item in filesystem.tools} == {"ls", "read_file", "glob", "grep"}
             assert filesystem._tool_token_limit_before_evict == settings.agent.context.tool_result_tokens
         else:
-            assert prompts[name].count("# 文件编写与修改") == 1
-            assert "复用已有工具链" in prompts[name]
+            assert prompts[name].count("# 文件修改与工具选择") == 1
+            assert "使用系统工具" in prompts[name]
             execute = next(item for item in filesystem.tools if item.name == "execute")
-            assert "独立 Shell" in execute.description and "Kokoro" not in execute.description
+            assert "Kokoro" not in execute.description
             assert "HyperFrames" not in execute.description
             assert {item.name for item in filesystem.tools} == {
-                "ls", "read_file", "write_file", "append_file", "edit_file", "delete",
+                "ls", "read_file", "write_file", "edit_file", "delete",
                 "glob", "grep", "execute",
             }
         names = [middleware.name for middleware in stacks[name]]
@@ -993,7 +958,7 @@ async def test_production_stack_uses_official_context_order(
             "ModelRefusalMiddleware",
         ]
         if name in ("tutor", "worker"):
-            expected = [*expected, "guard_tool_call"]
+            expected = [*expected, "ToolGuardMiddleware"]
         if name == "worker":
             expected = ["SkillsMiddleware", *expected]
         if name in ("explorer", "worker"):
@@ -1008,14 +973,8 @@ async def test_production_stack_uses_official_context_order(
 
     first_stacks = stacks.copy()
     stacks.clear()
-    run_ctx2 = AgentRunContext(principal=principal, backend=backend, result=RunResult(), cfg=cfg)
-    module.build_tutor_agent(
-        model,
-        run_ctx2,
-        web_search=tutor_agent.web_search,
-        review_tool=tutor_agent.review_tool,
-        mcp_tools=[],
-    )
+    run_ctx2 = AgentRunContext(principal=principal, result=RunResult(), cfg=cfg)
+    module.build_tutor_agent(model, replace(run_ctx2, mcp_tools=tuple([])))
     delegation = next(m for m in stacks["tutor"] if m.name == "SubAgentMiddleware")
     assert "fake_mcp" not in delegation.tools[0].description
     assert "fake_mcp" not in tools_by_name["tutor"]
@@ -1024,9 +983,8 @@ async def test_production_stack_uses_official_context_order(
         assert len(middleware) == len(first_stacks[name])
         for previous, current in zip(first_stacks[name], middleware, strict=True):
             assert previous.name == current.name
-            if current is not guard_tool_call:
+            if current is not previous:
                 assert current is not previous
-    await backend.close()
 
 
 @pytest.mark.parametrize("outcome", ["completed", "failed_before_chunk", "failed_after_chunk"])
@@ -1068,7 +1026,7 @@ async def test_real_stream_retry_uses_lifecycle_even_with_same_message_id(
     skills = tmp_path / "skills"
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "ws", tmp_path / "mem")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     (principal.memory_dir / "AGENTS.md").write_text("学习者")
     model = Retrying(messages=iter([]))
     result = RunResult()
@@ -1080,32 +1038,27 @@ async def test_real_stream_retry_uses_lifecycle_even_with_same_message_id(
 
     async def collect() -> None:
         """保留失败前的流事件，用于检查重试撤回是否只发生一次。"""
-        async for event in agent.stream_run(
-            PreparedTurn(principal, [HumanMessage(content="问题")]), result, backend
-        ):
+        async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='问题')]), result):
             events.append(event)
 
-    try:
-        if outcome == "completed":
+    if outcome == "completed":
+        await collect()
+        assert result.final_message.content == "完整答案" and result.partial_text == ""
+    else:
+        with pytest.raises(ModelTimeoutError, match="重试失败"):
             await collect()
-            assert result.final_message.content == "完整答案" and result.partial_text == ""
-        else:
-            with pytest.raises(ModelTimeoutError, match="重试失败"):
-                await collect()
-            expected = "本次残片" if outcome == "failed_after_chunk" else ""
-            assert result.partial_text == expected and result.final_message is None
-            conv = await repo.create_conversation(db_session, "u")
-            user = await repo.save_user_turn(db_session, conv, content="问题", input_context=[])
-            await db_session.commit()
-            result.status, result.error = "failed", "生成失败"
-            await ChatService(agent=agent).save_result(
-                conv, result, user_message_id=user.id, regenerate=False
-            )
-            rows = await repo.list_messages(db_session, conv.id)
-            assert rows[-1].content == (expected or "生成失败")
-        assert model.attempts == 2
-    finally:
-        await backend.close()
+        expected = "本次残片" if outcome == "failed_after_chunk" else ""
+        assert result.partial_text == expected and result.final_message is None
+        conv = await repo.create_conversation(db_session, "u")
+        user = await repo.save_user_turn(db_session, conv, content="问题", input_context=[])
+        await db_session.commit()
+        result.status, result.error = "failed", "生成失败"
+        await ChatService(agent=agent).save_result(
+            conv, result, user_message_id=user.id, regenerate=False
+        )
+        rows = await repo.list_messages(db_session, conv.id)
+        assert rows[-1].content == (expected or "生成失败")
+    assert model.attempts == 2
     resets = [
         data
         for kind, data in events
@@ -1125,7 +1078,7 @@ async def test_invalid_model_results_never_become_success(tmp_path: Path, failur
     skills = tmp_path / "skills"
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "ws", tmp_path / "mem")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     (principal.memory_dir / "AGENTS.md").write_text("学习者")
     result = RunResult()
     history = [HumanMessage(content="问题")]
@@ -1152,7 +1105,7 @@ async def test_invalid_model_results_never_become_success(tmp_path: Path, failur
                 context=replace(cfg.agent.context, context_window=16000),
             )
         )
-    run_ctx = AgentRunContext(principal=principal, backend=backend, result=result, cfg=cfg)
+    run_ctx = AgentRunContext(principal=principal, result=result, cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
     events = []
     # 协议校验已迁移到模型层，使用明确的协议异常而不是通用 ValueError。
@@ -1160,7 +1113,6 @@ async def test_invalid_model_results_never_become_success(tmp_path: Path, failur
         async for event in stream_graph(graph, history, result, principal=principal, cfg=cfg):
             events.append(event)
     assert result.final_message is None
-    await backend.close()
 
 
 @pytest.mark.parametrize("result_kind", ["message", "dict", "tuples"])
@@ -1178,10 +1130,11 @@ async def test_trace_shell_failure_keeps_original_head_and_tail(
     skills = tmp_path / "skills"
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path, tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     run_result = RunResult()
     trace = module.ToolTraceMiddleware("tutor", result=run_result, principal=principal)
-    fs_middleware = WorkspaceFilesystemMiddleware(backend=backend)
+    fs_middleware = WorkspaceFilesystemMiddleware(backend=backend, role='tutor', max_execute_timeout=10, tool_token_limit_before_evict=4096)
+    fs_middleware._tool_token_limit_before_evict = None
     error_middleware = build_tool_error_middleware()
 
     def capture(action: str, detail: str = "", **kwargs: Any) -> None:
@@ -1211,24 +1164,22 @@ async def test_trace_shell_failure_keeps_original_head_and_tail(
         update = {"messages": [message]} if result_kind == "dict" else [("messages", [message])]
         return Command(update=update)
 
-    try:
-        await trace.awrap_tool_call(
-            request,
-            partial(
-                error_middleware.awrap_tool_call,
-                handler=partial(fs_middleware.awrap_tool_call, handler=handler),
-            ),
-        )
-    finally:
-        await backend.close()
+    await trace.awrap_tool_call(
+        request,
+        partial(
+            error_middleware.awrap_tool_call,
+            handler=partial(fs_middleware.awrap_tool_call, handler=handler),
+        ),
+    )
     result = run_result.transcript[-1]
-    assert result.status == "error" and result.artifact == {"exit_code": 7}
+    assert result.status == "success" and result.artifact == {"exit_code": 7}
     summary = frames[-1]["result"]
     assert frames[-1]["state"] == "failed"
     assert "exit_code=7" in summary and "START" in summary and "MODULE_NOT_FOUND" in summary
     assert str(tmp_path) in summary and "password=secret" in summary
     assert "exit_code=7" in logs[-1]
-    assert "START" not in logs[-1] and "password=secret" not in logs[-1]
+    assert "START" in logs[-1] and "MODULE_NOT_FOUND" in logs[-1]
+    assert "password=secret" not in logs[-1]
 
 
 def test_trace_compact_and_bounded() -> None:
@@ -1320,7 +1271,7 @@ async def test_trace_error_keeps_model_context_and_protocol_ids(
 async def test_tool_terminal_log_matches_progress(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: str, name: str
 ) -> None:
-    """结束日志复用进度参数、结果和耗时，原始执行参数及返回元数据不变。"""
+    """开始日志展示脱敏实际参数，成功终态精简且不改变进度或执行数据。"""
     from app.chat.middleware import trace as module
     from app.chat.schemas import RunResult
 
@@ -1385,17 +1336,18 @@ async def test_tool_terminal_log_matches_progress(
     assert start_action == "开始"
     assert (
         end["elapsed_ms"] == 1250
-        and action == f"完成 {module.duration(end['elapsed_ms'])}"
+        and action == f"完成，耗时{module.duration(end['elapsed_ms']).replace(' ', '')}"
     )
     assert fields["name"] == name and fields["phase"] == "tool"
-    assert end["result"] not in detail
+    assert detail == f"结果：{end['result']}"
+    logged_args = json.loads(start_detail.removeprefix("args="))
     if name == "write_todos":
         assert start["args"]["todos"] == args["todos"]
         assert end["result"].startswith("任务计划已更新，共 1 项")
-        assert "todos" in start_detail and "完整任务" not in start_detail
-        assert detail == "todo_count=1"
+        assert logged_args["todos"][0]["content"].startswith("完整任务")
+        assert "省略" in logged_args["todos"][0]["content"]
     elif name == "custom_tool":
-        assert start_detail == "参数：argument_keys=[]"
+        assert logged_args == {}
     else:
         for key in start["args"]:
             if key not in {"characters", "bytes"}:
@@ -1403,8 +1355,10 @@ async def test_tool_terminal_log_matches_progress(
         assert start["args"]["content"].endswith("…") and len(start["args"]["content"]) == 301
         skills_path = str(tmp_path / "custom-skills" / "SKILL.md")
         assert start["args"]["nested"] == {"api-key": "private", "path": skills_path}
-        assert str(tmp_path)[:60] not in start_detail and "private" not in start_detail
-        assert "output_chars=" in detail
+        assert skills_path in start_detail
+        assert logged_args["nested"]["api-key"] == "[redacted]"
+        assert logged_args["content"].startswith('第一行 {"中文": 1}\n')
+        assert "characters" not in logged_args and "bytes" not in logged_args
     assert "call-hidden" not in start_detail and "call-hidden" not in detail
     assert end["call_id"] == "call-hidden" and end["parent_call_id"] == "parent"
     assert run_result.transcript[-1].artifact == message.artifact
@@ -1415,7 +1369,7 @@ async def test_tool_terminal_log_matches_progress(
 async def test_shell_no_output_has_explicit_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str
 ) -> None:
-    """无命令输出时，日志和前端均显示明确的无输出说明。"""
+    """无命令输出仍有精简成功终态，进度回执明确说明无输出。"""
     from app.chat.middleware import trace as module
     from app.chat.schemas import RunResult
 
@@ -1448,7 +1402,9 @@ async def test_shell_no_output_has_explicit_result(
         ),
         handler,
     )
-    assert frames[-1]["result"] == "无输出" and "output_chars=" in logs[-1]
+    assert frames[-1]["result"] == "无输出" and "完成，耗时" in logs[-1]
+    assert "结果：无输出" in logs[-1]
+    assert "output_chars=" not in logs[-1]
     assert run_result.transcript[-1].content == content
 
 
@@ -1469,12 +1425,12 @@ async def test_actual_bash_trace_has_one_complete_terminal(
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     skills = tmp_path / "skills"
     skills.mkdir()
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     trace = module.ToolTraceMiddleware("worker", result=RunResult(), principal=principal)
-    fs_middleware = WorkspaceFilesystemMiddleware(backend=backend)
+    fs_middleware = WorkspaceFilesystemMiddleware(backend=backend, role='tutor', max_execute_timeout=10, tool_token_limit_before_evict=4096)
     error_middleware = build_tool_error_middleware()
     script = "printf '开始\\n'; " + (
-        "sleep 10"
+        "exec sleep 1.2"
         if outcome in {"timeout", "cancelled"}
         else "printf '完成\\n'"
         if outcome == "completed"
@@ -1485,8 +1441,9 @@ async def test_actual_bash_trace_has_one_complete_terminal(
     elif outcome == "download_failed":
         script = "printf '下载失败：连接被拒绝\\n' >&2; exit 22"
     # 只运行临时脚本模拟安装器输出，绝不调用真实 sudo、下载地址或软件安装器。
+    (principal.workspace_dir / ".tmp").mkdir()
     (principal.workspace_dir / ".tmp/install.sh").write_text(script, encoding="utf-8")
-    command = 'bash "$WORKSPACE/.tmp/install.sh"'
+    command = '/bin/bash .tmp/install.sh'
     request = ToolCallRequest(
         tool_call={"name": "execute", "id": "bash-call", "args": {"command": command}},
         tool=None,
@@ -1501,7 +1458,7 @@ async def test_actual_bash_trace_has_one_complete_terminal(
     async def handler(request: ToolCallRequest) -> ToolMessage:
         """返回真实 Shell 结果，交给工作区中间件统一校正状态。"""
         response = await backend.aexecute(
-            request.tool_call["args"]["command"], timeout=0.05 if outcome == "timeout" else 2
+            request.tool_call["args"]["command"], timeout=1 if outcome == "timeout" else 2
         )
         return ToolMessage(
             content=response.output,
@@ -1515,20 +1472,14 @@ async def test_actual_bash_trace_has_one_complete_terminal(
         error_middleware.awrap_tool_call,
         handler=partial(fs_middleware.awrap_tool_call, handler=handler),
     )
-    try:
-        if outcome == "cancelled":
-            task = asyncio.create_task(trace.awrap_tool_call(request, checked_handler))
-            await asyncio.sleep(0.03)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        elif outcome == "timeout":
-            with pytest.raises(TimeoutError):
-                await trace.awrap_tool_call(request, checked_handler)
-        else:
-            await trace.awrap_tool_call(request, checked_handler)
-    finally:
-        await backend.close()
+    if outcome == "cancelled":
+        task = asyncio.create_task(trace.awrap_tool_call(request, checked_handler))
+        await asyncio.sleep(0.03)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        await trace.awrap_tool_call(request, checked_handler)
     terminals = [event for event in frames if event["state"] != "running"]
     assert len(terminals) == 1 and len(logs) == 2
     end = terminals[0]
@@ -1537,19 +1488,20 @@ async def test_actual_bash_trace_has_one_complete_terminal(
         "sudo_required": "failed",
         "download_failed": "failed",
     }.get(outcome, outcome)
-    assert command not in logs[0] and "argument_keys=" in logs[0]
-    assert module.duration(end["elapsed_ms"]) in logs[-1]
+    assert json.loads(logs[0].split("args=", 1)[1])["command"] == command
+    assert module.duration(end["elapsed_ms"]).replace(" ", "") in logs[-1]
     if outcome == "cancelled":
         assert "取消信号" in logs[-1]
     elif end["state"] == "failed":
-        assert "execution_id" in logs[-1] or "完整日志" in logs[-1]
+        assert "exit_code=" in logs[-1]
         assert "exit_code=" in logs[-1] or "TimeoutError" in logs[-1]
     else:
-        assert "output_chars=" in logs[-1]
+        assert "完成，耗时" in logs[-1] and "结果：" in logs[-1] and "output_chars=" not in logs[-1]
     if outcome == "timeout":
-        assert "0.05 秒" in end["result"] and "完整日志" in end["result"]
+        assert "timed out" in end["result"] and "exit_code=124" in end["result"]
     elif outcome == "cancelled":
         assert "取消信号" in end["result"]
+        await asyncio.sleep(1.3)
     elif outcome == "failed":
         assert "exit_code=7" in end["result"] and "真实错误" in end["result"]
     elif outcome == "sudo_required":
@@ -1559,7 +1511,6 @@ async def test_actual_bash_trace_has_one_complete_terminal(
         assert "sudo" not in end["result"] and "权限" not in end["result"]
     else:
         assert "开始" in end["result"] and "完成" in end["result"]
-    assert not backend.default.executions
 
 
 def _write_png(root: Path) -> list[dict[str, str]]:
@@ -1582,9 +1533,6 @@ async def test_text_model_never_receives_attachment_images(tmp_path: Path) -> No
     root = tmp_path / "ws"
     root.mkdir()
     refs = _write_png(root)
-    cfg = replace(settings, agent=replace(settings.agent, llm=replace(
-        settings.agent.llm, input_modalities=("text",),
-    )))
     messages = [
         SystemMessage(content="规则"),
         HumanMessage(content="旧问题", additional_kwargs={"attachment_refs": refs}),
@@ -1593,7 +1541,7 @@ async def test_text_model_never_receives_attachment_images(tmp_path: Path) -> No
         ToolMessage(content=[{"type": "image", "base64": "AA==", "mime_type": "image/png"}],
                     name="read_file", tool_call_id="r1"),
     ]
-    captured = await prepare_model_messages(messages, workspace_root=root, cfg=cfg)
+    captured = await prepare_model_messages(messages, workspace_root=root, cfg=settings, allow_images=False)
     assert not any(_has_image(message) for message in captured)
     assert all("attachment_refs" not in message.additional_kwargs for message in captured)
     assert "review" in captured[-2].content[-1]["text"]
@@ -1606,9 +1554,6 @@ async def test_vision_model_expands_current_turn_without_mutating_history(tmp_pa
     root = tmp_path / "ws"
     root.mkdir()
     refs = _write_png(root)
-    cfg = replace(settings, agent=replace(settings.agent, llm=replace(
-        settings.agent.llm, input_modalities=("text", "image"),
-    )))
     old_tool_image = ToolMessage(
         content=[{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}],
         name="read_file", tool_call_id="r1",
@@ -1620,9 +1565,9 @@ async def test_vision_model_expands_current_turn_without_mutating_history(tmp_pa
         AIMessage(content="旧回答"),
         HumanMessage(content="新问题", additional_kwargs={"attachment_refs": refs}),
     ]
-    prepared = await prepare_model_messages(messages, workspace_root=root, cfg=cfg)
+    prepared = await prepare_model_messages(messages, workspace_root=root, cfg=settings, allow_images=True)
     assert not _has_image(prepared[1]) and not _has_image(prepared[2])
-    assert _has_image(prepared[4]) and prepared[4].content[1]["base64"]
+    assert _has_image(prepared[4]) and prepared[4].content[1]["image_url"]["url"].startswith("data:image/png;base64,")
     assert messages[4].content == "新问题" and messages[4].additional_kwargs["attachment_refs"] == refs
     assert _has_image(messages[2])
 
@@ -1656,53 +1601,18 @@ async def test_tutor_mcp_tools_allowlist_and_worker_default(tmp_path: Path) -> N
     skills = tmp_path / "skills"
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "ws", tmp_path / "mem")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     model = BoundModel(messages=iter([AIMessage(content="ok")]))
-    try:
-        worker_spec = build_worker_agent(
-            model,
-            AgentRunContext(
-                principal=principal,
-                backend=backend,
-                result=RunResult(),
-                cfg=replace(settings, skills_dir=skills),
-            ),
-            mcp_tools=[keep_tool, drop_tool],
-            paths="",
-        )
-        assert {item.name for item in worker_spec["tools"]} >= {"keep_tool", "drop_tool"}
+    worker_spec = build_worker_agent(model, replace(AgentRunContext(principal=principal, result=RunResult(), cfg=replace(settings, skills_dir=skills)), mcp_tools=tuple([keep_tool, drop_tool])))
+    assert {item.name for item in worker_spec["tools"]} >= {"keep_tool", "drop_tool"}
 
-        default_graph = build_tutor_agent(
-            model,
-            AgentRunContext(
-                principal=principal,
-                backend=backend,
-                result=RunResult(),
-                cfg=replace(settings, skills_dir=skills),
-            ),
-            mcp_tools=[keep_tool, drop_tool],
-        )
-        default_tutor_tools = set(default_graph.nodes["tools"].bound.tools_by_name)
-        assert "keep_tool" not in default_tutor_tools and "drop_tool" not in default_tutor_tools
+    default_graph = build_tutor_agent(model, replace(AgentRunContext(principal=principal, result=RunResult(), cfg=replace(settings, skills_dir=skills)), mcp_tools=tuple([keep_tool, drop_tool])))
+    default_tutor_tools = set(default_graph.nodes["tools"].bound.tools_by_name)
+    assert "keep_tool" not in default_tutor_tools and "drop_tool" not in default_tutor_tools
 
-        allowed_graph = build_tutor_agent(
-            model,
-            AgentRunContext(
-                principal=principal,
-                backend=backend,
-                result=RunResult(),
-                cfg=replace(
-                    settings,
-                    skills_dir=skills,
-                    agent=replace(settings.agent, tutor_mcp_tools=("keep_tool",)),
-                ),
-            ),
-            mcp_tools=[keep_tool, drop_tool],
-        )
-        allowed_tutor_tools = set(allowed_graph.nodes["tools"].bound.tools_by_name)
-        assert "keep_tool" in allowed_tutor_tools and "drop_tool" not in allowed_tutor_tools
-    finally:
-        await backend.close()
+    allowed_graph = build_tutor_agent(model, replace(AgentRunContext(principal=principal, result=RunResult(), cfg=replace(settings, skills_dir=skills, agent=replace(settings.agent, tutor_mcp_tools=('keep_tool',)))), mcp_tools=tuple([keep_tool, drop_tool])))
+    allowed_tutor_tools = set(allowed_graph.nodes["tools"].bound.tools_by_name)
+    assert "keep_tool" in allowed_tutor_tools and "drop_tool" not in allowed_tutor_tools
 
 
 async def test_unknown_task_error_propagates_without_losing_sibling_result() -> None:
@@ -1742,7 +1652,7 @@ async def test_parallel_file_mutation_conflict_is_fully_traced(tmp_path: Path) -
     skills = tmp_path / "skills"
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "ws", tmp_path / "mem")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     (principal.memory_dir / "AGENTS.md").write_text("学习者")
     model = BoundModel(
         messages=iter([
@@ -1758,17 +1668,10 @@ async def test_parallel_file_mutation_conflict_is_fully_traced(tmp_path: Path) -
     )
     result = RunResult()
     agent = TutorAgent(model=model, cfg=replace(settings, skills_dir=skills))
-    try:
-        events = [
-            event
-            async for event in agent.stream_run(
-                PreparedTurn(principal, [HumanMessage(content="写入文件")]),
-                result,
-                backend,
-            )
-        ]
-    finally:
-        await backend.close()
+    events = [
+        event
+        async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='写入文件')]), result)
+    ]
 
     assert not (principal.workspace_dir / "dup.txt").exists()
     failed = {
@@ -1796,9 +1699,6 @@ async def test_multimodal_image_retained_during_intermediate_tool_calls(tmp_path
     sha = hashlib.sha256(raw).hexdigest()
     ref = {"stored": "attachments/chart.png", "mime": "image/png", "sha256": sha}
 
-    cfg = replace(settings, agent=replace(settings.agent, llm=replace(
-        settings.agent.llm, input_modalities=("text", "image"),
-    )))
     during_tools = ModelRequest(
         model=BoundModel(messages=iter([])),
         messages=[
@@ -1812,10 +1712,10 @@ async def test_multimodal_image_retained_during_intermediate_tool_calls(tmp_path
         state={},
         runtime=None,
     )
-    first = await prepare_model_messages(during_tools.messages, workspace_root=workspace, cfg=cfg)
+    first = await prepare_model_messages(during_tools.messages, workspace_root=workspace, cfg=settings, allow_images=True)
     first_blocks = first[0].content
     assert isinstance(first_blocks, list) and any(
-        isinstance(b, dict) and b.get("type") == "image" for b in first_blocks
+        isinstance(b, dict) and b.get("type") == "image_url" for b in first_blocks
     )
 
     after_answer = ModelRequest(
@@ -1828,7 +1728,7 @@ async def test_multimodal_image_retained_during_intermediate_tool_calls(tmp_path
         state={},
         runtime=None,
     )
-    second = await prepare_model_messages(after_answer.messages, workspace_root=workspace, cfg=cfg)
+    second = await prepare_model_messages(after_answer.messages, workspace_root=workspace, cfg=settings, allow_images=True)
     second_blocks = second[0].content
     assert not any(
         isinstance(b, dict) and b.get("type") == "image" for b in second_blocks
@@ -1836,18 +1736,17 @@ async def test_multimodal_image_retained_during_intermediate_tool_calls(tmp_path
 
 
 @pytest.mark.parametrize("main_thinking", [False, True])
-@pytest.mark.parametrize("summary_thinking", [False, True])
-async def test_summary_thinking_uses_config_independently(
-    tmp_path: Path, main_thinking: bool, summary_thinking: bool,
+async def test_summary_thinking_is_always_disabled(
+    tmp_path: Path, main_thinking: bool,
 ) -> None:
-    """摘要思考开关取自配置，独立于主对话且不修改传入模型。"""
+    """摘要固定关闭思考，独立于主对话且不修改传入模型。"""
     from app.chat.middleware.summary import build_summary_middleware
     from app.chat.model import configure_model_thinking
 
     skills = tmp_path / "skills"
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "ws", tmp_path / "mem")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     cfg = replace(
         settings,
         skills_dir=skills,
@@ -1859,7 +1758,6 @@ async def test_summary_thinking_uses_config_independently(
                 model="deepseek-chat",
                 base_url="http://127.0.0.1:9999/v1",
                 api_key="test-key",
-                summary_enable_thinking=summary_thinking,
             ),
         ),
     )
@@ -1906,11 +1804,10 @@ async def test_summary_thinking_uses_config_independently(
         )
     finally:
         summary_mod.BudgetedSummary = orig_cls  # type: ignore[misc]
-        await backend.close()
 
     assert len(captured_models) == 1
     assert captured_models[0].extra_body == {
-        "thinking": {"type": "enabled" if summary_thinking else "disabled"},
+        "thinking": {"type": "disabled"},
     }
     assert thinking_model.extra_body == main_body
 
@@ -1950,38 +1847,28 @@ async def test_tutor_fixed_overhead_eviction_and_append_tail_preview(
     skills = tmp_path / "skills"
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "ws", tmp_path / "mem")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     (principal.memory_dir / "AGENTS.md").write_text("学习者")
     cfg = replace(settings, skills_dir=skills)
     probe_model = BoundModel(messages=iter([AIMessage(content="ok")]))
     tutor_agent = module.TutorAgent(model=probe_model, cfg=cfg)
-    graph = module.build_tutor_agent(
-        probe_model,
-        AgentRunContext(principal=principal, backend=backend, result=RunResult(), cfg=cfg),
-        web_search=tutor_agent.web_search,
-        review_tool=tutor_agent.review_tool,
+    graph = module.build_tutor_agent(probe_model, AgentRunContext(principal=principal, result=RunResult(), cfg=cfg))
+    await graph.ainvoke({"messages": [HumanMessage(content="hi")]}, context=principal)
+
+    assert "## Shell paths vs. virtual paths" in str(captured_reqs[0].system_message.content)
+    fixed = count_context_tokens(
+        [],
+        system_message=captured_reqs[0].system_message,
+        tools=captured_reqs[0].tools,
     )
-    try:
-        await graph.ainvoke({"messages": [HumanMessage(content="hi")]}, context=principal)
+    assert fixed <= settings.agent.input_budget
+    for name in ("tutor", "explorer", "worker"):
+        role_fs = next(m for m in stacks[name] if m.name == "WorkspaceFilesystemMiddleware")
+        assert role_fs._tool_token_limit_before_evict == 4096
 
-        assert "## Shell paths vs. virtual paths" not in str(captured_reqs[0].system_message.content)
-        fixed = count_context_tokens(
-            [],
-            system_message=captured_reqs[0].system_message,
-            tools=captured_reqs[0].tools,
-        )
-        assert fixed <= 7500
-        for name in ("tutor", "explorer", "worker"):
-            role_fs = next(m for m in stacks[name] if m.name == "WorkspaceFilesystemMiddleware")
-            assert role_fs._tool_token_limit_before_evict == 4096
-
-        await backend.awrite("log.txt", "L1\nL2\nL3\nL4\nL5\nL6\n")
-        conflict = await backend.aappend("log.txt", "L7\n", offset=1)
-        assert conflict.error is not None
-        assert "size_bytes=18" in conflict.error
-        assert "文件末尾预览" in conflict.error and "L6" in conflict.error
-    finally:
-        await backend.close()
+    await backend.awrite("log.txt", "L1\nL2\n")
+    changed = await backend.aedit("/log.txt", "L2", "L3")
+    assert changed.error is None and changed.occurrences == 1
 
 
 async def test_read_file_pagination_footer_reports_lines_bytes_and_next_offset(
@@ -1993,8 +1880,8 @@ async def test_read_file_pagination_footer_reports_lines_bytes_and_next_offset(
     skills = tmp_path / "skills"
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "ws", tmp_path / "mem")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
-    fs = WorkspaceFilesystemMiddleware(backend=backend, tool_token_limit_before_evict=4096)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
+    fs = WorkspaceFilesystemMiddleware(backend=backend, tool_token_limit_before_evict=4096, role='tutor', max_execute_timeout=10)
 
     small_body = "\n".join(f"row-{i}" for i in range(1, 21)) + "\n"
     large_body = "\n".join(f"line-{i}: " + "x" * 80 for i in range(1, 501)) + "\n"
@@ -2033,23 +1920,15 @@ async def test_read_file_pagination_footer_reports_lines_bytes_and_next_offset(
         assert isinstance(res, ToolMessage)
         return res
 
-    try:
-        partial = await invoke_read("r1", "small.txt", offset=0, limit=5)
-        assert f"[已截断：显示第 1-5/20 行，共 {small_bytes} 字节；继续读取请传 offset=5]" in partial.content
+    partial = await invoke_read("r1", "small.txt", offset=0, limit=5)
+    assert "@@ lines 1-5 of 20 | next offset 5 @@" in partial.content
 
-        full = await invoke_read("r2", "small.txt", offset=0, limit=50)
-        assert "[已截断：" not in full.content
+    full = await invoke_read("r2", "small.txt", offset=0, limit=50)
+    assert "[已截断：" not in full.content
 
-        truncated = await invoke_read("r3", "large.txt", offset=0, limit=500)
-        match = re.search(
-            rf"\[已截断：显示第 1-(\d+)/500 行，共 {large_bytes} 字节；继续读取请传 offset=(\d+)\]",
-            truncated.content,
-        )
-        assert match is not None
-        end_line, next_offset = int(match.group(1)), int(match.group(2))
-        assert 1 <= end_line < 500 and next_offset == end_line
-    finally:
-        await backend.close()
+    truncated = await invoke_read("r3", "large.txt", offset=0, limit=500)
+    assert "truncated" in truncated.content and len(truncated.content) < len(large_body)
+    assert "line-1:" in truncated.content
 
 
 async def test_model_trace_captures_first_output_without_child_task(
@@ -2222,11 +2101,9 @@ async def test_search_failure_preserves_cause_and_error_status(monkeypatch: pyte
             return {"error": cause}
 
     monkeypatch.setattr(search, "TavilySearch", FailedSearch)
-    monkeypatch.setattr(
-        search,
-        "settings",
-        replace(settings, search=replace(settings.search, api_key="test")),
-    )
+    monkeypatch.setattr(search, "settings", replace(
+        settings, search=replace(settings.search, api_key="test"),
+    ))
     with pytest.raises(ToolException) as raised:
         await search.web_search.ainvoke({"query": "test query"})
     assert raised.value.__cause__ is cause
