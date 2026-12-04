@@ -19,7 +19,6 @@ from langchain.agents.middleware.types import (
     ToolCallRequest,
 )
 from langchain_core.callbacks import AsyncCallbackHandler
-from langchain_core.exceptions import ModelAPIError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
@@ -41,14 +40,25 @@ from langgraph.types import Command
 from loguru import logger
 
 from app.chat.messages import (
-    extract_message_text, extract_reasoning_text, prepare_model_messages, preview_args, redact_data_url,
+    extract_message_text,
+    extract_reasoning_text,
+    has_current_turn_tools,
+    has_image_inputs,
+    prepare_model_messages,
+    preview_args,
+    redact_data_url,
 )
 from app.chat.middleware.tokens import emit_context_metrics, emit_usage_metrics
-from app.chat.model import ModelCapabilityError, validate_model_response
+from app.chat.model import (
+    is_unsupported_image_error,
+    resolve_image_capability,
+    set_image_capability,
+    validate_model_response,
+)
 from app.chat.schemas import RunResult
 from app.chat.workspace import ChatPrincipal
 from app.config import AppSettings
-from app.logger import CURRENT_CALL_ID, error_reason, log_exception
+from app.logger import CURRENT_CALL_ID, error_reason, log_exception, redact_log
 
 class FirstOutputCallback(AsyncCallbackHandler):
     """使用原生流回调观测首次有效正文、思考或工具参数，不保留正文。"""
@@ -101,6 +111,30 @@ def compact_tail(text: str, limit: int = 300) -> str:
         return f"{lines[0][:half]} … {lines[0][-half:]}"
     combined = f"{part(lines[:3])} … {part(lines[-2:])}"
     return combined if len(combined) <= limit else combined[:limit]
+
+
+def format_tool_args(args: dict[str, Any]) -> str:
+    """将实际工具参数脱敏为单行 JSON，并对长文本及总长度明确标注截断。
+
+    Args:
+        args: 本次实际入参，不补默认值，也不修改执行或进度事件的数据。
+
+    Returns:
+        可用于开始日志的有界参数预览。
+    """
+    def clean(value: Any) -> Any:
+        """先隐藏文本凭据，再截短长文本，保留其余参数结构。"""
+        if isinstance(value, str):
+            text = redact_log(redact_data_url(value))
+            return text if len(text) <= 300 else text[:300] + f"…（省略{len(text) - 300}字符）"
+        if isinstance(value, dict):
+            return {key: clean(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        return value
+
+    text = redact_log(json.dumps(clean(args), ensure_ascii=False, separators=(",", ":"), default=str))
+    return text if len(text) <= 2000 else text[:2000] + "…（参数已截断）"
 
 
 def format_todos(todos: list[Any]) -> str:
@@ -185,13 +219,21 @@ class _TraceEmitter:
         parent_call_id: str | None = None,
         exception: BaseException | None = None,
     ) -> None:
-        """绑定会话与调用标签，错误日志保留完整原因和异常链。"""
+        """绑定调用身份，工具日志保留原名，异常日志关联完整原因与堆栈。"""
         fields = {
             "agent": self.agent_name, "phase": phase, "tool": name if phase == "tool" else "",
             "action": action, "call_id": call_id, "parent_call_id": parent_call_id,
             "user_id": self.principal.user_id, "conversation_id": self.principal.conversation_id,
         }
-        message = action + (" · " + detail if detail else "")
+        if phase == "tool":
+            message = f"{name} {action}"
+            if detail:
+                separator = " " if action == "开始" else "，"
+                if detail.startswith("\n"):
+                    separator = ""
+                message += separator + detail
+        else:
+            message = action + (" · " + detail if detail else "")
         if exception is not None:
             log_exception(exception, message, level=level, **fields)
         else:
@@ -235,9 +277,12 @@ class _TraceEmitter:
         outcome: dict[str, Any] = {"state": "completed", "detail": "", "attempt": attempt}
         failure: Exception | None = None
         call_detail = f"attempt={attempt} · {detail}" if attempt is not None else detail
+        start_detail = detail
+        if phase != "tool":
+            start_detail = f"参数：{call_detail}" if call_detail else "参数：无"
         self.log(
             "开始",
-            f"参数：{call_detail}" if call_detail else "参数：无",
+            start_detail,
             phase=phase,
             name=name,
             call_id=call_id,
@@ -273,18 +318,35 @@ class _TraceEmitter:
             label = {"completed": "完成", "failed": "失败", "cancelled": "已取消"}[state]
             elapsed = int((time.perf_counter() - start) * 1000)
             if state == "cancelled":
-                outcome["result"] = "原因：收到取消信号，调用已停止；具体取消来源由上层记录"
-                final_detail = "原因：收到取消信号，调用已停止"
+                final_detail = (
+                    "原因：收到取消信号，已停止等待；本地命令可能仍在运行"
+                    if phase == "tool" and name == "execute"
+                    else "原因：收到取消信号，调用已停止"
+                )
+                outcome["result"] = final_detail
             elif phase == "tool":
+                # 无输出兜底后，成功终态直接展示有界结果摘要（与前端 progress.result 同源）。
                 outcome["result"] = outcome.get("result") or "无输出"
-                final_detail = outcome.get("log_detail", "工具未返回回执")
+                final_detail = ""
+                if state == "failed":
+                    if outcome.get("exit_code") is not None:
+                        final_detail = f"exit_code={outcome['exit_code']}"
+                    final_detail += "\n  原因：" + outcome.get("failure_reason", outcome["result"])
+                else:
+                    final_detail = f"结果：{outcome['result']}"
             else:
                 final_detail = f"结果：attempt={attempt} · {outcome['detail']}"
             if failure is not None:
-                final_detail = f"参数：{call_detail}\n    原因：{error_reason(failure)}"
+                if phase == "tool":
+                    final_detail = "\n  原因：" + compact_tail(error_reason(failure))
+                else:
+                    final_detail = f"参数：{call_detail}\n    原因：{error_reason(failure)}"
             level = {"completed": "INFO", "failed": "WARNING", "cancelled": "INFO"}[state]
+            action = f"{label} {duration(elapsed)}"
+            if phase == "tool":
+                action = f"{label}，耗时{duration(elapsed).replace(' ', '')}"
             self.log(
-                f"{label} {duration(elapsed)}",
+                action,
                 final_detail,
                 level=level,
                 phase=phase,
@@ -343,19 +405,14 @@ class ToolTraceMiddleware(AgentMiddleware):
         assert call["id"] is not None
         self._trace.result.tool_calls.append(call["name"])
         args = preview_args(call["name"], call["args"])
-        if call["name"] in {"write_file", "append_file"} and isinstance(call["args"].get("content"), str):
+        if call["name"] == "write_file" and isinstance(call["args"].get("content"), str):
             args["characters"] = len(call["args"]["content"])
             args["bytes"] = len(call["args"]["content"].encode("utf-8"))
-        # 进度事件保留用户可见参数；应用日志只记录字段名和规模。
-        fields = [f"argument_keys={sorted(call['args'])}"]
-        if "characters" in args:
-            fields.append(f"input_chars={args['characters']}")
-
         async with self._trace.observe(
             phase="tool",
             name=call["name"],
             call_id=call["id"],
-            detail=" · ".join(fields),
+            detail="args=" + format_tool_args(call["args"]),
             args=args,
         ) as outcome:
             result = await handler(request)
@@ -386,11 +443,11 @@ class ToolTraceMiddleware(AgentMiddleware):
                 exit_code = None
                 if call["name"] == "execute" and isinstance(message.artifact, dict):
                     exit_code = message.artifact.get("exit_code")
-                outcome["log_detail"] = f"status={message.status} output_chars={len(text)}"
-                if call["name"] == "execute":
-                    outcome["log_detail"] += f" exit_code={exit_code}；完整输出按 execution_id 查询"
+                    failed = failed or exit_code not in (None, 0)
                 if failed:
                     outcome["state"] = "failed"
+                    outcome["failure_reason"] = compact_tail(redact_log(text), 300)
+                    outcome["exit_code"] = exit_code
                 if failed and call["name"] == "execute":
                     flat = " ".join(text.split())
                     excerpt = flat if len(flat) <= 300 else flat[:150] + " … " + flat[-150:]
@@ -401,7 +458,6 @@ class ToolTraceMiddleware(AgentMiddleware):
                 outcome["result"] = summary
             if isinstance(todos, list) and outcome["state"] == "completed":
                 outcome["result"] = f"任务计划已更新，共 {len(todos)} 项"
-                outcome["log_detail"] = f"todo_count={len(todos)}"
                 if todos != call["args"].get("todos"):
                     cleaned = preview_args("write_todos", {"todos": todos})
                     outcome["result"] += " · " + compact(format_todos(cleaned["todos"]), 200)
@@ -447,8 +503,22 @@ class ModelTraceMiddleware(AgentMiddleware):
             call_id=call_id,
             detail=model_info,
         ) as outcome:
-            messages = await prepare_model_messages(
-                request.messages, workspace_root=self.principal.workspace_dir, cfg=self.cfg,
+            raw_messages = request.messages
+            has_images = has_image_inputs(raw_messages)
+            capability = resolve_image_capability(request.model, self.cfg.agent.llm) if has_images else "unknown"
+            already_acted = has_current_turn_tools(raw_messages) if has_images else False
+            probing = has_images and capability == "unknown" and not already_acted
+            allow_images = has_images and (capability == "supported" or probing)
+
+            messages = (
+                await prepare_model_messages(
+                    raw_messages,
+                    workspace_root=self.principal.workspace_dir,
+                    cfg=self.cfg,
+                    allow_images=allow_images,
+                )
+                if has_images
+                else raw_messages
             )
             request = request.override(messages=messages)
             emit_context_metrics(
@@ -467,7 +537,35 @@ class ModelTraceMiddleware(AgentMiddleware):
             # 直接通过 ContextVar 挂载本轮 FirstOutputCallback，避免每次模型调用额外创建子 Task。
             token = var_child_runnable_config.set(patch_config(config, callbacks=callbacks))
             try:
-                response = await handler(request)
+                try:
+                    response = await handler(request)
+                except Exception as exc:
+                    if (
+                        probing
+                        and getattr(exc, "chunks_received", 0) == 0
+                        and is_unsupported_image_error(exc)
+                    ):
+                        set_image_capability(self.cfg.agent.llm, "unsupported")
+                        self._trace.log(
+                            "模型端点不支持原生图片模态，已缓存能力状态并改用附件引用与视觉工具",
+                            f"model={self.cfg.agent.llm.model}",
+                            level="INFO",
+                            phase="model",
+                            call_id=call_id,
+                        )
+                        fallback_messages = await prepare_model_messages(
+                            raw_messages,
+                            workspace_root=self.principal.workspace_dir,
+                            cfg=self.cfg,
+                            allow_images=False,
+                        )
+                        request = request.override(messages=fallback_messages)
+                        probing = False
+                        response = await handler(request)
+                    else:
+                        raise
+                if probing:
+                    set_image_capability(self.cfg.agent.llm, "supported")
                 for message in response.result:
                     if not isinstance(message, AIMessage):
                         continue
@@ -483,11 +581,6 @@ class ModelTraceMiddleware(AgentMiddleware):
                     getattr(exc, "usage_metadata", None),
                     call_id=call_id,
                 )
-                if isinstance(exc, ModelAPIError) and "image input is not supported" in str(exc).lower():
-                    raise ModelCapabilityError(
-                        "模型服务不支持图片输入，请修正多模态部署（如 mmproj），"
-                        "或将 agent.llm.input_modalities 配置为 [text] 后通过 review 分析图片"
-                    ) from exc
                 raise
             finally:
                 var_child_runnable_config.reset(token)
