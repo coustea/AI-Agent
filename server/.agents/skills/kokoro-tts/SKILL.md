@@ -5,41 +5,41 @@ description: 使用本地 Kokoro 模型生成中文、英文及中英文混合�
 
 # Kokoro TTS
 
-系统唯一语音合成实现是本技能随包脚本 [scripts/kokoro_tts.py](scripts/kokoro_tts.py)，使用本地 `hexgrad/Kokoro-82M-v1.1-zh` 模型与本地音色。先检查系统已有依赖、模型和可用解释器；已有则直接复用。缺少资源时按实际环境处理或报告真实错误，不另写 TTS 推理程序，也不改用其他 TTS 方案或模型。
+系统唯一语音合成实现是本技能随包脚本 [scripts/kokoro_tts.py](scripts/kokoro_tts.py)，使用本地 `hexgrad/Kokoro-82M-v1.1-zh` 模型与本地音色。先检查系统已有依赖、模型和可用解释器；已有则直接复用。缺少资源时报告部署阻塞，不另写 TTS 推理程序，也不改用其他 TTS 方案或模型。
 
 ## 执行方式
 
-先确认实际可用的后端解释器：优先使用 Bash 的 `$SERVER_PYTHON`；不可用时再用 `command -v python`、`sys.executable` 或环境中已有的工具查询。不要假设必须使用 uv 或某个固定启动器。
+先通过 Bash 查询实际可用的后端解释器：根据 `execution_paths.project` 检查已有的 `.venv/bin/python`，不要假设必须使用 uv 或某个固定启动器。
 
-在打开本技能后，于当前会话工作区通过 `execute` 运行（`$SERVER_PYTHON` 由环境提供）：
+在打开本技能后，于当前会话工作区通过 `execute` 运行。以下 `$SERVER_PYTHON`、`$SKILLS_DIR` 需先根据查询结果和 `execution_paths.shell_skills` 在同次命令中自行设置，后端不注入这些变量：
 
 ```bash
 "$SERVER_PYTHON" "$SKILLS_DIR/kokoro-tts/scripts/kokoro_tts.py" \
-  --text-file assets/narration/scene_01.txt \
-  --output assets/audio/scene_01.wav \
+  --text-file .temp/audio/<slug>/scene_01.txt \
+  --output .temp/audio/<slug>/scene_01.wav \
   --voice zf_001 \
   --speed 1.0 \
   --device auto
 ```
 
-- `$SKILLS_DIR` 和 `execution_paths.skills` 指向真实技能目录；模型仍位于后端 `models/kokoro/`；不要猜测或硬编码个人路径。
+- `execution_paths.shell_skills` 提供真实技能目录；模型仍位于后端 `models/kokoro/`；不要猜测或硬编码个人路径。
 - `--output` 与 `--text-file` 必须位于当前会话工作区；脚本会拒绝越界路径。
-- 独立语音成品放 `output/`；视频配音等中间素材放 `assets/audio/`，讲解稿放 `assets/narration/`。
+- 用户需要的独立语音最终成品放 `output/<name>.wav`（或转码后的 `output/<name>.mp3`）；讲解稿与过程音频放 `.temp/audio/<slug>/`；视频配音等中间素材放 `.temp/video/<slug>/assets/`。
 - 每次调用只加载一次模型；一个讲解稿内的所有句子在一次调用中完成，不要逐句反复启动脚本。
 
 常用参数：
 
 ```bash
-# 直接传入文本
+# 直接传入文本生成独立音频成品
 "$SERVER_PYTHON" "$SKILLS_DIR/kokoro-tts/scripts/kokoro_tts.py" \
-  --text "今天我们来学习 Worker Pool。" --output assets/audio/intro.wav
+  --text "今天我们来学习 Worker Pool。" --output output/intro.wav
 
 # 查看真实存在的本地音色
 "$SERVER_PYTHON" "$SKILLS_DIR/kokoro-tts/scripts/kokoro_tts.py" --list-voices
 
-# 指定音色、语速与设备
+# 指定音色、语速与设备（写入视频中间素材目录）
 "$SERVER_PYTHON" "$SKILLS_DIR/kokoro-tts/scripts/kokoro_tts.py" \
-  --text-file assets/narration/scene_02.txt --output assets/audio/scene_02.wav \
+  --text-file .temp/video/<slug>/assets/narration/scene_02.txt --output .temp/video/<slug>/assets/audio/scene_02.wav \
   --voice zm_010 --speed 1.1 --device cpu
 ```
 
@@ -58,7 +58,7 @@ ffmpeg -encoders | grep -E 'nvenc|videotoolbox|vaapi|qsv'
 
 ```json
 {
-  "path": "assets/audio/scene_01.wav",
+  "path": ".temp/audio/<slug>/scene_01.wav",
   "duration": 8.52,
   "sample_rate": 24000,
   "voice": "zf_001",
@@ -81,7 +81,7 @@ ffmpeg -encoders | grep -E 'nvenc|videotoolbox|vaapi|qsv'
 
 ## 禁止事项
 
-- 禁止使用 Edge-TTS、gTTS、HeyGen TTS、ElevenLabs、Gemini TTS、浏览器 SpeechSynthesis、`npx hyperframes tts` 或其他未经项目配置的语音方案。
+- 禁止使用 Edge-TTS、gTTS、HeyGen TTS、ElevenLabs、Gemini TTS、浏览器 SpeechSynthesis、`npx --no-install hyperframes tts` 或其他未经项目配置的语音方案。
 - 禁止搜索其他 TTS 库、下载其他 TTS 模型或修改推理脚本。
 - 禁止无限重试、伪造音频、伪造时长或伪造字幕时间戳。
-- 依赖或模型缺失时先检查系统已有资源；仍缺失则按实际环境处理或报告真实错误，不要改用其他 TTS。
+- 依赖或模型缺失时先检查系统已有资源；仍缺失则报告部署阻塞，不要改用其他 TTS。

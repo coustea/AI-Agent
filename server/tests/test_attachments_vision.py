@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from dataclasses import replace
@@ -13,7 +14,8 @@ from unittest.mock import Mock
 import pytest
 from docx import Document as DocxDocument
 from langchain_core.exceptions import ModelTimeoutError
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.tools import ToolException
 from langchain_core.runnables import RunnableLambda
 from PIL import Image
 from pydantic import ValidationError
@@ -22,7 +24,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.chat import repo
 from app.chat.attachments import pipeline as pipeline_mod
 from app.chat.attachments import storage as att_mod
-from app.chat.attachments.vision import VisionClient
+from app.chat.tools.vision import review
 from app.chat.context import prepare_turn
 from app.chat.messages import dump_messages, load_messages
 from app.chat.service import ChatService
@@ -138,7 +140,7 @@ async def test_planner_unavailable_uses_local_keywords(
     loader.assert_called_once_with(settings)
 
 
-@pytest.mark.parametrize("mode", ["native", "text", "cached"])
+@pytest.mark.parametrize("mode", ["fresh", "cached"])
 async def test_image_bypass_does_not_load_auxiliary_models(
     db_session: AsyncSession, temp_roots: tuple[Path, Path],
     monkeypatch: pytest.MonkeyPatch, mode: str,
@@ -152,18 +154,15 @@ async def test_image_bypass_does_not_load_auxiliary_models(
     )
     if mode == "cached":
         attachment.text = "[image-description:v1]\n已缓存图片描述"
-    cfg = replace(settings, agent=replace(settings.agent, llm=replace(
-        settings.agent.llm, input_modalities=("text", "image") if mode == "native" else ("text",),
-    )))
     loader = Mock(side_effect=AssertionError("不应加载辅助模型"))
     monkeypatch.setattr("app.chat.tools.vision.get_vision_client", loader)
     monkeypatch.setattr(pipeline_mod, "build_chat_model", loader)
     block, update = await pipeline_mod._prepare_attachment(
         attachment, principal=ChatPrincipal("u", conv.id, ws / "u" / conv.id, mem / "u"),
-        question="描述图片", cfg=cfg, text_budget=4000,
+        question="描述图片", cfg=settings, text_budget=4000,
     )
     assert block.status == "available" and update is None
-    assert block.kind == "image" and block.stored
+    assert block.kind == "image" and block.stored and block.attachment_id == attachment.id
     assert "图片原件" in block.body and "已缓存图片描述" not in block.body
     loader.assert_not_called()
 
@@ -218,13 +217,7 @@ async def test_image_references_and_document_text_survive_history(
     assert docx_att.kind == att_mod.KIND_DOCX
     assert docx_att.text == ""
     from app.config import settings
-    text_only_cfg = replace(
-        settings,
-        agent=replace(
-            settings.agent,
-            llm=replace(settings.agent.llm, input_modalities=("text",)),
-        ),
-    )
+    text_only_cfg = settings
     parsed = await prepare_turn(
         db_session,
         principal=ChatPrincipal(
@@ -374,11 +367,10 @@ async def test_long_doc_ai_keyword_planning_and_fallback(
     assert "[C1]" in indexed and "银行家算法通过安全性检查" in indexed
 
 
-async def test_vision_error_keeps_actual_client_configuration() -> None:
-    """视觉调用错误携带实际注入配置，不误报全局默认时限。"""
+async def test_vision_error_keeps_actual_client_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """视觉调用错误携带客户端读取的全局模型名称及请求时限。"""
     from dataclasses import replace
 
-    from app.chat.attachments.vision import VisionClient
     from app.config import settings
     from app.logger import error_reason
 
@@ -389,11 +381,17 @@ async def test_vision_error_keeps_actual_client_configuration() -> None:
             """模拟上游请求超时。"""
             raise ModelTimeoutError("视觉响应读取超时")
 
-    client = VisionClient(replace(settings.agent.vision, model="isolated-vision", timeout=0.3))
-    client._model = FailedVision()
-    with pytest.raises(ModelTimeoutError) as raised:
-        await client.review_image("data:image/png;base64,aW1hZ2U=", "分析图片")
-    reason = error_reason(raised.value)
+    vision_cfg = replace(settings.agent.vision, model="isolated-vision", timeout=0.3)
+    monkeypatch.setattr("app.chat.tools.vision.settings", replace(
+        settings, agent=replace(settings.agent, vision=vision_cfg),
+    ))
+    monkeypatch.setattr("app.chat.tools.vision.get_vision_client", Mock(
+        return_value=(FailedVision(), asyncio.Semaphore(3)),
+    ))
+    with pytest.raises(ToolException) as raised:
+        await review.ainvoke({"image_url": "data:image/png;base64,aW1hZ2U=", "prompt": "分析图片"})
+    assert isinstance(raised.value.__cause__, ModelTimeoutError)
+    reason = error_reason(raised.value.__cause__)
     assert "isolated-vision" in reason and "0.3 秒" in reason
     assert "视觉响应读取超时" in reason
 
@@ -441,7 +439,6 @@ async def test_attachment_explanations_and_cache_writeback(
         settings,
         agent=replace(
             settings.agent,
-            llm=replace(settings.agent.llm, input_modalities=("text",)),
             vision=VisionSettings() if case == "no_vision" else settings.agent.vision,
         ),
     )
@@ -455,7 +452,11 @@ async def test_attachment_explanations_and_cache_writeback(
     )
     assert att.text == att.extract_error == ""
     assert item.status == status and explanation in item.body
-    assert item.filename == filename and item.path == str(att_mod.get_attachment_path(att, ws))
+    assert (
+        item.filename == filename
+        and item.path == "/attachments/" + Path(att.stored).name
+        and item.attachment_id == att.id
+    )
     prepared = await prepare_turn(
         db_session,
         principal=principal,
@@ -470,3 +471,160 @@ async def test_attachment_explanations_and_cache_writeback(
         assert (att.text, att.extract_error) == update
         await db_session.refresh(att)
         assert (att.text, att.extract_error) == update
+
+
+@pytest.mark.parametrize("source", ["relative", "absolute", "url", "data"])
+async def test_review_accepts_local_files_and_image_urls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str,
+) -> None:
+    """图片工具可分析会话相对路径、绝对路径、远程 URL 和内联图片。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.chat.messages import TURN_IMAGE_STATE, TurnImageState
+
+    image = tmp_path / "image.png"
+    image.write_bytes(_make_png_bytes())
+    encoded = att_mod.load_image_data_url(image)
+    inputs = {
+        "relative": "image.png", "absolute": "/image.png",
+        "url": "https://example.com/image.png", "data": encoded,
+    }
+    invoke = AsyncMock(return_value=AIMessage(content="图片内容"))
+    monkeypatch.setattr("app.chat.tools.vision.get_vision_client", Mock(
+        return_value=(SimpleNamespace(ainvoke=invoke), asyncio.Semaphore(3)),
+    ))
+    state = TurnImageState(workspace_dir=tmp_path)
+    token = TURN_IMAGE_STATE.set(state)
+    try:
+        assert await review.ainvoke({"image_url": inputs[source], "prompt": "描述图片"}) == "图片内容"
+        content = invoke.call_args.args[0][0].content
+        assert content[0] == {"type": "text", "text": "描述图片"}
+        assert content[1]["image_url"]["url"] == (inputs[source] if source == "url" else encoded)
+    finally:
+        TURN_IMAGE_STATE.reset(token)
+
+
+async def test_turn_image_cache_reuses_encoding_for_each_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一轮任务内复用原图编码，每次 review 均调用模型，改图后重新编码。"""
+    from app.chat.attachments import storage as att_storage
+    from app.chat.messages import TURN_IMAGE_STATE, TurnImageState, prepare_model_messages
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    img = ws / "slide.png"
+    raw = _make_png_bytes()
+    img.write_bytes(raw)
+    sha = hashlib.sha256(raw).hexdigest()
+
+    encode_calls = 0
+    orig_b64 = att_storage.base64.b64encode
+
+    def spy_b64(data: bytes) -> bytes:
+        nonlocal encode_calls
+        encode_calls += 1
+        return orig_b64(data)
+
+    monkeypatch.setattr(att_storage.base64, "b64encode", spy_b64)
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def ainvoke(self, messages: Any, **kwargs: Any) -> AIMessage:
+            self.calls += 1
+            return AIMessage(content=f"审核结论-{self.calls}")
+
+    vision_cfg = replace(settings.agent.vision, model="m", base_url="https://api.example.test/v1", api_key="k")
+    monkeypatch.setattr("app.chat.tools.vision.settings", replace(
+        settings, agent=replace(settings.agent, vision=vision_cfg),
+    ))
+    fake_model = _FakeModel()
+    monkeypatch.setattr("app.chat.tools.vision.get_vision_client", Mock(
+        return_value=(fake_model, asyncio.Semaphore(3)),
+    ))
+
+    state = TurnImageState(workspace_dir=ws)
+    token = TURN_IMAGE_STATE.set(state)
+    try:
+        # 1) 同轮次 prepare_model_messages 多次调用只编码一次
+        msgs = [HumanMessage(content="分析", additional_kwargs={"attachment_refs": [{
+            "attachment_id": "a1", "filename": "slide.png", "stored": "slide.png",
+            "mime": "image/png", "sha256": sha,
+        }]})]
+        await prepare_model_messages(msgs, workspace_root=ws, cfg=settings, allow_images=True)
+        await prepare_model_messages(msgs, workspace_root=ws, cfg=settings, allow_images=True)
+        assert encode_calls == 1
+
+        # 2) 同图重复分析复用编码，每次调用模型
+        r1 = await review.ainvoke({"image_url": "slide.png", "prompt": "审核配色"})
+        r2 = await review.ainvoke({"image_url": "slide.png", "prompt": "审核配色"})
+        assert r1 == "审核结论-1" and r2 == "审核结论-2"
+        assert fake_model.calls == 2 and encode_calls == 1
+
+        # 3) 更换问题继续调用模型
+        r3 = await review.ainvoke({"image_url": "slide.png", "prompt": "识别公式"})
+        assert r3 == "审核结论-3"
+        assert fake_model.calls == 3 and encode_calls == 1
+
+        # 4) 修改图片内容后重新读取编码
+        img.write_bytes(raw + b"\x00")
+        r4 = await review.ainvoke({"image_url": "slide.png", "prompt": "审核配色"})
+        assert r4 == "审核结论-4"
+        assert fake_model.calls == 4 and encode_calls == 2
+    finally:
+        state.clear()
+        TURN_IMAGE_STATE.reset(token)
+        assert not state.encoded
+
+
+async def test_pure_text_turn_skips_image_encoding_and_vision_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """普通纯文本请求不触发图片编码、能力查询或视觉模型调用。"""
+    from app.chat.agent.tutor import TutorAgent
+    from app.chat.context import PreparedTurn
+    from app.chat.workspace import build_backend
+    from app.chat.schemas import RunResult
+    from tests.test_context_compaction import BoundModel
+
+    loader = Mock(side_effect=AssertionError("纯文本请求不应调用视觉客户端"))
+    monkeypatch.setattr("app.chat.tools.vision.get_vision_client", loader)
+    monkeypatch.setattr("app.chat.middleware.trace.resolve_image_capability", loader)
+
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
+    agent = TutorAgent(model=BoundModel(responses=[AIMessage(content="纯文本回答")]), cfg=replace(settings, skills_dir=skills))
+    result = RunResult()
+    async for _ in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='解释牛顿第二定律')]), result):
+        pass
+    assert result.final_message.content == "纯文本回答"
+    loader.assert_not_called()
+
+
+@pytest.mark.parametrize("path", ["../other-user/image.png", "/../other-user/image.png", "/link.png"])
+async def test_review_virtual_paths_cannot_read_other_users(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str,
+) -> None:
+    """视觉工具复用现有工作区路径边界，拒绝穿越及符号链接越界。"""
+    from app.chat.messages import TURN_IMAGE_STATE, TurnImageState
+    from langchain_core.tools import ToolException
+    from app.chat.tools.vision import review
+    workspace = tmp_path / "session"
+    workspace.mkdir()
+    outside = tmp_path / "other-user" / "image.png"
+    outside.parent.mkdir()
+    outside.write_bytes(_make_png_bytes())
+    (workspace / "link.png").symlink_to(outside)
+    client = Mock(side_effect=AssertionError("不应发出视觉请求"))
+    monkeypatch.setattr("app.chat.tools.vision.get_vision_client", client)
+    token = TURN_IMAGE_STATE.set(TurnImageState(workspace_dir=workspace))
+    try:
+        with pytest.raises(ToolException, match="无法读取"):
+            await review.ainvoke({"image_url": path, "prompt": "描述图片"})
+    finally:
+        TURN_IMAGE_STATE.reset(token)
+    client.assert_not_called()

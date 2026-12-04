@@ -18,8 +18,9 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.chat.context import PreparedTurn
 from app.chat.schemas import RunResult, AgentEvent
 from app.chat.service import AgentUnavailableError, ChatService, buffer_event
-from app.chat.workspace import WorkspaceBackend
-from app.models import AgentRun, CommandExecution, RunEvent
+from app.chat.workspace import build_backend
+from app.config import settings
+from app.models import AgentRun, RunEvent
 from tests.conftest import make_test_client
 from tests.test_chat_api_sse import ScriptAgent, login, parse_sse
 
@@ -36,49 +37,66 @@ class CommandAgent:
         self.started = asyncio.Event()
 
     async def stream_run(
-        self, prepared: PreparedTurn, result: RunResult, backend: WorkspaceBackend,
+        self, prepared: PreparedTurn, result: RunResult,
     ) -> AsyncIterator[AgentEvent]:
         """先执行命令，再模拟一次最终决策，等待期间不增加计数。"""
         self.calls += 1
         result.context_messages = list(prepared.messages)
         self.started.set()
-        response = await backend.aexecute(self.command)
-        assert response.exit_code == 0
+        from app.chat.agent.tutor import TutorAgent
+        from tests.test_file_writing import FileModel
+        agent = TutorAgent(model=FileModel(responses=[
+            AIMessage(content="", tool_calls=[{"id": "command", "name": "execute", "args": {"command": self.command}}]),
+            AIMessage(content="已验证执行完成"),
+        ]), cfg=settings)
+        async for event in agent.stream_run(prepared, result):
+            yield event
         self.calls += 1
         result.final_message = AIMessage(content="已验证执行完成")
         yield "message", {"text": "已验证执行完成", "call_id": "m2"}
 
 
-async def test_run_passes_configured_environment_to_shell(
+async def test_idle_sse_pings_without_cancelling_execution(
     test_engine: Any, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """经 HTTP 启动的实际任务只保留宿主 PATH 与最小环境，不泄漏无关服务密钥。"""
-    toolchain = temp_roots[0].parent / "toolchain"
-    toolchain.mkdir()
-    monkeypatch.setenv("PATH", f"{toolchain}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv("SERVICE_ONLY_SECRET", "do-not-leak")
-    agent = CommandAgent(
-        'test "${PATH%%:*}" = "' + str(toolchain) + '" && '
-        'test -z "${SERVICE_ONLY_SECRET+x}" && '
-        'printf "%s" "$HOME" > output/home.txt',
-    )
+    """模型或命令等待期间持续保活，心跳不落库且不增加业务游标。"""
+    import fastapi.routing
+
+    monkeypatch.setattr(fastapi.routing, "_PING_INTERVAL", 0.02)
+    agent = CommandAgent("sleep .15; printf 'OK'")
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
         headers = await login(client)
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
-        accepted = await client.post(
-            f"/api/v1/conversations/{conv}/runs", headers=headers, json={"content": "复用环境"},
-        )
-        assert accepted.status_code == 202
-        events = parse_sse((await client.get(
-            f"/api/v1/runs/{accepted.json()['data']['id']}/events", headers=headers,
-        )).text)
-        assert events[-1][0] == "done"
-        output = next(temp_roots[0].rglob("output/home.txt"))
-        assert output.read_text() == str(Path.home())
-        assert not (output.parent.parent / ".home").exists()
+        run = (await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers,
+                                json={"content": "等待"})).json()["data"]["id"]
+        response = await client.get(f"/api/v1/runs/{run}/events", headers=headers)
+        assert ": ping\n\n" in response.text
+        assert response.headers["x-accel-buffering"] == "no"
+        frames = parse_sse(response.text)
+        assert frames[-1][1]["status"] == "completed" and agent.calls == 2
+        async with AsyncSession(test_engine) as session:
+            rows = (await session.exec(select(RunEvent).where(RunEvent.run_id == run))).all()
+            assert all(row.name != "ping" for row in rows)
 
 
-async def test_http_disconnect_replay_logs_and_ownership(
+async def test_run_inherits_host_env_without_injecting_workspace_vars(
+    test_engine: Any, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HTTP 启动的实际命令原生继承宿主机系统环境，不注入工作区变量。"""
+    monkeypatch.setenv("HOST_SYSTEM_MARKER", "visible-to-agent")
+    monkeypatch.delenv("WORKSPACE", raising=False)
+    agent = CommandAgent('test "$HOST_SYSTEM_MARKER" = "visible-to-agent" && test -z "$WORKSPACE" && pwd > output/pwd.txt')
+    async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
+        headers = await login(client)
+        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        run = (await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers, json={"content": "检查环境"})).json()["data"]["id"]
+        events = parse_sse((await client.get(f"/api/v1/runs/{run}/events", headers=headers)).text)
+        assert events[-1][0] == "done" and events[-1][1]["status"] == "completed"
+        output = next(temp_roots[0].rglob("output/pwd.txt"))
+        assert output.read_text().strip() == str(output.parent.parent)
+
+
+async def test_http_disconnect_replays_tool_events_and_checks_ownership(
     test_engine: Any, temp_roots: tuple[Path, Path],
 ) -> None:
     """真实 HTTP 订阅取消不停止命令；重连按游标补发且禁止越权。"""
@@ -103,22 +121,20 @@ async def test_http_disconnect_replay_logs_and_ownership(
         assert events[-1][0] == "done"
         replay = parse_sse((await client.get(f"/api/v1/runs/{run_id}/events?after={cursors[0]}", headers=headers)).text)
         assert replay == events[1:]
-        execution = next(data for name, data in events if name == "execution")
-        logs = (await client.get(f"/api/v1/executions/{execution['id']}/logs", headers=headers)).json()["data"]
-        assert logs["output"] == "START\nEND\n" and logs["status"] == "completed"
-        tail = (await client.get(f"/api/v1/executions/{execution['id']}/logs?offset=6", headers=headers)).json()["data"]
-        assert tail["output"] == "END\n" and tail["offset"] == 10
+        executed = next(data for name, data in events if name == "progress" and data.get("name") == "execute" and data["state"] == "completed")
+        assert "START" in executed["result"] and "END" in executed["result"]
+        assert all(name != "execution" for name, _ in events)
         other = await client.post("/api/v1/auth/register", json={"username": "Other", "email": "other@example.com", "password": "password123"})
         other_headers = {"Authorization": "Bearer " + other.json()["data"]["token"]}
-        for url in [f"/api/v1/runs/{run_id}", f"/api/v1/runs/{run_id}/events", f"/api/v1/executions/{execution['id']}/logs"]:
+        for url in [f"/api/v1/runs/{run_id}", f"/api/v1/runs/{run_id}/events"]:
             assert (await client.get(url, headers=other_headers)).status_code == 404
         assert (await client.post(f"/api/v1/conversations/{conv}/messages", headers=headers, json={"content": "旧接口"})).status_code == 405
 
 
-async def test_cancel_kills_child_and_waits_before_release(
+async def test_cancel_stops_graph_and_persists_terminal_state(
     test_engine: Any, temp_roots: tuple[Path, Path],
 ) -> None:
-    """显式停止等待进程组清理，子进程不能在返回后继续写入。"""
+    """取消图及运行状态保持幂等，原生命令线程可继续直至自然结束。"""
     agent = CommandAgent("(sleep .5; echo escaped > output/escaped.txt) & wait")
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
         headers = await login(client)
@@ -130,10 +146,10 @@ async def test_cancel_kills_child_and_waits_before_release(
             stopped = await client.post(f"/api/v1/runs/{run['id']}/cancel", headers=headers)
             assert stopped.json()["data"]["status"] == "cancelled"
         await asyncio.sleep(.55)
-        assert not list(temp_roots[0].rglob("escaped.txt"))
+        assert list(temp_roots[0].rglob("escaped.txt"))
         async with AsyncSession(test_engine, expire_on_commit=False) as session:
-            executions = (await session.exec(select(CommandExecution))).all()
-            assert len(executions) == 1 and executions[0].status == "cancelled"
+            current = await session.get(AgentRun, run["id"])
+            assert current.status == "cancelled" and current.active_key is None
 
 
 async def test_restart_marks_unfinished_and_does_not_reexecute(
@@ -144,7 +160,6 @@ async def test_restart_marks_unfinished_and_does_not_reexecute(
         pending = AgentRun(user_id="u", conversation_id="c", active_key="c", status="running")
         done = AgentRun(user_id="u", conversation_id="d", status="completed")
         session.add_all([pending, done])
-        session.add(CommandExecution(id="e", run_id=pending.id, command="echo never", status="running"))
         await session.commit()
     agent = CommandAgent("false")
     service = ChatService(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1])
@@ -153,9 +168,8 @@ async def test_restart_marks_unfinished_and_does_not_reexecute(
         restored = await session.get(AgentRun, pending.id)
         assert restored.status == "interrupted" and restored.active_key is None
         assert (await session.get(AgentRun, done.id)).status == "completed"
-        assert (await session.get(CommandExecution, "e")).status == "interrupted"
         events = (await session.exec(select(RunEvent).where(RunEvent.run_id == pending.id))).all()
-        assert len(events) == 1 and events[0].data["status"] == "interrupted"
+        assert events == []
     assert agent.calls == 0
 
 
@@ -274,25 +288,25 @@ async def test_unrelated_integrity_error_is_not_reported_as_busy(
     assert caught.value is error and not service._tasks
 
 
-async def test_full_log_survives_bounded_summary_and_utf8_windows(
+async def test_native_large_execute_result_is_archived_without_legacy_log_api(
     test_engine: Any, temp_roots: tuple[Path, Path],
 ) -> None:
-    """模型输出有界，完整日志分页不丢内容且不破坏跨窗口中文。"""
-    agent = CommandAgent("python3 -c \"print('中' * 100000)\"")
+    """大输出使用原生归档及工具事件，不产生虚假的完整命令日志接口。"""
+    import shlex
+    import sys
+    agent = CommandAgent(shlex.quote(sys.executable) + " -c " + shlex.quote("print('中' * 100000)"))
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
         headers = await login(client)
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
-        run = (await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers, json={"content": "输出日志"})).json()["data"]
-        events = parse_sse((await client.get(f"/api/v1/runs/{run['id']}/events", headers=headers)).text)
-        execution = next(data for name, data in events if name == "execution")
-        offset, output = 0, ""
-        for _ in range(10):
-            page = (await client.get(f"/api/v1/executions/{execution['id']}/logs?offset={offset}", headers=headers)).json()["data"]
-            output += page["output"]
-            if page["offset"] == offset:
-                break
-            offset = page["offset"]
-        assert output == "中" * 100000 + "\n" and offset == 300001
+        run = (await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers, json={"content": "输出"})).json()["data"]["id"]
+        events = parse_sse((await client.get(f"/api/v1/runs/{run}/events", headers=headers)).text)
+        tools = [data for name, data in events if name == "progress" and data.get("name") == "execute"]
+        assert [data["state"] for data in tools] == ["running", "completed"]
+        assert len(tools[-1]["result"]) <= 300
+        archives = list(temp_roots[0].rglob("large_tool_results/*"))
+        assert any(path.is_file() and "中" in path.read_text() for path in archives)
+        assert all(name != "execution" for name, _ in events)
+        assert (await client.get("/api/v1/executions/removed/logs", headers=headers)).status_code == 404
 
 
 def test_stream_delta_events_merge_until_boundary() -> None:

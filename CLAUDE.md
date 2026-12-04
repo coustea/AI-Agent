@@ -4,16 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Multi-agent personalized learning platform (多智能体个性化学习资源平台). Full-stack monorepo with three workspaces:
-- `src/` — Vue 3 + TypeScript frontend
-- `server/` — FastAPI + SQLModel backend
-- `video-render/` — Remotion 4.0 video rendering project (Node.js, must `npm install` separately)
+Mentorly — multi-agent AI learning tutoring platform. Full-stack monorepo:
+- `src/` — React 19 + TypeScript + Vite frontend (port 5173)
+- `server/` — FastAPI + SQLModel + MySQL async backend (port 9999)
 
-Two business flows stay deliberately separate even though they reuse some agent infrastructure:
-- **Standalone resource generation** (`resource` domain)
-- **Learning-path planning and node learning** (`path` domain)
-
-Do not merge their records, detail pages, or persistence models back together.
+The backend exposes a tutor chat service (SSE streaming), auth, profile, and chat history. Domains that once existed (`resource`, `path`, `video-render`) have been removed — do not reference or recreate them.
 
 ## Common Commands
 
@@ -21,232 +16,134 @@ Do not merge their records, detail pages, or persistence models back together.
 
 ```bash
 npm install
-npm run dev
-npm run build          # runs vue-tsc -b && vite build — main frontend validation path
+npm run dev            # Vite dev server, port 5173
+npm run build          # tsc -b && vite build — main frontend validation path
 npm run preview
+npm test               # vitest run src
+npm run typecheck      # tsc -b --noEmit
 ```
 
-- No committed frontend lint or test script.
-- `vite.config.ts` proxies `/api` and `/static` to `http://127.0.0.1:9999` by default, overridable with `VITE_API_PROXY_TARGET`.
+`vite.config.ts` proxies `/api`, `/healthz`, `/readyz` to `http://127.0.0.1:9999` by default, overridable with `VITE_API_TARGET`. Path alias: `@` → `./src`.
+
+Frontend tests live alongside components (e.g. `src/components/chat/__tests__/display.test.ts`) and run with `npm test`.
 
 ### Backend (run from `server/`)
 
 ```bash
-uv sync
-uv run python -m app.main
-uv run pytest                                          # all tests
-uv run pytest tests/chat/test_history.py -q            # single file
-uv run pytest tests/chat/test_history.py -q -k summary # single test by keyword
-uv run pytest -x                                       # stop on first failure
+uv sync --locked
+uv sync --locked --inexact   # keep skill libraries not in uv.lock
+uv run --no-sync python -m app.main
+uv run --no-sync pytest -q              # all tests (tests/)
+uv run --no-sync pytest tests/test_auth.py -q   # single file
+uv run --no-sync pytest -k "chat" -q   # single test by keyword
+uv run --no-sync pytest -x             # stop on first failure
 ```
 
 - Requires Python `>=3.13`.
-- FastAPI docs at `/docs` on the configured backend port.
-- `pytest` is the main backend verification path.
-- Known pre-existing failure: `tests/chat/test_reasoning_agent.py` — `FakeLlm` lacks `astream`. Don't waste time debugging.
+- Service + skill execution use `"$SERVER_PYTHON" -m app.main` or `uv run --no-sync` to avoid `uv run` syncing and deleting skill libraries outside the lockfile.
+- FastAPI docs/Swagger UI at `http://127.0.0.1:9999/docs`.
+- Health checks: `/healthz`, `/readyz`.
 
-### Video render (run from `video-render/`)
+### System-level dependencies (install before starting the service)
+
+Agent-generated artifacts (PPT, DOCX, XLSX, PDF, video, audio, TTS, BGM) call system commands directly. Install per OS from `script/` (macOS Homebrew / Debian apt) before launching:
 
 ```bash
-npm install
-npx remotion --version   # verify Remotion 4.0.478
+bash script/install_system_deps_macos.sh        # macOS
+sudo bash script/install_system_deps.sh   # Debian / Ubuntu
 ```
+
+Key commands: `ffmpeg`, `ffprobe`, `soffice` (LibreOffice), `pdftoppm`, `pdftotext`, `qpdf`, `pandoc`, `zip`, `curl`. macOS `soffice` is not on default `PATH` — add `/Applications/LibreOffice.app/Contents/MacOS` to `PATH`.
+
+The scripts also install: root `node_modules` via `npm ci` (`pptxgenjs`, `react-icons`, `sharp` for the pptx skill), Playwright Chromium (ppt-master visual review), ppt-master extras outside `uv.lock` (`skia-pathops`, `uharfbuzz`, `cairosvg`, `edge-tts` via `uv pip install`; kept by `--inexact`), the HyperFrames CLI, and prefetch the AntV MCP npm package (`@antv/mcp-server-chart`, version pinned in `server/config/mcp.json`).
+
+### Database
+
+```bash
+docker compose up -d mysql   # start MySQL
+```
+
+Tables are created by `SQLModel.metadata.create_all` at startup via `init_db()` — it creates missing tables but never alters existing ones. After changing a column type/length, drop and recreate the database.
 
 ## High-Level Architecture
 
-### Frontend shape
+### Frontend (`src/`)
 
-Organized by app shell + feature domains:
-- `src/app/` — router, layouts, app-level wiring
-- `src/features/` — `auth`, `chat`, `dashboard`, `learning-path`, `profile`, `question-bank`, `resource`
-- `src/shared/` — `api`, `auth`, `content`, `markdown`, `model`, `styles`, `ui`
+React 19 + TypeScript + Vite. Organized by feature domain:
+- `src/App.tsx` — app shell
+- `src/components/{auth,chat,files,layout,profile,ui,workspace}` — feature components
+- `src/hooks/` — shared hooks
+- `src/lib/` — shared utilities
+- `src/types/` — TypeScript types
+- `src/main.tsx` — entry
 
-Routing lives in `src/app/router/routes.ts`. Authenticated pages render inside `src/app/layouts/MainLayout.vue`.
+Routing/proxy: Vite dev server proxies API to the backend. No global component hierarchy — components are split by feature domain.
 
-Path aliases in `vite.config.ts`:
-- `@` → `./src`
-- `@ppt-manifest` → `./server/app/resource/templates/ppt_manifest.json`
+### Backend (`server/app/`)
 
-### Backend shape
-
-Modular by feature area under `server/app/`. Most domains follow the same pattern:
-- `api.py` — FastAPI routes
-- `service.py` — business logic / orchestration
-- `schemas.py`, `request.py`, or `response.py` — DTOs
-
-Key domains:
-- `auth` — registration, login, token validation, current-user resolution
-- `chat` — SSE tutor conversation, uploads, chat history, profile/school endpoints, memory integration
-  - `chat/agent/` — TutorAgent LangGraph graph (`nodes.py`, `state.py`, `tools.py`, `background.py`)
-  - `chat/memory/` — `compression.py`, `long_term.py`, `service.py`
-  - `chat/storage/`, `chat/tools/`, `chat/streaming.py`, `chat/context_builder.py`
-- `resource` — standalone resource generation and event streaming
-  - `resource/agents/` — `base.py`, `planning`, `content`, `mindmap`, `quiz`, `code`, `reading`, `ppt`, `video`, `cartoon`, `review` (each inherits `BaseResourceAgent`, registered via `@register_agent`)
-  - `resource/workflow/` — LangGraph parent workflow
-  - `resource/orchestrator.py` — background job orchestration
-- `path` — learning-path planning, node workspace, quizzes, auxiliary node resources, path evaluation
-  - `path/planner.py` — the only model-facing module; generates stages and nodes
-  - `path/workflows.py` — tutorial and node-quiz generation, both delegated to `resource/agent/`
-  - `path/resources.py` — node auxiliary resources dispatched to `resource/agent/`
-  - `path/repository.py` — ownership checks, state guards, node-scoped queries
-  - `path/service.py` — use-case orchestration and background entrypoints
-- `profile` — learner profile inference and retrieval
-- `evaluation` — learning events and summaries
-- `dashboard` — homepage aggregation and recommendations
-- `quiz` — question bank and wrong-question APIs
-- `shared/` — cross-domain modules: `video/`, `cartoon/`, `ppt/`, `research/`, `utils/`
-- `infra` — database, models, logging, prompts, config, response envelope, LLM singleton
+Modular by feature area under `server/app/`. Current domains:
+- `auth/` — registration, login, JWT, current-user resolution (`api.py`, `schemas.py`, `security.py`, `service.py`)
+- `chat/` — SSE tutor conversation, uploads, attachments, workspace, prompts, model, streaming, tools (`api.py`, `service.py`, `stream.py`, `model.py`, `context.py`, `repo.py`, `workspace.py`, `agent/`, `tools/`, `middleware/`, `attachments/`, `prompts/`)
+- `profile/` — learner profile retrieval (`api.py`, `schemas.py`, `service.py`)
+- `middleware/` — JWT auth middleware
 
 Application startup is centered on `server/app/main.py`:
-- `create_app()` configures CORS, exception handlers, and route installation
-- `lifespan()` warms prompt templates, initializes the database, and runs health checks
-- `server/app/routes.py` mounts all HTTP and WebSocket routers
+- `create_app()` configures CORS, exception handlers, JWT middleware, and includes routers (`auth_router`, `profile_router`, `chat_router`) under `/api/v1`. There is no separate `routes.py` — router mounting happens directly in `main.py`.
+- Lifespan warms the database, MCP tools, chat service, and runs health checks.
 
-## API boundaries that matter
+### API boundaries
 
-Current route grouping (trust `server/app/routes.py` and each domain `api.py` over older docs):
-- `/api/v1/users/*` — auth/user endpoints
-- `/api/v1/ai/chat/*` — tutor chat stream, uploads, sessions, profile/school helpers
-- `/api/v1/ai/resources*` — standalone resource generation, status, detail, history, agents, SSE
-- `/api/v1/ai/path-plan*` — learning-path generation, active/history views, node workspace, node quizzes/resources, path events/evaluation
-- `/api/v1/ai/cartoon/*` — cartoon video generation
-- `/api/v1/ai/dashboard*`, `/api/v1/ai/evaluation*`, `/api/v1/ai/quiz-bank*`, `/api/v1/ai/wrong-questions*` — supporting domains
+Route grouping (trust `server/app/main.py` and each domain `api.py`):
+- `/api/v1/auth/*` — register, login, profile (auth domain)
+- `/api/v1/*` chat routes under `server/app/chat/api.py`
+- System: `/healthz`, `/readyz`
 
-## Critical Runtime Flows
-
-### Tutor chat flow
-
-`server/app/chat/api.py` exposes the SSE entrypoint at `POST /api/v1/ai/chat/stream`.
-The runtime is orchestrated by `server/app/chat/service.py`:
-- create a `ChatTurn`
-- persist the user message and attachments
-- build context via `context_builder.py` and delegate answering to `TutorAgent`
-- stream SSE events back to the client
-- persist the final assistant reply
-- run post-turn compression / long-term-memory checks
-
-Chat context is assembled from multiple layers spanning chat, profile, and memory code:
-- raw chat history
-- compressed summary blocks (`ChatSessionSummaryBlock`)
-- long-term memory (`ChatLongTermMemory`)
-- learner profile (`GlobalProfile`, `CourseProfile`)
-- optional web-search sources
-
-This is the main personalization pipeline in the repo.
-
-### Standalone resource generation flow
-
-`server/app/resource/api.py` and `server/app/resource/orchestrator.py` implement two request modes:
-- `POST /api/v1/ai/resources` — creates a background multi-agent resource task
-- `POST /api/v1/ai/resources/single` — creates a single-agent task through the same orchestration
-
-The runtime flow:
-1. persist a `GeneratedResource` task record
-2. start a background job
-3. mark the resource as `generating`
-4. run the LangGraph parent workflow from `server/app/resource/workflow/`
-5. persist `GeneratedResourceItem` rows and final status
-6. stream progress via SSE from `/api/v1/ai/resources/{id}/events`
-
-Agent implementations live in `server/app/resource/agents/` and are coordinated through the resource workflow/orchestrator layer. Registered agents: `planning`, `content`, `mindmap`, `quiz`, `code`, `reading`, `ppt`, `video`, `cartoon`, `review`.
-
-### Learning-path flow
-
-The `path` domain is not just another view over standalone resources.
-It owns its own API surface, background generation flow, and persistence models.
-Typical flow:
-1. `POST /api/v1/ai/path-plan` creates a path-generation task
-2. background generation in `path/service.py::run_generation()` calls `path/planner.py` to build stages and nodes
-3. `GET /api/v1/ai/path-plan/nodes/{node_id}/workspace` drives the node workspace
-4. node learning calls `server/app/path/workflows.py`, which delegates tutorial and quiz generation to `resource/agent/`
-5. node resources are generated through `server/app/path/resources.py` and stored as `PathNodeResource`
-6. path learning events feed profile/evaluation updates
-
-Path-node resources are stored and queried separately from standalone resource records. Preserve that boundary.
-
-### Video rendering flow
-
-Two independent pipelines, both require FFmpeg:
-
-1. **Remotion lecture videos** — `resource/agents/video.py` → `shared/video/agent.py` → `shared/video/renderer.py` → `video-render/` (npx tsx scripts/render.ts)
-   - Pipeline: `VideoMaterialAgent` → `VideoDirectorAgent` → `SceneWriterAgent` → `VideoTtsService` → `RemotionVideoRenderer`
-   - Config: `config.yaml` → `video` section
-
-2. **HyperFrames cartoon videos** — `resource/agents/cartoon.py` → `shared/cartoon/pipeline.py` → `shared/cartoon/renderer.py` → `npx hyperframes render`
-   - Auto-detects CPU cores, memory, NVIDIA GPU (Linux only)
-   - Low-memory mode (≤8GB) degrades to single-worker CPU rendering
-
-### Profile and memory flow
-
-The learner model is spread across chat, profile, and evaluation domains:
-- chat turns/messages are persisted in `ChatSession`, `ChatTurn`, and `ChatMessage`
-- compressed history is stored in `ChatSessionSummaryBlock`
-- reusable long-term facts are stored in `ChatLongTermMemory`
-- learner profiles live in `GlobalProfile` and `CourseProfile`
-- learning events and learning sessions feed back into profile/evaluation updates
-
-When changing personalization behavior, inspect `chat`, `profile`, and `evaluation` together rather than treating them as isolated modules.
+Unified response envelope: success `{"code": 0, "message": "ok", "data": ...}`; failure `code` is HTTP status × 100. Except register/login and health checks, all endpoints require `Authorization: Bearer <JWT>`.
 
 ## Persistence, Config, and Conventions
 
 ### Configuration
 
-Backend runtime configuration comes from `server/config.yaml`, not `.env`.
-Important groups: `app`, `database`, `jwt`, `agent` (`llm`, `vision`, `execution`, `context`), `search`, `paths`, `knowledge`, `memory`, `chat`, `evaluation`, `paths_config`, `resource`, `quiz`, `video`.
+Backend runtime configuration comes from `server/config.yaml` (gitignored; copy from `config.example.yaml`), not `.env`. Required: `database.url` (`mysql+aiomysql://...`), `jwt.secret_key`, `agent.llm` connection fields. MCP servers declared in `server/config/mcp.json`.
 
 ### Database and schema source of truth
 
-The backend uses MySQL via `aiomysql`.
+MySQL via `aiomysql`.
 
-`server/app/infra/models.py` is the single source of truth for schema. `init_db()` runs
-`SQLModel.metadata.create_all` at startup, which creates missing tables but **never alters
-existing ones** — after changing a column type or length, drop and recreate the database.
+`server/app/models.py` is the single source of truth for schema. `init_db()` runs `SQLModel.metadata.create_all` at startup — creates missing tables but never alters existing ones. After changing a column type or length, drop and recreate the database.
 
 MySQL-specific conventions:
-- Time columns use `UtcDateTime` (`server/app/infra/types.py`): stored as UTC `DATETIME(6)`,
-  read back as aware UTC, so Python-side arithmetic and comparisons keep working.
-- JSON columns use `sqlalchemy.JSON` and are not indexed — MySQL only indexes JSON through
-  generated columns on a JSON path.
+- Time columns use `UtcDateTime` (`server/app/infra/types.py`): stored as UTC `DATETIME(6)`, read back as aware UTC.
+- JSON columns use `sqlalchemy.JSON` and are not indexed — MySQL only indexes JSON through generated columns on a JSON path.
 - UUID primary keys are `String(36)` holding the standard hyphenated uuid string.
-- `pool_pre_ping` is intentionally off: SQLAlchemy 2.0.49's pymysql dialect calls `ping()`
-  without arguments on PyMySQL >= 1.1, while aiomysql's async adapter requires the
-  `reconnect` argument. `pool_recycle` handles stale connections instead.
+- `pool_pre_ping` is intentionally off: SQLAlchemy's pymysql dialect calls `ping()` without arguments on PyMySQL >= 1.1, while aiomysql's async adapter requires the `reconnect` argument. `pool_recycle` handles stale connections instead.
 
 ### Session and auth conventions
 
 Database session usage is intentionally split:
-- `get_session()` — FastAPI dependency injection for request handlers
+- `get_session()` — FastAPI dependency injection for request handlers (`server/app/db.py`)
 - `session_scope()` — background tasks / manual async context manager with commit/rollback handling
 
-Auth resolution in `server/app/auth/security.py` depends on the request-scoped `AsyncSession` from `get_session()`. Avoid swapping auth dependencies over to `session_scope()`.
+Auth resolution in `server/app/auth/security.py` depends on the request-scoped `AsyncSession` from `get_session()`. Avoid swapping auth dependencies over to `session_scope()`. Auth is JWT-based and checked against the `ActiveToken` whitelist table.
 
 ### Shared backend conventions
 
-- API responses use the `HttpResponse` envelope: `{code, message, data}`.
-- Auth is JWT-based and additionally checked against the `ActiveToken` whitelist table.
+- API responses use the `ok`/`fail` helpers in `server/app/response.py`, producing the `{code, message, data}` envelope.
 - Prompt loading is centralized and warmed during app startup.
-- LLM access through `get_llm()` singleton in `server/app/infra/llm.py`, uses OpenAI-compatible API.
+- LLM access through the LLM singleton; uses OpenAI-compatible API.
 - Chat uploads and generated working files live under paths derived from `server/config.yaml`.
 - Python code: 4-space indent, type hints, snake_case modules, Google Python Style Guide.
-- Frontend `.vue` files: `<script setup lang="ts">` only, no Options API.
-
-### Frontend conventions
-
-- Vue SFCs use `<script setup lang="ts">`.
-- Components and views are split by feature domain instead of a global component hierarchy.
-- Follow the existing local patterns in nearby files.
+- Frontend `.tsx` files: React functional components with hooks, TypeScript.
 
 ## Files worth reading first
 
-1. `README.md`
-2. `server/README.md`
-3. `src/app/router/routes.ts`
-4. `server/app/main.py`
-5. `server/app/routes.py`
-6. `server/app/chat/service.py`
-7. `server/app/resource/api.py`
-8. `server/app/resource/orchestrator.py`
-9. `server/app/path/api.py`
-10. `server/app/path/service.py`
-11. `server/app/infra/models.py`
-12. `server/app/infra/types.py`
+1. `README.md` — system-level dependencies and deployment overview
+2. `server/README.md` — backend system libraries, configuration, startup, API & test commands
+3. `server/app/main.py` — FastAPI app construction, lifespan, router mounting
+4. `server/app/db.py` — database session dependencies
+5. `server/app/auth/security.py` — JWT auth resolution
+6. `server/app/chat/api.py` — chat SSE entrypoint
+7. `server/app/chat/service.py` — chat service orchestration
+8. `server/app/response.py` — response envelope helpers
+9. `vite.config.ts` — frontend dev server, proxy, aliases
+10. `server/app/models.py` — database schema source of truth

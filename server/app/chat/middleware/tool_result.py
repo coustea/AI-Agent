@@ -18,7 +18,6 @@ from app.chat.model import (
     ModelOutputTruncatedError,
     ModelProtocolError,
 )
-from app.chat.workspace import UnsafePathError
 from app.logger import error_reason, log_exception
 
 # 子任务内部可恢复的模型异常：单个 Worker 失败不能作废其他并发任务的成果。
@@ -54,23 +53,15 @@ def format_tool_error(
         )
     elif isinstance(exc, MCPError):
         result = f"MCP 工具 {name} 执行失败：{str(exc).splitlines()[0][:400]}。检查参数与节点引用后修正调用。"
-    elif name in {"write_file", "append_file"} and isinstance(exc, OSError):
-        result = (
-            f"Write failed: {type(exc).__name__} (errno={exc.errno}): {str(exc)[:400]}. "
-            "The write result may be uncertain. Read the file tail before retrying; never blindly append again."
+    elif not (
+        isinstance(exc, (
+            ValidationError, ToolException, FileNotFoundError, PermissionError,
+            IsADirectoryError, NotADirectoryError, UnicodeError,
+        ))
+        or (
+            name in {"ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep"}
+            and isinstance(exc, ValueError)
         )
-    elif not isinstance(
-        exc,
-        (
-            ValidationError,
-            ToolException,
-            FileNotFoundError,
-            PermissionError,
-            IsADirectoryError,
-            NotADirectoryError,
-            UnsafePathError,
-            UnicodeError,
-        ),
     ):
         return None
     else:

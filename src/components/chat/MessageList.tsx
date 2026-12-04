@@ -81,7 +81,6 @@ function StreamingStatusPill({ calls }: { calls: ProgressEventData[] }) {
               {phaseLabel}
               {attemptLabel}
               {` · 已用时 ${formatElapsed(liveMs)}`}
-              {liveMs >= 60_000 && " · 调用仍在进行，可继续等待或停止"}
             </span>
           </div>
         );
@@ -272,10 +271,17 @@ const MessageRow = memo(function MessageRow({
             role="alert"
             className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/40 bg-destructive-subtle px-3.5 py-2.5 text-xs text-destructive"
           >
-            <span className="flex items-center gap-2">
-              <AlertCircle className="size-4 shrink-0" aria-hidden="true" />
-              <span>{msg.errorMessage}</span>
+            <span className="flex min-w-0 flex-1 items-start gap-2">
+              <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+              <span className="min-w-0 break-all whitespace-pre-wrap">{msg.errorMessage}</span>
             </span>
+            {msg.run_id && (
+              <span className="break-all text-muted-foreground">运行编号：{msg.run_id}</span>
+            )}
+            <CopyButton
+              text={`${msg.errorMessage}${msg.run_id ? `\n运行编号：${msg.run_id}` : ""}`}
+              label="复制错误信息"
+            />
             {isLastMessage && msg.retryable && hasPrevUser && !globalStreaming && (
               <Button
                 type="button"

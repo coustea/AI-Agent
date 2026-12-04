@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import subprocess
 from io import BytesIO
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -23,11 +24,32 @@ from app.chat.context import prepare_turn
 from app.chat.service import ChatService
 from app.chat.workspace import ChatPrincipal
 from app.models import Attachment
+from app.config import settings
 from tests.conftest import make_test_client, run_to_end
 from tests.test_chat_api_sse import ScriptAgent, login
 
 DATA = b"# original notes"
 SHA = hashlib.sha256(DATA).hexdigest()
+
+
+@pytest.mark.parametrize("max_bytes,expected_status", [(4, 400), (1024, 200)])
+async def test_attachment_limit_uses_application_config(
+    test_engine: Any, temp_roots: tuple[Path, Path], max_bytes: int, expected_status: int,
+) -> None:
+    """HTTP 读取和服务端校验共用应用配置，拒绝超限原件且不截断后成功保存。"""
+    agent = ScriptAgent()
+    agent.cfg = replace(settings, chat=replace(settings.chat, max_attachment_bytes=max_bytes))
+    async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
+        headers = await login(client)
+        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        response = await client.post(
+            "/api/v1/attachments", headers=headers,
+            data={"conversation_id": conv, "sha256": SHA}, files={"file": ("notes.md", DATA)},
+        )
+        assert response.status_code == expected_status
+        async with AsyncSession(test_engine) as session:
+            rows = (await session.exec(select(Attachment))).all()
+            assert len(rows) == (1 if expected_status == 200 else 0)
 
 
 def test_attachment_types_share_supported_extensions() -> None:
@@ -109,7 +131,7 @@ async def test_dedup_restore_and_parse_cache(
         attachments=[att],
         cfg=service.cfg,
     )
-    assert str(get_attachment_path(att, ws)) in str(prepared.messages[-1].content)
+    assert "/attachments/" + Path(att.stored).name in str(prepared.messages[-1].content)
     assert "已解析缓存" in str(prepared.messages[-1].content)
     assert len((await db_session.exec(select(Attachment))).all()) == 1
 
@@ -405,10 +427,10 @@ async def test_http_lookup_upload_and_history_download(
         ] == []
 
 
-async def test_nested_output_http_downloads(
+async def test_top_level_output_http_downloads(
     test_engine: Any, temp_roots: tuple[Path, Path]
 ) -> None:
-    """中文子目录与同名成品按路径下载，隐藏项、草稿和附件不会混入。"""
+    """只列举并按路径下载 output 顶层中文成品；嵌套工程、隐藏项、.temp、草稿和附件不会混入。"""
     async with make_test_client(
         agent=ScriptAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1]
     ) as client:
@@ -419,9 +441,11 @@ async def test_nested_output_http_downloads(
             row = await session.get(repo.Conversation, conv)
             directory = temp_roots[0] / row.user_id / conv
         for name in [
-            "output/第一份/报告.md",
-            "output/第二份/报告.md",
+            "output/学习报告.md",
+            "output/课程讲义.md",
+            "output/工程/index.html",
             "output/.hidden/raw.md",
+            ".temp/video/index.html",
             "attachments/原件.md",
             "script.cjs",
         ]:
@@ -431,7 +455,7 @@ async def test_nested_output_http_downloads(
         files = (await client.get(f"/api/v1/conversations/{conv}/outputs", headers=headers)).json()[
             "data"
         ]
-        assert {item["path"] for item in files} == {"第一份/报告.md", "第二份/报告.md"}
+        assert {item["path"] for item in files} == {"学习报告.md", "课程讲义.md"}
         assert len({item["download_url"] for item in files}) == 2
         for item in files:
             response = await client.get(item["download_url"], headers=headers)

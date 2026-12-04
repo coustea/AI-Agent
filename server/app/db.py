@@ -80,12 +80,6 @@ if not settings.db_url:
 engine: AsyncEngine = _create_engine(settings.db_url)
 
 
-def set_engine(new_engine: AsyncEngine) -> None:
-    """替换全局异步引擎（供测试注入内存数据库使用）。"""
-    global engine
-    engine = new_engine
-
-
 async def init_db() -> None:
     """验证数据库连通性并创建缺失的数据表。"""
     from app import models as _models  # noqa: F401
@@ -121,7 +115,5 @@ async def session_scope() -> AsyncGenerator[AsyncSession, None]:
             yield session
             await session.commit()
         except Exception:
-            if session.in_transaction():
-                await session.rollback()
-                logger.debug("数据库事务已回滚")
+            await session.rollback()
             raise

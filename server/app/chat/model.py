@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from contextlib import aclosing
-from contextvars import ContextVar
-from dataclasses import dataclass, field
 from functools import cache
 from typing import Any
 
@@ -23,25 +21,11 @@ from langchain_core.language_models import BaseChatModel, LanguageModelInput
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 from langchain_openai import ChatOpenAI
-from loguru import logger
 from pydantic import Field
 
 from app.chat.messages import REASONING_FIELDS, project_reasoning
 from app.config import AppSettings, ModelSettings
 
-
-@dataclass
-class _ToolIndex:
-    """记录单次物理请求内工具调用分片的归属，避免并行调用被错误合并。"""
-
-    open: int | None = None
-    by_id: dict[str, int] = field(default_factory=dict)
-    indices: set[int] = field(default_factory=set)
-    ambiguous: bool = False
-
-
-# 并发 Worker 各自持有独立序号状态，不能在模型实例上保存。
-_TOOL_INDEX: ContextVar[_ToolIndex | None] = ContextVar("tool_index", default=None)
 
 # Chat Completions 流的合法结束原因：缺少结束帧必须按残缺流处理。
 _FINISH_REASONS = frozenset({"stop", "tool_calls", "length", "content_filter", "function_call"})
@@ -65,10 +49,6 @@ class ModelProtocolError(RuntimeError):
     """模型流或工具调用协议不完整。"""
 
 
-class ModelCapabilityError(RuntimeError):
-    """配置声明的图片能力与实际服务不一致，重试不能恢复。"""
-
-
 def validate_model_response(message: AIMessage) -> None:
     """在执行工具或提交摘要前校验聚合响应。"""
     if message.response_metadata.get("finish_reason") == "length":
@@ -77,6 +57,9 @@ def validate_model_response(message: AIMessage) -> None:
         )
     if message.invalid_tool_calls:
         raise ModelProtocolError("模型返回了无法解析的工具调用")
+    ids = [call.get("id") for call in message.tool_calls]
+    if any(not call.get("id") or not call.get("name") for call in message.tool_calls) or len(ids) != len(set(ids)):
+        raise ModelProtocolError("模型返回了缺失或重复的工具调用标识")
 
 
 class ReasoningChatOpenAI(ChatOpenAI):
@@ -92,84 +75,38 @@ class ReasoningChatOpenAI(ChatOpenAI):
         **kwargs: Any,
     ) -> AsyncIterator[ChatGenerationChunk]:
         """流式调用模型并校验结束标记与原始工具参数。"""
-        chunks_received = 0
         finished = False
-        known_usage: dict[str, Any] | None = None
-        tool_arguments: dict[int, str] = {}
-        tool_names: dict[int, str] = {}
-        # 每次物理请求独占工具调用序号状态，并发 Worker 之间不共享。
-        index_state = _ToolIndex()
-        token = _TOOL_INDEX.set(index_state)
+        usage = None
+        arguments: dict[int, list[str]] = {}
         try:
-            async with aclosing(
-                super()._astream(messages, stop=stop, run_manager=run_manager, **kwargs)
-            ) as stream:
+            async with aclosing(super()._astream(messages, stop=stop, run_manager=run_manager, **kwargs)) as stream:
                 async for chunk in stream:
-                    chunks_received += 1
                     for call in chunk.message.tool_call_chunks:
                         index = call.get("index")
-                        if index is None:
-                            # 无归属的分片已由转换层标记为协议歧义，不并入其他调用。
-                            continue
-                        if call.get("name"):
-                            tool_names[index] = call["name"]
-                        fragment = call.get("args") or ""
-                        tool_arguments[index] = tool_arguments.get(index, "") + fragment
+                        if index is not None:
+                            arguments.setdefault(index, []).append(call.get("args") or "")
                     if chunk.message.usage_metadata is not None:
-                        known_usage = dict(chunk.message.usage_metadata)
-                    # LangChain 官方适配器把 finish_reason 写入 generation_info。
-                    finish = (chunk.generation_info or {}).get("finish_reason")
-                    if finish in _FINISH_REASONS:
-                        finished = True
+                        usage = dict(chunk.message.usage_metadata)
+                    finished |= (chunk.generation_info or {}).get("finish_reason") in _FINISH_REASONS
                     yield chunk
             if not finished:
-                error = ModelConnectionError(
-                    f"模型流未收到合法结束标记（model={self.model_name}, chunks_received={chunks_received}）"
-                )
-                error.chunks_received = chunks_received
-                if known_usage is not None:
-                    error.usage_metadata = known_usage
-                raise error
-            # 调试模式下只记录协议元数据，便于定位空参数与分片丢失，不输出参数正文。
-            streamed_tools = {
-                index: (tool_names.get(index, "?"), len(text))
-                for index, text in tool_arguments.items()
-            }
-            logger.debug(
-                "模型流结束 model={} chunks={} tools={}",
-                self.model_name, chunks_received, streamed_tools,
-            )
-            if index_state.ambiguous:
-                # 多个并行调用同时缺少 index 与 id 时无法判断分片归属，
-                # 静默合并会把参数写到错误的工具调用上并产生副作用。
-                raise ModelProtocolError(
-                    f"模型工具调用分片无法归属到唯一调用（model={self.model_name}, "
-                    f"calls={sorted(index_state.by_id.values())}）"
-                )
-            for arguments in tool_arguments.values():
-                # LangChain 流式解析会闭合残缺 JSON；执行前必须检查供应商原始参数。
+                raise ModelConnectionError(f"模型流未收到结束标记: {self.model_name}")
+            for fragments in arguments.values():
                 try:
-                    parsed = json.loads(arguments)
+                    parsed = json.loads("".join(fragments))
                 except json.JSONDecodeError as exc:
-                    raise ModelProtocolError(
-                        f"模型工具参数不是完整 JSON（{exc.msg}）"
-                    ) from exc
+                    raise ModelProtocolError("模型工具参数不是完整 JSON") from exc
                 if not isinstance(parsed, dict):
-                    raise ModelProtocolError("模型工具参数必须是完整 JSON 对象")
+                    raise ModelProtocolError("模型工具参数必须是 JSON 对象")
         except (httpx.TimeoutException, openai.APITimeoutError) as exc:
-            error = ModelTimeoutError(
-                f"模型请求超时 (model={self.model_name}, chunks_received={chunks_received})"
-            )
-            error.chunks_received = chunks_received
-            if known_usage is not None:
-                error.usage_metadata = known_usage
+            error = ModelTimeoutError(f"模型请求超时: {self.model_name}")
+            if usage is not None:
+                error.usage_metadata = usage
             raise error from exc
         except Exception as exc:
-            if known_usage is not None:
-                exc.usage_metadata = known_usage
+            if usage is not None:
+                exc.usage_metadata = usage
             raise
-        finally:
-            _TOOL_INDEX.reset(token)
 
     def _convert_chunk_to_generation_chunk(
         self,
@@ -177,66 +114,13 @@ class ReasoningChatOpenAI(ChatOpenAI):
         default_chunk_class: type[Any],
         base_generation_info: dict[str, Any] | None,
     ) -> ChatGenerationChunk | None:
-        """保留 `delta.reasoning_content`，并按 id 或唯一在途调用补齐缺失的工具序号。
-
-        部分供应商只在首帧给出 index，后续参数分片不带 index。缺失序号的分片若被整帧
-        丢弃会聚合出空参数，因此按以下顺序归属：调用 id → 唯一在途调用 → 标记歧义。
-        """
-        choices = chunk.get("choices") or chunk.get("chunk", {}).get("choices") or []
-        if choices:
-            delta = choices[0].get("delta") or {}
-            current = _TOOL_INDEX.get(None)
-            for raw_call in delta.get("tool_calls") or ():
-                # SDK 的 model_dump 会显式带上 `index: None`，必须按缺失处理。
-                index = raw_call.get("index")
-                call_id = raw_call.get("id")
-                if current is None:
-                    continue
-                if index is not None:
-                    current.open = index
-                    current.indices.add(index)
-                    if call_id:
-                        previous = current.by_id.get(call_id)
-                        other_ids = {
-                            known_id
-                            for known_id, known_index in current.by_id.items()
-                            if known_index == index and known_id != call_id
-                        }
-                        if (previous is not None and previous != index) or other_ids:
-                            current.ambiguous = True
-                        current.by_id[call_id] = index
-                    continue
-
-                if call_id and call_id in current.by_id:
-                    raw_call["index"] = current.by_id[call_id]
-                elif call_id:
-                    # 缺少 index 时，只有唯一尚未绑定 ID 的显式序号才可安全归属。
-                    unmatched = current.indices.difference(current.by_id.values())
-                    if len(unmatched) == 1:
-                        resolved = next(iter(unmatched))
-                    elif not unmatched:
-                        # 没有未绑定序号，说明这是一个新调用；分配未使用的序号。
-                        resolved = max(current.indices, default=-1) + 1
-                    else:
-                        current.ambiguous = True
-                        continue
-                    raw_call["index"] = resolved
-                    current.indices.add(resolved)
-                    current.by_id[call_id] = resolved
-                    current.open = resolved
-                elif len(current.indices) == 1:
-                    # 没有 id/index 的续片仅在本次请求只有一个调用时可安全归属。
-                    resolved = next(iter(current.indices))
-                    raw_call["index"] = resolved
-                    current.open = resolved
-                else:
-                    # 多个调用可能在途，缺少 id/index 的分片无法可靠归属。
-                    current.ambiguous = True
+        """保留同轮思考字段并标记模型来源标识。"""
         gen = super()._convert_chunk_to_generation_chunk(
             chunk, default_chunk_class, base_generation_info
         )
         if gen is None:
             return None
+        choices = chunk.get("choices") or chunk.get("chunk", {}).get("choices") or []
         if choices:
             delta = choices[0].get("delta") or {}
             for key in REASONING_FIELDS:
@@ -269,15 +153,10 @@ class ReasoningChatOpenAI(ChatOpenAI):
         stop: list[str] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """仅回传同轮工具思考，并统一使用供应商支持的 max_tokens 字段。"""
+        """仅回传同轮工具思考。"""
         messages = project_reasoning(self._convert_input(input_).to_messages(), self.model_source)
         # 先剥离历史思考，再让 SDK 转换图片、工具结果及正文块，以保留其标准编码。
         payload = super()._get_request_payload(messages, stop=stop, **kwargs)
-        # 当前支持的 Spark、DeepSeek 与 llama.cpp Chat Completions 均使用 max_tokens。
-        # LangChain 新版本可能将其转换为 max_completion_tokens，这里统一恢复为供应商字段。
-        limit = payload.pop("max_completion_tokens", None)
-        if limit is not None:
-            payload["max_tokens"] = limit
         for raw, msg in zip(payload["messages"], messages, strict=True):
             if isinstance(msg, AIMessage):
                 for key in REASONING_FIELDS:
@@ -290,7 +169,7 @@ def thinking_parameters(
     config: ModelSettings,
     enable_thinking: bool,
 ) -> dict[str, Any]:
-    """根据供应商和模型系列生成思考开关参数，不把供应商协议暴露给前端。"""
+    """生成供应商的思考开关参数。"""
     provider = config.provider
     if provider in {"spark", "deepseek"}:
         return {
@@ -298,6 +177,12 @@ def thinking_parameters(
                 "type": "enabled" if enable_thinking else "disabled",
             }
         }
+
+    if provider == "minimax":
+        template = {"thinking_mode": "enabled" if enable_thinking else "disabled"}
+        if enable_thinking:
+            template["reasoning_effort"] = config.reasoning_effort
+        return {"chat_template_kwargs": template}
 
     if provider == "llamacpp":
         name = config.model.lower().replace("_", "-")
@@ -308,6 +193,9 @@ def thinking_parameters(
         # 其他本地模板遵循 llama.cpp 的 reasoning_effort 约定；
         # none 关闭思考，其余值将思考强度交给模型模板决定。
         return {"reasoning_effort": config.reasoning_effort if enable_thinking else "none"}
+
+    if provider == "openai":
+        return {}
 
     raise ValueError(f"不支持的模型供应商: {provider}")
 
@@ -323,20 +211,16 @@ def configure_model_thinking(
         return model
 
     model_settings = cfg.agent.llm
-    return model.model_copy(
-        update={
-            "extra_body": thinking_parameters(
-                model_settings,
-                enable_thinking,
-            )
-        }
-    )
+    return model.model_copy(update={"extra_body": thinking_parameters(model_settings, enable_thinking)})
+
+
+def build_chat_model(cfg: AppSettings) -> ReasoningChatOpenAI | None:
+    """获取共享客户端；只使用模型配置作为缓存键。"""
+    return _build_model(cfg.agent.llm)
 
 
 @cache
-def build_chat_model(cfg: AppSettings) -> ReasoningChatOpenAI | None:
-    """按不可变配置缓存基础模型客户端，供 Agent 与文档规划按需复用。"""
-    config = cfg.agent.llm
+def _build_model(config: ModelSettings) -> ReasoningChatOpenAI | None:
     if not config.model:
         return None
 
@@ -345,12 +229,13 @@ def build_chat_model(cfg: AppSettings) -> ReasoningChatOpenAI | None:
         api_key=config.api_key,
         base_url=config.base_url.rstrip("/"),
         temperature=config.temperature,
-        max_tokens=config.max_output_tokens,
-        timeout=httpx.Timeout(config.timeout),
+        top_p=config.top_p,
+        timeout=config.timeout,
         max_retries=0,
+        use_responses_api=False,
+        max_tokens=config.max_output_tokens,
         streaming=True,
         stream_usage=True,
-        use_responses_api=False,
         # 缓存实例保持中性配置，各调用场景通过浅拷贝应用自己的思考开关。
         extra_body=thinking_parameters(config, False),
         model_source=config.source_id,

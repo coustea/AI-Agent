@@ -1,23 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  writeFileSync,
-  chmodSync,
-  rmSync,
-  existsSync,
-} from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, chmodSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import {
   parseFfmpegDurationBanner,
   ffprobeDuration,
+  resolveVoiceId,
+  resolveKokoroRuntime,
   synthesizeOne,
-  synthesizeHeygen,
-  synthResult,
-  pickProvider,
 } from "./tts.mjs";
 
 test("parseFfmpegDurationBanner reads ffmpeg's stderr Duration line", () => {
@@ -41,15 +32,6 @@ test("parseFfmpegDurationBanner returns NaN when there is no Duration line", () 
   assert.ok(Number.isNaN(parseFfmpegDurationBanner(undefined)));
 });
 
-// Regression for the actual bug: ffprobeDuration used to collapse "ffprobe
-// binary is missing" (ENOENT — the "essentials"-style Windows ffmpeg build
-// with no ffprobe.exe) and "file is genuinely unreadable" into the same NaN,
-// giving audio.mjs no way to tell "measure differently" from "give up".
-//
-// Builds an isolated PATH containing only a fake `ffmpeg` stub (no `ffprobe`
-// at all) so ffprobeDuration's spawnSync("ffprobe", ...) call ENOENTs for
-// real, then verifies it recovers the duration via the ffmpeg fallback
-// instead of returning NaN.
 test("ffprobeDuration falls back to ffmpeg when the ffprobe binary itself is missing", () => {
   const dir = mkdtempSync(join(tmpdir(), "tts-ffprobe-fallback-"));
   const fakeFfmpeg = join(dir, "ffmpeg");
@@ -72,7 +54,7 @@ test("ffprobeDuration returns NaN when neither ffprobe nor ffmpeg resolve", () =
   const dir = mkdtempSync(join(tmpdir(), "tts-no-binaries-"));
   const originalPath = process.env.PATH;
   try {
-    process.env.PATH = dir; // empty directory — nothing resolves
+    process.env.PATH = dir;
     assert.ok(Number.isNaN(ffprobeDuration("/does/not/matter.wav")));
   } finally {
     process.env.PATH = originalPath;
@@ -80,150 +62,187 @@ test("ffprobeDuration returns NaN when neither ffprobe nor ffmpeg resolve", () =
   }
 });
 
-test("synthesizeOne(elevenlabs) creates the output dir before writing", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "tts-el-mkdir-"));
-  const wavAbs = join(dir, "assets", "voice", "line-0.wav"); // nested, not yet created
-  const savedKey = process.env.ELEVENLABS_API_KEY;
-  try {
-    // Unset the key so the Python side fails fast — the mkdir must run before
-    // the spawn regardless, which is what this guards.
-    delete process.env.ELEVENLABS_API_KEY;
-    await synthesizeOne({
-      provider: "elevenlabs",
-      text: "hi",
-      voiceId: "v",
-      wavAbs,
-      hyperframesDir: dir,
-    });
-    assert.ok(existsSync(dirname(wavAbs)), "output directory should be created");
-  } finally {
-    if (savedKey === undefined) delete process.env.ELEVENLABS_API_KEY;
-    else process.env.ELEVENLABS_API_KEY = savedKey;
-    rmSync(dir, { recursive: true, force: true });
-  }
+test("resolveVoiceId defaults per language and honours an explicit voice", () => {
+  assert.equal(resolveVoiceId({ lang: "zh" }), "zf_001");
+  assert.equal(resolveVoiceId({ lang: "zh-CN" }), "zf_001");
+  assert.equal(resolveVoiceId({ lang: "en" }), "am_michael");
+  assert.equal(resolveVoiceId({ lang: "en", userVoice: "voice_custom" }), "voice_custom");
+  assert.throws(() => resolveVoiceId({ lang: "fr" }), /explicit --voice/);
 });
 
-test("synthesizeHeygen surfaces a thrown HTTP error (e.g. 402) instead of swallowing it", async () => {
-  const res = await synthesizeHeygen(
-    { text: "hi", voiceId: "v1", lang: "en", speed: 1, wavAbs: "/tmp/x.wav" },
-    {
-      heygenAuthHeaders: () => ({}),
-      heygenJSON: async () => {
-        throw new Error("HeyGen POST /voices/speech → HTTP 402\nplan_upgrade_required");
-      },
-    },
-  );
-  assert.equal(res.ok, false);
-  assert.match(res.error, /402/);
-  assert.match(res.error, /plan_upgrade_required/);
-});
-
-test("synthesizeHeygen surfaces a failed audio_url fetch with its status", async () => {
-  const res = await synthesizeHeygen(
-    { text: "hi", voiceId: "v1", lang: "en", speed: 1, wavAbs: "/tmp/x.wav" },
-    {
-      heygenAuthHeaders: () => ({}),
-      heygenJSON: async () => ({ data: { audio_url: "http://audio.example/x" } }),
-      fetch: async () => ({ ok: false, status: 403 }),
-    },
-  );
-  assert.equal(res.ok, false);
-  assert.match(res.error, /HTTP 403/);
-});
-
-test("synthesizeHeygen reports a missing audio_url", async () => {
-  const res = await synthesizeHeygen(
-    { text: "hi", voiceId: "v1", lang: "en", speed: 1, wavAbs: "/tmp/x.wav" },
-    { heygenAuthHeaders: () => ({}), heygenJSON: async () => ({}) },
-  );
-  assert.equal(res.ok, false);
-  assert.match(res.error, /no audio_url/);
-});
-
-test("synthesizeHeygen reports wav transcode failures", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "hf-tts-test-"));
-  try {
-    const res = await synthesizeHeygen(
-      { text: "hi", voiceId: "v1", lang: "en", speed: 1, wavAbs: join(dir, "voice.wav") },
-      {
-        heygenAuthHeaders: () => ({}),
-        heygenJSON: async () => ({ data: { audio_url: "http://audio.example/x" } }),
-        fetch: async () => ({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(0) }),
-        transcodeToWav: () => false,
-      },
-    );
-    assert.equal(res.ok, false);
-    assert.equal(res.error, "wav transcode failed (ffmpeg)");
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("synthResult names a non-zero subprocess exit", () => {
-  const res = synthResult({ status: 2 }, "/tmp/none.wav", "kokoro (npx hyperframes tts)");
-  assert.equal(res.ok, false);
-  assert.match(res.error, /kokoro .* exited with status 2/);
-});
-
-// Kokoro shells out to `npx hyperframes tts`; a fake npx on PATH records the argv
-// synthesizeOne really builds, so a dropped flag fails here. Windows runs npx via
-// node directly, so the stub never resolves there.
-async function kokoroArgv(options) {
-  const dir = mkdtempSync(join(tmpdir(), "tts-kokoro-argv-"));
+// A fake interpreter records the argv and creates the requested WAV, so a dropped
+// flag fails here.
+async function kokoroRun(options = {}, script = "") {
+  const dir = mkdtempSync(join(tmpdir(), "tts-kokoro-"));
   const argvLog = join(dir, "argv.txt");
-  writeFileSync(join(dir, "npx"), `#!/bin/sh\nprintf '%s\\n' "$@" > "${argvLog}"\n`);
-  chmodSync(join(dir, "npx"), 0o755);
-  const originalPath = process.env.PATH;
+  const skills = join(dir, "skills");
+  mkdirSync(join(skills, "kokoro-tts", "scripts"), { recursive: true });
+  writeFileSync(join(skills, "kokoro-tts", "scripts", "kokoro_tts.py"), "#!/bin/sh\nexit 0\n", {
+    mode: 0o755,
+  });
+  writeFileSync(
+    join(dir, "python"),
+    `#!/bin/sh\nprintf '%s\\n' "$@" > "${argvLog}"\nout=""\nwhile [ $# -gt 0 ]; do if [ "$1" = "--output" ]; then out="$2"; shift; fi; shift; done\n[ -n "$out" ] && mkdir -p "$(dirname "$out")" && : > "$out"\n${script}\n`,
+    { mode: 0o755 },
+  );
+  const saved = {
+    SERVER_PYTHON: process.env.SERVER_PYTHON,
+    SKILLS_DIR: process.env.SKILLS_DIR,
+  };
   try {
-    process.env.PATH = dir;
-    await synthesizeOne({
-      provider: "kokoro",
+    process.env.SERVER_PYTHON = join(dir, "python");
+    process.env.SKILLS_DIR = skills;
+    const result = await synthesizeOne({
       text: "hi",
       voiceId: "am_michael",
-      wavAbs: join(dir, "line-0.wav"),
+      wavAbs: join(dir, "assets", "voice", "line-0.wav"),
       hyperframesDir: dir,
       ...options,
     });
-    return readFileSync(argvLog, "utf8").trim().split("\n");
+    return { result, argv: readFileSync(argvLog, "utf8").trim().split("\n"), dir };
   } finally {
-    process.env.PATH = originalPath;
-    rmSync(dir, { recursive: true, force: true });
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 }
 
 test(
-  "synthesizeOne(kokoro) forwards a non-default speed to the CLI",
+  "synthesizeOne forwards the script, text, voice, speed and device to kokoro_tts.py",
   { skip: process.platform === "win32" },
   async () => {
-    const argv = await kokoroArgv({ speed: 0.8, lang: "es" });
-    assert.deepEqual(argv.slice(-4), ["--lang", "es", "--speed", "0.8"]);
+    const { result, argv, dir } = await kokoroRun({ speed: 0.8 });
+    try {
+      assert.deepEqual(result, { ok: true, words: null });
+      assert.match(argv[0], /kokoro_tts\.py$/);
+      assert.deepEqual(argv.slice(1), [
+        "--text",
+        "hi",
+        "--output",
+        "assets/voice/line-0.wav",
+        "--voice",
+        "am_michael",
+        "--speed",
+        "0.8",
+        "--device",
+        "auto",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   },
 );
 
 test(
-  "synthesizeOne(kokoro) leaves --speed off at the default",
+  "synthesizeOne always passes the default speed explicitly",
   { skip: process.platform === "win32" },
   async () => {
-    assert.ok(!(await kokoroArgv({})).includes("--speed"));
+    const { argv, dir } = await kokoroRun();
+    try {
+      assert.deepEqual(argv.slice(-4), ["--speed", "1", "--device", "auto"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   },
 );
 
-test("pickProvider heygen with an unreadable credentials path says to fix that path", () => {
-  const saved = ["HEYGEN_API_KEY", "HYPERFRAMES_API_KEY", "HEYGEN_CONFIG_DIR"].map((k) => [
-    k,
-    process.env[k],
-  ]);
-  const dir = mkdtempSync(join(tmpdir(), "tts-cred-"));
+test(
+  "synthesizeOne turns the printed segments into word timings",
+  { skip: process.platform === "win32" },
+  async () => {
+    const { result, dir } = await kokoroRun(
+      {},
+      `printf '%s\\n' '{"segments":[{"text":"你好。","start":0,"duration":0.6},{"text":"世界。","start":0.8,"duration":0.5}]}'`,
+    );
+    try {
+      assert.equal(result.ok, true);
+      assert.deepEqual(result.words, [
+        { text: "你好。", start: 0, end: 0.6 },
+        { text: "世界。", start: 0.8, end: 1.3 },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test("synthesizeOne reports a non-zero exit with the tail of the output", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tts-kokoro-fail-"));
+  const skills = join(dir, "skills");
+  mkdirSync(join(skills, "kokoro-tts", "scripts"), { recursive: true });
+  writeFileSync(join(skills, "kokoro-tts", "scripts", "kokoro_tts.py"), "#!/bin/sh\nexit 0\n");
+  writeFileSync(join(dir, "python"), "#!/bin/sh\necho 'KokoroError: model missing' 1>&2\nexit 3\n", {
+    mode: 0o755,
+  });
+  const saved = { SERVER_PYTHON: process.env.SERVER_PYTHON, SKILLS_DIR: process.env.SKILLS_DIR };
   try {
-    delete process.env.HEYGEN_API_KEY;
-    delete process.env.HYPERFRAMES_API_KEY;
-    process.env.HEYGEN_CONFIG_DIR = dir;
-    mkdirSync(join(dir, "credentials"));
-    assert.throws(() => pickProvider("heygen"), /fix or remove that path/);
+    process.env.SERVER_PYTHON = join(dir, "python");
+    process.env.SKILLS_DIR = skills;
+    const result = await synthesizeOne({
+      text: "hi",
+      voiceId: "zf_001",
+      wavAbs: join(dir, "line.wav"),
+      hyperframesDir: dir,
+    });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /kokoro_tts\.py failed \(3\)/);
+    assert.match(result.error, /model missing/);
   } finally {
-    for (const [k, v] of saved) {
-      if (v === undefined) delete process.env[k];
-      else process.env[k] = v;
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveKokoroRuntime derives bundled server paths and honors env overrides", () => {
+  const saved = { SERVER_PYTHON: process.env.SERVER_PYTHON, SKILLS_DIR: process.env.SKILLS_DIR };
+  try {
+    delete process.env.SERVER_PYTHON;
+    delete process.env.SKILLS_DIR;
+    const defaults = resolveKokoroRuntime();
+    assert.match(defaults.skillsDir, /server[\\/]\.agents[\\/]skills$/);
+    assert.match(
+      defaults.serverPython,
+      process.platform === "win32"
+        ? /server[\\/]\.venv[\\/]Scripts[\\/]python\.exe$/
+        : /server[\\/]\.venv[\\/]bin[\\/]python$/,
+    );
+
+    process.env.SERVER_PYTHON = "/custom/python";
+    process.env.SKILLS_DIR = "/custom/skills";
+    assert.deepEqual(resolveKokoroRuntime(), {
+      serverPython: "/custom/python",
+      skillsDir: "/custom/skills",
+    });
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test("synthesizeOne reports a missing kokoro_tts.py", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tts-kokoro-missing-"));
+  const saved = { SERVER_PYTHON: process.env.SERVER_PYTHON, SKILLS_DIR: process.env.SKILLS_DIR };
+  try {
+    process.env.SERVER_PYTHON = join(dir, "python");
+    process.env.SKILLS_DIR = join(dir, "skills");
+    const result = await synthesizeOne({
+      text: "hi",
+      voiceId: "zf_001",
+      wavAbs: join(dir, "line.wav"),
+      hyperframesDir: dir,
+    });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /kokoro_tts\.py not found/);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
     }
     rmSync(dir, { recursive: true, force: true });
   }

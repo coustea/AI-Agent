@@ -17,83 +17,56 @@ from app.chat.middleware.context import RequestContextEditingMiddleware, ToolHis
 from app.chat.middleware.filesystem import WorkspaceFilesystemMiddleware
 from app.chat.middleware.summary import build_summary_middleware
 from app.chat.middleware.tool_result import build_tool_error_middleware
-from app.chat.middleware.trace import (
-    ModelTraceMiddleware,
-    ToolTraceMiddleware,
-)
+from app.chat.middleware.trace import ModelTraceMiddleware, ToolTraceMiddleware
 from app.chat.model import RETRY_ERRORS
-from app.chat.prompt import join_blocks, load_prompt
-from app.chat.tools.vision import review
+from app.chat.prompt import build_execution_paths, join_blocks, load_prompt
+from app.chat.workspace import build_backend
+from app.chat.tools.search import web_search
 
 
 def build_explorer_agent(
     model: BaseChatModel,
     run_ctx: AgentRunContext,
-    *,
-    web_search: BaseTool | None = None,
-    paths: str,
 ) -> SubAgent:
     """使用本轮共享上下文创建只读检索智能体。"""
     cfg = run_ctx.cfg
+    execution = cfg.agent.execution
+    context = cfg.agent.context
     budget = cfg.agent.input_budget
     prompt = load_prompt("agents/explorer")
 
-    # Explorer 的文件工具只读；摘要归档写入会话工作区，但不访问长期记忆。
-    readonly_backend = run_ctx.backend.for_subagent(run_ctx.principal, readonly=True)
-    summary_backend = run_ctx.backend.for_subagent(run_ctx.principal, readonly=False)
-
-    tools: list[BaseTool] = [
-        item for item in (web_search, review if cfg.agent.vision.model else None)
-        if item is not None
-    ]
+    backend = build_backend(
+        run_ctx.principal, skills_dir=cfg.skills_dir,
+        shell_timeout=cfg.agent.execution.shell_timeout, role="explorer",
+    )
+    tools: list[BaseTool] = [web_search] if cfg.search.api_key else []
 
     middleware: list[AgentMiddleware] = [
         ModelCallLimitMiddleware(
-            run_limit=cfg.agent.execution.subagent_max_model_calls,
+            run_limit=execution.subagent_max_model_calls,
             exit_behavior="error",
         ),
-        ToolTraceMiddleware(
-            "explorer",
-            result=run_ctx.result,
-            principal=run_ctx.principal,
-        ),
+        ToolTraceMiddleware("explorer", result=run_ctx.result, principal=run_ctx.principal),
         build_tool_error_middleware(),
         WorkspaceFilesystemMiddleware(
-            backend=readonly_backend,
-            tool_token_limit_before_evict=cfg.agent.context.tool_result_tokens,
-            readonly=True,
+            backend=backend,
+            role="explorer",
+            max_execute_timeout=execution.shell_timeout,
+            tool_token_limit_before_evict=context.tool_result_tokens,
         ),
-        # 先成批清理工具历史（保护提示缓存），再执行滚动摘要。
-        RequestContextEditingMiddleware(
-            edits=[
-                ToolHistoryEdit(
-                    trigger=max(1, int(budget * cfg.agent.context.tool_clear_ratio)),
-                    clear_at_least=max(
-                        2048,
-                        int(budget * cfg.agent.context.tool_clear_min_ratio),
-                    ),
-                    keep=cfg.agent.context.tool_results_keep,
-                    clear_tool_inputs=True,
-                )
-            ],
-        ),
-        build_summary_middleware(
-            model,
-            name="explorer",
-            backend=summary_backend,
-            cfg=cfg,
-        ),
+        RequestContextEditingMiddleware(edits=[ToolHistoryEdit(
+            trigger=max(1, int(budget * context.tool_clear_ratio)),
+            clear_at_least=max(1, int(budget * context.tool_clear_min_ratio)),
+            keep=context.tool_results_keep,
+            clear_tool_inputs=True,
+        )]),
+        build_summary_middleware(model, name="explorer", backend=backend, cfg=cfg),
         ModelRetryMiddleware(
-            max_retries=cfg.agent.execution.model_retries,
+            max_retries=execution.model_retries,
             retry_on=RETRY_ERRORS,
             on_failure="error",
         ),
-        ModelTraceMiddleware(
-            "explorer",
-            result=run_ctx.result,
-            principal=run_ctx.principal,
-            cfg=cfg,
-        ),
+        ModelTraceMiddleware("explorer", result=run_ctx.result, principal=run_ctx.principal, cfg=cfg),
         ModelRefusalMiddleware(),
     ]
 
@@ -101,7 +74,7 @@ def build_explorer_agent(
         "name": prompt.name,
         "description": prompt.description,
         "model": model,
-        "system_prompt": join_blocks(prompt.body, paths),
+        "system_prompt": join_blocks(prompt.body, build_execution_paths(run_ctx.principal, cfg)),
         "tools": tools,
         "middleware": middleware,
     }

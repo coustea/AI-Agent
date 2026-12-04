@@ -26,17 +26,22 @@ from app.chat.messages import (
     validate_messages,
 )
 from app.chat.middleware.summary import effective_messages
-from app.chat.model import ModelCapabilityError, ModelOutputTruncatedError, ModelProtocolError
+from app.chat.model import ModelOutputTruncatedError, ModelProtocolError
 from app.chat.schemas import AgentEvent, RunResult
-from app.chat.workspace import ChatPrincipal, ExecutionUnavailableError
+from app.chat.workspace import ChatPrincipal
 from app.config import AppSettings
+from app.logger import error_reason, redact_log
+
+
+def _error_detail(exc: BaseException) -> str:
+    """提取并脱敏底层异常原因，超长时截断保留头部关键信息。"""
+    detail = redact_log(error_reason(exc))
+    return detail if len(detail) <= 1200 else detail[:1200] + "…"
 
 
 def format_run_error(exc: BaseException) -> tuple[str, bool]:
-    """将底层异常转换为面向用户的脱敏提示及重试建议。"""
+    """将底层异常转换为保留真实原因且已脱敏的用户提示及重试建议。"""
     if isinstance(exc, ContextDataError):
-        return str(exc), False
-    if isinstance(exc, ModelCapabilityError):
         return str(exc), False
     if isinstance(exc, ModelCallLimitExceededError):
         return (
@@ -45,23 +50,26 @@ def format_run_error(exc: BaseException) -> tuple[str, bool]:
         )
     if isinstance(exc, GraphRecursionError):
         return "已达到本轮图执行步骤保护上限，已有文件保留在工作区", False
-    if isinstance(exc, ExecutionUnavailableError):
-        return "执行环境不可用，请检查 Bash 和进程清理能力；已有文件保留在工作区", False
-    if isinstance(exc, ModelTimeoutError):
-        return "模型请求超时，已有文件保留，可重试继续任务", True
-    if isinstance(exc, asyncio.TimeoutError):
-        return "操作等待超时，已有文件保留，可重试继续任务", True
     if isinstance(exc, asyncio.CancelledError):
         return "生成已取消", False
+    detail = _error_detail(exc)
+    if isinstance(exc, ModelTimeoutError):
+        return f"模型请求超时：{detail}", True
+    if isinstance(exc, asyncio.TimeoutError):
+        return f"操作等待超时：{detail}", True
     if isinstance(exc, ContextOverflowError):
-        return "当前输入超过模型上下文预算，请减少本轮输入", False
+        return f"当前输入超过模型上下文预算：{detail}", False
     if isinstance(exc, ModelOutputTruncatedError):
-        return "模型输出达到上限被截断，已有文件保留；请缩小本次输出范围后继续", True
+        return f"模型输出达到上限被截断：{detail}", True
     if isinstance(exc, ModelProtocolError):
-        return "模型返回的工具调用协议不完整，已有文件保留，可重试继续任务", True
-    if isinstance(exc, (ModelAPIError, ModelConnectionError, ModelRateLimitError)):
-        return "上游模型服务暂时不可用，请重试", True
-    return "生成失败，请稍后重试", False
+        return f"模型返回的工具调用协议不完整：{detail}", True
+    if isinstance(exc, ModelRateLimitError):
+        return f"模型请求触发限流：{detail}", True
+    if isinstance(exc, ModelConnectionError):
+        return f"模型连接失败：{detail}", True
+    if isinstance(exc, ModelAPIError):
+        return f"模型接口报错：{detail}", True
+    return f"生成失败：{detail}", False
 
 
 def cached_tokens(usage: dict[str, object]) -> int:

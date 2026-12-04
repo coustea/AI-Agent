@@ -1,120 +1,74 @@
 ---
 name: modern-diagram
-description: 现代 UI 设计级图解说明指南，教导 Agent 输出现代工业级矢量图解（SVG / 协议报文网格 / 系统架构图 / 内存排布 / 数据流向），包含即拿即用的纯 SVG 计算机图标库与精密排版规范。
+description: 全领域教学与工程图解说明指南。指导 Agent 根据概念结构选择原生 SVG（主力）、Mermaid 轻量拓扑或独立交互式 HTML/SVG 产物，覆盖系统架构、流程闭环、时序泳道、协议帧、内存与指针数据结构、概念对比、象限层级、时间线路线图、AI 与数理原理示意。不用于统计数据图表（交由 antv_chart MCP）、可编辑白板（excalidraw-diagram）或商业信息长图（antv-infographic）。
 ---
 
-# Modern Diagram & Architecture Visualizer Skill
+# Modern Diagram：全领域图解说明技能
 
-本技能旨在为面向计算机学科与现代工程领域的 AI 导师与智能体，建立一套**高质量、现代化、无需外部运行时依赖的原生矢量图解输出体系**。
+本技能用于将抽象知识、工程架构、数据流转、协议格式、对比关系与学科原理解构为**高清晰度、可直接渲染、构图即语义**的教学与工程图解。
 
----
-
-## 1. 核心定位与技术决策矩阵
-
-在面对用户的图解需求时，遵循以下决策树选择最佳输出形态：
-
-```
-用户的图解需求
-│
-├── 纯简单逻辑判断 / 状态转移（< 6 个节点）──> 使用 Mermaid 代码块（flowchart / stateDiagram）
-│
-└── 具备以下任一特征 ──> 必须使用原生 ```svg 代码块输出高保真图解：
-    ├── ① 协议报文 / 帧结构（需要 0~31 位偏移量刻度标尺、细分位段、标志位）
-    ├── ② 复杂系统架构 / 微服务拓扑（需要分层容器、立体卡片、服务图标、流动箭头）
-    ├── ③ 操作系统内存分布 / 虚拟地址空间（需要堆栈生长方向、内存基地址标注）
-    ├── ④ 复杂数据结构与指针（带有平滑三次贝塞尔曲线的指针指向、复合节点）
-    └── ⑤ 用户明确要求"精美"、"高颜值"、"现代化 UI"、"架构图"
-```
+> **渐进加载约束**：本技能挂载在虚拟路径 `/skills/modern-diagram/`。根据下表决策后，仅用 `read_file` 按需读取本次制图所需的 **1~2 个参考文件**，切勿预读全部参考文档。
 
 ---
 
-## 2. 现代 UI 设计黄金法则（Modern Visual Standards）
+## 1. 系统内绘图工具分工边界
 
-大模型手绘 SVG 最常犯的错误是**“线条生硬直角、颜色过度饱和刺眼、缺少呼吸感、字体粗暴”**。必须严格遵守以下五大设计规范：
+在开始画图前，先确认是否属于本技能职责：
 
-### ① 调色系统与无外框原则：采用现代低饱和搭配（Tailwind Zinc / Slate + Accent）
-* **无多余外框原则（重要）**：对比图、架构图、协议帧图直接排布主体模块与分栏，画布本身保持透明且**严禁在最外层绘制包裹整张画布的描边大矩形框（如 `<rect x="0" y="0" width="W" height="H" stroke=...>`）**，避免与前端展台形成"边框套边框"；
-* **卡片与局部背景**：
-  * 主卡片：纯白 `#ffffff` 或极浅灰白 `#f8fafc` 搭配软阴影与纤细微边框 `stroke="#e2e8f0"`，选中或重点区域使用 `stroke="#818cf8"` 或 `stroke="#93c5fd"`；线条粗细控制在 `1.25` ~ `1.75px`；
-  * 强调区域：浅色色相（如 Indigo 浅底 `#e0e7ff`、Emerald 浅底 `#ecfdf5`、Sky 浅底 `#f0f9ff`、Amber 浅底 `#fef3c7`）；
-  * **严禁**使用纯红 (`#ff0000`)、纯绿 (`#00ff00`)、纯蓝 (`#0000ff`)、纯黑粗边框。
-
-### ② 视觉层次与柔和阴影（Depth & Drop Shadows）
-在 `<svg><defs>` 中定义现代软阴影滤镜，避免扁平死板：
-```xml
-<defs>
-  <filter id="softShadow" x="-10%" y="-10%" width="125%" height="125%">
-    <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#0f172a" flood-opacity="0.06"/>
-  </filter>
-</defs>
-```
-
-### ③ 几何与圆角规范
-* 大容器外框：`rx="12"` 或 `rx="14"`；
-* 内部组件卡片：`rx="8"` 或 `rx="10"`；
-* 状态胶囊标签：`rx="9999"`（纯圆角胶囊）；
-* 报文字段格：`rx="4"`（微圆角）。
-
-### ④ 字体与排版层级（Typography Hierarchy）
-* 根字体统一指定：`font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"`；
-* 代码与十六进制地址指定：`font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"`；
-* **标题文字**：`font-size="13"` ~ `14`，`font-weight="600"`，`fill="#0f172a"`；
-* **副标题 / 说明**：`font-size="10"` ~ `11`，`font-weight="normal"`，`fill="#64748b"`；
-* **标尺刻度与微标注**：`font-size="9"` ~ `10`，`fill="#94a3b8"`。
-
-### ⑤ 连接线与流向（Fluid Connectors）
-* 严禁生硬直角折线，优先使用三次贝塞尔曲线：
-  `d="M x1 y1 C cx1 cy1, cx2 cy2, x2 y2"`
-* 连线末端配上精细箭头：
-  ```xml
-  <marker id="arrow" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-    <path d="M 0 1 L 8 5 L 0 9 z" fill="#64748b"/>
-  </marker>
-  ```
+| 工具 / 技能 | 核心定位 | 何时选用 | 触发路径 / 方式 |
+| :--- | :--- | :--- | :--- |
+| **`modern-diagram`（本技能）** | **知识图解与原理可视化** | 架构、流程、时序、状态、协议、内存、数据结构、概念对比、象限权衡、层级模型、路线图、AI/数理示意图 | 内联 ` ```svg ` / ` ```mermaid `，或导出 `/output/*.svg`、`/output/*.html` |
+| **`antv_chart` MCP 工具** | **统计数据图表** | 柱状图、折线图、饼图、散点图、雷达图、漏斗图、面积图、热力图、词云、数值仪表盘 | 直接调用 MCP 工具（若 Tutor 未直连则委派 Worker 调用） |
+| **`excalidraw-diagram`** | **手绘/可编辑白板源文件** | 用户明确要求生成可拖拽二次编辑的 `.excalidraw` 文件 | 读取 `/skills/excalidraw-diagram/SKILL.md` |
+| **`antv-infographic`** | **信息长图与榜单海报** | 用户明确要求生成宣传/汇报式 Infographic HTML 长图 | 读取 `/skills/antv-infographic/SKILL.md` |
 
 ---
 
-## 3. 图标嵌入规范
+## 2. 全类型图解 × 最佳载体决策矩阵
 
-图解中切忌只有纯文字方框。组件卡片必须在标题左侧放置标准 24x24 矢量微图标。
-详见参考文档：[icon_library.md](references/icon_library.md)
+打破“只用 Mermaid 源码画框连线”的限制——当需要精密对齐、分层容器、曲线指针、物理/数学标注或高审美信息密度时，**优先使用原生 ` ```svg `**；仅当结构规整且节点精简时用 ` ```mermaid ` 快绘。
 
-典型图标类型：
-- **服务器 / 算力节点**：`references/icon_library.md#1-服务器与计算节点`
-- **数据库 / 持久层**：`references/icon_library.md#2-数据库与存储`
-- **云 / 网关网络**：`references/icon_library.md#3-云与网络服务`
-- **客户端 / 浏览器**：`references/icon_library.md#4-客户端与浏览器`
-- **消息队列 / 管道**：`references/icon_library.md#5-消息队列与流管道`
-- **鉴权 / 锁安全**：`references/icon_library.md#6-安全鉴权与锁`
-- **CPU / 寄存器**：`references/icon_library.md#7-cpu--核心处理器`
-- **内存 / 缓存**：`references/icon_library.md#8-内存与缓存`
+| 图解场景 | 推荐载体 | 必读参考文件（`read_file` 虚拟路径） |
+| :--- | :--- | :--- |
+| **系统架构 / 微服务 / 多 Agent 编排 / 流水线与反馈闭环 / 复杂时序泳道** | ` ```svg ` | `/skills/modern-diagram/references/architecture_and_flow.md` |
+| **网络协议报文（位标尺）/ 内存地址空间 / 栈帧 / 链表・树・哈希・图指针** | ` ```svg ` | `/skills/modern-diagram/references/structures_and_protocols.md` |
+| **A vs B 对比 / 2×2 概念象限与权衡 / 金字塔与同心圆层级 / 时间线路线图 / 知识树** | ` ```svg ` | `/skills/modern-diagram/references/concepts_and_comparison.md` |
+| **AI 神经网络（Attention / RAG）/ 数学几何与函数定性示意 / 物理受力光路电路 / 生化机制** | ` ```svg ` | `/skills/modern-diagram/references/science_and_interactive.md` |
+| **标准拓扑快绘（≤ 8~10 节点的流程图、状态机、简明时序、ER 图、类图、Git 分支）** | ` ```mermaid ` | `/skills/modern-diagram/references/architecture_and_flow.md`（第 4 节） |
+| **用户要求导出文件，或需要滑块调参 / 单步推演 / 交互演示** | `/output/*.svg` 或 `/output/*.html` | `/skills/modern-diagram/references/science_and_interactive.md`（第 3 节） |
 
----
+> **目录隔离**：导出成品文件统一写入 `/output/` 顶层；绘制过程中的草稿、转换脚本或中间文件放入 `/.temp/diagrams/`，不要放入 `/output/`。
 
-## 4. 专项计算机领域实战参考
-
-根据具体讲解主题，按需阅读以下专项目录与模板：
-
-1. **计算机网络协议报文（TCP/IP、以太网、TLS、HTTP/2 帧）**：
-   * 查阅 [references/protocol_frames.md](references/protocol_frames.md)
-   * 包含：0~31 位刻度标尺、标志位胶囊高亮、自动换行与字节对齐。
-2. **分布式系统与微服务架构（网关、服务集群、缓存中间件、数据库）**：
-   * 查阅 [references/system_architecture.md](references/system_architecture.md)
-   * 包含：多层系统泳道、贝塞尔发散/收敛流向、服务状态徽章。
-3. **操作系统与内存管理（虚拟地址空间、堆栈生长、指针与数据结构）**：
-   * 查阅 [references/memory_and_pointers.md](references/memory_and_pointers.md)
-   * 包含：高低地址刻度、内存分段着色、链表与树节点贝塞尔指针指向。
+通用设计规范按需查阅：
+- **配色系统、`<defs>` 阴影箭头模板、中文防截断公式**：`/skills/modern-diagram/references/visual_system.md`
+- **20 个纯 SVG 24×24 微图标库（架构/通用/学科）**：`/skills/modern-diagram/references/icon_library.md`
 
 ---
 
-## 5. 输出格式与质量校验清单
+## 3. 核心设计原则与 SVG 渲染安全红线
 
-当输出 SVG 图解时，必须自我校验以下 6 项标准：
+### ① 构图即语义（Visual Isomorphism）
+- **结构服从概念**：对比用左右双栏、演进用时间主干轴、循环用闭环回流、层级用嵌套或金字塔、指针用三次贝塞尔曲线。
+- **拒绝“万物皆方框”**：标题、标注、协议名、树枝文本优先自由排版；只对独立实体、分组边界或箭头端点加容器，留白本身就是视觉层级。
 
-* [ ] 是否包裹在标准的 ```` ```svg ```` 代码块中？
-* [ ] 是否包含 `viewBox="0 0 W H"` 且 `width="100%"`，杜绝写死固定像素宽度？
-* [ ] 是否避免在 SVG 最外层再套全画布外框矩形，保持构图呼吸感？
-* [ ] 是否在 `<defs>` 中声明了阴影滤镜 (`softShadow`) 与平滑箭头 (`arrow`)？
-* [ ] 关键卡片是否附带了 24x24 矢量微图标（避免纯白秃方框）？
-* [ ] 颜色是否符合 Tailwind 柔和调色体系（无刺眼荧光纯色）？
-* [ ] 图表下方是否有 1~2 句话点出图解的核心关键逻辑（图文互补，不重复长篇废话）？
+### ② 暖白陶土协调审美与无外框原则
+- **透明画布与无全画布外框（重要）**：直接排布主体模块与区域背景，画布底色保持透明，**严禁在最外层绘制包裹整张画布的大矩形描边边框（如 `<rect x="0" y="0" width="W" height="H" stroke=...>`）**，避免与聊天消息气泡/暗色模式暖白底板产生“边框套边框”。
+- **克制低饱和配色**：以暖灰（`#1A1917` / `#66635C` / `#E5E3DC`）为骨架，赤陶（`#B54B2A` / `#FBF0EC`）、静谧蓝（`#244F7A` / `#F1F6FA`）、鼠尾草绿（`#2D6A4F` / `#EEF7F2`）、暖琥珀（`#8A5309` / `#FBF6EA`）与柔靛紫（`#5B4B8A` / `#F4F1FA`）做语义区分；禁止 `#ff0000` / `#00ff00` / `#0000ff` 等高饱和刺眼纯色。
+
+### ③ 前端 `SvgDiagramBlock` 渲染安全红线（极易踩坑）
+本平台前端将 ` ```svg ` 代码块转为 Blob URL 后通过 `<img src="blob:...">` 独立文档隔离渲染，因此 **任何 XML 语法或外部依赖错误都会导致整张图完全白屏**：
+1. **根标签必须声明完整**：`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 W H" width="100%">`（勿写死像素 `width` 导致溢出，且 `viewBox` 四周留白 ≥ `20px` 防止 `feDropShadow` 被裁切）。
+2. **严格 XML 转义**：`<text>` 正文与属性值中的 `&` 必须写成 `&amp;`，`<` / `>` 必须写成 `&lt;` / `&gt;`；所有属性必须使用双引号；空元素必须标准自闭合 `/>`。
+3. **绝对纯净无外链**：严禁在 SVG 内使用 `var(--...)` CSS 变量、`<script>`、外链字体/图片（`<image href="http...">`）或复杂 `<foreignObject>` HTML 嵌套。
+4. **中文防溢出与防压线**：中文单字宽约 `fontSize × 1.0`，英文/数字约 `fontSize × 0.6`，卡片宽度至少比最长单行文本多出 `32px`；长文本用 `<tspan x="..." dy="16">` 显式换行；连线上的文字标签务必垫白底/浅底胶囊矩形遮挡穿过的线段。
+
+---
+
+## 4. 交付前质量自检清单
+
+输出图解前逐项核对：
+- [ ] **载体匹配**：未用静态图强行替代统计图表（统计数据交 `antv_chart`），也未把复杂布局硬塞进受限的 Mermaid 语法。
+- [ ] **XML 与根属性完整**：含 `xmlns="http://www.w3.org/2000/svg"` 与 `viewBox`，无未转义 `&`/`<`/`>`、无 `var(--...)`、无 `<script>` 与外链资源。
+- [ ] **无全画布外框**：最外层无整图边框矩形，四周留有 `20px` 以上呼吸空间与阴影安全边距。
+- [ ] **排版清晰不重叠**：文字未超出矩形框，连线标签带底色遮罩，关键组件卡片配有微图标或语义形状。
+- [ ] **图文互补**：图解下方用 **1~2 句精炼文字**点明核心因果、数据流向或结论，不复述图内全部文字。

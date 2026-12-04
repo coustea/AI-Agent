@@ -160,7 +160,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
+  <script src="./assets/vendor/gsap.min.js"></script>
   <style>
     @font-face { font-family: "PingFang SC"; src: local("PingFang SC"); }
     :root { /* 粘贴所选主题的 Token */ }

@@ -14,7 +14,19 @@ export default function OfficePreview({ file }: { file: File }) {
     () => ({
       theme: dark ? ("dark" as const) : ("light" as const),
       locale: "zh-CN" as const,
-      toolbar: { position: "bottom-right" as const },
+      toolbar: {
+        position: "top-center" as const,
+        download: false,
+        theme: false,
+        exportHtml: false,
+        print: false,
+        zoom: true,
+        search: true,
+      },
+      ui: {
+        density: "compact" as const,
+        surfaceBackground: dark ? "#131312" : "#F3F2EE",
+      },
     }),
     [dark],
   );

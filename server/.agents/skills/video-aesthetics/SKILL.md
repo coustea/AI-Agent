@@ -5,6 +5,8 @@ description: FrameForge 计算机教学视频的视觉系统。规划分镜选�
 
 # Video Aesthetics
 
+固定画面技术为 HTML/CSS/SVG + GSAP；渲染使用 HyperFrames，音频与交付使用 `/media-use`。GSAP 从本地预装 CLI 的 vendor 复制，见 [项目管线](../media-use/audio/references/pipeline.md#本地-gsap)，不临时下载其他库。
+
 FrameForge 把一句话的计算机知识点做成 30–90 秒的动画讲解，观众是正在学数据结构、操作系统、计算机网络、分布式系统的学生。本技能规定这类视频**长什么样、怎么动**，所有数值都可直接落进代码。
 
 > 阅读顺序：`plan` 阶段读本文件第 1–7 节即可；`code` 阶段再读 `references/themes.md`（所选主题的 Token 与舞台模板）和 `references/motion-cookbook.md`（GSAP/SVG 配方）。用户明确指定的配色或风格永远优先。

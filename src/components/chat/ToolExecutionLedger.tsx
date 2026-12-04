@@ -9,7 +9,6 @@ import {
   CircleAlert,
   Eye,
   FileCode2,
-  FilePen,
   FilePlus2,
   FileText,
   FolderOpen,
@@ -40,7 +39,6 @@ const TOOL_META: Record<string, ToolMeta> = {
   execute: { shortName: "Bash", verb: "运行命令", icon: Terminal },
   read_file: { shortName: "Read", verb: "读取文件", icon: FileText },
   write_file: { shortName: "Write", verb: "创建文件", icon: FilePlus2 },
-  append_file: { shortName: "Append", verb: "追加文件", icon: FilePen },
   edit_file: { shortName: "Edit", verb: "编辑文件", icon: FileCode2 },
   delete: { shortName: "Delete", verb: "删除文件", icon: Trash2 },
   ls: { shortName: "List", verb: "浏览目录", icon: FolderOpen },
@@ -81,7 +79,7 @@ function extractTargetSummary(name: string, rawArgs?: Record<string, unknown>): 
   if (name === "read_file" || name === "edit_file" || name === "delete") {
     return pickStringField(obj, "file_path", "path");
   }
-  if (name === "write_file" || name === "append_file") {
+  if (name === "write_file") {
     const filePath = pickStringField(obj, "file_path", "path");
     const sizeHint =
       typeof obj.bytes === "number"

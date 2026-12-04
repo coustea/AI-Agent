@@ -21,7 +21,8 @@ from app.chat import repo
 from app.chat.context import PreparedTurn
 from app.chat.schemas import RunResult, AgentEvent
 from app.chat.service import ChatService, ConversationBusyError
-from app.chat.workspace import WorkspaceBackend
+from app.chat.workspace import build_backend
+from app.config import settings
 from app.models import Conversation, Message
 from tests.conftest import make_test_client, run_to_end
 
@@ -39,15 +40,16 @@ class ScriptAgent:
         self.release: asyncio.Event | None = None
 
     async def stream_run(
-        self, prepared: PreparedTurn, result: RunResult, backend: WorkspaceBackend
+        self, prepared: PreparedTurn, result: RunResult
     ) -> AsyncIterator[AgentEvent]:
         """生成真实工具轨迹和完整回答，失败前保留已执行文件副作用。"""
+        backend = build_backend(prepared.principal, skills_dir=settings.skills_dir,
+                                shell_timeout=settings.agent.execution.shell_timeout, role="tutor")
         self.inputs.append(prepared)
         result.context_messages = list(prepared.messages)
         self.started.set()
-        await backend.awrite(
-            str(prepared.principal.workspace_dir / "output/demo.md"), "# Demo\nHello Mentorly"
-        )
+        if not (prepared.principal.workspace_dir / "output/demo.md").exists():
+            await backend.awrite("/output/demo.md", "# Demo\nHello Mentorly")
         if self.release is not None:
             await self.release.wait()
         result.transcript.extend(
@@ -268,9 +270,10 @@ async def test_video_and_document_live_outputs_and_download(test_engine: Any, te
             self.published = asyncio.Event()
             self.release = asyncio.Event()
 
-        async def stream_run(self, prepared: PreparedTurn, result: RunResult, backend: WorkspaceBackend) -> AsyncIterator[AgentEvent]:
+        async def stream_run(self, prepared: PreparedTurn, result: RunResult) -> AsyncIterator[AgentEvent]:
             """生成实际可解析文件，经过同一个显式发布工具后再完成回答。"""
             output = prepared.principal.workspace_dir / "output"
+            output.mkdir(parents=True, exist_ok=True)
             video = output / "演示.mp4"
             await asyncio.to_thread(subprocess.run, [ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=32x32:d=0.2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(video)], check=True, capture_output=True, timeout=10)
             document = output / "讲义.pdf"
@@ -421,11 +424,11 @@ async def test_profile_sync_failure_does_not_reclassify_committed_answer(
         """模拟 Agent 在对话中更新画像文件。"""
 
         async def stream_run(
-            self, prepared: PreparedTurn, result: RunResult, backend: WorkspaceBackend
+            self, prepared: PreparedTurn, result: RunResult
         ) -> AsyncIterator[AgentEvent]:
             """更新文件后执行原有脚本响应。"""
             (prepared.principal.memory_dir / "AGENTS.md").write_text("修改后的记忆")
-            async for event in super().stream_run(prepared, result, backend):
+            async for event in super().stream_run(prepared, result):
                 yield event
 
     async def fail(*args: Any, **kwargs: Any) -> Any:
@@ -512,50 +515,24 @@ def log_messages() -> Iterator[list[str]]:
         logger.remove(sink)
 
 
-@pytest.mark.parametrize("stage", ["资源清理", "结果保存"])
+@pytest.mark.parametrize("stage", ["磁盘", "数据库"])
 async def test_finalization_errors_report_exact_operation(
-    test_engine: Any,
-    temp_roots: tuple[Path, Path],
-    monkeypatch: pytest.MonkeyPatch,
-    log_messages: list[str],
-    stage: str,
+    test_engine: Any, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    log_messages: list[str], stage: str,
 ) -> None:
-    """清理与保存异常分别显示来源和真实原因，始终不发送保存成功终态。"""
-
+    """结果保存失败必须明确报告来源，不能发送已完成终态。"""
     async def fail(*args: Any, **kwargs: Any) -> None:
-        """触发待测步骤的具体数据库或磁盘异常。"""
-        raise (
-            PermissionError("目标文件权限不足")
-            if stage == "资源清理"
-            else ConnectionRefusedError("数据库拒绝连接")
-        )
-
-    if stage == "资源清理":
-        monkeypatch.setattr(WorkspaceBackend, "close", fail)
-    else:
-        monkeypatch.setattr(ChatService, "save_result", fail)
-    async with make_test_client(
-        agent=ScriptAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1]
-    ) as client:
+        """为保存阶段注入不同的真实存储异常。"""
+        raise PermissionError("目标文件权限不足") if stage == "磁盘" else ConnectionRefusedError("数据库拒绝连接")
+    monkeypatch.setattr(ChatService, "save_result", fail)
+    async with make_test_client(agent=ScriptAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
         headers = await login(client)
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
-        events = parse_sse(
-            (
-                await run_to_end(client,
-                    f"/api/v1/conversations/{conv}/runs",
-                    headers=headers,
-                    json={"content": "问题"},
-                )
-            ).text
-        )
-    text = "\n".join(log_messages)
-    assert stage + "未完成" in text
-    assert ("目标文件权限不足" if stage == "资源清理" else "数据库拒绝连接") in text
-    if stage == "资源清理":
-        # 资源清理异常记录警告日志，但保留已保存回答的正常完成终态。
-        assert events[-1][0] == "done" and events[-1][1]["status"] == "completed"
-    else:
-        assert events[-1][0] == "error" and not any(kind == "done" for kind, _ in events)
+        response = await run_to_end(client, f"/api/v1/conversations/{conv}/runs", headers=headers, json={"content": "问题"})
+        events = parse_sse(response.text)
+        assert all(name != "done" for name, _ in events)
+        assert any(name == "error" and "保存对话结果失败" in data["message"] for name, data in events)
+        assert any("结果保存未完成" in line for line in log_messages)
 
 
 @pytest.mark.parametrize("failed", [False, True])

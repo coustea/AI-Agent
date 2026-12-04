@@ -16,12 +16,14 @@ const TOKEN_STORAGE_KEY = "mentorly_auth_token";
 export class ApiError extends Error {
   status: number;
   code: number;
+  requestId: string | null;
 
-  constructor(status: number, code: number, message: string) {
-    super(message);
+  constructor(status: number, code: number, message: string, requestId: string | null) {
+    super(requestId ? `${message}（请求编号：${requestId}）` : message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.requestId = requestId;
   }
 }
 
@@ -72,7 +74,7 @@ export async function parseErrorResponse(res: Response): Promise<ApiError> {
   } catch {
     // 非 JSON 错误体保留 HTTP 状态文本
   }
-  return new ApiError(res.status, code, message);
+  return new ApiError(res.status, code, message, res.headers.get("X-Request-ID"));
 }
 
 async function requestJson<T>(
@@ -100,7 +102,7 @@ async function requestJson<T>(
 
   const env = (await res.json()) as ApiEnvelope<T>;
   if (env.code !== 0) {
-    throw new ApiError(res.status, env.code, env.message || "业务处理失败");
+    throw new ApiError(res.status, env.code, env.message || "业务处理失败", res.headers.get("X-Request-ID"));
   }
   return env.data as T;
 }

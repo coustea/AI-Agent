@@ -21,8 +21,8 @@ if str(SERVER_ROOT) not in sys.path:
 from app import db as db_mod  # noqa: E402
 from app import models as _models  # noqa: E402, F401
 from app.chat.attachments import pipeline  # noqa: E402
-from app.chat.attachments.vision import get_vision_client  # noqa: E402
-from app.chat.model import build_chat_model  # noqa: E402
+from app.chat.tools.vision import get_vision_client  # noqa: E402
+from app.chat.model import build_chat_model, clear_image_capability_cache  # noqa: E402
 from app.chat.tools.search import get_search_client  # noqa: E402
 from app.config import AppSettings  # noqa: E402
 from app.main import create_app  # noqa: E402
@@ -32,6 +32,7 @@ from app.main import create_app  # noqa: E402
 def isolate_auxiliary_models(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """隔离附件默认模型入口并清理缓存，防止外部调用与跨事件循环复用。"""
     build_chat_model.cache_clear()
+    clear_image_capability_cache()
     get_vision_client.cache_clear()
     get_search_client.cache_clear()
 
@@ -42,6 +43,7 @@ def isolate_auxiliary_models(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(pipeline, "build_chat_model", no_planner)
     yield
     build_chat_model.cache_clear()
+    clear_image_capability_cache()
     get_vision_client.cache_clear()
     get_search_client.cache_clear()
 
@@ -100,3 +102,13 @@ async def run_to_end(client: AsyncClient, url: str, **kwargs: Any) -> Any:
     if response.status_code != 202:
         return response
     return await client.get(f"/api/v1/runs/{response.json()['data']['id']}/events", headers=kwargs.get("headers"))
+
+
+@pytest.fixture()
+def guard(tmp_path: Path) -> Any:
+    """为命令与冲突预检测试提供真实原生路由后端。"""
+    from app.chat.middleware.tool_guard import ToolGuardMiddleware
+    from app.chat.workspace import ChatPrincipal, build_backend
+    backend = build_backend(ChatPrincipal("u", "c", tmp_path, tmp_path / "memory"),
+                            skills_dir=tmp_path / "skills", shell_timeout=2, role="tutor")
+    return ToolGuardMiddleware(backend=backend, file_locks={})

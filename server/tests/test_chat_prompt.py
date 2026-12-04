@@ -14,7 +14,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 import app.config as config_mod
 from app.chat.agent.tutor import TutorAgent
 from app.chat.context import PreparedTurn
-from app.chat.middleware.filesystem import WORKSPACE_EXECUTE_DESCRIPTION
+from deepagents.middleware.filesystem import EXECUTE_TOOL_DESCRIPTION
 from app.chat.prompt import (
     AttachmentBlockInput,
     build_doc_planner_messages,
@@ -75,11 +75,25 @@ def test_static_prompt_loading_and_tutor_environment() -> None:
     assert "只负责一个边界明确的局部模块" in worker.description
     assert "不接管整体任务" in worker.body
     workspace = load_prompt("workspace").body
-    assert "小文件用 `write_file` 一次创建" in workspace and "1000" not in workspace
-    assert "--no-sync --project" in workspace and "不提供操作系统级沙箱隔离" in workspace
+    assert "`write_file` 写入完整内容" in workspace and "1000" not in workspace
+    assert ".venv/bin/python" in workspace and "不提供操作系统级沙箱隔离" in workspace
+    assert "继承宿主机系统环境变量" in workspace and "不在代码中注入" in workspace and "变量不会跨调用保留" in workspace
+    assert "端到端直接渲染并交付完整的 `.mp4` 成品" in workspace
+    assert "不得启动 `hyperframes preview`" in workspace
+    assert "禁止直接写入 `output/`" in workspace
+    assert "/.temp/" in workspace and "仅放顶层最终成品文件" in workspace
     assert "1000" not in load_prompt("middleware/skills").body
-    for text in (tutor, workspace, load_prompt("agents/worker").body):
-        assert "Kokoro" not in text and "HyperFrames" not in text
+    assert "必须先调用 `write_todos`" in tutor and "再通过 `task`" in tutor
+    assert "不为满足形式重复调用" in tutor
+    assert "不把整部视频交给一个 Worker" in tutor
+    for library in ("HyperFrames", "HTML/CSS/SVG", "GSAP", "Kokoro", "Stable Audio 3", "FFmpeg"):
+        assert library in workspace
+    assert "禁止使用 Edge TTS" in workspace
+    assert "必须亲自读取" in workspace and "不能仅依赖 Explorer 的摘要" in workspace
+    assert "video-finalize.mjs" in workspace
+    todo = load_prompt("middleware/todo").body
+    assert "旧 Todo 或历史方案与当前固定技术栈冲突" in todo
+    assert "不重复创建或委派已完成工作" in todo
 
 
 def test_summary_prompt_supports_deepagents_format() -> None:
@@ -189,8 +203,8 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(tmp_path: Pat
         ),
         messages=[HumanMessage(content="解释一下 goroutine")],
     )
-    backend = build_backend(prepared.principal, skills_dir=agent.cfg.skills_dir, shell_timeout=2)
-    async for _ in agent.stream_run(prepared, RunResult(), backend):
+    backend = build_backend(prepared.principal, skills_dir=agent.cfg.skills_dir, shell_timeout=2, role='tutor')
+    async for _ in agent.stream_run(prepared, RunResult()):
         pass
 
     sys_msgs = [m for m in captured["messages"] if isinstance(m, SystemMessage)]
@@ -200,16 +214,18 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(tmp_path: Pat
     assert "# 任务进度" in sys_text
     assert "# 长期记忆" in sys_text
     assert "# 技能" in sys_text
-    assert f'workspace="{ws}"' in sys_text
-    assert f'memory="{mem / "AGENTS.md"}"' in sys_text
-    assert f'skills="{agent.cfg.skills_dir}"' in sys_text
+    assert f'shell_workspace="{ws}"' in sys_text
+    assert 'files_temp="/.temp/"' in sys_text
+    assert f'shell_temp="{(ws / ".temp").resolve()}"' in sys_text
+    assert 'files_memory="/memory/AGENTS.md"' in sys_text
+    assert f'shell_skills="{agent.cfg.skills_dir}"' in sys_text
     assert f'os="{platform.system()}"' in sys_text
     assert f'arch="{platform.machine()}"' in sys_text
     assert f'cpu_cores="{os.cpu_count() or 0}"' in sys_text
     for field in ("python", "python_executable", "kokoro_script", "kokoro_models"):
         assert f'{field}="' not in sys_text
-    assert str(agent.cfg.skills_dir / "pptx/SKILL.md") in sys_text
-    assert str(agent.cfg.skills_dir / "kokoro-tts/SKILL.md") in sys_text
+    assert "/skills/pptx/SKILL.md" in sys_text
+    assert "/skills/kokoro-tts/SKILL.md" in sys_text
     assert "掌握 Go 并发" not in sys_text
     # 确认默认冗长英文样板已被完全替换
     assert "<memory_guidelines>" not in sys_text
@@ -223,8 +239,12 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(tmp_path: Pat
     assert len(todo_tools) == 1
     assert todo_tools[0].description == load_prompt("middleware/todo").tool_description
     execute = next(t for t in captured["tools"] if t.name == "execute")
-    assert execute.description == WORKSPACE_EXECUTE_DESCRIPTION
+    assert execute.description == EXECUTE_TOOL_DESCRIPTION
     assert "# 运行环境与命令规范" in sys_text
+    assert "# 视频制作固定技术栈" in sys_text
+    assert "禁止使用 Edge TTS" in sys_text
+    assert "必须先调用 `write_todos`" in sys_text
+    assert any(t.name == "task" for t in captured["tools"])
 
 
 def test_config_requires_explicit_context_window(monkeypatch: pytest.MonkeyPatch) -> None:

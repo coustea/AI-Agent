@@ -20,13 +20,15 @@ if TYPE_CHECKING:
     from app.config import LoggingSettings
 
 CONSOLE_FORMAT = (
-    "<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> | "
-    "<level>{level:<8}</level> | "
-    "<cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - "
+    "<green>{time:HH:mm:ss}</green> "
+    "<level>{extra[level_label]}</level> {extra[console_context]}"
     "<level>{message}</level>"
 )
 
-FILE_FORMAT = "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level:<8} | {name}:{function}:{line} - {message}"
+FILE_FORMAT = (
+    "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level:<8} | "
+    "{name}:{function}:{line} - {message}{extra[trace_context]}"
+)
 
 _UVICORN_LOGGERS: tuple[str, ...] = ("uvicorn", "uvicorn.error", "uvicorn.access", "fastapi")
 _NOISY_LOGGERS: tuple[str, ...] = ("httpx", "httpx2", "httpcore", "httpcore2", "urllib3", "openai")
@@ -35,19 +37,26 @@ CURRENT_CALL_ID: ContextVar[str | None] = ContextVar("log_call_id", default=None
 
 def redact_log(text: str) -> str:
     """隐藏日志中的凭据和内联图片，保留错误原因、地址与调用位置。"""
+    def mask(match: re.Match[str]) -> str:
+        """保留 JSON 字段值引号，普通文本凭据统一替换为稳定占位符。"""
+        quoted_key = re.search(r"[\"']\s*:\s*$", match[1]) is not None
+        quote = match[2][0] if quoted_key and match[2][0] in {"\"", "'"} else ""
+        return match[1] + quote + "[redacted]" + quote
+
     text = re.sub(r"(data:[^\s;,]+;base64,)[A-Za-z0-9+/=]+", r"\1[omitted]", text)
     text = re.sub(r"(?i)([\"']base64[\"']\s*:\s*)[\"'][^\"']*[\"']", r"\1[omitted]", text)
+    text = re.sub(r"\b(?:nvapi-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{16,}|ak-[A-Za-z0-9_-]{16,})\b", "[redacted]", text)
     text = re.sub(r"(?i)((?:bearer|basic)\s+)[\w.+/=\-]+", r"\1[redacted]", text)
     text = re.sub(r"(\w[\w+.-]*://)[^/@\s]+@", r"\1[redacted]@", text)
     text = re.sub(r"(https?://[^\s?\"'<>]+)\?[^\s\"'<>]*", r"\1?[redacted]", text)
     text = re.sub(
         r"(?i)(--(?:api[-_]key|password|passwd|access[-_]token|token|secret)(?:=|\s+))"
-        r"(\"[^\"\n]*\"|'[^'\n]*'|[^\s]+)", r"\1[redacted]", text,
+        r"(\[redacted\]|\"[^\"\n]*\"|'[^'\n]*'|[^\s]+)", mask, text,
     )
     return re.sub(
         r"(?i)(\b(?:api[ _-]?key(?: provided)?|password|passwd|access_token|refresh_token|token|secret)\b"
-        r"[\"']?\s*[:=]\s*)(\"[^\"\n]*\"|'[^'\n]*'|[^\s,;&}\])]+)",
-        r"\1[redacted]",
+        r"[\"']?\s*[:=]\s*)(\[redacted\]|\"[^\"\n]*\"|'[^'\n]*'|[^\s,;&}\])]+)",
+        mask,
         text,
     )
 
@@ -117,18 +126,30 @@ def log_exception(
 
 
 def _format_trace(record: dict[str, Any]) -> None:
-    """为所有日志补齐请求和运行身份，并脱敏消息与完整异常链。"""
+    """分别组织终端短标识和文件完整关联字段，并脱敏消息与异常链。"""
     extra = record["extra"]
     if not extra.get("call_id"):
         extra["call_id"] = CURRENT_CALL_ID.get()
+    labels = []
+    identity = extra.get("run_id") or extra.get("request_id")
+    if identity:
+        labels.append(str(identity)[:8])
+    if extra.get("agent"):
+        labels.append(str(extra["agent"]))
+    if extra.get("call_id"):
+        labels.append(str(extra["call_id"]).removeprefix("call_")[:8])
+    extra["console_context"] = redact_log("".join(f"[{label}]" for label in labels) + (" " if labels else ""))
+    extra["level_label"] = "WARN" if record["level"].name == "WARNING" else record["level"].name
+    fields = []
     for key in (
         "request_id", "user_id", "conversation_id", "run_id", "agent", "phase", "tool",
         "call_id", "parent_call_id", "execution_id", "error_id", "mcp_server",
     ):
         if extra.get(key):
-            record["message"] += f" · {key}={extra[key]}"
+            fields.append(f"{key}={extra[key]}")
     if extra.get("http_method"):
-        record["message"] += f" · http={extra['http_method']} {extra['http_path']}"
+        fields.append(f"http={extra['http_method']} {extra['http_path']}")
+    extra["trace_context"] = redact_log(" · " + " · ".join(fields)) if fields else ""
     record["message"] = redact_log(record["message"])
     exception = record["exception"]
     if exception and extra.get("error_id"):
@@ -197,19 +218,8 @@ def setup_console_logger(level: str = "INFO") -> None:
 def setup_logger(
     logs_dir: Path,
     cfg: LoggingSettings,
-    *,
-    enqueue: bool = True,
 ) -> Path:
-    """初始化全局 Loguru 终端与按日轮转文件输出，并接管 Uvicorn/第三方标准库日志。
-
-    Args:
-        logs_dir: 已生效配置指定的日志目录。
-        cfg: 已生效的日志级别与轮转配置。
-        enqueue: 文件写入是否启用异步安全队列（测试场景可关闭便于即时断言）。
-
-    Returns:
-        初始化完成的日志文件路径（`<logs_dir>/app.log`）。
-    """
+    """初始化终端与轮转文件日志。"""
     target_dir = logs_dir.resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
     log_file = target_dir / "app.log"
@@ -222,7 +232,7 @@ def setup_logger(
         rotation=cfg.rotation,
         retention=cfg.retention,
         encoding="utf-8",
-        enqueue=enqueue,
+        enqueue=True,
         diagnose=False,
     )
     return log_file

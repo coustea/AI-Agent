@@ -7,91 +7,103 @@
 # ------------------------------ 应用服务 -------------------------------------
 app:
   name: "Mentorly"              # 应用名称，用于日志和 FastAPI 文档标题。
-  host: "127.0.0.1"              # HTTP 监听地址；生产环境按部署网络调整。
-  port: 9999                     # HTTP 监听端口。
+  host: "127.0.0.1"             # HTTP 监听地址；生产环境按部署网络调整。
+  port: 9999                    # HTTP 监听端口。
 
 # ------------------------------ MySQL ----------------------------------------
 database:
-  url: "mysql+aiomysql://USER:PASSWORD@127.0.0.1:3306/agent"  # SQLAlchemy 异步连接 URL。
-  echo: false                    # 是否输出 SQLAlchemy 执行的 SQL。
-  pool_size: 20                  # 连接池常驻连接数。
-  max_overflow: 30               # 连接池允许临时超出的连接数。
-  pool_recycle: 1800             # 连接回收周期（秒），避免长期连接失效。
+  url: "mysql+aiomysql://root:YOUR_DB_PASSWORD@127.0.0.1:3306/agent"  # SQLAlchemy 异步连接 URL。
+  echo: false                   # 是否输出 SQLAlchemy 执行的 SQL。
+  pool_size: 20                 # 连接池常驻连接数。
+  max_overflow: 30              # 连接池允许临时超出的连接数。
+  pool_recycle: 1800            # 连接回收周期（秒），避免长期连接失效。
 
 # ------------------------------ JWT ------------------------------------------
 jwt:
   secret_key: "REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES"  # JWT 签名密钥，必须使用随机强密钥。
-  algorithm: "HS256"             # JWT 签名算法。
-  expire_days: 7                 # 登录令牌有效期（天）。
+  algorithm: "HS256"            # JWT 签名算法。
+  expire_days: 7                # 登录令牌有效期（天）。
 
 # ------------------------------ Agent Harness -------------------------------
 agent:
-  tutor_mcp_tools: []               # 允许 Tutor 直接调用的 MCP 工具名；留空表示 MCP 工具仅授予 Worker。
-  # 主对话模型。模型供应商目前只支持 spark、deepseek、llamacpp。
+  # 允许 Tutor 直接调用的 MCP 工具名称白名单；空列表表示 MCP 工具仅授予 Worker。
+  tutor_mcp_tools: []
+
+  # 主对话模型。供应商支持 spark、deepseek、llamacpp、minimax、openai。
   # 除 enable_thinking 外，前端不能覆盖以下任何模型参数。
   llm:
-    provider: "llamacpp"          # 模型供应商：spark / deepseek / llamacpp。
-    base_url: "http://127.0.0.1:18080/v1"  # OpenAI 兼容 API 地址。
-    api_key: "local"              # 服务端 API Key；不要返回给前端或提交到公开仓库。
-    model: "qwen3-coder-30b"       # 后端固定使用的模型 ID。
-    temperature: 0.2               # 默认采样温度；DeepSeek 思考模式可能忽略此参数。
-    summary_enable_thinking: false  # 摘要思考开关，独立于前端本轮设置。
-    planner_enable_thinking: false  # 长文档检索规划思考开关。
-    reasoning_effort: "high"        # llama.cpp 非 Qwen3 模板启用思考时的强度。
-    max_output_tokens: 8192        # 单次模型响应最大输出 Token；Tutor/Explorer/Worker/摘要共用。
-    timeout: 120.0                 # HTTP 请求超时（秒）。
+    # Spark 备用配置：切换时替换下方对应字段，并确认 image_inputs。
+    # provider: "spark"
+    # base_url: "https://maas-api.cn-huabei-1.xf-yun.com/v2"
+    # api_key: "YOUR_SPARK_API_KEY"
+    # model: "spark-x2.6"
+    # image_inputs: false
+
+    provider: "openai"          # NVIDIA 端点使用 OpenAI 兼容协议。
+    base_url: "https://integrate.api.nvidia.com/v1"  # API 基础地址，不包含 /chat/completions。
+    api_key: ""
+    model: "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    image_inputs: true          # 主模型原生图片输入；纯文本模型设为 false，由 review 分析图片。
+    temperature: 0.2            # 生成温度。
+    # top_p: 0.95              # 可选；不设置时使用供应商默认值。
+    # reasoning_effort: "high" # 仅 MiniMax 和非 Qwen3 llama.cpp 模板的思考适配使用；当前 openai 分支不发送。
+    max_output_tokens: 131072   # 单次模型调用的最大输出 Token；主、子 Agent 和摘要共用。
+    timeout: 120.0              # HTTP 连接、读取、写入及连接池等待超时（秒）。
 
   # 所有 Agent 共用的上下文与历史压缩配置。
-  # context_window 是 Agent Harness 管理的总上下文容量，不放在 llm 下；
-  # 实际输入预算按 context_window * (1 - safety_ratio) - max_output_tokens 计算。
+  # 输入预算 = int(context_window * (1 - safety_ratio)) - max_output_tokens。
   context:
-    context_window: 65536          # 模型单次请求总上下文容量；例如 llama.cpp 单个 slot 的 ctx-size。
-    safety_ratio: 0.05             # 给模型协议和估算误差预留的窗口比例。
-    tool_result_tokens: 4096       # 可归档工具输出超过该估算阈值时自动落盘并注入预览摘要。
-    tool_results_keep: 3           # 触发工具历史清理后，最近保留的工具结果数量。
-    tool_clear_ratio: 0.72         # 输入预算达到该比例时，成批清理较早的工具调用历史。
-    tool_clear_min_ratio: 0.15     # 每次清理至少释放输入预算的该比例，保护提示缓存。
-    summary_trigger_ratio: 0.85    # 输入预算达到该比例时，触发滚动摘要。
-    summary_target_ratio: 0.45     # 摘要完成后，历史目标压缩到输入预算的该比例。
+    context_window: 262144      # 模型单次请求总上下文容量；例如 llama.cpp 单个 slot 的 ctx-size。
+    safety_ratio: 0.05          # 为协议字段、工具 Schema 和估算误差预留的上下文比例。
+    tool_result_tokens: 4096    # 单次工具结果超过该估算 Token 阈值时落盘并保留预览。
+    tool_results_keep: 3        # 触发工具历史清理后，最近保留的工具结果数量。
+    tool_clear_ratio: 0.55      # 输入预算达到该比例时，清理较早的工具调用历史。
+    tool_clear_min_ratio: 0.15  # 每次工具历史清理至少尝试释放的输入预算比例。
+    summary_trigger_ratio: 0.85 # 输入预算达到该比例时，触发滚动摘要。
+    summary_target_ratio: 0.45  # 摘要后的历史目标为扣除系统提示词和工具 Schema 后可用预算的该比例。
 
-  # Agent 执行与资源限制。
+  # Agent 执行与资源限制。主、子 Agent 共用重试、并发及 Shell 策略，调用次数上限分别配置。
   execution:
-    max_model_calls: 200           # Tutor 主智能体单轮允许的最大模型调用次数。
-    subagent_max_model_calls: 40   # Explorer / Worker 单次委派允许的最大模型调用次数。
-    max_concurrency: 6             # 单次图执行中允许的并发工具/子任务上限。
-    model_retries: 1               # 可恢复模型异常的额外重试次数；1 表示最多尝试 2 次。
-    shell_timeout: 7200            # 单次 Bash 命令的默认超时时间（秒）。
+    max_model_calls: 200        # Tutor 主智能体单轮模型调用次数上限。
+    subagent_max_model_calls: 40 # Explorer、Worker 每次委派的模型调用次数上限。
+    max_concurrency: 3          # 单轮图执行中允许同时运行的工具/子任务上限。
+    model_retries: 1            # 主模型和摘要模型的额外重试次数；1 表示最多尝试 2 次。
+    shell_timeout: 7200         # 单次 Bash 命令默认超时，也是 execute 工具可指定的上限（秒）。
 
   # 独立视觉审核模型；不参与主对话模型思考开关。
   vision:
-    base_url: "https://open.bigmodel.cn/api/paas/v4/"  # 视觉模型 OpenAI 兼容 API 地址。
-    api_key: "REPLACE_WITH_GLM_API_KEY"                 # 服务端视觉模型凭据。
-    model: "glm-4.6v-flash"                              # 视觉审核模型 ID。
-    temperature: 0.2              # 图片描述与审核共用的生成温度。
-    max_tokens: 2048                                     # 单次图片审核最大输出 Token。
-    timeout: 60.0                                        # 单次视觉请求超时（秒）。
-    max_retries: 1                                       # 视觉请求失败后的额外重试次数。
-    max_concurrency: 2                                   # 进程内同时执行的视觉审核请求上限。
+    provider: "openai"          # OpenAI 兼容协议供应商。
+    base_url: "https://integrate.api.nvidia.com/v1"  # OpenAI 兼容 API 基础地址。
+    api_key: ""
+    model: "minimaxai/minimax-m3.1-flash" # 视觉审核模型 ID。
+    temperature: 1.0            # 图片描述与审核共用的生成温度。
+    top_p: 0.95                 # 核采样概率上限。
+    max_tokens: 4096            # 单次图片审核最大生成 Token。
+    # seed: 42                 # 可选；仅端点支持且需要固定随机种子时配置。
+    # reasoning_effort: "high" # 可选；仅确认视觉端点支持时配置。
+    timeout: 300                # 单次视觉请求超时（秒）。
+    max_retries: 2              # 视觉请求失败后的额外重试次数。
+    max_concurrency: 3          # 进程内同时执行的视觉请求上限。
 
 # ------------------------------ 联网搜索 -------------------------------------
 search:
-  api_key: "REPLACE_WITH_TAVILY_API_KEY"  # Tavily API Key；留空时不注册联网搜索工具。
-  max_results: 5                          # 单次搜索最多保留的结果条数。
+  api_key: "" # Tavily API Key；留空时不注册联网搜索工具。
+  max_results: 5                # 单次搜索最多保留的结果条数。
 
 # ------------------------------ 路径 -----------------------------------------
 paths:
-  workspace: "workspace"          # 用户工作区和会话产物根目录。
-  skills: ".agents/skills"         # Agent Skills 目录。
-  logs: "logs"                     # 应用日志目录。
+  workspace: "workspace"       # 用户工作区和会话产物根目录。
+  skills: ".agents/skills"     # Agent Skills 目录。
+  logs: "logs"                 # 应用日志目录。
 
 # ------------------------------ 日志 -----------------------------------------
 logging:
-  level: "INFO"  # INFO：关键生命周期；DEBUG：详细诊断；WARNING：重试/降级；ERROR：操作终止。
-  rotation: "00:00"                # 日志轮转时间。
-  retention: "7 days"              # 日志保留周期。
+  level: "INFO"                # INFO：关键生命周期；DEBUG：详细诊断；WARNING：重试/降级；ERROR：操作终止。
+  rotation: "00:00"            # 日志轮转时间。
+  retention: "7 days"          # 日志保留周期。
 
 # ------------------------------ 附件 ----------------------------------------
 attachments:
-  max_bytes: 10485760              # 单个附件最大字节数（10 MiB）。
-  max_extract_chars: 2400         # 每轮附件正文预览共享的字符上限，完整文档可按需读取。
-  max_per_message: 5               # 单条消息最多关联的附件数量。
+  max_bytes: 10485760           # 单个附件最大字节数（10 MiB）。
+  max_extract_chars: 24000      # 文档预提取文本最大字符数。
+  max_per_message: 5            # 单条消息最多关联的附件数量。

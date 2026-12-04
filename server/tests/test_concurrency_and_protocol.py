@@ -78,7 +78,7 @@ class ConcurrentModel(BaseChatModel):
             calls = [{"name": "rendezvous", "id": f"rz-{description}", "args": {"name": description}}]
         elif not any(m.name == "write_file" for m in replies):
             calls = [{"name": "write_file", "id": f"w-{description}", "args": {
-                "file_path": str(self.root / "work" / f"{description}.md"),
+                "file_path": f"/{description}.md",
                 "content": f"# {description}\n已完成",
             }}]
         else:
@@ -117,14 +117,9 @@ async def test_tutor_issues_multiple_tasks_and_workers_overlap(tmp_path: Path) -
     cfg = replace(settings, skills_dir=skills)
     agent = TutorAgent(model=ConcurrentModel(root=tmp_path), cfg=cfg)
     agent.mcp_tools = [rendezvous]
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=5)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
     result = RunResult()
-    try:
-        events = [event async for event in agent.stream_run(
-            PreparedTurn(principal, [HumanMessage(content="并行完成两个模块")]), result, backend,
-        )]
-    finally:
-        await backend.close()
+    events = [event async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='并行完成两个模块')]), result)]
 
     # 三个 Worker 都真实启动并完成，说明 task 调用是并发执行的。
     assert arrived == {"A", "B", "C"}
@@ -168,23 +163,18 @@ async def test_cancelling_the_run_cancels_every_subtask(tmp_path: Path) -> None:
     cfg = replace(settings, skills_dir=skills)
     agent = TutorAgent(model=ConcurrentModel(root=tmp_path), cfg=cfg)
     agent.mcp_tools = [rendezvous]
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=5)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
 
     async def run() -> None:
         """消费整轮事件，直到被外层取消。"""
-        async for _event in agent.stream_run(
-            PreparedTurn(principal, [HumanMessage(content="并行完成两个模块")]), RunResult(), backend,
-        ):
+        async for _event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='并行完成两个模块')]), RunResult()):
             pass
 
     task = asyncio.create_task(run())
-    try:
-        await asyncio.wait_for(entered.wait(), 10)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-    finally:
-        await backend.close()
+    await asyncio.wait_for(entered.wait(), 10)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
     assert started == {"A", "B", "C"}
     # 取消沿图传播到每个正在执行的子任务，而不是只停止主循环。
@@ -266,14 +256,9 @@ async def test_one_worker_failure_does_not_cancel_the_other(tmp_path: Path) -> N
     cfg = replace(settings, skills_dir=skills)
     agent = TutorAgent(model=ConcurrentModel(root=tmp_path), cfg=cfg)
     agent.mcp_tools = [rendezvous]
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=5)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
     result = RunResult()
-    try:
-        events = [event async for event in agent.stream_run(
-            PreparedTurn(principal, [HumanMessage(content="并行执行")]), result, backend,
-        )]
-    finally:
-        await backend.close()
+    events = [event async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='并行执行')]), result)]
 
     assert started == {"A", "B", "C"}
     assert result.final_message is not None
@@ -300,26 +285,18 @@ async def test_build_tutor_agent_registers_tools_explicitly(tmp_path: Path) -> N
             return self
 
     principal, skills = prepare(tmp_path)
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     model = Model(responses=[AIMessage(content="完成")])
     cfg = replace(settings, skills_dir=skills)
     agent = TutorAgent(model=model, cfg=cfg)
-    run_ctx = AgentRunContext(principal=principal, backend=backend, result=RunResult(), cfg=cfg)
-    graph = build_tutor_agent(
-        model,
-        run_ctx,
-        web_search=agent.web_search,
-        review_tool=agent.review_tool,
-    )
-    try:
-        names = {tool.name for tool in graph.nodes["tools"].bound.tools_by_name.values()}
-        # 项目内置工具：联网检索与视觉审核按配置显式注册。
-        assert {"web_search", "review"} <= names
-        # 框架中间件提供的工具，不能重复注册。
-        assert {"task", "write_todos", "ls", "read_file", "write_file", "edit_file",
-                "append_file", "glob", "grep", "execute"} <= names
-    finally:
-        await backend.close()
+    run_ctx = AgentRunContext(principal=principal, result=RunResult(), cfg=cfg)
+    graph = build_tutor_agent(model, run_ctx)
+    names = {tool.name for tool in graph.nodes["tools"].bound.tools_by_name.values()}
+    # 项目内置工具：联网检索与视觉审核按配置显式注册。
+    assert {"web_search", "review"} <= names
+    # 框架中间件提供的工具，不能重复注册。
+    assert {"task", "write_todos", "ls", "read_file", "write_file", "edit_file",
+            "glob", "grep", "execute"} <= names
 
 
 @pytest.mark.parametrize(
@@ -332,19 +309,18 @@ async def test_build_tutor_agent_registers_tools_explicitly(tmp_path: Path) -> N
     ],
 )
 async def test_relative_and_absolute_paths_resolve_to_the_same_file(
-    tmp_path: Path, first: str, second: str, blocked: bool,
-) -> None:
+    tmp_path: Path, first: str, second: str, blocked: bool, guard: ToolGuardMiddleware) -> None:
     """同一响应对同一物理文件的两次修改被拒绝，相对路径不以进程 cwd 解析。"""
     from types import SimpleNamespace
 
     from langchain.agents.middleware.types import ToolCallRequest
 
-    from app.chat.middleware.tool_guard import guard_tool_call
+    from app.chat.middleware.tool_guard import ToolGuardMiddleware
 
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     principal.workspace_dir.mkdir(parents=True)
     other = {
-        "ABS": str(principal.workspace_dir / first),
+        "ABS": "/" + first,
         "OUTSIDE": str(tmp_path / "outside" / first),
     }.get(second, second)
     state = {"messages": [AIMessage(content="", tool_calls=[
@@ -360,7 +336,7 @@ async def test_relative_and_absolute_paths_resolve_to_the_same_file(
         """模拟真实写入，只观察是否被预检拦截。"""
         return AIMessage(content="executed")
 
-    result = await guard_tool_call.awrap_tool_call(request, handler)
+    result = await guard.awrap_tool_call(request, handler)
     assert (getattr(result, "status", None) == "error") is blocked
 
 
@@ -381,7 +357,7 @@ async def test_snapshot_keeps_messages_created_after_summarization(tmp_path: Pat
     principal, skills = prepare(tmp_path)
     (principal.memory_dir).mkdir(parents=True, exist_ok=True)
     (principal.memory_dir / "AGENTS.md").write_text("")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=5)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
     # 工作预算压到历史长度以下，强制本轮先摘要再继续。
     cfg = replace(settings, skills_dir=skills, agent=replace(
         settings.agent,
@@ -392,7 +368,7 @@ async def test_snapshot_keeps_messages_created_after_summarization(tmp_path: Pat
     for index in range(5):
         history += [
             AIMessage(content="", tool_calls=[{"id": f"old{index}", "name": "write_file", "args": {
-                "file_path": str(principal.workspace_dir / f"old{index}.md"),
+                "file_path": f"/old{index}.md",
                 "content": "旧正文" * 900,
             }}]),
             ToolMessage(content="ok", tool_call_id=f"old{index}", name="write_file"),
@@ -401,25 +377,22 @@ async def test_snapshot_keeps_messages_created_after_summarization(tmp_path: Pat
     model = Model(responses=[
         AIMessage(content="摘要：保留最初约束"),
         AIMessage(content="", tool_calls=[{"id": "new", "name": "write_file", "args": {
-            "file_path": str(principal.workspace_dir / "new.md"), "content": "新内容",
+            "file_path": "/new.md", "content": "新内容",
         }}]),
         AIMessage(content="最终回答：已完成"),
     ])
     result = RunResult()
-    run_ctx = AgentRunContext(principal=principal, backend=backend, result=result, cfg=cfg)
+    run_ctx = AgentRunContext(principal=principal, result=result, cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
-    try:
-        async for _ in stream_graph(graph, history, result, principal=principal, cfg=cfg):
-            pass
-        snapshot = result.context_messages
-        assert snapshot[0].additional_kwargs.get("lc_source") == "summarization"
-        # 摘要之后产生的工具结果与最终回答都必须在有效快照里。
-        assert any(isinstance(m, ToolMessage) and m.tool_call_id == "new" for m in snapshot)
-        assert result.final_message is not None and "最终回答" in str(result.final_message.content)
-        assert any("最终回答" in str(m.content) for m in snapshot)
-        validate_messages(load_messages(dump_messages(snapshot)))
-    finally:
-        await backend.close()
+    async for _ in stream_graph(graph, history, result, principal=principal, cfg=cfg):
+        pass
+    snapshot = result.context_messages
+    assert snapshot[0].additional_kwargs.get("lc_source") == "summarization"
+    # 摘要之后产生的工具结果与最终回答都必须在有效快照里。
+    assert any(isinstance(m, ToolMessage) and m.tool_call_id == "new" for m in snapshot)
+    assert result.final_message is not None and "最终回答" in str(result.final_message.content)
+    assert any("最终回答" in str(m.content) for m in snapshot)
+    validate_messages(load_messages(dump_messages(snapshot)))
 
 
 @pytest.mark.parametrize(
@@ -431,32 +404,26 @@ async def test_framework_normalized_virtual_path_writes_real_workspace_file(
 ) -> None:
     """框架规范化出的前导斜杠虚拟路径、相对路径与授权绝对路径写入同一真实文件。"""
     principal, skills = prepare(tmp_path)
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     target = principal.workspace_dir / "output/report.md"
     (principal.workspace_dir / "output").mkdir(exist_ok=True)
-    path = str(target) if written == "ABS" else written
-    try:
-        result = await backend.awrite(path, "正文")
-        assert not result.error
-        assert target.read_text() == "正文"
-    finally:
-        await backend.close()
+    path = "/./output/report.md" if written == "ABS" else written
+    result = await backend.awrite(path, "正文")
+    assert not result.error
+    assert target.read_text() == "正文"
 
 
 @pytest.mark.parametrize("path", ["/etc/passwd", "/workspace/chat/u/c/x.cjs", "/skills/note.md"])
-async def test_virtual_alias_never_escapes_or_redirects_silently(
-    tmp_path: Path, path: str,
-) -> None:
-    """越界绝对路径与挂载别名既不改宿主机文件，也不静默重定向到工作区同名路径。"""
-    from app.chat.workspace import UnsafePathError
-
+async def test_virtual_paths_map_to_workspace_or_protected_mount(tmp_path: Path, path: str) -> None:
+    """前导斜杠表示虚拟根，宿主文件不会被修改；技能挂载由原生权限保护。"""
+    from tests.test_file_writing import call, run_tools
     principal, skills = prepare(tmp_path)
     (skills / "note.md").write_text("技能资料")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
-    try:
-        with pytest.raises(UnsafePathError):
-            backend.write(path, "changed")
-        assert (skills / "note.md").read_text() == "技能资料"
-        assert "root" in Path("/etc/passwd").read_text()
-    finally:
-        await backend.close()
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role="tutor")
+    before = Path("/etc/passwd").read_bytes()
+    result = await run_tools(backend, [call("write_file", {"file_path": path, "content": "changed"})])
+    assert (result[0].status == "error") == path.startswith("/skills/")
+    if not path.startswith("/skills/"):
+        assert (principal.workspace_dir / path.lstrip("/")).read_text() == "changed"
+    assert (skills / "note.md").read_text() == "技能资料"
+    assert Path("/etc/passwd").read_bytes() == before

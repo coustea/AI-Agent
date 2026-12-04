@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
-from pathlib import Path
-import sys
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -45,18 +43,20 @@ except Exception as exc:
     raise SystemExit(1) from None
 
 
+_CHAT_ERRORS = {
+    AgentUnavailableError: 503,
+    ConversationBusyError: 409,
+    EmptyQuestionError: 400,
+    RegenerateUnavailableError: 400,
+    InvalidUploadError: 400,
+    chat_repo.ConversationNotFoundError: 404,
+    chat_repo.AttachmentNotFoundError: 400,
+}
+
+
 async def _chat_error_handler(request: Request, exc: Exception) -> JSONResponse:
     """在 SSE 建立前统一转换明确的 Chat 领域异常。"""
-    status = {
-        AgentUnavailableError: 503,
-        ConversationBusyError: 409,
-        EmptyQuestionError: 400,
-        RegenerateUnavailableError: 400,
-        InvalidUploadError: 400,
-        chat_repo.ConversationNotFoundError: 404,
-        chat_repo.AttachmentNotFoundError: 400,
-    }[type(exc)]
-    return fail(status, str(exc))
+    return fail(_CHAT_ERRORS[type(exc)], str(exc))
 
 
 async def _auth_error_handler(request: Request, exc: AuthError) -> JSONResponse:
@@ -97,82 +97,33 @@ async def readyz() -> JSONResponse:
     return ok({"status": "ready"})
 
 
-def create_app(
-    *,
-    agent: TutorAgent | None = None,
-    workspace_root: Path | None = None,
-    memory_root: Path | None = None,
-    init_database: bool = True,
-) -> FastAPI:
-    """构造并装配 FastAPI 应用实例（支持测试注入自定义 Agent 与隔离目录）。"""
-    cfg = getattr(agent, "cfg", None) or settings
-    tutor = agent if agent is not None else TutorAgent(cfg=cfg)
-    ws_root = (workspace_root or cfg.chat_workspace_dir).resolve()
-    mem_root = (memory_root or cfg.memory_dir).resolve()
-    chat_service = ChatService(
-        agent=tutor,
-        workspace_root=ws_root,
-        memory_root=mem_root,
-    )
+def create_app() -> FastAPI:
+    """装配正式运行的应用及其生命周期。"""
+    cfg = settings
+    tutor = TutorAgent(cfg=cfg)
+    ws_root = cfg.chat_workspace_dir
+    mem_root = cfg.memory_dir
+    chat_service = ChatService(agent=tutor)
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        """初始化数据库、MCP 连接、目录与后台任务；退出时先清任务再断开 MCP。"""
-        log_file = setup_logger(cfg.logs_dir, cfg.logging)
-        stage = "工作目录初始化"
         try:
             async with AsyncExitStack() as stack:
+                stack.push_async_callback(close_db)
                 ws_root.mkdir(parents=True, exist_ok=True)
                 mem_root.mkdir(parents=True, exist_ok=True)
-                stage = "数据库初始化"
-                if init_database:
-                    await init_db()
-
-                stage = "MCP 工具连接"
-                if agent is None and isinstance(tutor, TutorAgent):
-                    tutor.mcp_tools = await stack.enter_async_context(load_mcp_tools())
-
-                stage = "后台运行恢复"
+                await init_db()
+                tutor.mcp_tools = await stack.enter_async_context(load_mcp_tools())
+                stack.push_async_callback(chat_service.close)
                 await chat_service.start()
-                try:
-                    logger.info(
-                        "服务启动完成 app={} model={} agent_enabled={} vision_configured={} mcp_tools={} log_file={}",
-                        cfg.app_name,
-                        cfg.agent.llm.model or "unconfigured",
-                        tutor.enabled,
-                        bool(cfg.agent.vision.model),
-                        len(getattr(tutor, "mcp_tools", ())),
-                        log_file,
-                    )
-                    logger.info(
-                        "模型配置 source={} base_url={} input_modalities={} max_tokens={} timeout={}s "
-                        "model_retries={} vision_model={} vision_base_url={}",
-                        cfg.agent.llm.provider, cfg.agent.llm.base_url, cfg.agent.llm.input_modalities,
-                        cfg.agent.llm.max_output_tokens, cfg.agent.llm.timeout, cfg.agent.execution.model_retries,
-                        cfg.agent.vision.model, cfg.agent.vision.base_url,
-                    )
-                    stage = "服务运行"
-                    yield
-                finally:
-                    try:
-                        await chat_service.close()
-                    except Exception:
-                        stage = "后台任务关闭"
-                        raise
-                    if sys.exception() is None:
-                        stage = "MCP 连接关闭"
+                logger.info("服务启动 app={} model={} mcp_tools={}", cfg.app_name, cfg.agent.llm.model, len(tutor.mcp_tools))
+                yield
         except Exception as exc:
-            log_exception(exc, "应用生命周期失败 stage={}；原因：{}", stage, error_reason(exc))
+            log_exception(exc, "应用生命周期失败；原因：{}", error_reason(exc))
             raise
         finally:
-            try:
-                await close_db()
-            except Exception as exc:
-                log_exception(exc, "数据库连接池关闭失败；原因：{}", error_reason(exc))
-                raise
-            finally:
-                logger.info("应用生命周期结束 app={}", cfg.app_name)
-                await logger.complete()
+            logger.info("应用生命周期结束 app={}", cfg.app_name)
+            await logger.complete()
 
     application = FastAPI(title=cfg.app_name, lifespan=_lifespan)
     application.state.memory_root = mem_root
@@ -189,15 +140,7 @@ def create_app(
     application.add_exception_handler(AuthError, _auth_error_handler)
     application.add_exception_handler(RequestValidationError, _validation_error_handler)
     application.add_exception_handler(HTTPException, _http_exception_handler)
-    for error in (
-        AgentUnavailableError,
-        ConversationBusyError,
-        EmptyQuestionError,
-        RegenerateUnavailableError,
-        InvalidUploadError,
-        chat_repo.ConversationNotFoundError,
-        chat_repo.AttachmentNotFoundError,
-    ):
+    for error in _CHAT_ERRORS:
         application.add_exception_handler(error, _chat_error_handler)
 
     application.include_router(system_router)
