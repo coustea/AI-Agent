@@ -226,7 +226,7 @@ uv run --no-sync playwright install chromium
 
 ### 9.2 配置与数据库
 
-- 唯一配置源：`server/config.yaml`（gitignore），从 `config.example.yaml` 复制。
+- 后端直接读取仓库中的 `server/config.yaml`。
 - 必填项：`database.url`（`mysql+aiomysql://...`）、`jwt.secret_key`、`agent.llm` 连接字段。
 - 数据库可用 `docker compose up -d mysql` 启动，表结构由 `SQLModel.metadata.create_all` 在启动时创建，但不迁移旧表。
 - MCP Server 声明在 `server/config/mcp.json`，默认 AntV 图表服务需预取 npm 包。

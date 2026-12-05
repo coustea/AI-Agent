@@ -101,8 +101,8 @@ __pycache__/
 # Generated static files
 server/static/
 
-# Server config with secrets
-server/config.yaml
+# Local configuration example
+server/config.example.yaml
 
 # graphify knowledge-graph outputs (local artifacts, not versioned)
 graphify-out/
