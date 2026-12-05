@@ -104,7 +104,7 @@ Unified response envelope: success `{"code": 0, "message": "ok", "data": ...}`; 
 
 ### Configuration
 
-Backend runtime configuration comes from `server/config.yaml` (gitignored; copy from `config.example.yaml`), not `.env`. Required: `database.url` (`mysql+aiomysql://...`), `jwt.secret_key`, `agent.llm` connection fields. MCP servers declared in `server/config/mcp.json`.
+Backend runtime configuration comes from the tracked `server/config.yaml`. Required: `database.url` (`mysql+aiomysql://...`), `jwt.secret_key`, `agent.llm` connection fields. MCP servers declared in `server/config/mcp.json`.
 
 ### Database and schema source of truth
 
