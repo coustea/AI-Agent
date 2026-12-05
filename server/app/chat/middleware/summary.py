@@ -17,7 +17,13 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableLambda
 
-from app.chat.messages import extract_message_text, preview_args, redact_data_url
+from app.chat.messages import (
+    attachment_reference,
+    extract_message_text,
+    history_messages,
+    preview_args,
+    redact_data_url,
+)
 from app.chat.middleware.tokens import (
     count_context_tokens,
     emit_context_metrics,
@@ -50,44 +56,57 @@ class BudgetedSummary(SummarizationMiddleware):
         """保存 Harness 输入预算，避免依赖外部模型 profile。"""
         super().__init__(**kwargs)
         self.budget = budget
+        self.attachment_refs: list[dict[str, Any]] = []
 
     def _input_budget(self, request: ModelRequest) -> int:
         """返回配置中的输入预算，兼容没有模型 profile 的本地供应商。"""
         return self.budget
 
+    def _create_summary(self, messages_to_summarize: list[BaseMessage]) -> str:
+        """在官方摘要调用前收集附件索引，供摘要消息保留结构化引用。"""
+        self.attachment_refs = _collect_attachment_refs(messages_to_summarize)[-12:]
+        return super()._create_summary(messages_to_summarize)
 
-def _collect_attachment_refs(messages: Sequence[BaseMessage]) -> list[dict[str, str]]:
-    """从待摘要消息中收集去重后的真实图片附件引用，不重复调用视觉模型。"""
-    refs: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for message in messages:
-        if not isinstance(message, HumanMessage):
+    async def _acreate_summary(self, messages_to_summarize: list[BaseMessage]) -> str:
+        """在官方异步摘要调用前收集最近附件索引。"""
+        self.attachment_refs = _collect_attachment_refs(messages_to_summarize)[-12:]
+        return await super()._acreate_summary(messages_to_summarize)
+
+    def _build_new_messages_with_path(
+        self, summary: str, file_path: str | None,
+    ) -> list[BaseMessage]:
+        """保留官方摘要标记和归档入口，并追加可跨次摘要复用的附件引用。"""
+        messages = super()._build_new_messages_with_path(summary, file_path)
+        message = messages[0]
+        content = [{"type": "text", "text": message.content}]
+        content.extend(
+            {"type": "text", "text": attachment_reference(ref), "extras": ref}
+            for ref in self.attachment_refs
+        )
+        return [message.model_copy(update={"content": content})]
+
+
+def _collect_attachment_refs(messages: Sequence[BaseMessage]) -> list[dict[str, Any]]:
+    """从附件块和此前摘要索引中按最近出现顺序收集去重引用。"""
+    refs: dict[str, dict[str, Any]] = {}
+    for message in history_messages(list(messages)):
+        if isinstance(message.content, str):
             continue
-        raw_refs = message.additional_kwargs.get("attachment_refs")
-        if not isinstance(raw_refs, list):
-            continue
-        for item in raw_refs:
-            if not isinstance(item, dict):
+        for block in message.content:
+            if not isinstance(block, dict):
                 continue
-            stored = str(item.get("stored") or "").strip()
-            attachment_id = str(item.get("attachment_id") or "").strip()
-            key = attachment_id or stored
-            if not stored or key in seen:
-                continue
-            seen.add(key)
-            refs.append({
-                "attachment_id": attachment_id,
-                "filename": str(item.get("filename") or ""),
-                "stored": stored,
-                "mime": str(item.get("mime") or ""),
-            })
-    return refs
+            ref = block.get("extras", {})
+            if ref.get("stored"):
+                key = ref.get("attachment_id") or ref["stored"]
+                refs.pop(key, None)
+                refs[key] = ref
+    return list(refs.values())
 
 
 def _render_messages_for_summary(messages: Sequence[BaseMessage]) -> str:
-    """渲染待摘要消息：剥离任何内联 Base64，保留工具调用配对语义与附件元数据。"""
+    """渲染待摘要正文及工具配对语义，剥离内联 Base64。"""
     lines: list[str] = []
-    for message in messages:
+    for message in history_messages(list(messages)):
         role = message.type.upper()
         parts: list[str] = []
         text = redact_data_url(extract_message_text(message.content)).strip()
@@ -102,54 +121,9 @@ def _render_messages_for_summary(messages: Sequence[BaseMessage]) -> str:
         if isinstance(message, ToolMessage):
             tool_name = message.name or "tool"
             parts.append(f"[工具结果 name={tool_name} id={message.tool_call_id}]")
-        if isinstance(message, HumanMessage):
-            refs = message.additional_kwargs.get("attachment_refs")
-            if isinstance(refs, list) and refs:
-                ref_lines = [
-                    (
-                        f"- 附件 ID：{ref.get('attachment_id') or '未记录'} | "
-                        f"文件名：{ref.get('filename') or '未命名'} | "
-                        f"文件工具虚拟路径：/{ref.get('stored')} | "
-                        f"MIME：{ref.get('mime') or 'image/*'}"
-                    )
-                    for ref in refs
-                    if isinstance(ref, dict) and ref.get("stored")
-                ]
-                if ref_lines:
-                    parts.append("[图片附件元数据]\n" + "\n".join(ref_lines))
         body = "\n".join(part for part in parts if part) or "（空消息）"
         lines.append(f"{role}: {body}")
     return "\n\n".join(lines)
-
-
-def _ensure_attachment_index(
-    summary_text: str,
-    messages: Sequence[BaseMessage],
-    *,
-    max_refs: int = 12,
-) -> str:
-    """确保历史压缩后的摘要保留真实附件索引与可重新读取路径，不伪造未分析描述。"""
-    refs = _collect_attachment_refs(messages)
-    if not refs:
-        return summary_text
-    missing = [ref for ref in refs if ref["stored"] not in summary_text]
-    if not missing:
-        return summary_text
-    kept = missing[-max_refs:]
-    lines = ["", "### 历史图片附件索引（原图保留在工作区，可按路径重新调用 review 读取）"]
-    if len(missing) > max_refs:
-        lines.append(f"- 早期共关联 {len(missing)} 张历史图片，以下保留最近 {max_refs} 项索引（完整历史仍可从数据库查询）：")
-    for ref in kept:
-        meta = []
-        if ref["attachment_id"]:
-            meta.append(f"附件 ID：{ref['attachment_id']}")
-        if ref["filename"]:
-            meta.append(f"文件名：{ref['filename']}")
-        meta.append(f"文件工具虚拟路径：/{ref['stored']}")
-        if ref["mime"]:
-            meta.append(f"类型：{ref['mime']}")
-        lines.append("- " + " | ".join(meta))
-    return summary_text.rstrip() + "\n" + "\n".join(lines)
 
 
 def build_summary_middleware(
@@ -174,7 +148,7 @@ def build_summary_middleware(
     )
 
     async def invoke_summary_once(messages: Sequence[BaseMessage]) -> str:
-        """发起一次物理摘要请求，剥离 Base64 并保证历史图片元数据索引不丢失。"""
+        """发起一次物理摘要请求，只发送文本及附件路径。"""
         rendered = _render_messages_for_summary(messages)
         prompt = HumanMessage(content=summary_prompt.format(messages=rendered))
         run_id = uuid4()
@@ -201,7 +175,7 @@ def build_summary_middleware(
                 level="WARNING", agent=summary_agent, call_id=call_id,
             )
             raise
-        return _ensure_attachment_index(text, messages)
+        return text
 
     summary_runner = RunnableLambda(invoke_summary_once).with_retry(
         retry_if_exception_type=RETRY_ERRORS,

@@ -84,11 +84,10 @@ class FakeVisionClient:
 @pytest.fixture()
 def fake_vision(monkeypatch: pytest.MonkeyPatch) -> type[FakeVisionClient]:
     """替换真实视觉客户端，避免测试访问外部接口。"""
-    import langchain_openai
 
     FakeVisionClient.calls = 0
     FakeVisionClient.failures = 0
-    monkeypatch.setattr(langchain_openai, "ChatOpenAI", FakeVisionClient)
+    monkeypatch.setattr("app.chat.tools.vision.ChatOpenAI", FakeVisionClient)
     return FakeVisionClient
 
 
@@ -96,15 +95,14 @@ def fake_vision(monkeypatch: pytest.MonkeyPatch) -> type[FakeVisionClient]:
 def test_review_registration_reuses_global_tool_without_loading_client(
     tmp_path: Path, enabled: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """系统装配按全局配置注册视觉工具，构图不会加载视觉模型客户端。"""
+    """系统装配按运行配置注册同一个全局视觉工具，构图不会加载客户端。"""
     from app.chat.agent import AgentRunContext
     from app.chat.schemas import RunResult
     from app.chat.agent.tutor import build_tutor_agent
     from app.chat.workspace import ChatPrincipal
     vision_cfg = VisionSettings(base_url="http://127.0.0.1:1/v1", api_key="test", model="test") if enabled else VisionSettings()
     cfg = replace(settings, agent=replace(settings.agent, vision=vision_cfg))
-    monkeypatch.setattr("app.chat.agent.tutor.settings", cfg)
-    local_cfg = replace(settings, skills_dir=tmp_path / "skills", agent=replace(settings.agent, vision=VisionSettings()))
+    local_cfg = replace(cfg, skills_dir=tmp_path / "skills")
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     graphs = [build_tutor_agent(build_model(), AgentRunContext(principal, RunResult(), local_cfg)) for _ in range(2)]
     for graph in graphs:
@@ -160,20 +158,21 @@ async def test_vision_concurrency_is_bounded(
     path.parent.mkdir(parents=True)
     path.write_bytes(b"image")
     attachment = Attachment(
-        user_id="u", conversation_id="c", filename="image.png", ext=".png",
+        conversation_id="c", filename="image.png", ext=".png",
         kind=storage.KIND_IMAGE, mime="image/png", sha256="test",
-        stored="u/c/attachments/image.png",
+        stored="attachments/image.png",
     )
     prepared, *_ = await asyncio.gather(
-        pipeline._prepare_attachment(
-            attachment, principal=principal, question="描述", cfg=cfg, text_budget=4000,
+        pipeline.build_user_message(
+            [{"type": "image", "attachment_id": attachment.id}], attachments=[attachment],
+            workspace_dir=principal.workspace_dir, text_budget=4000,
         ),
         *[
             review.ainvoke({"image_url": f"https://example.com/{i}.png", "prompt": "检查"})
             for i in range(6)
         ],
     )
-    assert "图片原件" in prepared[0].body and fake_vision.calls == 6
+    assert prepared.content[0]["type"] == "image" and fake_vision.calls == 6
     assert peak == concurrency
 
 

@@ -22,10 +22,10 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from app.chat.agent import AgentRunContext
 from app.chat.agent.tutor import build_tutor_agent
-from app.chat.attachments import pipeline
 from app.chat.tools.vision import get_vision_client
 from app.chat.model import build_chat_model, configure_model_thinking
 from app.chat.schemas import RunResult
+from app.chat.messages import TURN_IMAGE_STATE, TurnImageState, history_messages
 from app.chat.stream import format_run_error, stream_graph
 from app.chat.tools.vision import review
 from langchain_core.tools import ToolException
@@ -215,29 +215,6 @@ async def test_model_wire_parameters(
     assert payload.get("max_completion_tokens", payload.get("max_tokens")) == 137
 
 
-async def test_planner_wire_parameters_follow_config(
-    model_server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """规划请求使用配置的生成参数，并固定关闭思考。"""
-    cfg = local_config(model_server, "planner", timeout=5)
-    cfg = replace(cfg, agent=replace(cfg.agent, llm=replace(
-        cfg.agent.llm, provider="llamacpp",
-        reasoning_effort="low", temperature=0.63, max_output_tokens=137,
-    )))
-    monkeypatch.setattr(pipeline, "build_chat_model", build_chat_model)
-    base = build_chat_model(cfg)
-    plan = await pipeline.plan_document_search(
-        cfg, filename="并发.md", question="并发", doc_map="[C1] 并发", chunk_count=1,
-    )
-    assert plan.keywords == ("并发",) and plan.chunk_ids == (1,)
-    payload = model_server.requests[-1]
-    assert payload["temperature"] == 0.63
-    assert payload.get("max_completion_tokens", payload.get("max_tokens")) == 137
-    assert payload["reasoning_effort"] == "none"
-    assert build_chat_model(cfg) is base
-    assert base.extra_body == {"reasoning_effort": "none"}
-
-
 @pytest.mark.parametrize("main_thinking", [False, True])
 async def test_summary_wire_parameters_follow_config(
     model_server: SimpleNamespace, tmp_path: Path, main_thinking: bool,
@@ -290,7 +267,11 @@ async def test_vision_wire_parameters_follow_config(
         assert await review.ainvoke({"image_url": "data:image/png;base64,aW1hZ2U=", "prompt": "分析图片"}) == "完成"
         image = tmp_path / "image.png"
         image.write_bytes(b"image")
-        assert await review.ainvoke({"image_url": str(image), "prompt": "审核"}) == "完成"
+        state_token = TURN_IMAGE_STATE.set(TurnImageState(workspace_dir=tmp_path))
+        try:
+            assert await review.ainvoke({"image_url": "image.png", "prompt": "审核"}) == "完成"
+        finally:
+            TURN_IMAGE_STATE.reset(state_token)
     finally:
         await client.root_async_client.close()
     assert len(model_server.requests) == 2
@@ -324,68 +305,53 @@ async def test_vision_retries_http_rate_limit(
     assert model_server.attempts["vision-retry"] == 2
 
 
-@pytest.mark.parametrize("mode", ["native", "text", "unsupported-image"])
+@pytest.mark.parametrize("mode", ["native", "text"])
 async def test_image_request_and_history_use_one_message_path(
     model_server: SimpleNamespace, tmp_path: Path, mode: str,
 ) -> None:
-    """真实请求按 3 态能力自适应携图，历史保持引用，不支持图片时自动缓存并降级为工具提示。"""
-    from app.chat.model import get_image_capability, set_image_capability
-
-    cfg = local_config(
-        model_server,
-        "unsupported-image" if mode == "unsupported-image" else "complete",
-        timeout=5,
-    )
+    """真实请求按模型配置携图，内部快照仅保留路径和元数据。"""
+    cfg = local_config(model_server, "complete", timeout=5)
     skills = tmp_path / "skills"
     skills.mkdir()
-    cfg = replace(cfg, skills_dir=skills)
-    if mode == "text":
-        set_image_capability(cfg.agent.llm, "unsupported")
-    elif mode == "native":
-        set_image_capability(cfg.agent.llm, "supported")
+    cfg = replace(cfg, skills_dir=skills,
+                  agent=replace(cfg.agent, llm=replace(cfg.agent.llm, image_inputs=mode == "native")))
 
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     principal.workspace_dir.mkdir()
     image = b"test-image"
     (principal.workspace_dir / "image.png").write_bytes(image)
-    message = HumanMessage(content="分析图片", additional_kwargs={"attachment_refs": [{
+    message = HumanMessage(content=[{"type": "text", "text": "分析图片"},
+        {"type": "image", "url": "/image.png", "mime_type": "image/png", "extras": {
         "attachment_id": "img_001",
         "filename": "image.png",
         "stored": "image.png",
         "mime": "image/png",
-        "sha256": hashlib.sha256(image).hexdigest(),
-    }]})
+        "sha256": hashlib.sha256(image).hexdigest(), "kind": "image",
+    }}])
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     result = RunResult()
     graph = build_tutor_agent(build_chat_model(cfg), AgentRunContext(principal, result, cfg))
 
-    async for _ in stream_graph(graph, [message], result, principal=principal, cfg=cfg):
+    history = history_messages([message, AIMessage(content="历史图片已经分析")])
+    async for _ in stream_graph(graph, [*history, message], result, principal=principal, cfg=cfg):
         pass
 
-    if mode == "unsupported-image":
-        # 首轮探测被 400 拒绝后缓存为 unsupported，并立即降级为文本引用完成响应。
-        assert len(model_server.requests) == 2
-        assert get_image_capability(cfg.agent.llm) == "unsupported"
-        assert result.final_message.content == "已按视觉工具路径完成"
-        first_content = model_server.requests[0]["messages"][-1]["content"]
-        second_content = model_server.requests[1]["messages"][-1]["content"]
-        assert any(b["type"] == "image_url" for b in first_content)
-        assert not any(isinstance(b, dict) and b.get("type") == "image_url" for b in second_content)
-        assert "review" in json.dumps(second_content, ensure_ascii=False)
+    assert len(model_server.requests) == 1
+    assert result.final_message.content == "完成"
+    content = model_server.requests[0]["messages"][-1]["content"]
+    image_blocks = [block for block in content if block["type"] == "image_url"]
+    assert bool(image_blocks) is (mode == "native")
+    if image_blocks:
+        assert image_blocks[0]["image_url"]["url"].startswith("data:image/png;base64,")
     else:
-        assert len(model_server.requests) == 1
-        assert result.final_message.content == "完成"
-        content = model_server.requests[0]["messages"][-1]["content"]
-        image_blocks = [block for block in content if block["type"] == "image_url"]
-        assert bool(image_blocks) is (mode == "native")
-        if image_blocks:
-            assert image_blocks[0]["image_url"]["url"].startswith("data:image/png;base64,")
-        else:
-            assert "review" in json.dumps(content, ensure_ascii=False)
-
-    saved = result.context_messages[0]
-    assert saved.content == message.content and saved.additional_kwargs["attachment_refs"]
-    assert message.content == "分析图片" and message.additional_kwargs["attachment_refs"]
+        assert "review" in json.dumps(content, ensure_ascii=False)
+    assert "extras" not in json.dumps(content)
+    old = model_server.requests[0]["messages"][1]["content"]
+    assert all(block["type"] == "text" for block in old)
+    saved = result.context_messages[2]
+    assert saved.content == message.content
+    assert saved.content[1]["extras"]["stored"] == "image.png"
+    assert "base64" not in json.dumps(saved.content)
 
 
 async def test_vision_wire_timeout_uses_config(
@@ -447,7 +413,6 @@ async def test_http_timeout_covers_headers_and_idle_stream(
         with pytest.raises(ModelTimeoutError) as caught:
             await model.ainvoke("测试")
         if mode == "idle":
-            assert getattr(caught.value, "chunks_received", None) == 1
             async with asyncio.timeout(1):
                 while not model_server.closed.get("idle"):
                     await asyncio.sleep(0.005)
@@ -484,18 +449,9 @@ async def test_cancellation_propagates_and_closes_response(model_server: SimpleN
 
 @pytest.mark.parametrize("mode", ["retry", "partial"])
 async def test_production_retry_never_executes_partial_tool_arguments(
-    model_server: SimpleNamespace, tmp_path: Path, mode: str, monkeypatch: pytest.MonkeyPatch,
+    model_server: SimpleNamespace, tmp_path: Path, mode: str,
 ) -> None:
     """真实生产图只重试一次，失败参数不落盘，下一次尝试撤回旧正文与思考。"""
-    from app.chat.middleware import trace
-
-    logs: list[str] = []
-
-    def capture(self: Any, action: str, detail: str = "", **kwargs: Any) -> None:
-        """收集尝试编号，不记录请求正文。"""
-        logs.append(action + " " + detail)
-
-    monkeypatch.setattr(trace._TraceEmitter, "log", capture)
     skills = tmp_path / "skills"
     skills.mkdir()
     cfg = replace(local_config(model_server, mode, timeout=0.1), skills_dir=skills)
@@ -521,7 +477,8 @@ async def test_production_retry_never_executes_partial_tool_arguments(
         assert result.model_calls == 2
         assert not model_server.target.exists()
         assert "write_file" not in result.tool_calls
-        assert any("attempt=2" in line for line in logs)
+        assert any(name == "progress" and data.get("phase") == "model"
+                   and data.get("attempt") == 2 for name, data in events)
         for kind in ("message", "thinking"):
             assert any(name == kind and data.get("reset") for name, data in events)
         assert all(not message.tool_calls for message in result.transcript)
@@ -624,58 +581,6 @@ async def test_truncated_protocol_never_commits_or_executes_tools(
     finally:
         await model.root_async_client.close()
         model.root_client.close()
-
-
-def test_runtime_config_uses_spark_main_and_minimax_vision_without_input_modalities(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """实际配置保持 Spark X2.6 主模型 + NVIDIA MiniMax 视觉模型，并拒绝废弃的 input_modalities。"""
-    from app import config
-
-    assert settings.agent.llm.provider == "spark"
-    assert settings.agent.llm.model == "spark-x2.6"
-    assert settings.agent.vision.provider == "openai"
-    assert settings.agent.vision.model == "minimaxai/minimax-m3.1-flash"
-    assert not hasattr(settings.agent.llm, "input_modalities")
-
-    bad_raw = {
-        **config._RAW,
-        "agent": {
-            **config._RAW["agent"],
-            "llm": {**config._RAW["agent"]["llm"], "input_modalities": ["text"]},
-        },
-    }
-    monkeypatch.setattr(config, "_RAW", bad_raw)
-    with pytest.raises(ValueError, match="input_modalities"):
-        config.load_settings()
-
-
-def test_non_capability_errors_never_mark_model_unsupported() -> None:
-    """429、500、超时、网络错误、鉴权失败、413 与图片格式错误绝不误判为不支持图片。"""
-    import httpx
-    import openai
-    from langchain_core.exceptions import ModelConnectionError, ModelRateLimitError, ModelTimeoutError
-    from app.chat.model import is_unsupported_image_error
-
-    req = httpx.Request("POST", "https://api.example.test/v1/chat/completions")
-    for exc in (
-        ModelRateLimitError("429 rate limit"),
-        ModelTimeoutError("request timeout"),
-        ModelConnectionError("connection failed"),
-        openai.AuthenticationError("invalid api key", response=httpx.Response(401, request=req), body=None),
-        openai.PermissionDeniedError("permission denied", response=httpx.Response(403, request=req), body=None),
-        openai.InternalServerError("image input is not supported", response=httpx.Response(500, request=req), body=None),
-        ModelAPIError("invalid image format or corrupt image"),
-        ModelAPIError("payload too large"),
-    ):
-        assert is_unsupported_image_error(exc) is False
-
-    bad_req = openai.BadRequestError(
-        "image_url is not supported by this model",
-        response=httpx.Response(400, request=req),
-        body=None,
-    )
-    assert is_unsupported_image_error(bad_req) is True
 
 
 async def test_vision_respects_retry_after_header_on_429(

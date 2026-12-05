@@ -2,7 +2,7 @@
 
 Mentorly 是一个通用 AI 学习辅导系统：前端为 React 19 + TypeScript + Vite 单页应用，后端为 FastAPI + SQLModel + MySQL 异步服务。核心是 DeepAgents / LangGraph 驱动的 Tutor、Worker、Explorer 多智能体，支持 Skills、MCP、联网检索、文件与命令操作、视觉审核，并可把 PPT、文档、视频、图表等产物直接写入会话工作区。
 
-> **本文档聚焦 Agent 产物生成所需的外部依赖**：系统库、Python 包、Kokoro TTS 模型、Stable Audio 3 BGM 环境与权重、HyperFrames 视频渲染 CLI 与浏览器。
+> **本文档聚焦 Agent 产物生成所需的外部依赖**：系统库、Python 包、Kokoro TTS 模型、HyperFrames 视频渲染 CLI 与浏览器。
 >
 > 所有依赖必须在**启动服务前**由部署者手动安装完成；Agent 在生成任务期间不安装依赖、不下载模型。请先自行安装 Python ≥3.13、uv、Node.js ≥22、git、curl、MySQL，再运行安装脚本。
 
@@ -15,7 +15,6 @@ Mentorly 是一个通用 AI 学习辅导系统：前端为 React 19 + TypeScript
 - [基础运行时（自行安装）](#基础运行时自行安装)
 - [系统级外部库](#系统级外部库)
 - [Kokoro TTS 配置与模型](#kokoro-tts-配置与模型)
-- [BGM 背景音乐（Stable Audio 3）](#bgm-背景音乐stable-audio-3)
 - [视频渲染（HyperFrames）](#视频渲染hyperframes)
 - [Python 依赖](#python-依赖)
 - [安装后验收](#安装后验收)
@@ -26,38 +25,15 @@ Mentorly 是一个通用 AI 学习辅导系统：前端为 React 19 + TypeScript
 
 ## 一键安装脚本
 
-仓库根目录 `script/` 下的脚本会在启动前一次性安装所有产物生成依赖（系统库 + Python 包 + Kokoro 模型 + BGM 环境/权重 + HyperFrames CLI + Chromium）：
-
-| 操作系统 | 脚本 | 前置 |
-|----------|------|------|
-| macOS | [`script/install_system_deps_macos.sh`](script/install_system_deps_macos.sh) | Homebrew、Python ≥3.13、uv、Node.js ≥22、git、curl |
-| Debian / Ubuntu | [`script/install_system_deps.sh`](script/install_system_deps.sh) | Python ≥3.13、uv、Node.js ≥22、git、curl、sudo |
+在仓库根目录执行统一安装脚本，支持 macOS、Debian/Ubuntu、Fedora：
 
 ```bash
-# macOS（仓库根目录执行）
-bash script/install_system_deps_macos.sh
-
-# Debian / Ubuntu
-sudo bash script/install_system_deps.sh
+bash script/install_system_deps.sh
 ```
 
-按需开关（两个脚本参数一致）：
+脚本无参数，检查已有依赖并补齐缺项：系统库、后端 Python 包、Kokoro 模型、HyperFrames CLI 与 Chromium。不要用 sudo 启动整个脚本；需要安装系统包时脚本会单独提权。
 
-```bash
-# 只装系统库，不装 Python 依赖/模型/BGM/视频 CLI
-bash script/install_system_deps_macos.sh --system-only
-sudo bash script/install_system_deps.sh --system-only
-
-# 安装全部可选项（含 OCR、ImageMagick）
-bash script/install_system_deps_macos.sh --all
-sudo bash script/install_system_deps.sh --all
-
-# 只装运行环境，不下载 Kokoro/BGM 模型权重
-bash script/install_system_deps_macos.sh --skip-model-downloads
-sudo bash script/install_system_deps.sh --skip-model-downloads
-```
-
-> 脚本只会下载模型、同步 uv 环境和安装 npm 包；不会启动服务，也不会修改项目代码。Agent 运行时仍保持离线：TTS 脚本固定 `HF_HUB_OFFLINE=1`，BGM 脚本固定 `uv run --no-sync --offline`。
+生成任务直接使用预装 Python 环境；Kokoro 配音设置 `HF_HUB_OFFLINE=1`，不安装依赖或下载权重。
 
 ---
 
@@ -79,7 +55,6 @@ sudo bash script/install_system_deps.sh --skip-model-downloads
 | PPT 技能 Node 运行时 | `pptxgenjs`、`react`、`react-dom`、`react-icons`、`sharp` | 仓库根 `npm ci` |
 | 图表 MCP Server | `@antv/mcp-server-chart@0.9.10` | `npx -y` 预取进 npm 缓存（版本与 `server/config/mcp.json` 一致） |
 | Kokoro TTS 模型 | `config.json`、`kokoro-v1_1-zh.pth`、`voices/*.pt` | Hugging Face `hexgrad/Kokoro-82M-v1.1-zh`，脚本下载到 `server/models/kokoro/` |
-| BGM 背景音乐 | Stable Audio 3 独立环境 + `small-music` / `medium` 权重 | `server/.tools/stable-audio-3`，权重缓存 `server/models/hf`（Linux 有 ≥12GB NVIDIA 显卡时脚本自动下载 medium） |
 | 视频渲染 | HyperFrames CLI + Chromium | `npm install -g hyperframes` 与 `npx hyperframes doctor` |
 
 ---
@@ -91,10 +66,10 @@ sudo bash script/install_system_deps.sh --skip-model-downloads
 | 运行时 | 版本 | 用途 |
 |--------|------|------|
 | Python | ≥ 3.13 | 后端与技能脚本（`server/pyproject.toml` 要求） |
-| uv | 最新版 | 后端依赖与 Stable Audio 3 独立环境（<https://docs.astral.sh/uv/>） |
+| uv | 最新版 | 后端依赖与部署环境管理（<https://docs.astral.sh/uv/>） |
 | Node.js / npm / npx | ≥ 22 | HyperFrames CLI 与 MCP Server |
 | MySQL | ≥ 8.0 | 业务数据库；`server/docker-compose.yml` 提供 8.4 容器 |
-| git / curl | 系统自带 | 下载模型与克隆 Stable Audio 3 |
+| git / curl | 系统自带 | 部署脚本与下载 Kokoro 模型 |
 | Homebrew | 最新版 | macOS 系统包安装 |
 
 ---
@@ -160,61 +135,11 @@ cd server
 
 ---
 
-## BGM 背景音乐（Stable Audio 3）
-
-BGM 唯一来源是 Stable Audio 3，独立 uv 环境位于 `server/.tools/stable-audio-3`，避免其 torch 栈污染后端虚拟环境。项目脚本强制 `uv run --no-sync --offline` + `HF_HUB_OFFLINE=1`，不会在运行时安装依赖或下载权重。
-
-### 模型与设备
-
-| 模型 | 设备 | 单次最长 | 选型 |
-|------|------|----------|------|
-| `small-music` | CPU / Apple Silicon | 120 秒 | 默认；macOS arm64、无 NVIDIA GPU 的机器 |
-| `medium` | CUDA | 380 秒 | NVIDIA GPU 显存 ≥ 12 GB |
-
-> 超过单次时长上限时，脚本用 FFmpeg 把短音乐循环并淡入淡出到整片时长。
-
-### 安装命令
-
-安装脚本已自动完成；如需手动执行：
-
-```bash
-cd server
-mkdir -p .tools models/hf
-
-# 1. 克隆官方项目并建立独立环境
-git clone https://github.com/Stability-AI/stable-audio-3.git .tools/stable-audio-3
-cd .tools/stable-audio-3
-uv sync --inexact
-cd ../..
-
-# 2. 下载权重（需先在 Hugging Face 网页接受 Stability AI Community License）
-HF_HOME="$PWD/models/hf" uv run --no-sync --project .tools/stable-audio-3 \
-  hf download stabilityai/stable-audio-3-small-music
-
-# 3. CUDA 显存 >=12GB 时可额外下载 medium
-HF_HOME="$PWD/models/hf" uv run --no-sync --project .tools/stable-audio-3 \
-  hf download stabilityai/stable-audio-3-medium
-```
-
-权重缓存固定为 `server/models/hf/hub/models--stabilityai--stable-audio-3-*`，部署与运行时必须一致。
-
-### 验证
-
-```bash
-cd server
-test -f .tools/stable-audio-3/pyproject.toml && echo "Stable Audio 3 环境已就绪"
-find models/hf/hub -path '*/models--stabilityai--stable-audio-3-small-music/snapshots/*/model_config.json'
-```
-
-若生成失败，脚本会明确报缺失的模型或 CLI，不会切换到兜底曲库或静音。
-
----
-
 ## 视频渲染（HyperFrames）
 
-视频技术栈固定为 HyperFrames 渲染、HTML/CSS/SVG 画面、GSAP 动画、Kokoro 配音、Stable Audio 3 BGM、离线音效、FFmpeg/ffprobe 校验。Agent 不自行换库；依赖与模型缺失时报告部署问题。
+视频技术栈固定为 HyperFrames 渲染、HTML/CSS/SVG 画面、GSAP 动画、Kokoro 配音、同步字幕、离线音效、FFmpeg/ffprobe 校验。Agent 不自行换库；依赖与模型缺失时报告部署问题。
 
-项目 `media-use` 技能的唯一交付入口是 `video-finalize.mjs`：生成音频 → 装配音轨 → HyperFrames 检查 → 渲染 → FFmpeg/ffprobe 校验 → 成品写入 `output/`。复杂视频任务先用 Todo 规划，委派有明确文件范围的局部工作，主 Agent 负责集成和最终验收。
+项目 `media-use` 技能的唯一交付入口是 `video-finalize.mjs`：生成 Kokoro 配音与离线音效 → 装配音轨 → HyperFrames 检查 → 渲染 → FFmpeg/ffprobe 校验 → 成品写入 `output/`。字幕按 Kokoro 真实句级时间与场景起点同步。用户要求生成视频时，Agent 必须直接交付通过校验且真实存在的 `output/<name>.mp4`；HTML、工程目录、预览帧、渲染中间文件和命令不作为视频成品交付。复杂视频任务先用 Todo 规划，委派有明确文件范围的局部工作，主 Agent 负责集成和最终验收。
 
 ### 安装命令
 
@@ -243,11 +168,11 @@ npx --yes hyperframes doctor --json
 ```bash
 cd server
 uv sync --locked
-# 安装 Stable Audio 3 等锁文件外依赖后，用 --inexact 保留
+# 安装 ppt-master 等锁文件外依赖后，用 --inexact 保留
 uv sync --locked --inexact
 ```
 
-服务与技能执行使用 `"$SERVER_PYTHON" -m app.main` 或 `uv run --no-sync`，避免 `uv run` 默认同步删除独立环境。关键库：
+服务与技能执行使用 `"$SERVER_PYTHON" -m app.main` 或 `uv run --no-sync`，避免默认同步删除后端环境中的锁文件外依赖。关键库：
 
 | 类别 | 主要库 |
 |------|--------|
@@ -267,7 +192,7 @@ cd server
 "$PWD/.venv/bin/python" .agents/skills/media-use/scripts/media-preflight.py --pretty
 ```
 
-`ok: true` 表示 ffmpeg / node / uv、Stable Audio 3 与推荐模型、Kokoro 模型、离线音效均齐备。
+`ok: true` 表示 ffmpeg / ffprobe / node / npx / hyperframes、Kokoro 模型、离线音效均齐备。
 
 再检查系统命令：
 
@@ -305,8 +230,6 @@ Agent 的 Shell 使用 `LocalShellBackend(inherit_env=True)`，原生继承宿�
 |------|------|
 | Kokoro 报“模型文件缺失” | 在 `server/` 执行安装脚本的 Kokoro 下载命令，确认 `models/kokoro/kokoro-v1_1-zh.pth` 存在 |
 | 英文 / 混合文本 TTS 报 `en_core_web_sm` 缺失 | 在 `server/` 执行 `uv sync --locked --inexact`，依赖已在 `pyproject.toml` 声明 |
-| BGM 报 Stable Audio 3 未安装 | 确认 `server/.tools/stable-audio-3/pyproject.toml` 存在；运行安装脚本 `--no-system` 重跑 BGM 部分 |
-| BGM 下载 401 / 许可错误 | 在 Hugging Face 网页登录并接受 `stabilityai/stable-audio-3-*` 的 Stability AI Community License |
 | 视频渲染失败 | 运行 `npx hyperframes doctor`；确认 Node ≥22、ffmpeg、Chromium 就绪 |
 | `soffice` 找不到（macOS） | 在调用命令中加入 `/Applications/LibreOffice.app/Contents/MacOS` 到 `PATH` |
 | OCR 不生效 | 用 `--ocr` 安装 Tesseract 与语言包，并确认 `chi_sim` / `eng` 可用 |

@@ -77,11 +77,11 @@ test("a failed composition check prevents rendering and delivery", () => {
   });
 });
 
-test("assembly replaces its block, uses the supplied starts and escapes automation JSON", () => {
+test("assembly replaces its block and uses the supplied starts", () => {
   withProject(({ project, run }) => {
     writeFileSync(join(project, "audio_meta.json"), JSON.stringify({
       voices: [{ id: "01", path: "assets/voice/01.wav", duration_s: 2 }],
-      bgm: { path: "assets/bgm/track.wav", duration_s: 10, volume: 0.12 }, sfx: [],
+      sfx: [],
     }));
     const args = ["--meta", join(project, "audio_meta.json"), "--comp", join(project, "index.html"), "--starts", "1"];
     assert.equal(run("audio-assemble.mjs", args).status, 0);
@@ -89,8 +89,6 @@ test("assembly replaces its block, uses the supplied starts and escapes automati
     const html = readFileSync(join(project, "index.html"), "utf8");
     assert.equal((html.match(/id="vo-01"/g) ?? []).length, 1);
     assert.match(html, /id="vo-01" class="clip" data-start="1"/);
-    const json = /data-automation="([^"]+)"/.exec(html)[1].replaceAll("&quot;", '"');
-    assert.equal(JSON.parse(json).lanes[0].target, "volume");
   });
 });
 

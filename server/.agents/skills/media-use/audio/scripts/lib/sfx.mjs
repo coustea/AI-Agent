@@ -3,7 +3,7 @@
 // There is no network path: a cue is matched against the 19-file library by
 // manifest key, file name or slug, and the file is copied into the project.
 // A cue that matches nothing is skipped with an anomaly; SFX never blocks a
-// render. Every cue sits at volume 0.35, under voice and BGM.
+// render. Every cue sits at volume 0.35, under voice.
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";

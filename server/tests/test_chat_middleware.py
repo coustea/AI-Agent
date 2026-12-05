@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import asyncio
 import hashlib
 import json
@@ -42,7 +44,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.chat.agent import AgentRunContext
 from app.chat.middleware.filesystem import WorkspaceFilesystemMiddleware
-from app.chat.messages import prepare_model_messages
+from app.chat.messages import history_messages, prepare_model_messages
 from app.chat.middleware.tokens import (
     count_context_tokens,
     emit_context_metrics,
@@ -115,7 +117,6 @@ async def test_disabled_agent_does_not_build_tutor_agent(
 ) -> None:
     """模型未启用时在运行入口明确拒绝执行，不把空客户端传入图构建器。"""
     from app.chat.agent import tutor as module
-    from app.chat.context import PreparedTurn
     from app.chat.schemas import RunResult
 
     def disabled_model(cfg: Any) -> None:
@@ -130,7 +131,7 @@ async def test_disabled_agent_does_not_build_tutor_agent(
     with pytest.raises(RuntimeError, match="对话能力未启用"):
         _ = [
             event
-            async for event in agent.stream_run(PreparedTurn(principal, []), RunResult())
+            async for event in agent.stream_run([], RunResult(), principal=principal)
         ]
 
 
@@ -143,7 +144,6 @@ async def test_agent_selects_model_for_current_turn(
 
     from app.chat.agent import explorer, worker
     from app.chat.agent import tutor as module
-    from app.chat.context import PreparedTurn
     from app.chat.middleware.summary import build_summary_middleware
     from app.chat.schemas import RunResult
 
@@ -176,10 +176,10 @@ async def test_agent_selects_model_for_current_turn(
     assert agent.enabled
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
-    prepared = PreparedTurn(principal, [HumanMessage(content="问题")], enable_thinking)
+    messages = [HumanMessage(content="问题")]
     for _ in range(2):
         result = RunResult()
-        events = [event async for event in agent.stream_run(prepared, result)]
+        events = [event async for event in agent.stream_run(messages, result, principal=principal, enable_thinking=enable_thinking)]
         assert events
         assert result.final_message is not None
         assert result.final_message.content == f"thinking={enable_thinking}"
@@ -656,7 +656,6 @@ async def test_production_graph_model_quota_and_chunked_files(
     from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
 
     from app.chat.agent.tutor import TutorAgent
-    from app.chat.context import PreparedTurn
     from app.chat.schemas import RunResult
 
     skills = tmp_path / "skills"
@@ -681,18 +680,19 @@ async def test_production_graph_model_quota_and_chunked_files(
             """直接使用脚本响应。"""
             return self
 
-    agent = TutorAgent(model=Fake(responses=responses), cfg=cfg)
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=Fake(responses=responses)):
+        agent = TutorAgent(cfg=cfg)
     result = RunResult()
     if tool_count == 40:
         with pytest.raises(ModelCallLimitExceededError):
             _ = [
                 event
-                async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='写文件')]), result)
+                async for event in agent.stream_run([HumanMessage(content='写文件')], result, principal=principal)
             ]
     else:
         events = [
             event
-            async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='写文件')]), result)
+            async for event in agent.stream_run([HumanMessage(content='写文件')], result, principal=principal)
         ]
         assert result.final_message.id == "full-native"
         tool_events = [
@@ -710,7 +710,6 @@ async def test_production_parallel_subagents_have_progress_and_separate_usage(
 ) -> None:
     """并行子代理进度具有关联，正文和 usage 不污染主回答。"""
     from app.chat.agent.tutor import TutorAgent
-    from app.chat.context import PreparedTurn
     from app.chat.schemas import RunResult
 
     model = BoundModel(
@@ -760,10 +759,11 @@ async def test_production_parallel_subagents_have_progress_and_separate_usage(
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     (principal.memory_dir / "AGENTS.md").write_text("学习者")
     result = RunResult()
-    agent = TutorAgent(model=model, cfg=replace(settings, skills_dir=skills))
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=model):
+        agent = TutorAgent(cfg=replace(settings, skills_dir=skills))
     events = [
         event
-        async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='问题')]), result)
+        async for event in agent.stream_run([HumanMessage(content='问题')], result, principal=principal)
     ]
     assert result.total_tokens == 2010 and result.final_message.content == "最终回答"
     assert "子代理结果" not in "".join(data["text"] for kind, data in events if kind == "message")
@@ -788,7 +788,6 @@ async def test_production_agent_reuses_host_toolchain(
 ) -> None:
     """主子代理通过真实 Shell 复用宿主命令、HOME 与配置，局部 export 不跨调用。"""
     from app.chat.agent.tutor import TutorAgent
-    from app.chat.context import PreparedTurn
     from app.chat.middleware import trace as trace_module
     from app.chat.schemas import RunResult
 
@@ -845,13 +844,11 @@ async def test_production_agent_reuses_host_toolchain(
 
     monkeypatch.setattr(trace_module._TraceEmitter, "log", capture_log)
     result = RunResult()
-    agent = TutorAgent(
-        model=BoundModel(messages=iter(responses)),
-        cfg=replace(settings, skills_dir=skills),
-    )
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=BoundModel(messages=iter(responses))):
+        agent = TutorAgent(cfg=replace(settings, skills_dir=skills))
     events = [
         event
-        async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='复用系统工具完成任务')]), result)
+        async for event in agent.stream_run([HumanMessage(content='复用系统工具完成任务')], result, principal=principal)
     ]
     progress = [
         data
@@ -914,7 +911,8 @@ async def test_production_stack_uses_official_context_order(
     (principal.memory_dir / "AGENTS.md").write_text("MEMORY-ONLY-ON-DEMAND")
     model = BoundModel(messages=iter([AIMessage(content="ok")]))
     cfg = replace(settings, skills_dir=skills)
-    tutor_agent = module.TutorAgent(model=model, cfg=cfg)
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=model):
+        tutor_agent = module.TutorAgent(cfg=cfg)
     run_ctx = AgentRunContext(principal=principal, result=RunResult(), cfg=cfg)
     module.build_tutor_agent(model, replace(run_ctx, mcp_tools=tuple([fake_mcp])))
     expected_search = {"web_search"} if settings.search.api_key else set()
@@ -997,7 +995,6 @@ async def test_real_stream_retry_uses_lifecycle_even_with_same_message_id(
 
     from app.chat import repo
     from app.chat.agent.tutor import TutorAgent
-    from app.chat.context import PreparedTurn
     from app.chat.schemas import RunResult
     from app.chat.service import ChatService
 
@@ -1033,12 +1030,13 @@ async def test_real_stream_retry_uses_lifecycle_even_with_same_message_id(
     cfg = replace(
         settings, skills_dir=skills, agent=replace(settings.agent, execution=replace(settings.agent.execution, model_retries=1))
     )
-    agent = TutorAgent(model=model, cfg=cfg)
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=model):
+        agent = TutorAgent(cfg=cfg)
     events = []
 
     async def collect() -> None:
         """保留失败前的流事件，用于检查重试撤回是否只发生一次。"""
-        async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='问题')]), result):
+        async for event in agent.stream_run([HumanMessage(content='问题')], result, principal=principal):
             events.append(event)
 
     if outcome == "completed":
@@ -1517,7 +1515,8 @@ def _write_png(root: Path) -> list[dict[str, str]]:
     """写入测试图片并返回附件引用。"""
     data = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
     (root / "a.png").write_bytes(data)
-    return [{"stored": "a.png", "mime": "image/png", "sha256": hashlib.sha256(data).hexdigest()}]
+    return [{"attachment_id": "a", "filename": "a.png", "kind": "image",
+             "stored": "a.png", "mime": "image/png", "sha256": hashlib.sha256(data).hexdigest()}]
 
 
 def _has_image(message: Any) -> bool:
@@ -1532,44 +1531,30 @@ async def test_text_model_never_receives_attachment_images(tmp_path: Path) -> No
     """文本模型只得到图片路径与工具提示，原始历史引用保持不变。"""
     root = tmp_path / "ws"
     root.mkdir()
-    refs = _write_png(root)
-    messages = [
-        SystemMessage(content="规则"),
-        HumanMessage(content="旧问题", additional_kwargs={"attachment_refs": refs}),
-        AIMessage(content="旧回答"),
-        HumanMessage(content="新问题", additional_kwargs={"attachment_refs": refs}),
-        ToolMessage(content=[{"type": "image", "base64": "AA==", "mime_type": "image/png"}],
-                    name="read_file", tool_call_id="r1"),
-    ]
+    ref = _write_png(root)[0]
+    image = {"type": "image", "url": "/a.png", "mime_type": "image/png", "extras": ref}
+    messages = [HumanMessage(content=[{"type": "text", "text": "问题"}, image])]
     captured = await prepare_model_messages(messages, workspace_root=root, cfg=settings, allow_images=False)
     assert not any(_has_image(message) for message in captured)
-    assert all("attachment_refs" not in message.additional_kwargs for message in captured)
-    assert "review" in captured[-2].content[-1]["text"]
-    assert messages[-2].additional_kwargs["attachment_refs"] == refs
-    assert _has_image(messages[-1])
+    assert "review" in captured[0].content[-1]["text"]
+    assert _has_image(messages[0])
+    assert messages[0].content[-1]["extras"] == ref
 
 
 async def test_vision_model_expands_current_turn_without_mutating_history(tmp_path: Path) -> None:
-    """发送时只展开当前轮原图，历史始终保留轻量引用。"""
+    """恢复时将旧图转为引用，发送时只临时编码本轮原图。"""
     root = tmp_path / "ws"
     root.mkdir()
-    refs = _write_png(root)
-    old_tool_image = ToolMessage(
-        content=[{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}],
-        name="read_file", tool_call_id="r1",
-    )
-    messages = [
-        SystemMessage(content="规则"),
-        HumanMessage(content="旧问题", additional_kwargs={"attachment_refs": refs}),
-        old_tool_image,
-        AIMessage(content="旧回答"),
-        HumanMessage(content="新问题", additional_kwargs={"attachment_refs": refs}),
-    ]
+    ref = _write_png(root)[0]
+    image = {"type": "image", "url": "/a.png", "mime_type": "image/png", "extras": ref}
+    old = HumanMessage(content=[{"type": "text", "text": "旧问题"}, image])
+    messages = [*history_messages([old, AIMessage(content="旧回答")]),
+                HumanMessage(content=[{"type": "text", "text": "新问题"}, image])]
     prepared = await prepare_model_messages(messages, workspace_root=root, cfg=settings, allow_images=True)
-    assert not _has_image(prepared[1]) and not _has_image(prepared[2])
-    assert _has_image(prepared[4]) and prepared[4].content[1]["image_url"]["url"].startswith("data:image/png;base64,")
-    assert messages[4].content == "新问题" and messages[4].additional_kwargs["attachment_refs"] == refs
-    assert _has_image(messages[2])
+    assert not _has_image(prepared[0])
+    assert _has_image(prepared[2]) and prepared[2].content[1]["base64"]
+    assert messages[2].content[1] == image
+    assert _has_image(old)
 
 
 def test_preview_args_and_trace_redact_inline_base64() -> None:
@@ -1646,7 +1631,6 @@ async def test_unknown_task_error_propagates_without_losing_sibling_result() -> 
 async def test_parallel_file_mutation_conflict_is_fully_traced(tmp_path: Path) -> None:
     """同轮并发修改同一文件被预检拒绝时，ToolTraceMiddleware 完整记录终态与配对回执。"""
     from app.chat.agent.tutor import TutorAgent
-    from app.chat.context import PreparedTurn
     from app.chat.schemas import RunResult
 
     skills = tmp_path / "skills"
@@ -1667,10 +1651,11 @@ async def test_parallel_file_mutation_conflict_is_fully_traced(tmp_path: Path) -
         ])
     )
     result = RunResult()
-    agent = TutorAgent(model=model, cfg=replace(settings, skills_dir=skills))
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=model):
+        agent = TutorAgent(cfg=replace(settings, skills_dir=skills))
     events = [
         event
-        async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='写入文件')]), result)
+        async for event in agent.stream_run([HumanMessage(content='写入文件')], result, principal=principal)
     ]
 
     assert not (principal.workspace_dir / "dup.txt").exists()
@@ -1697,12 +1682,15 @@ async def test_multimodal_image_retained_during_intermediate_tool_calls(tmp_path
     raw = b"\x89PNG\r\n\x1a\nfake"
     (img_dir / "chart.png").write_bytes(raw)
     sha = hashlib.sha256(raw).hexdigest()
-    ref = {"stored": "attachments/chart.png", "mime": "image/png", "sha256": sha}
+    ref = {"attachment_id": "chart", "filename": "chart.png", "kind": "image",
+           "stored": "attachments/chart.png", "mime": "image/png", "sha256": sha}
+    image_message = HumanMessage(content=[{"type": "text", "text": "看图"},
+        {"type": "image", "url": "/attachments/chart.png", "mime_type": "image/png", "extras": ref}])
 
     during_tools = ModelRequest(
         model=BoundModel(messages=iter([])),
         messages=[
-            HumanMessage(content="看图", additional_kwargs={"attachment_refs": [ref]}),
+            image_message,
             AIMessage(
                 content="我先查下目录再给你回答",
                 tool_calls=[{"id": "c1", "name": "ls", "args": {"path": "."}}],
@@ -1715,20 +1703,20 @@ async def test_multimodal_image_retained_during_intermediate_tool_calls(tmp_path
     first = await prepare_model_messages(during_tools.messages, workspace_root=workspace, cfg=settings, allow_images=True)
     first_blocks = first[0].content
     assert isinstance(first_blocks, list) and any(
-        isinstance(b, dict) and b.get("type") == "image_url" for b in first_blocks
+        isinstance(b, dict) and b.get("type") == "image" for b in first_blocks
     )
 
     after_answer = ModelRequest(
         model=BoundModel(messages=iter([])),
         messages=[
-            HumanMessage(content="看图", additional_kwargs={"attachment_refs": [ref]}),
+            image_message,
             AIMessage(content="图中显示峰值出现在第 3 步。"),
             HumanMessage(content="继续追问"),
         ],
         state={},
         runtime=None,
     )
-    second = await prepare_model_messages(after_answer.messages, workspace_root=workspace, cfg=settings, allow_images=True)
+    second = await prepare_model_messages(history_messages(after_answer.messages), workspace_root=workspace, cfg=settings, allow_images=True)
     second_blocks = second[0].content
     assert not any(
         isinstance(b, dict) and b.get("type") == "image" for b in second_blocks
@@ -1851,7 +1839,8 @@ async def test_tutor_fixed_overhead_eviction_and_append_tail_preview(
     (principal.memory_dir / "AGENTS.md").write_text("学习者")
     cfg = replace(settings, skills_dir=skills)
     probe_model = BoundModel(messages=iter([AIMessage(content="ok")]))
-    tutor_agent = module.TutorAgent(model=probe_model, cfg=cfg)
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=probe_model):
+        tutor_agent = module.TutorAgent(cfg=cfg)
     graph = module.build_tutor_agent(probe_model, AgentRunContext(principal=principal, result=RunResult(), cfg=cfg))
     await graph.ainvoke({"messages": [HumanMessage(content="hi")]}, context=principal)
 
@@ -2055,7 +2044,9 @@ async def test_chat_service_events_wakes_immediately_on_notify(
     from app.models import AgentRun, RunEvent
 
     ws, mem = temp_roots
-    service = ChatService(agent=None, workspace_root=ws, memory_root=mem)
+    agent = ScriptAgent()
+    agent.cfg = replace(settings, chat_workspace_dir=ws, memory_dir=mem)
+    service = ChatService(agent=agent)
     conv = await repo.create_conversation(db_session, "u", "SSE 唤醒")
     run = AgentRun(id="run-fast-sse", conversation_id=conv.id, user_id="u", active_key=conv.id, status="running")
     db_session.add(run)

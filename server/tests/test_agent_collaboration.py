@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import asyncio
 import os
 from collections.abc import Sequence
@@ -12,14 +14,13 @@ from typing import Any
 import pytest
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import BaseMessage, AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import BaseTool, tool
 from langchain_core.tools import ToolException
 from pydantic import Field
 
 from app.chat.agent.tutor import TutorAgent
-from app.chat.context import PreparedTurn
 from app.chat.schemas import RunResult
 from app.chat.workspace import ChatPrincipal, UnsafePathError, build_backend
 from app.config import settings
@@ -124,11 +125,12 @@ async def test_parallel_workers_discover_skills_and_preserve_main_context(tmp_pa
 
     model = CollaborationModel(root=tmp_path)
     cfg = replace(settings, skills_dir=skills)
-    agent = TutorAgent(model=model, cfg=cfg)
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=model):
+        agent = TutorAgent(cfg=cfg)
     agent.mcp_tools = [rendezvous]
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
     result = RunResult()
-    events = [event async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='并行编写并依序验证')]), result)]
+    events = [event async for event in agent.stream_run([HumanMessage(content='并行编写并依序验证')], result, principal=principal)]
     assert arrived == {"A", "B"}
     assert result.final_message is not None and result.final_message.content == "主代理验收完成"
     assert result.context_messages is not None
@@ -161,16 +163,14 @@ async def test_parallel_workers_discover_skills_and_preserve_main_context(tmp_pa
 async def test_cancel_parallel_workers_stops_graph_waiting(tmp_path: Path) -> None:
     """取消主 Graph 停止流与子任务等待，本地短命令随后自然结束。"""
     principal, skills = prepare_workspace(tmp_path)
-    agent = TutorAgent(
-        model=CollaborationModel(root=tmp_path, cancel_mode=True),
-        cfg=replace(settings, skills_dir=skills),
-    )
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=CollaborationModel(root=tmp_path, cancel_mode=True)):
+        agent = TutorAgent(cfg=replace(settings, skills_dir=skills))
     backend = build_backend(principal, skills_dir=skills, shell_timeout=90, role='tutor')
     result = RunResult()
 
     async def consume() -> None:
         """持续消费生产流，使两个长命令保持受主任务监管。"""
-        async for _ in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='并行长任务')]), result):
+        async for _ in agent.stream_run([HumanMessage(content='并行长任务')], result, principal=principal):
             pass
 
     execution = asyncio.create_task(consume())
@@ -202,13 +202,12 @@ async def test_worker_failure_returns_evidence_without_false_delivery(tmp_path: 
             raise ToolException("测试依赖不可用")
         return "完成"
 
-    agent = TutorAgent(
-        model=CollaborationModel(root=tmp_path), cfg=replace(settings, skills_dir=skills),
-    )
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=CollaborationModel(root=tmp_path)):
+        agent = TutorAgent(cfg=replace(settings, skills_dir=skills))
     agent.mcp_tools = [rendezvous]
     backend = build_backend(principal, skills_dir=skills, shell_timeout=3, role='tutor')
     result = RunResult()
-    events = [event async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='并行执行')]), result)]
+    events = [event async for event in agent.stream_run([HumanMessage(content='并行执行')], result, principal=principal)]
     assert result.final_message is not None and "阻塞" in result.final_message.content
     assert result.context_messages is not None
     assert any(isinstance(m, ToolMessage) and m.name == "task" and "阻塞" in str(m.content)

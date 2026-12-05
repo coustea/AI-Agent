@@ -12,8 +12,8 @@ from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage
 from loguru import logger
+from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -24,31 +24,29 @@ from app.chat.attachments.storage import (
     InvalidUploadError,
     get_attachment_kind,
     get_attachment_path,
-    get_image_size,
     original_matches,
     sanitize_filename,
     validate_upload,
     write_original,
 )
-from app.chat.context import prepare_turn
+from app.chat.attachments.pipeline import build_user_message, extract_attachment
 from app.chat.messages import (
     dump_messages,
     extract_message_text,
     load_messages,
-    preview_args,
+    history_messages,
 )
 from app.chat.schemas import (
     STATUS_CANCELLED,
     STATUS_COMPLETED,
     STATUS_FAILED,
     RunResult,
-    AttachmentBrief,
     AttachmentResp,
     ConversationResp,
-    MessageBlockResp,
     MessageResp,
     OutputFileResp,
-    ToolStepResp,
+    SendRunReq,
+    RegenerateRunReq,
 )
 from app.chat.stream import format_run_error
 from app.chat.workspace import (
@@ -64,60 +62,6 @@ from app.models import AgentRun, Attachment, Conversation, Message, RunEvent
 from app.profile import service as profile_service
 
 
-def build_message_blocks(
-    hidden_rows: list[Message], answer_row: Message
-) -> list[MessageBlockResp] | None:
-    """还原真实轨迹，未返回的工具按本轮终态展示。
-
-    Args:
-        hidden_rows: 当前轮次按保存顺序排列的原生执行轨迹。
-        answer_row: 展示回答及本轮终态。
-
-    Returns:
-        有序正文与工具块，无展示内容时返回 None。
-    """
-    blocks: list[MessageBlockResp] = []
-    steps: dict[tuple[str, str | None, str], ToolStepResp] = {}
-    for row in hidden_rows:
-        data = row.model_message.get("data") if isinstance(row.model_message, dict) else None
-        if not isinstance(data, dict):
-            continue
-        extra = data.get("additional_kwargs", {})
-        agent = extra.get("agent", "tutor")
-        parent_call_id = extra.get("parent_call_id")
-        if row.role == repo.ROLE_ASSISTANT:
-            if agent == "tutor" and row.content.strip():
-                blocks.append(MessageBlockResp(type="text", text=row.content))
-            for call in data.get("tool_calls", []):
-                if not call.get("id"):
-                    continue  # 无效调用没有可配对标识，不生成伪造工具记录。
-                step = ToolStepResp(
-                    call_id=call["id"],
-                    name=call["name"],
-                    agent=agent,
-                    parent_call_id=parent_call_id,
-                    args=preview_args(call["name"], call["args"]),
-                    status="cancelled" if answer_row.status == "cancelled" else "failed",
-                )
-                steps[(agent, parent_call_id, call["id"])] = step
-                if blocks and blocks[-1].type == "tools":
-                    blocks[-1].steps.append(step)
-                else:
-                    blocks.append(MessageBlockResp(type="tools", steps=[step]))
-        elif row.role == repo.ROLE_TOOL:
-            # 同名子代理可并行执行，必须连同父调用标识匹配，不能只按工具 ID 关联。
-            step = steps.get((agent, parent_call_id, data.get("tool_call_id")))
-            if step is None:
-                continue
-            step.result = row.content[:400]
-            step.status = extra.get(
-                "state", "failed" if data.get("status") == "error" else "completed"
-            )
-    if answer_row.content:
-        blocks.append(MessageBlockResp(type="text", text=answer_row.content))
-    return blocks or None
-
-
 def attachment_response(attachment: Attachment) -> AttachmentResp:
     """将附件元数据转换为上传和去重查询共用的响应。"""
     return AttachmentResp(
@@ -126,7 +70,7 @@ def attachment_response(attachment: Attachment) -> AttachmentResp:
         kind=attachment.kind,
         mime=attachment.mime,
         size=attachment.size,
-        text_length=len(attachment.text),
+        text_length=attachment.text_length,
         extract_error=attachment.extract_error,
         download_url=f"/api/v1/attachments/{attachment.id}/download",
     )
@@ -243,126 +187,82 @@ class ChatService:
         user_id: str,
         limit: int = 0,
     ) -> list[MessageResp]:
-        """查询会话可见问答历史，按时间顺序还原工具与前文块并批量装配内联附件摘要。"""
+        """从可见消息、运行关联和持久事件装配历史，不再重建隐藏模型消息。"""
         await repo.get_conversation(session, conversation_id, user_id)
         rows = await repo.list_messages(session, conversation_id)
-
-        entries: list[tuple[Message, list[Message]]] = []
-        pending_hidden: list[Message] = []
-        # 隐藏消息属于随后出现的助手回答；遇到新提问时清空，避免跨轮拼接时间线。
-        for row in rows:
-            if not row.visible:
-                pending_hidden.append(row)
-            elif row.role == repo.ROLE_USER:
-                pending_hidden = []
-                entries.append((row, []))
-            else:
-                entries.append((row, pending_hidden))
-                pending_hidden = []
-
-        if limit > 0:
-            entries = entries[:limit]
-
-        all_ids = [aid for message, _ in entries for aid in (message.attachment_ids or [])]
-        # 一次查询历史页涉及的全部附件，避免每条消息分别访问数据库。
-        attachments = await repo.find_attachments(session, user_id, conversation_id, all_ids)
-        attachments_by_id = {row.id: row for row in attachments}
-
+        if limit:
+            rows = rows[:limit]
+        attachment_ids = [
+            block["attachment_id"] for row in rows for block in row.content
+            if block["type"] in {"image", "file"}
+        ]
+        attachments = await repo.find_attachments(session, conversation_id, attachment_ids)
+        by_id = {attachment.id: attachment_response(attachment) for attachment in attachments}
+        answer_ids = [row.id for row in rows if row.role == repo.ROLE_ASSISTANT]
+        runs = (await session.exec(select(AgentRun).where(
+            AgentRun.assistant_message_id.in_(answer_ids),
+        ))).all() if answer_ids else []
+        by_answer = {run.assistant_message_id: run for run in runs}
+        events: dict[str, list[dict[str, Any]]] = {run.id: [] for run in runs}
+        if runs:
+            for event in (await session.exec(select(RunEvent).where(
+                RunEvent.run_id.in_(events), RunEvent.name.in_(["message", "progress"]),
+            ).order_by(RunEvent.id))).all():
+                if event.name == "message" or event.data.get("phase") == "tool":
+                    events[event.run_id].append({"name": event.name, "data": event.data})
         messages: list[MessageResp] = []
-        for message, hidden in entries:
-            metadata = (message.model_message or {}).get("data", {}).get("additional_kwargs", {})
-            attachment_briefs = [
-                AttachmentBrief(
-                    id=attachments_by_id[aid].id,
-                    filename=attachments_by_id[aid].filename,
-                    kind=attachments_by_id[aid].kind,
-                    mime=attachments_by_id[aid].mime,
-                    size=attachments_by_id[aid].size,
-                    download_url=f"/api/v1/attachments/{attachments_by_id[aid].id}/download",
-                )
-                for aid in (message.attachment_ids or [])
-                if aid in attachments_by_id
+        for row in rows:
+            run = by_answer.get(row.id)
+            content = [
+                {**block, "attachment": by_id[block["attachment_id"]].model_dump()}
+                if block["type"] in {"image", "file"} and block["attachment_id"] in by_id
+                else block for block in row.content
             ]
-            blocks = build_message_blocks(hidden, message) if message.role == repo.ROLE_ASSISTANT else None
-            messages.append(
-                MessageResp(
-                    id=int(message.id or 0),
-                    role=message.role,
-                    content=message.content,
-                    status=message.status,
-                    tokens=message.tokens,
-                    usage=metadata.get("run_usage"),
-                    run_id=metadata.get("run_id"),
-                    error=metadata.get("run_error", ""),
-                    attachment_ids=message.attachment_ids or None,
-                    attachments=attachment_briefs or None,
-                    blocks=blocks,
-                    created_at=message.created_at,
-                )
-            )
+            messages.append(MessageResp(
+                id=row.id, role=row.role, content=content, status=row.status,
+                tokens=row.tokens, events=events.get(run.id, []) if run else [],
+                usage=run.usage if run else None, run_id=run.id if run else None,
+                error=run.error if run else "", created_at=row.created_at,
+            ))
         return messages
 
     async def save_result(
-        self, conversation: Conversation, result: RunResult, *, user_message_id: int, regenerate: bool
+        self, session: AsyncSession, conversation: Conversation, result: RunResult,
+        *, user_message_id: int, regenerate: bool,
     ) -> None:
-        """原子保存业务历史和快照；重新生成只有成功后才能替换旧记录。"""
+        """在收尾事务内保存答案和有效快照；失败重生成保留原答案。"""
         if regenerate and result.status != STATUS_COMPLETED:
-            # 重生成失败时，旧答案及旧快照一起保留；工作区中的真实副作用不回滚。
             return
-        answer_message = result.final_message
-        answer_row = (
-            repo.to_message_row(answer_message, result.status, visible=True)
-            if answer_message is not None and result.status == STATUS_COMPLETED
-            else Message(
-                role=repo.ROLE_ASSISTANT,
-                content=result.partial_text or result.error or "[本轮生成已停止]",
-                status=result.status,
-                visible=True,
-            )
+        current = await repo.get_conversation(session, conversation.id, conversation.user_id)
+        if result.context_messages is None:
+            result.context_tokens = current.context_tokens
+            result.context_breakdown = current.context_breakdown
+        if regenerate:
+            # 先解除旧运行的回答关联，再删除旧答案，SQLite 与 MySQL 行为一致。
+            await session.exec(update(AgentRun).where(
+                AgentRun.conversation_id == conversation.id,
+                AgentRun.assistant_message_id > user_message_id,
+            ).values(assistant_message_id=None))
+            await repo.delete_messages_after(session, conversation.id, user_message_id)
+        text = (
+            extract_message_text(result.final_message.content)
+            if result.final_message is not None and result.status == STATUS_COMPLETED
+            else result.partial_text or result.error or "[本轮生成已停止]"
         )
-        run_usage = {key: getattr(result, key) for key in
-                     ("input_tokens", "output_tokens", "total_tokens")}
-        run_usage["complete"] = result.usage_complete
-        native = answer_row.model_message or dump_messages([AIMessage(content=answer_row.content)])[0]
-        native["data"].setdefault("additional_kwargs", {})["run_usage"] = run_usage
-        native["data"]["additional_kwargs"]["run_id"] = result.run_id
-        native["data"]["additional_kwargs"]["run_error"] = result.error
-        answer_row.model_message = native
-        messages = result.transcript
-        final_index = next((
-            i for i in range(len(messages) - 1, -1, -1)
-            if isinstance(messages[i], AIMessage)
-            and messages[i].additional_kwargs.get("agent") == "tutor"
-            and not messages[i].tool_calls
-            and answer_message is not None
-            and (messages[i].id == answer_message.id if answer_message.id is not None
-                 else messages[i].content == answer_message.content)
-        ), None) if result.status == STATUS_COMPLETED else None
-        transcript = [
-            repo.to_message_row(message, message.additional_kwargs.get("state", STATUS_COMPLETED), visible=False)
-            for i, message in enumerate(messages) if i != final_index
-        ]
-
-        async with session_scope() as session:
-            current = await repo.get_conversation(session, conversation.id, conversation.user_id)
-            if result.context_messages is None:
-                # 准备失败时未发出新的模型请求，不能以默认零值覆盖仍然有效的展示统计。
-                result.context_tokens = current.context_tokens
-                result.context_breakdown = current.context_breakdown
-            if regenerate:
-                await repo.delete_messages_after(session, conversation.id, user_message_id)
-            await repo.save_run(
-                session,
-                current,
-                transcript,
-                answer_row,
-                context_messages=dump_messages(result.context_messages, preserve_reasoning=True)
-                if result.context_messages is not None
-                else current.context_messages,
-                context_tokens=result.context_tokens,
-                context_breakdown=result.context_breakdown,
-            )
-            result.message_id = answer_row.id
+        answer = Message(
+            conversation_id=conversation.id, role=repo.ROLE_ASSISTANT,
+            content=[{"type": "text", "text": text}], status=result.status,
+            tokens=result.output_tokens or 0,
+        )
+        session.add(answer)
+        current.updated_at = utcnow()
+        if result.context_messages is not None:
+            current.context_messages = dump_messages(result.context_messages, preserve_reasoning=True)
+        current.context_tokens = result.context_tokens
+        current.context_breakdown = result.context_breakdown
+        session.add(current)
+        await session.flush()
+        result.message_id = answer.id
 
     async def start_run(
         self,
@@ -370,9 +270,7 @@ class ChatService:
         *,
         user_id: str,
         conversation_id: str,
-        question: str | None,
-        attachment_ids: list[str],
-        enable_thinking: bool,
+        payload: SendRunReq | RegenerateRunReq,
     ) -> AgentRun:
         """在同一事务中校验会话、保存提问并注册运行，提交后启动后台任务。"""
         if self._closing or not self._agent.enabled:
@@ -381,37 +279,42 @@ class ChatService:
         conversation = await repo.get_conversation(session, conversation_id, user_id, lock=True)
         if await repo.get_active_run(session, conversation_id) is not None:
             raise ConversationBusyError("会话正在运行，请等待本轮结束")
-        regenerate = question is None
+        regenerate = payload.action == "regenerate"
         if regenerate:
             user_message = await repo.get_last_user_message(session, conversation_id)
-            if user_message is None or user_message.input_context is None:
+            if user_message is None or conversation.input_context is None:
                 raise RegenerateUnavailableError("该会话缺少可重新生成的输入快照")
-            question = user_message.content
-            attachment_ids = user_message.attachment_ids or []
-        question = question or ""
-        attachment_ids = list(dict.fromkeys(item.strip() for item in attachment_ids if item.strip()))
+            content = user_message.content
+        else:
+            content = [block.model_dump() for block in payload.content]
+        attachment_ids = list(dict.fromkeys(
+            block["attachment_id"] for block in content if block["type"] in {"image", "file"}
+        ))
+        question = extract_message_text(content)
+        if not question.strip() and not attachment_ids:
+            raise EmptyQuestionError("问题内容或附件至少提供一项")
         if len(attachment_ids) > self.cfg.chat.max_attachments_per_message:
             raise InvalidUploadError(f"单条消息最多附带 {self.cfg.chat.max_attachments_per_message} 个附件")
-        if not question.strip():
-            if not attachment_ids:
-                raise EmptyQuestionError("问题内容或附件至少提供一项")
-            question = "请分析我上传的附件。"
-        if conversation.context_messages is None:
-            raise RegenerateUnavailableError("会话缺少有效上下文，请修复后继续；历史与文件仍可查看")
-        attachments = await repo.find_attachments(session, user_id, conversation_id, attachment_ids)
+        attachments = await repo.find_attachments(session, conversation_id, attachment_ids)
         if len(attachments) != len(attachment_ids):
-            raise repo.AttachmentNotFoundError("附件不存在或不属于当前用户和会话")
+            raise repo.AttachmentNotFoundError("附件不存在或不属于当前会话")
+        by_id = {attachment.id: attachment for attachment in attachments}
+        # 类型由已上传文件确定，客户端无法把文档伪装为模型原图。
+        content = [
+            {"type": "image" if by_id[block["attachment_id"]].kind == "image" else "file",
+             "attachment_id": block["attachment_id"]}
+            if block["type"] in {"image", "file"} else block for block in content
+        ]
         run = AgentRun(user_id=user_id, conversation_id=conversation_id, active_key=conversation_id)
-        session.add(run)
         try:
             if not regenerate:
                 first_turn = await repo.get_last_user_message(session, conversation_id) is None
                 user_message = await repo.save_user_turn(
-                    session, conversation, content=question,
-                    attachment_ids=attachment_ids or None,
-                    input_context=conversation.context_messages,
-                    auto_title=re.sub(r"\s+", " ", question).strip()[:20] if first_turn else None,
+                    session, conversation, content=content,
+                    auto_title=(re.sub(r"\s+", " ", question).strip() or attachments[0].filename)[:20] if first_turn else None,
                 )
+            run.user_message_id = user_message.id
+            session.add(run)
             await session.commit()
         except IntegrityError as exc:
             await session.rollback()
@@ -429,7 +332,7 @@ class ChatService:
         ):
             task = asyncio.create_task(self._run(
                 run.id, conversation=conversation, user_message=user_message, attachments=attachments,
-                enable_thinking=enable_thinking, regenerate=regenerate,
+                enable_thinking=payload.enable_thinking, regenerate=regenerate,
             ), name=f"agent-run:{run.id}")
         self._tasks[run.id] = task
 
@@ -519,7 +422,6 @@ class ChatService:
         started = last_flush
         last_checkpoint = 0.0
         prepare_ms = 0
-        error_emitted = False
         # 上下文快照只在工具阶段完成时保存，且不必每次工具返回都写一遍完整上下文。
         checkpoint_interval = 2.0
         memory_path = None
@@ -528,7 +430,7 @@ class ChatService:
         run_log = logger.bind(user_id=conversation.user_id, conversation_id=conversation.id, run_id=run_id)
         run_log.info(
             "对话开始 问题长度={} attachments={} thinking={} regenerate={}",
-            len(user_message.content), len(attachments), enable_thinking, regenerate,
+            len(extract_message_text(user_message.content)), len(attachments), enable_thinking, regenerate,
         )
 
         async def emit(name: str, data: dict[str, Any]) -> None:
@@ -557,23 +459,19 @@ class ChatService:
                     session, conversation.user_id, self._memory_root,
                 )
             stage, stage_started = "上下文恢复", time.monotonic()
-            history = load_messages(user_message.input_context)
+            history = history_messages(load_messages(conversation.input_context))
             memory_before = memory_path.stat()
             principal = ChatPrincipal(
                 conversation.user_id, conversation.id,
                 safe_join(self._workspace_root, conversation.user_id, conversation.id), memory_path.parent,
             )
             stage, stage_started = "附件准备", time.monotonic()
-            async with session_scope() as session:
-                prepared = await prepare_turn(
-                    session,
-                    principal=principal,
-                    history=history,
-                    question=user_message.content,
-                    attachments=attachments,
-                    cfg=self.cfg,
-                    enable_thinking=enable_thinking,
-                )
+            current_message = await build_user_message(
+                user_message.content, attachments=attachments,
+                workspace_dir=principal.workspace_dir,
+                text_budget=self.cfg.chat.max_extract_chars,
+            )
+            messages = [*history, current_message]
             await emit("progress", {
                 "type": "progress", "agent": "tutor", "call_id": "prepare", "phase": "prepare",
                 "name": "准备上下文与附件", "state": "completed", "elapsed_ms": int((time.monotonic() - started) * 1000),
@@ -582,8 +480,10 @@ class ChatService:
             # 上下文准备耗时单独记录：它与模型耗时无关，是排查整轮变慢的第一段。
             prepare_ms = int((stage_started - started) * 1000)
             run_log.info("上下文准备完成 elapsed_ms={} messages={} attachments={}",
-                         prepare_ms, len(prepared.messages), len(attachments))
-            async with aclosing(self._agent.stream_run(prepared, result)) as stream:
+                         prepare_ms, len(messages), len(attachments))
+            async with aclosing(self._agent.stream_run(
+                messages, result, principal=principal, enable_thinking=enable_thinking,
+            )) as stream:
                 async for name, data in stream:
                     if (
                         not regenerate
@@ -616,26 +516,56 @@ class ChatService:
                 int((time.monotonic() - stage_started) * 1000), error_reason(exc),
             )
             await emit("error", {"message": result.error, "retryable": retryable})
-            error_emitted = True
         finally:
             async def finalize() -> None:
-                """等待回答保存，再原子发布终态。"""
-                nonlocal error_emitted
+                """在一个事务内提交答案、有效上下文、末尾事件及运行终态。"""
+                result.elapsed_ms = int((time.monotonic() - started) * 1000)
+                status = "interrupted" if self._closing and result.status != STATUS_COMPLETED else result.status
+                error = "服务已关闭；未自动重放命令" if status == "interrupted" else result.error
+                if status == STATUS_CANCELLED:
+                    error = "任务已停止"
                 try:
-                    await self.save_result(
-                        conversation,
-                        result,
-                        user_message_id=user_message.id,
-                        regenerate=regenerate,
-                    )
+                    async with session_scope() as session:
+                        run = await session.get(AgentRun, run_id, with_for_update=True)
+                        if run.active_key is None:
+                            return
+                        session.add_all(pending)
+                        await self.save_result(
+                            session, conversation, result,
+                            user_message_id=user_message.id, regenerate=regenerate,
+                        )
+                        if result.message_id and status != "interrupted":
+                            session.add(RunEvent(run_id=run_id, name="done", data={
+                                "message_id": result.message_id, "status": result.status,
+                                "elapsed_ms": result.elapsed_ms, "thinking_ms": result.thinking_ms,
+                                "context_tokens": result.context_tokens,
+                                "context_window": self.cfg.agent.context.context_window,
+                                "context_breakdown": result.context_breakdown,
+                                "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
+                                "total_tokens": result.total_tokens, "cached_tokens": result.cached_tokens,
+                                "model_calls": result.model_calls, "peak_concurrency": result.peak_concurrency,
+                                "tool_calls": result.tool_calls or None, "usage_complete": result.usage_complete,
+                            }))
+                        run.assistant_message_id = result.message_id or None
+                        run.status, run.error = status, error
+                        run.active_key, run.finished_at = None, utcnow()
+                        run.elapsed_ms, run.thinking_ms = result.elapsed_ms, result.thinking_ms
+                        run.usage = {
+                            "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
+                            "total_tokens": result.total_tokens, "cached_tokens": result.cached_tokens,
+                            "complete": result.usage_complete, "model_calls": result.model_calls,
+                            "model_usage": result.model_usage,
+                        }
+                        session.add(run)
+                    self._notify_run(run_id)
                 except Exception as exc:
                     log_exception(exc, "结果保存未完成；原因：{}", error_reason(exc))
-                    error_emitted = False
-                    result.status, result.message_id, result.error = (
-                        STATUS_FAILED,
-                        0,
-                        f"保存对话结果失败：{redact_log(error_reason(exc))}",
-                    )
+                    result.status, result.message_id = STATUS_FAILED, 0
+                    result.error = f"保存对话结果失败：{redact_log(error_reason(exc))}"
+                    await self._finish_run(run_id, STATUS_FAILED, result.error, [
+                        *pending, RunEvent(run_id=run_id, name="error",
+                                           data={"message": result.error, "retryable": False}),
+                    ])
                 if memory_path is not None and memory_before is not None:
                     try:
                         current = memory_path.stat()
@@ -645,35 +575,15 @@ class ChatService:
                             async with session_scope() as session:
                                 await profile_service.sync_memory_from_disk(session, conversation.user_id, self._memory_root)
                     except Exception as exc:
-                        log_exception(exc, "画像同步未完成，已提交的对话结果保留；原因：{}", error_reason(exc), level="WARNING")
-                result.elapsed_ms = int((time.monotonic() - started) * 1000)
-                status = "interrupted" if self._closing and result.status != STATUS_COMPLETED else result.status
-                if result.message_id and status != "interrupted":
-                    pending.append(RunEvent(run_id=run_id, name="done", data={
-                        "message_id": result.message_id, "status": result.status, "elapsed_ms": result.elapsed_ms,
-                        "thinking_ms": result.thinking_ms, "context_tokens": result.context_tokens,
-                        "context_window": self.cfg.agent.context.context_window, "context_breakdown": result.context_breakdown,
-                        "input_tokens": result.input_tokens, "output_tokens": result.output_tokens,
-                        "total_tokens": result.total_tokens, "cached_tokens": result.cached_tokens,
-                        "model_calls": result.model_calls, "peak_concurrency": result.peak_concurrency,
-                        "tool_calls": result.tool_calls or None,
-                        "usage_complete": result.usage_complete,
-                    }))
-                elif result.error and not error_emitted:
-                    pending.append(RunEvent(run_id=run_id, name="error", data={"message": result.error, "retryable": False}))
-                error = "服务已关闭；未自动重放命令" if status == "interrupted" else result.error
-                if status == STATUS_CANCELLED:
-                    error = "任务已停止"
+                        log_exception(exc, "画像同步未完成，已提交的对话结果保留；原因：{}",
+                                      error_reason(exc), level="WARNING")
                 run_log.info(
                     "对话结束 status={} elapsed_ms={} prepare_ms={} model_calls={} tool_calls={} "
                     "peak_concurrency={} tokens={}/{}/{} cached={}",
-                    status, result.elapsed_ms, prepare_ms, result.model_calls, len(result.tool_calls),
+                    result.status, result.elapsed_ms, prepare_ms, result.model_calls, len(result.tool_calls),
                     result.peak_concurrency, result.input_tokens, result.output_tokens,
                     result.total_tokens, result.cached_tokens,
                 )
-                if result.model_usage:
-                    run_log.info("主子智能体累计模型消耗 {}", result.model_usage)
-                await self._finish_run(run_id, status, error, pending)
 
             cleanup = asyncio.create_task(finalize())
             try:
@@ -708,11 +618,12 @@ class ChatService:
     ) -> AttachmentResp | None:
         """先验证会话归属，仅复用当前会话内原件完整且大小一致的附件。"""
         await repo.get_conversation(session, conversation_id, user_id)
-        attachment = await repo.find_attachment_by_hash(session, user_id, conversation_id, sha256)
+        attachment = await repo.find_attachment_by_hash(session, conversation_id, sha256)
         await session.commit()
+        workspace_dir = safe_join(self._workspace_root, user_id, conversation_id)
         if attachment is None or attachment.size != size:
             return None
-        if not await asyncio.to_thread(original_matches, attachment, self._workspace_root):
+        if not await asyncio.to_thread(original_matches, attachment, workspace_dir):
             return None
         return attachment_response(attachment)
 
@@ -748,53 +659,52 @@ class ChatService:
             validate_upload, filename, data, sha256,
             max_bytes=self.cfg.chat.max_attachment_bytes,
         )
-        attachment = await repo.find_attachment_by_hash(session, user_id, conversation_id, sha256)
+        attachment = await repo.find_attachment_by_hash(session, conversation_id, sha256)
         await session.commit()  # 结束读取事务，磁盘操作不占用数据库连接。
+        workspace_dir = safe_join(self._workspace_root, user_id, conversation_id)
         if attachment is not None:
-            if not await asyncio.to_thread(original_matches, attachment, self._workspace_root):
-                await write_original(attachment, data, self._workspace_root)
+            if not await asyncio.to_thread(original_matches, attachment, workspace_dir):
+                await write_original(attachment, data, workspace_dir)
             return attachment_response(attachment)
 
         attachment_id = str(uuid4())
-        kind = get_attachment_kind(ext)
-        width, height = get_image_size(data) if kind == "image" else (None, None)
         attachment = Attachment(
-            id=attachment_id,
-            user_id=user_id,
-            conversation_id=conversation_id,
-            filename=sanitize_filename(filename),
-            ext=ext,
-            kind=kind,
-            mime=guess_mime(filename),
-            size=len(data),
-            sha256=sha256,
-            stored=safe_join(
-                self._workspace_root, user_id, conversation_id, "attachments", f"{attachment_id}{ext}"
-            )
-            .relative_to(self._workspace_root)
-            .as_posix(),
-            width=width,
-            height=height,
+            id=attachment_id, conversation_id=conversation_id,
+            filename=sanitize_filename(filename), ext=ext,
+            kind=get_attachment_kind(ext), mime=guess_mime(filename),
+            size=len(data), sha256=sha256,
+            stored=f"attachments/{attachment_id}{ext}",
         )
-        candidate = get_attachment_path(attachment, self._workspace_root)
+        candidate = get_attachment_path(attachment, workspace_dir)
+        extracted = safe_join(workspace_dir, f"attachments/{attachment_id}.extracted.md")
         try:
-            await write_original(attachment, data, self._workspace_root)
+            await write_original(attachment, data, workspace_dir)
+            # 与原件一样，派生全文创建完成后才发布附件记录。
+            extraction = asyncio.create_task(asyncio.to_thread(
+                extract_attachment, attachment, data, workspace_dir,
+            ))
+            try:
+                await asyncio.shield(extraction)
+            except asyncio.CancelledError:
+                await extraction
+                raise
             session.add(attachment)
             await session.flush()
             await session.commit()
         except IntegrityError:
             await session.rollback()
             candidate.unlink(missing_ok=True)
-            # 并发首传只有唯一约束冲突才可复用；其他完整性错误必须继续向外传播。
-            winner = await repo.find_attachment_by_hash(session, user_id, conversation_id, sha256)
+            extracted.unlink(missing_ok=True)
+            winner = await repo.find_attachment_by_hash(session, conversation_id, sha256)
             if winner is None:
                 raise
             await session.commit()
-            if not await asyncio.to_thread(original_matches, winner, self._workspace_root):
-                await write_original(winner, data, self._workspace_root)
+            if not await asyncio.to_thread(original_matches, winner, workspace_dir):
+                await write_original(winner, data, workspace_dir)
             attachment = winner
         except BaseException:
             candidate.unlink(missing_ok=True)
+            extracted.unlink(missing_ok=True)
             await session.rollback()
             raise
         logger.info("附件已保存 conversation_id={} attachment_id={} size={}", conversation_id, attachment.id, attachment.size)
@@ -809,7 +719,9 @@ class ChatService:
     ) -> tuple[Attachment, Path]:
         """校验附件用户归属并返回物理文件路径供安全下载。"""
         attachment = await repo.get_attachment_for_user(session, attachment_id, user_id)
-        path = get_attachment_path(attachment, self._workspace_root)
+        path = get_attachment_path(attachment, safe_join(
+            self._workspace_root, user_id, attachment.conversation_id,
+        ))
         if not path.is_file():
             raise FileNotFoundError("附件原件已丢失")
         return attachment, path

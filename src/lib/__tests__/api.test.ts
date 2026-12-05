@@ -1,8 +1,28 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { parseErrorResponse } from "@/lib/api";
+import { api, parseErrorResponse } from "@/lib/api";
 import { MessageList } from "@/components/chat/MessageList";
+import type { StartRunPayload } from "@/types/api";
+
+describe("chat run content contract", () => {
+  it.each<StartRunPayload>([
+    { action: "send", content: [{ type: "image", attachment_id: "image-1" }] },
+    { action: "send", content: [{ type: "text", text: "对比附件" }, { type: "file", attachment_id: "file-1" }, { type: "image", attachment_id: "image-1" }] },
+    { action: "regenerate", enable_thinking: false },
+  ])("submits the explicit action and ordered content: $action", async (payload) => {
+    const run = { id: "r1", conversation_id: "c1", status: "queued" };
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: 0, data: run })));
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      expect(await api.startRun("c1", payload)).toEqual(run);
+      expect(fetcher.mock.calls[0][0]).toBe("/api/v1/conversations/c1/runs");
+      expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual(payload);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
 
 describe("failure correlation", () => {
   it.each([

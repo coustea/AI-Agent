@@ -6,12 +6,15 @@ from dataclasses import replace
 import hashlib
 from pathlib import Path
 from typing import Any
+from io import BytesIO
 from unittest.mock import Mock
 
 import pytest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import (
+    BaseMessage,
     AIMessage,
+    BaseMessage,
     HumanMessage,
     ToolMessage,
     message_to_dict,
@@ -23,7 +26,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.chat import repo
 from app.chat.agent import AgentRunContext
 from app.chat.agent.tutor import build_tutor_agent
-from app.chat.messages import dump_messages, load_messages, project_reasoning, validate_messages
+from app.chat.messages import dump_messages, history_messages, load_messages, project_reasoning, validate_messages
 from app.chat.middleware.tokens import count_context_tokens
 from app.chat.schemas import RunResult
 from app.chat.stream import stream_graph
@@ -137,10 +140,10 @@ def test_dump_messages_cleans_only_ai_reasoning_in_independent_copy(structured: 
     assert original[1].additional_kwargs["metadata"]["agent"] == "tutor"
 
 
-async def test_official_summary_snapshot_is_actual_request_not_raw_graph_state(
+async def test_official_summary_snapshot_roundtrips_across_runs(
     tmp_path: Path,
 ) -> None:
-    """多次运行从实际请求快照恢复，不以 Graph messages 或摘要水位推断。"""
+    """多次运行恢复官方摘要事件投影后的快照，不按消息数量猜测摘要覆盖范围。"""
     principal = ChatPrincipal("u", "c", tmp_path / "ws", tmp_path / "memory")
     (tmp_path / "skills").mkdir()
     backend = build_backend(principal, skills_dir=tmp_path / 'skills', shell_timeout=2, role='tutor')
@@ -236,6 +239,123 @@ async def test_large_tool_result_is_saved_at_real_workspace_path(tmp_path: Path)
     assert not (principal.workspace_dir / "workspace").exists()
 
 
+async def test_checkpoint_contains_the_just_completed_tool_batch(tmp_path: Path) -> None:
+    """检查点包含刚归并的完整工具批次，不能在工具终态事件时保存旧快照。"""
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    cfg = replace(settings, skills_dir=skills)
+    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
+    result = RunResult()
+    model = BoundModel(responses=[
+        AIMessage(content="", tool_calls=[
+            {"id": name, "name": "write_file", "args": {
+                "file_path": f"/{name}.txt", "content": name,
+            }}
+            for name in ("first", "second")
+        ]),
+        AIMessage(content="完成"),
+    ])
+    graph = build_tutor_agent(model, AgentRunContext(principal, result, cfg))
+    checkpoints = []
+    async for name, _ in stream_graph(
+        graph, [HumanMessage(content="并行写两个文件")], result,
+        principal=principal, cfg=cfg,
+    ):
+        if name == "checkpoint":
+            checkpoints.append(load_messages(dump_messages(result.context_messages)))
+
+    assert checkpoints
+    for snapshot in checkpoints:
+        assert isinstance(snapshot[-1], ToolMessage)
+        assert {m.tool_call_id for m in snapshot if isinstance(m, ToolMessage)} == {"first", "second"}
+    assert result.final_message.content == "完成"
+    assert (principal.workspace_dir / "first.txt").read_text() == "first"
+    assert (principal.workspace_dir / "second.txt").read_text() == "second"
+
+
+async def test_http_multimodal_summary_is_restored_from_database(
+    test_engine: AsyncEngine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """真实 HTTP 三轮验证原图按需发送、摘要落库恢复和展示历史独立保存。"""
+    from PIL import Image
+
+    from app.chat.agent import tutor
+    from tests.conftest import make_test_client, run_to_end
+    from tests.test_chat_api_sse import login, parse_sse
+
+    captured: list[list[BaseMessage]] = []
+
+    class CapturingModel(BoundModel):
+        """只替换远端模型，消息构建、摘要与数据库均使用生产链路。"""
+
+        def _generate(
+            self, messages: list[BaseMessage], stop: Any = None,
+            run_manager: Any = None, **kwargs: Any,
+        ) -> Any:
+            """记录实际模型输入并返回固定的主回答或摘要。"""
+            captured.append(list(messages))
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    model = CapturingModel(responses=[
+        AIMessage(content="已确认的图片背景" * 1800),
+        AIMessage(content="已分析图片；保留用户任务和附件。"),
+        AIMessage(content="第二轮完成"),
+        AIMessage(content="第三轮完成"),
+    ])
+
+    def build_model(cfg: Any) -> CapturingModel:
+        """替换客户端创建入口，禁止真实供应商外呼。"""
+        return model
+
+    monkeypatch.setattr(tutor, "build_chat_model", build_model)
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    cfg = replace(settings, skills_dir=skills, agent=replace(
+        settings.agent,
+        llm=replace(settings.agent.llm, max_output_tokens=8192, image_inputs=True),
+        context=replace(settings.agent.context, context_window=32768),
+    ))
+    image = BytesIO()
+    Image.new("RGB", (4, 4), "white").save(image, format="PNG")
+    data = image.getvalue()
+    async with make_test_client(
+        agent=tutor.TutorAgent(cfg=cfg), workspace_root=tmp_path / "chat",
+        memory_root=tmp_path / "memory",
+    ) as client:
+        headers = await login(client)
+        conversation_id = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        uploaded = await client.post(
+            "/api/v1/attachments", headers=headers,
+            data={"conversation_id": conversation_id, "sha256": hashlib.sha256(data).hexdigest()},
+            files={"file": ("chart.png", data, "image/png")},
+        )
+        assert uploaded.status_code == 200
+        attachment_id = uploaded.json()["data"]["id"]
+        url = f"/api/v1/conversations/{conversation_id}/runs"
+        for question, ids in (("分析图片", [attachment_id]), ("继续", []), ("再继续", [])):
+            response = await run_to_end(
+                client, url, headers=headers,
+                json={'action': 'send', 'content': [{'type': 'text', 'text': question}] + [{ 'type': 'image', 'attachment_id': aid} for aid in ids]},
+            )
+            assert response.status_code == 200
+            assert any(name == "done" and event["status"] == "completed"
+                       for name, event in parse_sse(response.text))
+        history = (await client.get(url.removesuffix("/runs") + "/messages", headers=headers)).json()["data"]
+
+    assert len(history) == 6 and history[-1]["content"] == [{"type": "text", "text": "第三轮完成"}]
+    assert len(captured) == 4
+    assert any(block.get("type") == "image" and block.get("base64") for block in captured[0][-1].content)
+    assert "data:image/png;base64," not in str(captured[1:])
+    assert any(message.additional_kwargs.get("lc_source") == "summarization" for message in captured[-1])
+    async with AsyncSession(test_engine) as session:
+        conversation = await session.get(Conversation, conversation_id)
+        snapshot = load_messages(conversation.context_messages)
+        assert snapshot[0].additional_kwargs.get("lc_source") == "summarization"
+        assert attachment_id in str(snapshot[0].content)
+        assert "data:image/png;base64," not in str(conversation.context_messages)
+        assert len(snapshot) < len(history)
+
+
 async def test_init_db_creates_snapshot_tables_and_preserves_existing_rows(
     test_engine: AsyncEngine,
 ) -> None:
@@ -246,7 +366,7 @@ async def test_init_db_creates_snapshot_tables_and_preserves_existing_rows(
     async with AsyncSession(test_engine, expire_on_commit=False) as session:
         conv = await repo.create_conversation(session, "u", "新会话")
         assert conv.context_messages == []
-        question = await repo.save_user_turn(session, conv, content="问题", input_context=[])
+        question = await repo.save_user_turn(session, conv, content=[{"type": "text", "text": "问题"}])
         conv.context_messages = dump_messages([HumanMessage(content="问题")])
         await session.commit()
         conversation_id, question_id = conv.id, question.id
@@ -255,7 +375,7 @@ async def test_init_db_creates_snapshot_tables_and_preserves_existing_rows(
         conv = await session.get(Conversation, conversation_id)
         assert load_messages(conv.context_messages)[0].content == "问题"
         question = await repo.get_last_user_message(session, conversation_id)
-        assert question.id == question_id and question.input_context == []
+        assert question.id == question_id and conv.input_context == []
 
 
 def test_pinned_framework_private_hooks_exist() -> None:
@@ -292,6 +412,49 @@ def test_token_counter_ignores_inline_base64_text() -> None:
     ])
     tokens = count_context_tokens([msg])
     assert tokens < 2000
+
+
+async def test_tool_history_edit_changes_request_only_and_keeps_protocol() -> None:
+    """旧工具清理只替换请求正文和长参数，不删除配对、不修改原始历史。"""
+    from langchain.agents.middleware.types import ModelRequest, ModelResponse
+
+    from app.chat.middleware.context import RequestContextEditingMiddleware, ToolHistoryEdit
+
+    history: list[BaseMessage] = [HumanMessage(content="用户目标")]
+    for index in range(5):
+        history.extend([
+            AIMessage(content="", tool_calls=[{
+                "id": f"read-{index}", "name": "read_file",
+                "args": {"file_path": f"/{index}.md", "query": "完整参数" * 300},
+            }]),
+            ToolMessage(
+                content="完整工具正文" * 500, tool_call_id=f"read-{index}", name="read_file",
+                status="error" if index == 0 else "success", artifact={"details": "原始附件"},
+            ),
+        ])
+    before = dump_messages(history, preserve_reasoning=True)
+    captured: list[BaseMessage] = []
+
+    async def handle(request: ModelRequest) -> ModelResponse:
+        """记录传给模型的请求副本。"""
+        captured.extend(request.messages)
+        return ModelResponse(result=[AIMessage(content="完成")])
+
+    middleware = RequestContextEditingMiddleware(edits=[ToolHistoryEdit(
+        trigger=1, clear_at_least=1000, keep=1, clear_tool_inputs=True,
+    )])
+    await middleware.awrap_model_call(
+        ModelRequest(model=BoundModel(responses=[]), messages=history, state={"messages": history}, runtime=None),
+        handle,
+    )
+    validate_messages(captured)
+    assert len(captured) == len(history)
+    assert captured[2].content == "[cleared]" and captured[2].artifact is None
+    assert captured[2].status == "error" and captured[2].tool_call_id == "read-0"
+    assert captured[1].tool_calls[0]["args"]["file_path"] == "/0.md"
+    assert len(captured[1].tool_calls[0]["args"]["query"]) <= 301
+    assert captured[-1].content == history[-1].content
+    assert dump_messages(history, preserve_reasoning=True) == before
 
 
 async def test_summary_preserves_attachment_index_without_base64_or_vision_calls(
@@ -335,15 +498,15 @@ async def test_summary_preserves_attachment_index_without_base64_or_vision_calls
         "filename": "question.png",
         "stored": "attachments/math.png",
         "mime": "image/png",
+        "kind": "image",
         "sha256": hashlib.sha256(img_bytes).hexdigest(),
     }
     history = [
         HumanMessage(
             content=[
                 {"type": "text", "text": "分析这道数学题"},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 4000}},
+                {"type": "image", "url": "/attachments/math.png", "mime_type": "image/png", "extras": ref},
             ],
-            additional_kwargs={"attachment_refs": [ref]},
         ),
         AIMessage(content="", tool_calls=[{"id": "v1", "name": "review", "args": {"image_url": "attachments/math.png", "prompt": "识别题目"}}]),
         ToolMessage(content="这是一道函数求导与极值计算题。", name="review", tool_call_id="v1"),
@@ -353,7 +516,7 @@ async def test_summary_preserves_attachment_index_without_base64_or_vision_calls
     result = RunResult()
     run_ctx = AgentRunContext(principal=principal, result=result, cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
-    async for _ in stream_graph(graph, history, result, principal=principal, cfg=cfg):
+    async for _ in stream_graph(graph, history_messages(history), result, principal=principal, cfg=cfg):
         pass
 
     assert len(captured_prompts) == 2

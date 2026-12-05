@@ -116,7 +116,7 @@ async def start_run(
     """持久化并启动运行，不把后台任务绑定到 HTTP 响应。"""
     run = await service.start_run(
         session, user_id=get_current_user().user_id, conversation_id=conversation_id,
-        question=payload.content, attachment_ids=payload.attachment_ids, enable_thinking=payload.enable_thinking,
+        payload=payload,
     )
     return ok(run, status_code=202)
 

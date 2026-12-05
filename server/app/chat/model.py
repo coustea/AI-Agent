@@ -98,7 +98,7 @@ class ReasoningChatOpenAI(ChatOpenAI):
                     raise ModelProtocolError("模型工具参数不是完整 JSON") from exc
                 if not isinstance(parsed, dict):
                     raise ModelProtocolError("模型工具参数必须是 JSON 对象")
-        except (httpx.TimeoutException, openai.APITimeoutError) as exc:
+        except (TimeoutError, httpx.TimeoutException, openai.APITimeoutError) as exc:
             error = ModelTimeoutError(f"模型请求超时: {self.model_name}")
             if usage is not None:
                 error.usage_metadata = usage
@@ -221,6 +221,7 @@ def build_chat_model(cfg: AppSettings) -> ReasoningChatOpenAI | None:
 
 @cache
 def _build_model(config: ModelSettings) -> ReasoningChatOpenAI | None:
+    """按同一等待阈值配置 HTTP 与流式分片超时，复用底层客户端。"""
     if not config.model:
         return None
 
@@ -231,6 +232,7 @@ def _build_model(config: ModelSettings) -> ReasoningChatOpenAI | None:
         temperature=config.temperature,
         top_p=config.top_p,
         timeout=config.timeout,
+        stream_chunk_timeout=config.timeout,
         max_retries=0,
         use_responses_api=False,
         max_tokens=config.max_output_tokens,

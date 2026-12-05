@@ -9,6 +9,7 @@ import type {
   User,
   WorkspaceFile,
   AgentRun,
+  StartRunPayload,
 } from "@/types/api";
 
 const TOKEN_STORAGE_KEY = "mentorly_auth_token";
@@ -198,7 +199,7 @@ export const api = {
     );
   },
 
-  startRun(conversationId: string, payload: { content?: string; attachment_ids?: string[]; enable_thinking?: boolean }) {
+  startRun(conversationId: string, payload: StartRunPayload) {
     return requestJson<AgentRun>(`/api/v1/conversations/${encodeURIComponent(conversationId)}/runs`, {
       method: "POST", body: JSON.stringify(payload),
     });

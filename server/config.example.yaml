@@ -48,19 +48,19 @@ agent:
     # top_p: 0.95              # 可选；不设置时使用供应商默认值。
     # reasoning_effort: "high" # 仅 MiniMax 和非 Qwen3 llama.cpp 模板的思考适配使用；当前 openai 分支不发送。
     max_output_tokens: 131072   # 单次模型调用的最大输出 Token；主、子 Agent 和摘要共用。
-    timeout: 120.0              # HTTP 连接、读取、写入及连接池等待超时（秒）。
+    timeout: 300.0              # HTTP 各阶段及相邻流式分片等待上限（秒），不是整次生成总时限。
 
   # 所有 Agent 共用的上下文与历史压缩配置。
   # 输入预算 = int(context_window * (1 - safety_ratio)) - max_output_tokens。
   context:
     context_window: 262144      # 模型单次请求总上下文容量；例如 llama.cpp 单个 slot 的 ctx-size。
-    safety_ratio: 0.05          # 为协议字段、工具 Schema 和估算误差预留的上下文比例。
-    tool_result_tokens: 4096    # 单次工具结果超过该估算 Token 阈值时落盘并保留预览。
+    safety_ratio: 0.05          # 为协议封装和估算误差预留的比例；工具 Schema 另行计入输入。
+    tool_result_tokens: 4096    # 官方落盘阈值，按约 4 字符/Token 判断；read_file 等另有分页规则。
     tool_results_keep: 3        # 触发工具历史清理后，最近保留的工具结果数量。
     tool_clear_ratio: 0.55      # 输入预算达到该比例时，清理较早的工具调用历史。
     tool_clear_min_ratio: 0.15  # 每次工具历史清理至少尝试释放的输入预算比例。
     summary_trigger_ratio: 0.85 # 输入预算达到该比例时，触发滚动摘要。
-    summary_target_ratio: 0.45  # 摘要后的历史目标为扣除系统提示词和工具 Schema 后可用预算的该比例。
+    summary_target_ratio: 0.45  # 最近原始历史的保留比例，基数为扣除系统提示词和工具 Schema 后的预算；不含摘要长度。
 
   # Agent 执行与资源限制。主、子 Agent 共用重试、并发及 Shell 策略，调用次数上限分别配置。
   execution:

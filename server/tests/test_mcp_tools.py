@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import json
 import os
 from collections.abc import AsyncIterator
@@ -131,7 +133,6 @@ async def test_agents_load_skills_and_call_real_mcp(
     from langchain_core.messages import AIMessage, HumanMessage
 
     from app.chat.agent.tutor import TutorAgent
-    from app.chat.context import PreparedTurn
     from app.chat.schemas import RunResult
     from app.chat.workspace import ChatPrincipal, build_backend
     from app.config import settings
@@ -176,11 +177,12 @@ async def test_agents_load_skills_and_call_real_mcp(
     cfg = replace(settings, skills_dir=skills, agent=replace(
         settings.agent, tutor_mcp_tools=("external_metric",) if agent_name == "tutor" else (),
     ))
-    agent = TutorAgent(model=model, cfg=cfg)
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=model):
+        agent = TutorAgent(cfg=cfg)
     result = RunResult()
     async with MCPAdapter(server) as adapter:
         agent.mcp_tools = await adapter.list_tools()
-        events = [event async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='获取外部指标')]), result)]
+        events = [event async for event in agent.stream_run([HumanMessage(content='获取外部指标')], result, principal=principal)]
     assert received == [42]
     assert result.final_message.content == "数值已获取"
     expected_parent = "delegate" if agent_name == "worker" else None

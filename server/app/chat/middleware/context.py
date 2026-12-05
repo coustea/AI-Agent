@@ -22,7 +22,9 @@ class RequestContextEditingMiddleware(ContextEditingMiddleware):
     """
 
     def _resolve_token_counter(self, request: ModelRequest) -> TokenCounter:
+        """让官方清理策略按有效消息和本次系统、工具开销计数。"""
         def count(messages: Sequence[BaseMessage]) -> int:
+            """投影摘要后的历史，避免重复计算已压缩前缀。"""
             history = effective_messages({**request.state, "messages": list(messages)})
             return count_context_tokens(
                 history,

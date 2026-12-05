@@ -1,22 +1,17 @@
 #!/usr/bin/env python3
 """Media capability probe for the Agent.
 
-The Agent runs this before a video task to learn what the machine can do: GPU /
-Apple Silicon / CPU, ffmpeg/node/uv, the Stable Audio 3 install and its model
-cache, the Kokoro model, and the bundled SFX library. It reads only the filesystem
-and the interpreter's own imports; it does not read the backend config and it does
-not load any model.
+The Agent runs this before a video task to check CPU, ffmpeg/node,
+the Kokoro model, and the bundled SFX library. It checks local files and tools
+without loading models or running generation.
 
 Output is a single JSON object on stdout:
 
     {
       "os": "Darwin", "arch": "arm64", "cpu_cores": 10, "ram_gb": 32.0,
-      "cuda": false, "mps": true, "cuda_mem_gb": 0.0,
       "tools": {"ffmpeg": "...", "node": "...", "uv": "...", ...},
-      "stable_audio": {"installed": true, "models": {"small-music": true, "medium": false}},
       "kokoro": {"installed": true, "path": "..."},
       "sfx_library": {"installed": true, "path": "..."},
-      "recommended_model": "small-music",
       "ok": true
     }
 """
@@ -24,7 +19,6 @@ Output is a single JSON object on stdout:
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 import platform
@@ -58,43 +52,6 @@ def _ram_gb() -> float:
         return 0.0
 
 
-def _torch_caps() -> tuple[bool, bool, float]:
-    """返回 (CUDA 是否可用, MPS 是否可用, 首块 CUDA 显存 GiB)。"""
-    if importlib.util.find_spec("torch") is None:
-        return False, False, 0.0
-    try:
-        import torch  # noqa: PLC0415 - optional, only when installed
-
-        cuda = bool(torch.cuda.is_available())
-        mps = bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available())
-        cuda_mem = 0.0
-        if cuda:
-            props = torch.cuda.get_device_properties(0)
-            cuda_mem = round(props.total_memory / (1024**3), 1)
-        return cuda, mps, cuda_mem
-    except Exception:
-        return False, False, 0.0
-
-
-def _stable_audio(server_dir: Path) -> dict:
-    """检查当前固定安装目录与运行时使用的模型缓存。"""
-    project = server_dir / ".tools" / "stable-audio-3"
-    hf_home = Path(os.environ.get("HF_HOME", server_dir / "models" / "hf"))
-    hub = hf_home / "hub"
-    models = {}
-    for name in ("small-music", "medium"):
-        cached = hub / f"models--stabilityai--stable-audio-3-{name}"
-        models[name] = any(cached.glob("snapshots/*/model_config.json")) and any(
-            cached.glob("snapshots/*/*.safetensors")
-        )
-    return {
-        "installed": (project / "pyproject.toml").is_file(),
-        "project": str(project),
-        "models": models,
-        "hf_home": str(hf_home),
-    }
-
-
 def _kokoro(server_dir: Path) -> dict:
     """检查本地 Kokoro 模型与推理脚本是否存在。"""
     model_dir = server_dir / "models" / "kokoro"
@@ -124,8 +81,6 @@ def main() -> int:
 
     server_dir = _server_dir()
     skills_dir = _skills_dir(server_dir)
-    cuda, mps, cuda_mem = _torch_caps()
-    stable = _stable_audio(server_dir)
     kokoro = _kokoro(server_dir)
     sfx = _sfx_library(skills_dir)
     tools = {
@@ -145,8 +100,6 @@ def main() -> int:
         )
     }
 
-    recommended = "medium" if cuda and cuda_mem >= 12 else "small-music"
-    model_ready = bool(stable["models"].get(recommended))
     ok = all(
         [
             bool(tools.get("ffmpeg")),
@@ -154,9 +107,6 @@ def main() -> int:
             bool(tools.get("node")),
             bool(tools.get("npx")),
             bool(tools.get("hyperframes")),
-            bool(tools.get("uv")),
-            stable["installed"],
-            model_ready,
             kokoro["installed"],
             sfx["installed"],
         ]
@@ -167,14 +117,9 @@ def main() -> int:
         "arch": platform.machine(),
         "cpu_cores": os.cpu_count() or 0,
         "ram_gb": _ram_gb(),
-        "cuda": cuda,
-        "mps": mps,
-        "cuda_mem_gb": cuda_mem,
         "tools": tools,
-        "stable_audio": stable,
         "kokoro": kokoro,
         "sfx_library": sfx,
-        "recommended_model": recommended,
         "ok": ok,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2 if args.pretty else None))

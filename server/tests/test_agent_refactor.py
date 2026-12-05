@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import asyncio
 import hashlib
 import json
@@ -18,13 +20,11 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from langchain.agents.middleware import ClearToolUsesEdit
 from langchain_core.exceptions import ContextOverflowError, ModelConnectionError
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import BaseMessage, AIMessage, HumanMessage, ToolMessage
 
 from app.chat.agent.tutor import TutorAgent
-from app.chat.context import PreparedTurn
 from app.chat.messages import validate_messages
 from app.chat.middleware.tokens import count_context_tokens
-from app.chat.model import set_image_capability
 from app.chat.schemas import RunResult
 from app.chat.tools import vision as vision_tools
 from app.chat.workspace import ChatPrincipal, build_backend
@@ -49,20 +49,24 @@ async def test_text_agent_analyzes_image_only_through_review(
         settings.agent,
         vision=VisionSettings(base_url="http://127.0.0.1:1/v1", api_key="test", model="test"),
     ))
-    set_image_capability(cfg.agent.llm, "unsupported")
-    agent = TutorAgent(model=BoundModel(responses=[
+    cfg = replace(cfg, agent=replace(cfg.agent, llm=replace(cfg.agent.llm, image_inputs=False)))
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=BoundModel(responses=[
         AIMessage(content="", tool_calls=[{
             "id": "look", "name": "review", "args": {"image_url": "/image.png", "prompt": "分析报错"},
         }]),
         AIMessage(content="请在第 2 行增加空值检查。"),
-    ]), cfg=cfg)
-    message = HumanMessage(content="分析图片", additional_kwargs={"attachment_refs": [{
-        "stored": "image.png", "mime": "image/png", "sha256": hashlib.sha256(b"image").hexdigest(),
-    }]})
+    ])):
+        agent = TutorAgent(cfg=cfg)
+    message = HumanMessage(content=[{"type": "text", "text": "分析图片"}, {
+        "type": "image", "url": "/image.png", "mime_type": "image/png", "extras": {
+            "stored": "image.png", "mime": "image/png", "kind": "image", "filename": "image.png",
+            "attachment_id": "image", "sha256": hashlib.sha256(b"image").hexdigest(),
+        },
+    }])
     result = RunResult()
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     loader.assert_not_called()
-    async for _ in agent.stream_run(PreparedTurn(principal, [message]), result):
+    async for _ in agent.stream_run([message], result, principal=principal):
         pass
     analyze.assert_awaited_once()
     content = analyze.call_args.args[0][0].content
@@ -72,7 +76,7 @@ async def test_text_agent_analyzes_image_only_through_review(
     assert result.final_message.content == "请在第 2 行增加空值检查。"
     assert any(isinstance(item, ToolMessage) and "空值检查" in item.content
                for item in result.context_messages)
-    assert result.context_messages[0].additional_kwargs["attachment_refs"]
+    assert result.context_messages[0].content[1]["extras"]["stored"] == "image.png"
 
 
 async def test_explorer_archives_large_results_without_granting_write_tools(tmp_path: Path) -> None:
@@ -142,10 +146,11 @@ async def test_failure_keeps_known_usage_and_complete_tool_checkpoint(tmp_path: 
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     cfg = replace(settings, skills_dir=skills, agent=replace(settings.agent, execution=replace(settings.agent.execution, model_retries=0)))
-    agent = TutorAgent(model=Model(messages=responses()), cfg=cfg)
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=Model(messages=responses())):
+        agent = TutorAgent(cfg=cfg)
     result = RunResult()
     with pytest.raises(ModelConnectionError):
-        async for _ in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='生成')]), result):
+        async for _ in agent.stream_run([HumanMessage(content='生成')], result, principal=principal):
             pass
     assert result.total_tokens == 12 and result.model_calls == 2
     assert result.final_message is None
@@ -166,9 +171,10 @@ async def test_irreducible_current_user_is_rejected_without_truncation(tmp_path:
         llm=replace(settings.agent.llm, max_output_tokens=512),
     ))
     current = HumanMessage(content="不可删除的用户条件" * 10000)
-    agent = TutorAgent(model=BoundModel(responses=[AIMessage(content="摘要")]), cfg=cfg)
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=BoundModel(responses=[AIMessage(content="摘要")])):
+        agent = TutorAgent(cfg=cfg)
     with pytest.raises(ContextOverflowError):
-        async for _ in agent.stream_run(PreparedTurn(principal, [current]), RunResult()):
+        async for _ in agent.stream_run([current], RunResult(), principal=principal):
             pass
     assert current.content == "不可删除的用户条件" * 10000
 
@@ -218,9 +224,10 @@ subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
         AIMessage(content="", tool_calls=[{"id": "run", "name": "execute", "args": {"command": shlex.quote(sys.executable) + " generate.py"}}]),
         AIMessage(content="代码、文档、幻灯片和视频已生成"),
     ]
-    agent = TutorAgent(model=BoundModel(responses=responses), cfg=replace(settings, skills_dir=skills))
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=BoundModel(responses=responses)):
+        agent = TutorAgent(cfg=replace(settings, skills_dir=skills))
     result = RunResult()
-    async for _ in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='生成测试产物')]), result):
+    async for _ in agent.stream_run([HumanMessage(content='生成测试产物')], result, principal=principal):
         pass
     from docx import Document
     from pptx import Presentation
@@ -250,13 +257,13 @@ async def test_failed_run_persists_known_usage_in_sse_and_message_history(
         """在失败前模拟已获得一次完整供应商 usage。"""
 
         async def stream_run(
-            self, prepared: PreparedTurn, result: RunResult,
+            self, messages: list[BaseMessage], result: RunResult, *, principal: ChatPrincipal, enable_thinking: bool = False,
         ) -> AsyncIterator[AgentEvent]:
             """保留真实 Service 持久化，只隔离模型外呼。"""
             result.input_tokens, result.output_tokens, result.total_tokens = 10, 2, 12
             result.model_calls = 2
             result.model_usage = {"tutor": {"calls": 2, "usage_calls": 1}}
-            async for event in super().stream_run(prepared, result):
+            async for event in super().stream_run(messages, result, principal=principal, enable_thinking=enable_thinking):
                 yield event
 
     agent = MeteredFailure()
@@ -265,14 +272,17 @@ async def test_failed_run_persists_known_usage_in_sse_and_message_history(
         headers = await login(client)
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
         run = (await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers,
-                                 json={"content": "验证失败消耗"})).json()["data"]["id"]
+                                 json={'action': 'send', 'content': [{'type': 'text', 'text': "验证失败消耗"}]})).json()["data"]["id"]
         events = parse_sse((await client.get(f"/api/v1/runs/{run}/events", headers=headers)).text)
         done = next(data for name, data in events if name == "done")
         assert done["status"] == "failed" and done["total_tokens"] == 12
         assert done["usage_complete"] is False
         history = (await client.get(f"/api/v1/conversations/{conv}/messages", headers=headers)).json()["data"]
-        assert history[-1]["usage"] == {"input_tokens": 10, "output_tokens": 2,
-                                       "total_tokens": 12, "complete": False}
+        usage = history[-1]["usage"]
+        assert {key: usage[key] for key in ("input_tokens", "output_tokens", "total_tokens", "complete")} == {
+            "input_tokens": 10, "output_tokens": 2, "total_tokens": 12, "complete": False,
+        }
+        assert usage["model_calls"] == 2 and usage["model_usage"]["tutor"]["usage_calls"] == 1
 
 
 async def test_summary_usage_is_counted_with_main_usage(tmp_path: Path) -> None:
@@ -325,10 +335,10 @@ async def test_service_saves_completed_checkpoint_before_next_model_finishes(
         """只隔离模型等待，保留后台运行与数据库提交链路。"""
 
         async def stream_run(
-            self, prepared: PreparedTurn, result: RunResult,
+            self, messages: list[BaseMessage], result: RunResult, *, principal: ChatPrincipal, enable_thinking: bool = False,
         ) -> AsyncIterator[AgentEvent]:
             """发布新模型边界后暂停，让测试读取尚未完成运行的检查点。"""
-            result.context_messages = [*prepared.messages,
+            result.context_messages = [*messages,
                 AIMessage(content="", tool_calls=[{"id": "done", "name": "write_file", "args": {}}]),
                 ToolMessage(content="已完成文件", name="write_file", tool_call_id="done"),
             ]
@@ -341,7 +351,7 @@ async def test_service_saves_completed_checkpoint_before_next_model_finishes(
         headers = await login(client)
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
         run = (await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers,
-                                 json={"content": "检查恢复"})).json()["data"]["id"]
+                                 json={'action': 'send', 'content': [{'type': 'text', 'text': "检查恢复"}]})).json()["data"]["id"]
         await asyncio.wait_for(agent.started.wait(), 2)
         async with AsyncSession(test_engine) as session:
             current = await session.get(Conversation, conv)

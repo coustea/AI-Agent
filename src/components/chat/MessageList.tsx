@@ -165,12 +165,16 @@ const MessageRow = memo(function MessageRow({
             ))}
           </div>
         )}
-        <div className="max-w-[80%] rounded-[20px] bg-secondary px-4.5 py-2.5 text-[15px] leading-[1.68] whitespace-pre-wrap break-words text-foreground">
-          {msg.content}
-        </div>
-        <div className="hover-reveal">
-          <CopyButton text={msg.content} label="复制提问" />
-        </div>
+        {msg.content && (
+          <>
+            <div className="max-w-[80%] rounded-[20px] bg-secondary px-4.5 py-2.5 text-[15px] leading-[1.68] whitespace-pre-wrap break-words text-foreground">
+              {msg.content}
+            </div>
+            <div className="hover-reveal">
+              <CopyButton text={msg.content} label="复制提问" />
+            </div>
+          </>
+        )}
       </article>
     );
   }

@@ -46,7 +46,7 @@ uv run --no-sync pytest -x             # stop on first failure
 
 ### System-level dependencies (install before starting the service)
 
-Agent-generated artifacts (PPT, DOCX, XLSX, PDF, video, audio, TTS, BGM) call system commands directly. Install per OS from `script/` (macOS Homebrew / Debian apt) before launching:
+Agent-generated artifacts (PPT, DOCX, XLSX, PDF, video, audio, TTS) call system commands directly. Install per OS from `script/` (macOS Homebrew / Debian apt) before launching:
 
 ```bash
 bash script/install_system_deps_macos.sh        # macOS

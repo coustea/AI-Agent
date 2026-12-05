@@ -454,23 +454,23 @@ async def test_background_run_inherits_log_identity(
     import asyncio
 
     from app.chat import service as module
-    from app.chat.context import PreparedTurn
+
     from tests.conftest import make_test_client
     from tests.test_chat_api_sse import ScriptAgent, login
 
     path = setup_logger(tmp_path / "logs", settings.logging, enqueue=False)
-    original = module.prepare_turn
+    original = module.build_user_message
 
-    async def prepare(*args: Any, **kwargs: Any) -> PreparedTurn:
+    async def prepare(*args: Any, **kwargs: Any) -> Any:
         """在真实上下文准备调用中发出跨线程日志。"""
         await asyncio.to_thread(logger.info, "附件阶段线程探针")
         return await original(*args, **kwargs)
 
-    monkeypatch.setattr(module, "prepare_turn", prepare)
+    monkeypatch.setattr(module, "build_user_message", prepare)
     async with make_test_client(agent=ScriptAgent(), workspace_root=tmp_path / "work", memory_root=tmp_path / "memory") as client:
         headers = await login(client)
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
-        response = await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers, json={"content": "测试日志"})
+        response = await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers, json={'action': 'send', 'content': [{'type': 'text', 'text': "测试日志"}]})
         run_id = response.json()["data"]["id"]
         await client.get(f"/api/v1/runs/{run_id}/events", headers=headers)
     line = next(line for line in path.read_text().splitlines() if "附件阶段线程探针" in line)

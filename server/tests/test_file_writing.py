@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import asyncio
 import threading
 import time
@@ -17,7 +19,6 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from app.chat.agent.tutor import TutorAgent
-from app.chat.context import PreparedTurn
 from app.chat.messages import dump_messages, load_messages
 from app.chat.middleware.filesystem import WorkspaceFilesystemMiddleware
 from app.chat.middleware.tool_guard import ToolGuardMiddleware, check_command
@@ -182,10 +183,11 @@ async def test_production_agents_write_and_edit(backend: CompositeBackend, deleg
     if delegate:
         responses = [call("task", {"subagent_type": "worker", "description": "编写局部文件"}, "task"), *responses, AIMessage(content="验收完成")]
     cfg = replace(settings, skills_dir=backend.routes["/skills/"].cwd)
-    agent = TutorAgent(model=FileModel(responses=responses), cfg=cfg)
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=FileModel(responses=responses)):
+        agent = TutorAgent(cfg=cfg)
     principal = ChatPrincipal("u", "c", backend.default.cwd, backend.routes["/memory/"].cwd)
     result = RunResult()
-    async for _ in agent.stream_run(PreparedTurn(principal, [HumanMessage(content="编写文件")]), result):
+    async for _ in agent.stream_run([HumanMessage(content="编写文件")], result, principal=principal):
         pass
     assert (backend.default.cwd / "output/a.txt").read_text() == "完成"
     assert result.tool_calls.count("write_file") == result.tool_calls.count("edit_file") == 1
@@ -263,21 +265,27 @@ def test_main_uses_app_instance_without_file_watching(monkeypatch: pytest.Monkey
 
 
 async def test_native_binary_archive_rehydrates_model_input(backend: CompositeBackend) -> None:
-    """原生图片读取归档为 blob 引用，后续模型输入能恢复实际图片。"""
+    """读图结果保存原件路径，供应商请求临时编码且不重复生成 blob。"""
     import base64
     import json
     from PIL import Image
     from langchain.agents.middleware import AgentMiddleware
     from langchain.agents.middleware.types import ModelRequest, ModelResponse
+    from app.chat.messages import prepare_model_messages
+    from app.config import settings
     captured: list[ModelRequest] = []
 
     class CaptureInput(AgentMiddleware):
         """仅记录经过原生重建后的模型请求。"""
 
         async def awrap_model_call(self, request: ModelRequest, handler: Any) -> ModelResponse:
-            """保留真实框架链路并收集每轮输入。"""
-            captured.append(request)
-            return await handler(request)
+            """捕获生产请求边界实际展开后的图片块。"""
+            prepared = request.override(messages=await prepare_model_messages(
+                request.messages, workspace_root=backend.default.cwd,
+                cfg=settings, allow_images=True,
+            ))
+            captured.append(prepared)
+            return await handler(prepared)
 
     Image.new("RGB", (16, 16), "red").save(backend.default.cwd / "attachments/image.png")
     graph = create_agent(FileModel(responses=[call("read_file", {"file_path": "/attachments/image.png"}),
@@ -287,5 +295,6 @@ async def test_native_binary_archive_rehydrates_model_input(backend: CompositeBa
     snapshot = json.dumps(dump_messages(result["messages"]))
     encoded = base64.b64encode((backend.default.cwd / "attachments/image.png").read_bytes()).decode()
     assert encoded not in snapshot
-    assert any(path.is_file() for path in (backend.default.cwd / "blobs").rglob("*"))
+    assert not (backend.default.cwd / "blobs").exists()
+    assert "attachments/image.png" in snapshot
     assert encoded in str(captured[-1].messages)

@@ -13,12 +13,8 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 import app.config as config_mod
 from app.chat.agent.tutor import TutorAgent
-from app.chat.context import PreparedTurn
 from deepagents.middleware.filesystem import EXECUTE_TOOL_DESCRIPTION
 from app.chat.prompt import (
-    AttachmentBlockInput,
-    build_doc_planner_messages,
-    build_user_message,
     build_xml_block,
     join_blocks,
     load_prompt,
@@ -60,7 +56,7 @@ def test_static_prompt_loading_and_tutor_environment() -> None:
     """校验角色元数据、精简指令与明确报错，不接受旧路径或旧 XML 模板。"""
     for name in ("agents/tutor", "agents/explorer", "agents/worker", "workspace",
                  "middleware/summary", "middleware/todo", "middleware/skills",
-                 "middleware/memory", "tasks/doc_planner"):
+                 "middleware/memory"):
         prompt = load_prompt(name)
         assert prompt.name == Path(name).name and prompt.description and prompt.body
         assert "<identity>" not in prompt.body
@@ -86,7 +82,7 @@ def test_static_prompt_loading_and_tutor_environment() -> None:
     assert "必须先调用 `write_todos`" in tutor and "再通过 `task`" in tutor
     assert "不为满足形式重复调用" in tutor
     assert "不把整部视频交给一个 Worker" in tutor
-    for library in ("HyperFrames", "HTML/CSS/SVG", "GSAP", "Kokoro", "Stable Audio 3", "FFmpeg"):
+    for library in ("HyperFrames", "HTML/CSS/SVG", "GSAP", "Kokoro", "FFmpeg"):
         assert library in workspace
     assert "禁止使用 Edge TTS" in workspace
     assert "必须亲自读取" in workspace and "不能仅依赖 Explorer 的摘要" in workspace
@@ -127,51 +123,10 @@ def test_prompt_rejects_invalid_metadata_and_template_variables(
         load_prompt.cache_clear()
 
 
-def test_dynamic_turn_history_and_planner_prompts() -> None:
-    """用户消息保留图片引用，文档规划器消息按统一 XML 规范构建。"""
-    msg = build_user_message(
-        today="2026-11-27",
-        question="请帮我检查第 2 行报错",
-        attachments=[
-            AttachmentBlockInput(
-                filename='err "1".png',
-                kind="image",
-                path="/tmp/test-session/attachments/img1.png",
-                status="available",
-                body="### 图片完整信息\nNullPointerException",
-                stored="attachments/img1.png",
-                mime="image/png",
-                sha256="a" * 64,
-            )
-        ],
-    )
-    assert isinstance(msg, HumanMessage)
-    text = str(msg.content)
-    assert "<turn_context>" in text and "今天是 2026-11-27。" in text
-    assert "工作区已有内容" not in text
-    assert 'name="err &quot;1&quot;.png"' in text
-    assert "NullPointerException" in text
-
-    planner_msgs = build_doc_planner_messages(
-        filename="os.pdf",
-        question="死锁怎么避免？",
-        doc_map="[C1] 银行家算法 — 安全性检查",
-    )
-    assert len(planner_msgs) == 2
-    assert isinstance(planner_msgs[0], SystemMessage) and "文档检索规划" in str(
-        planner_msgs[0].content
-    )
-    assert isinstance(planner_msgs[1], HumanMessage)
-    assert "<document_map>" in str(planner_msgs[1].content)
-    assert "<user_question>\n死锁怎么避免？\n</user_question>" in str(planner_msgs[1].content)
-
-    empty_ws_msg = build_user_message(today="2026-11-27", question="什么是闭包？")
-    assert "工作区目前为空" not in str(empty_ws_msg.content)
-    assert "什么是闭包？" in str(empty_ws_msg.content)
-
-
 @pytest.mark.asyncio
-async def test_tutor_agent_uses_concise_chinese_middleware_prompts(tmp_path: Path) -> None:
+async def test_tutor_agent_uses_concise_chinese_middleware_prompts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """验证 TutorAgent 原地替换 TodoList/Memory/Skills 英文样板为精炼中文提示词且保留必需槽。"""
     captured: dict[str, Any] = {}
 
@@ -196,15 +151,15 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(tmp_path: Pat
     mem.mkdir()
     (mem / "AGENTS.md").write_text("# 学习者画像\n- 目标：掌握 Go 并发\n", encoding="utf-8")
 
-    agent = TutorAgent(model=_CapturingModel(messages=iter([AIMessage(content="ok")])))
-    prepared = PreparedTurn(
-        principal=ChatPrincipal(
-            user_id="u1", conversation_id="c1", workspace_dir=ws, memory_dir=mem
-        ),
-        messages=[HumanMessage(content="解释一下 goroutine")],
-    )
-    backend = build_backend(prepared.principal, skills_dir=agent.cfg.skills_dir, shell_timeout=2, role='tutor')
-    async for _ in agent.stream_run(prepared, RunResult()):
+    def build_model(cfg: Any) -> _CapturingModel:
+        """替换实际客户端创建入口，保持生产构造函数不变。"""
+        return _CapturingModel(messages=iter([AIMessage(content="ok")]))
+
+    monkeypatch.setattr("app.chat.agent.tutor.build_chat_model", build_model)
+    agent = TutorAgent()
+    principal = ChatPrincipal("u1", "c1", ws, mem)
+    build_backend(principal, skills_dir=agent.cfg.skills_dir, shell_timeout=2, role="tutor")
+    async for _ in agent.stream_run([HumanMessage(content="解释一下 goroutine")], RunResult(), principal=principal):
         pass
 
     sys_msgs = [m for m in captured["messages"] if isinstance(m, SystemMessage)]

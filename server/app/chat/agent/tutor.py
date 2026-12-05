@@ -17,13 +17,13 @@ from langchain.agents.middleware import (
     TodoListMiddleware,
 )
 from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import BaseMessage
 from langchain_core.tools import BaseTool
 from langgraph.graph.state import CompiledStateGraph
 
 from app.chat.agent import AgentRunContext
 from app.chat.agent.explorer import build_explorer_agent
 from app.chat.agent.worker import build_worker_agent
-from app.chat.context import PreparedTurn
 from app.chat.messages import REASONING_CONTEXT, TURN_IMAGE_STATE, TurnImageState
 from app.chat.middleware.context import RequestContextEditingMiddleware, ToolHistoryEdit
 from app.chat.middleware.filesystem import WorkspaceFilesystemMiddleware
@@ -178,13 +178,22 @@ class TutorAgent:
 
     async def stream_run(
         self,
-        prepared: PreparedTurn,
+        messages: list[BaseMessage],
         result: RunResult,
+        *,
+        principal: ChatPrincipal,
+        enable_thinking: bool = False,
     ) -> AsyncIterator[AgentEvent]:
         """创建当前会话的独立 Graph，并转发执行事件。"""
         cfg = self.cfg
         token = REASONING_CONTEXT.set(cfg.agent.llm.source_id)
-        turn_state = TurnImageState(workspace_dir=prepared.principal.workspace_dir.resolve())
+        current_content = messages[-1].content if messages else []
+        turn_state = TurnImageState(
+            workspace_dir=principal.workspace_dir.resolve(),
+            input_images=[block for block in current_content
+                          if isinstance(block, dict) and block.get("type") == "image"]
+            if isinstance(current_content, list) else [],
+        )
         image_token = TURN_IMAGE_STATE.set(turn_state)
 
         try:
@@ -195,10 +204,10 @@ class TutorAgent:
             model = configure_model_thinking(
                 self.model,
                 cfg,
-                enable_thinking=prepared.enable_thinking,
+                enable_thinking=enable_thinking,
             )
             run_ctx = AgentRunContext(
-                principal=prepared.principal,
+                principal=principal,
                 result=result,
                 cfg=cfg,
                 mcp_tools=tuple(self.mcp_tools),
@@ -207,14 +216,14 @@ class TutorAgent:
 
             async for event in stream_graph(
                 graph,
-                prepared.messages,
+                messages,
                 result,
-                principal=prepared.principal,
+                principal=principal,
                 cfg=cfg,
             ):
                 yield event
 
         finally:
-            turn_state.clear()
+            turn_state.encoded.clear()
             TURN_IMAGE_STATE.reset(image_token)
             REASONING_CONTEXT.reset(token)

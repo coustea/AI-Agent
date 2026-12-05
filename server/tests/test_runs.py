@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
+from dataclasses import replace
+
 import asyncio
 import os
 from collections.abc import AsyncIterator
@@ -9,16 +13,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import BaseMessage, AIMessage
 from sqlalchemy.dialects import mysql
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.chat.context import PreparedTurn
-from app.chat.schemas import RunResult, AgentEvent
+from app.chat.schemas import RunResult, AgentEvent, SendRunReq
 from app.chat.service import AgentUnavailableError, ChatService, buffer_event
-from app.chat.workspace import build_backend
+from app.chat.workspace import ChatPrincipal, build_backend
 from app.config import settings
 from app.models import AgentRun, RunEvent
 from tests.conftest import make_test_client
@@ -29,6 +32,7 @@ class CommandAgent:
     """脚本决策替身，通过真实 Bash 记录等待期间的推理次数。"""
 
     enabled = True
+    cfg = settings
 
     def __init__(self, command: str) -> None:
         """保存命令及外部可观察的运行状态。"""
@@ -37,19 +41,20 @@ class CommandAgent:
         self.started = asyncio.Event()
 
     async def stream_run(
-        self, prepared: PreparedTurn, result: RunResult,
+        self, messages: list[BaseMessage], result: RunResult, *, principal: ChatPrincipal, enable_thinking: bool = False,
     ) -> AsyncIterator[AgentEvent]:
         """先执行命令，再模拟一次最终决策，等待期间不增加计数。"""
         self.calls += 1
-        result.context_messages = list(prepared.messages)
+        result.context_messages = list(messages)
         self.started.set()
         from app.chat.agent.tutor import TutorAgent
         from tests.test_file_writing import FileModel
-        agent = TutorAgent(model=FileModel(responses=[
+        with patch("app.chat.agent.tutor.build_chat_model", return_value=FileModel(responses=[
             AIMessage(content="", tool_calls=[{"id": "command", "name": "execute", "args": {"command": self.command}}]),
             AIMessage(content="已验证执行完成"),
-        ]), cfg=settings)
-        async for event in agent.stream_run(prepared, result):
+        ])):
+            agent = TutorAgent(cfg=settings)
+        async for event in agent.stream_run(messages, result, principal=principal, enable_thinking=enable_thinking):
             yield event
         self.calls += 1
         result.final_message = AIMessage(content="已验证执行完成")
@@ -68,7 +73,7 @@ async def test_idle_sse_pings_without_cancelling_execution(
         headers = await login(client)
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
         run = (await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers,
-                                json={"content": "等待"})).json()["data"]["id"]
+                                json={'action': 'send', 'content': [{'type': 'text', 'text': "等待"}]})).json()["data"]["id"]
         response = await client.get(f"/api/v1/runs/{run}/events", headers=headers)
         assert ": ping\n\n" in response.text
         assert response.headers["x-accel-buffering"] == "no"
@@ -89,7 +94,7 @@ async def test_run_inherits_host_env_without_injecting_workspace_vars(
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
         headers = await login(client)
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
-        run = (await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers, json={"content": "检查环境"})).json()["data"]["id"]
+        run = (await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers, json={'action': 'send', 'content': [{'type': 'text', 'text': "检查环境"}]})).json()["data"]["id"]
         events = parse_sse((await client.get(f"/api/v1/runs/{run}/events", headers=headers)).text)
         assert events[-1][0] == "done" and events[-1][1]["status"] == "completed"
         output = next(temp_roots[0].rglob("output/pwd.txt"))
@@ -104,7 +109,7 @@ async def test_http_disconnect_replays_tool_events_and_checks_ownership(
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
         headers = await login(client)
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
-        accepted = await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers, json={"content": "长任务"})
+        accepted = await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers, json={'action': 'send', 'content': [{'type': 'text', 'text': "长任务"}]})
         assert accepted.status_code == 202
         run_id = accepted.json()["data"]["id"]
         await agent.started.wait()
@@ -128,7 +133,7 @@ async def test_http_disconnect_replays_tool_events_and_checks_ownership(
         other_headers = {"Authorization": "Bearer " + other.json()["data"]["token"]}
         for url in [f"/api/v1/runs/{run_id}", f"/api/v1/runs/{run_id}/events"]:
             assert (await client.get(url, headers=other_headers)).status_code == 404
-        assert (await client.post(f"/api/v1/conversations/{conv}/messages", headers=headers, json={"content": "旧接口"})).status_code == 405
+        assert (await client.post(f"/api/v1/conversations/{conv}/messages", headers=headers, json={'action': 'send', 'content': [{'type': 'text', 'text': "旧接口"}]})).status_code == 405
 
 
 async def test_cancel_stops_graph_and_persists_terminal_state(
@@ -139,7 +144,7 @@ async def test_cancel_stops_graph_and_persists_terminal_state(
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
         headers = await login(client)
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
-        run = (await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers, json={"content": "执行"})).json()["data"]
+        run = (await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers, json={'action': 'send', 'content': [{'type': 'text', 'text': "执行"}]})).json()["data"]
         await agent.started.wait()
         await asyncio.sleep(.1)
         for _ in range(2):
@@ -162,7 +167,9 @@ async def test_restart_marks_unfinished_and_does_not_reexecute(
         session.add_all([pending, done])
         await session.commit()
     agent = CommandAgent("false")
-    service = ChatService(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1])
+    agent = agent
+    agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
+    service = ChatService(agent=agent)
     await service.start()
     async with AsyncSession(test_engine, expire_on_commit=False) as session:
         restored = await session.get(AgentRun, pending.id)
@@ -179,7 +186,9 @@ async def test_terminal_run_cannot_be_overwritten(
     """完成后的取消和重复收尾不能修改终态或追加矛盾事件。"""
     from app.chat import repo
 
-    service = ChatService(agent=ScriptAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1])
+    agent = ScriptAgent()
+    agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
+    service = ChatService(agent=agent)
     async with AsyncSession(test_engine, expire_on_commit=False) as session:
         conversation = await repo.create_conversation(session, "u")
         run = AgentRun(user_id="u", conversation_id=conversation.id, status="completed")
@@ -223,17 +232,19 @@ async def test_immediate_cancel_and_shutdown_release_queued_run(
     """任务尚未开始时停止也必须提交终态并释放唯一约束。"""
     from app.chat import repo
 
-    service = ChatService(agent=ScriptAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1])
+    agent = ScriptAgent()
+    agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
+    service = ChatService(agent=agent)
     async with AsyncSession(test_engine, expire_on_commit=False) as session:
         conv = await repo.create_conversation(session, "u")
         await session.commit()
-        run = await service.start_run(session, user_id="u", conversation_id=conv.id, question="测试", attachment_ids=[], enable_thinking=False)
+        run = await service.start_run(session, user_id="u", conversation_id=conv.id, payload=SendRunReq(action="send", content=[{"type": "text", "text": "测试"}]))
         assert (await service.cancel_run("u", run.id)).active_key is None
         from app.models import Message
         async with AsyncSession(test_engine) as saved_session:
             questions = (await saved_session.exec(select(Message).where(Message.conversation_id == conv.id, Message.role == "user"))).all()
-            assert len(questions) == 1 and questions[0].content == "测试"
-        run = await service.start_run(session, user_id="u", conversation_id=conv.id, question="再次", attachment_ids=[], enable_thinking=False)
+            assert len(questions) == 1 and questions[0].content == [{"type": "text", "text": "测试"}]
+        run = await service.start_run(session, user_id="u", conversation_id=conv.id, payload=SendRunReq(action="send", content=[{"type": "text", "text": "再次"}]))
         await service.close()
         assert (await service.get_run("u", run.id)).status == "interrupted"
 
@@ -246,7 +257,9 @@ async def test_shutdown_during_submission_does_not_start_a_late_task(
     from app.chat import repo
 
     agent = ScriptAgent()
-    service = ChatService(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1])
+    agent = agent
+    agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
+    service = ChatService(agent=agent)
     conversation = await repo.create_conversation(db_session, "u")
     await db_session.commit()
     commit = db_session.commit
@@ -259,7 +272,7 @@ async def test_shutdown_during_submission_does_not_start_a_late_task(
     monkeypatch.setattr(db_session, "commit", commit_and_close)
     with pytest.raises(AgentUnavailableError):
         await service.start_run(db_session, user_id="u", conversation_id=conversation.id,
-                                question="提交与关闭竞争", attachment_ids=[], enable_thinking=False)
+                                payload=SendRunReq(action="send", content=[{"type": "text", "text": "提交与关闭竞争"}]))
     assert not service._tasks and not agent.started.is_set()
     async with AsyncSession(test_engine) as session:
         run = (await session.exec(select(AgentRun))).one()
@@ -272,7 +285,9 @@ async def test_unrelated_integrity_error_is_not_reported_as_busy(
     """只有真实会话占用才能返回冲突，其余数据库约束错误必须保留根因。"""
     from app.chat import repo
 
-    service = ChatService(agent=ScriptAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1])
+    agent = ScriptAgent()
+    agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
+    service = ChatService(agent=agent)
     conversation = await repo.create_conversation(db_session, "u")
     await db_session.commit()
     error = IntegrityError("INSERT message", {}, ValueError("unrelated constraint"))
@@ -284,7 +299,7 @@ async def test_unrelated_integrity_error_is_not_reported_as_busy(
     monkeypatch.setattr(repo, "save_user_turn", fail_save)
     with pytest.raises(IntegrityError) as caught:
         await service.start_run(db_session, user_id="u", conversation_id=conversation.id,
-                                question="约束错误", attachment_ids=[], enable_thinking=False)
+                                payload=SendRunReq(action="send", content=[{"type": "text", "text": "约束错误"}]))
     assert caught.value is error and not service._tasks
 
 
@@ -298,7 +313,7 @@ async def test_native_large_execute_result_is_archived_without_legacy_log_api(
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
         headers = await login(client)
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
-        run = (await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers, json={"content": "输出"})).json()["data"]["id"]
+        run = (await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers, json={'action': 'send', 'content': [{'type': 'text', 'text': "输出"}]})).json()["data"]["id"]
         events = parse_sse((await client.get(f"/api/v1/runs/{run}/events", headers=headers)).text)
         tools = [data for name, data in events if name == "progress" and data.get("name") == "execute"]
         assert [data["state"] for data in tools] == ["running", "completed"]

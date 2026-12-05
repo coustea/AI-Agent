@@ -257,6 +257,42 @@ describe("SSE frame parser and dispatcher", () => {
 });
 
 describe("persistent run transport", () => {
+  it("delivers a saved failed answer before its terminal end event", async () => {
+    const { streamRun } = await import("@/lib/sse");
+    const observed: string[] = [];
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response([
+      'event: error\ndata: {"cursor":1,"message":"模型调用失败"}\n\n',
+      'event: done\ndata: {"cursor":2,"message_id":5,"status":"failed"}\n\n',
+      'event: end\ndata: {"cursor":2,"status":"failed","message":"模型调用失败"}\n\n',
+    ].join(""))));
+    try {
+      await streamRun("r1", {
+        onError: () => observed.push("error"),
+        onDone: () => observed.push("done"),
+        onEnd: () => observed.push("end"),
+      });
+      expect(observed).toEqual(["error", "done", "end"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("rejects failed regeneration without claiming that a replacement answer was saved", async () => {
+    const { streamRun } = await import("@/lib/sse");
+    const onDone = vi.fn();
+    const onEnd = vi.fn();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(
+      'event: end\ndata: {"cursor":0,"status":"failed","message":"重生成失败"}\n\n',
+    )));
+    try {
+      await expect(streamRun("regenerate", { onDone, onEnd })).rejects.toThrow("重生成失败");
+      expect(onDone).not.toHaveBeenCalled();
+      expect(onEnd).toHaveBeenCalledWith({ cursor: 0, status: "failed", message: "重生成失败" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("reconnects with the last cursor, ignores duplicates, and never restarts the run", async () => {
     const { streamNewRun } = await import("@/lib/sse");
     const { api } = await import("@/lib/api");
@@ -270,10 +306,15 @@ describe("persistent run transport", () => {
     const onMessage = vi.fn();
     const onDone = vi.fn();
     try {
-      const running = streamNewRun("c1", { content: "测试" }, { onMessage, onDone });
+      const payload = {
+        action: "send" as const,
+        content: [{ type: "text" as const, text: "测试" }, { type: "image" as const, attachment_id: "image-1" }],
+      };
+      const running = streamNewRun("c1", payload, { onMessage, onDone });
       await vi.advanceTimersByTimeAsync(1100);
       await running;
       expect(start).toHaveBeenCalledTimes(1);
+      expect(start).toHaveBeenCalledWith("c1", payload);
       expect(fetcher).toHaveBeenCalledTimes(2);
       expect(fetcher.mock.calls[1][0]).toContain("after=1");
       expect(onMessage.mock.calls.map(([data]) => data.text)).toEqual(["第一段", "第二段"]);

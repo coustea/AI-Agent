@@ -52,29 +52,16 @@ export function clearModelProgress(
  */
 export function blocksFromApiMessage(msg: Message): MessageBlock[] {
   if (msg.role !== "assistant") return [];
-  if (msg.blocks && msg.blocks.length > 0) {
-    const out: MessageBlock[] = [];
-    for (const block of msg.blocks) {
-      if (block.type === "text" && block.text) {
-        out.push({ type: "text", text: block.text });
-      } else if (block.type === "tools" && block.steps && block.steps.length > 0) {
-        out.push({
-          type: "tools",
-          steps: block.steps.map((s) => ({
-            callId: s.call_id,
-            name: s.name,
-            args: s.args,
-            agent: s.agent,
-            parentCallId: s.parent_call_id,
-            result: s.result || undefined,
-            status: s.status,
-          })),
-        });
-      }
-    }
-    if (out.length > 0) return out;
+  let blocks: MessageBlock[] = [];
+  for (const event of msg.events) {
+    blocks = event.name === "message"
+      ? appendText(blocks, event.data, 0)
+      : updateTool(blocks, event.data, 0);
   }
-  return msg.content ? [{ type: "text" as const, text: msg.content }] : [];
+  return finalizeBlocks(blocks, 0, {
+    status: msg.status,
+    fallbackText: msg.content.filter(block => block.type === "text").map(block => block.text).join(""),
+  });
 }
 
 /**

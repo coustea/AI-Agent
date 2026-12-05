@@ -1,16 +1,16 @@
 #!/usr/bin/env node
 // audio-pipeline.mjs — the deterministic audio step for a HyperFrames project.
 //
-//   1. audio.mjs: Kokoro TTS + Stable Audio 3 BGM + bundled SFX → audio_meta.json
+//   1. audio.mjs: Kokoro TTS + bundled SFX → audio_meta.json
 //   2. audio-assemble.mjs: mount the <audio> elements into index.html
 //
-// Any TTS/BGM failure stops here (non-zero). There is no silent fallback and no
+// Any TTS failure stops here (non-zero). There is no silent fallback and no
 // "render anyway" path; callers must fix the model/tool and rerun.
 //
 // Usage:
 //   node audio-pipeline.mjs --project <dir> [--request audio_request.json]
 //        [--meta audio_meta.json] [--comp index.html] [--starts 0,10.8,...]
-//        [--model auto|small-music|medium] [--device auto|cpu|mps|cuda] [--silent]
+//        [--silent]
 
 import { spawnSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
@@ -29,8 +29,6 @@ const request = resolve(project, flag("request", "audio_request.json"));
 const meta = resolve(project, flag("meta", "audio_meta.json"));
 const comp = resolve(project, flag("comp", "index.html"));
 const starts = flag("starts", null);
-const model = flag("model", null);
-const device = flag("device", null);
 const silent = has("silent");
 
 function run(script, args, label) {
@@ -55,10 +53,8 @@ if (!silent) {
       request,
       "--out",
       meta,
-      ...(model ? ["--bgm-model", model] : []),
-      ...(device ? ["--device", device] : []),
     ],
-    "audio engine (Kokoro TTS + Stable Audio BGM + SFX)",
+    "audio engine (Kokoro TTS + SFX)",
   );
 }
 

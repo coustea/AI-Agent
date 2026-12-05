@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from langchain_core.messages import BaseMessage
 from pydantic import BaseModel, ConfigDict, Field
@@ -29,14 +29,39 @@ class RenameConversationReq(BaseModel):
     title: str = Field(min_length=1, max_length=200)
 
 
-class StartRunReq(BaseModel):
-    """统一启动提问或重新生成；前端只允许控制本轮是否开启思考。"""
+class TextContent(BaseModel):
+    """用户输入的原始文字。"""
+
+    type: Literal["text"]
+    text: str = Field(max_length=20000)
+
+
+class AttachmentContent(BaseModel):
+    """已上传图片或文件的引用，不接收图片二进制。"""
+
+    type: Literal["image", "file"]
+    attachment_id: str
+
+
+class SendRunReq(BaseModel):
+    """发送有序的文字、图片或文件内容块。"""
 
     model_config = ConfigDict(extra="forbid")
 
-    content: str | None = Field(default=None, max_length=20000)
-    attachment_ids: list[str] = Field(default_factory=list)
+    action: Literal["send"]
+    content: list[TextContent | AttachmentContent] = Field(min_length=1)
     enable_thinking: bool = False
+
+
+class RegenerateRunReq(BaseModel):
+    """使用会话保存的上轮提问及输入快照重新生成。"""
+
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["regenerate"]
+    enable_thinking: bool = False
+
+
+StartRunReq = Annotated[SendRunReq | RegenerateRunReq, Field(discriminator="action")]
 
 
 class ContextBreakdownResp(BaseModel):
@@ -88,37 +113,15 @@ class AttachmentLookupReq(BaseModel):
     size: int = Field(gt=0)
 
 
-class ToolStepResp(BaseModel):
-    """历史消息时间线中的单次工具调用记录。"""
-
-    call_id: str
-    name: str
-    agent: str = "tutor"
-    parent_call_id: str | None = None
-    args: dict[str, Any] = Field(default_factory=dict)
-    result: str = ""
-    status: RunStatus = "running"
-
-
-class MessageBlockResp(BaseModel):
-    """历史消息时间线中的有序内容块（正文段或工具调用组）。"""
-
-    type: Literal["text", "tools"]
-    text: str | None = None
-    steps: list[ToolStepResp] | None = None
-
-
 class MessageResp(BaseModel):
     """面向前端渲染的可见历史问答消息项。"""
 
     id: int
     role: str
-    content: str
+    content: list[dict[str, Any]]
     status: str
     tokens: int = 0
-    attachment_ids: list[str] | None = None
-    attachments: list[AttachmentBrief] | None = None
-    blocks: list[MessageBlockResp] | None = None
+    events: list[dict[str, Any]] = Field(default_factory=list)
     usage: dict[str, Any] | None = None
     run_id: str | None = None
     error: str = ""
