@@ -146,8 +146,8 @@ class ExecutionSettings(AgentSection):
     subagent_max_model_calls: PositiveInt = 40
     # 单轮图执行允许同时运行的工具/子任务数量上限。
     max_concurrency: PositiveInt = 6
-    # 主模型和摘要模型遇到可恢复异常时的额外重试次数。
-    model_retries: RetryCount = 1
+    # 模型遇到可恢复异常时的额外重试次数，首次等待 5 秒并指数退避。
+    model_retries: RetryCount = 3
     # 单次 Shell 命令的默认超时时间及工具可指定超时的上限（秒）。
     shell_timeout: PositiveInt = 7200
 

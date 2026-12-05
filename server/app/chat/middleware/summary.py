@@ -180,6 +180,7 @@ def build_summary_middleware(
     summary_runner = RunnableLambda(invoke_summary_once).with_retry(
         retry_if_exception_type=RETRY_ERRORS,
         stop_after_attempt=cfg.agent.execution.model_retries + 1,
+        exponential_jitter_params={"initial": 5.0, "max": 60.0},
     )
 
     cached: tuple[int, BudgetedSummary] | None = None

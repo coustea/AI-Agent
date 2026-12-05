@@ -8,7 +8,6 @@ from contextlib import aclosing
 from functools import cache
 from typing import Any
 
-import httpx
 import openai
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
 from langchain_core.exceptions import (
@@ -25,6 +24,7 @@ from pydantic import Field
 
 from app.chat.messages import REASONING_FIELDS, project_reasoning
 from app.config import AppSettings, ModelSettings
+from app.logger import error_reason, logger
 
 
 # Chat Completions 流的合法结束原因：缺少结束帧必须按残缺流处理。
@@ -37,7 +37,6 @@ RETRY_ERRORS = (
     ModelConnectionError,
     ModelRateLimitError,
     ModelTimeoutError,
-    TimeoutError,
 )
 
 
@@ -74,36 +73,64 @@ class ReasoningChatOpenAI(ChatOpenAI):
         run_manager: AsyncCallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[ChatGenerationChunk]:
-        """流式调用模型并校验结束标记与原始工具参数。"""
+        """以结束帧提交完整响应，统计帧到齐后主动关闭流。
+
+        Args:
+            messages: 本次请求的完整消息。
+            stop: 传给供应商的停止词。
+            run_manager: 框架的流式回调管理器。
+            **kwargs: 框架传入的模型调用参数。
+
+        Yields:
+            保留思考字段的模型分片；残缺响应通过异常终止，不提交工具调用。
+        """
         finished = False
+        chunks_received = 0
         usage = None
         arguments: dict[int, list[str]] = {}
         try:
             async with aclosing(super()._astream(messages, stop=stop, run_manager=run_manager, **kwargs)) as stream:
                 async for chunk in stream:
+                    chunks_received += 1
                     for call in chunk.message.tool_call_chunks:
                         index = call.get("index")
                         if index is not None:
                             arguments.setdefault(index, []).append(call.get("args") or "")
                     if chunk.message.usage_metadata is not None:
                         usage = dict(chunk.message.usage_metadata)
-                    finished |= (chunk.generation_info or {}).get("finish_reason") in _FINISH_REASONS
+                    if (chunk.generation_info or {}).get("finish_reason") in _FINISH_REASONS:
+                        for fragments in arguments.values():
+                            try:
+                                parsed = json.loads("".join(fragments))
+                            except json.JSONDecodeError as exc:
+                                raise ModelProtocolError("模型工具参数不是完整 JSON") from exc
+                            if not isinstance(parsed, dict):
+                                raise ModelProtocolError("模型工具参数必须是 JSON 对象")
+                        finished = True
                     yield chunk
+                    # usage 通常在 finish_reason 之后单独发送；两者到齐即完成，
+                    # 不再等待 SDK 为复用 HTTP/1.1 连接而排空剩余响应体。
+                    if finished and usage is not None:
+                        break
             if not finished:
                 raise ModelConnectionError(f"模型流未收到结束标记: {self.model_name}")
-            for fragments in arguments.values():
-                try:
-                    parsed = json.loads("".join(fragments))
-                except json.JSONDecodeError as exc:
-                    raise ModelProtocolError("模型工具参数不是完整 JSON") from exc
-                if not isinstance(parsed, dict):
-                    raise ModelProtocolError("模型工具参数必须是 JSON 对象")
-        except (TimeoutError, httpx.TimeoutException, openai.APITimeoutError) as exc:
-            error = ModelTimeoutError(f"模型请求超时: {self.model_name}")
-            if usage is not None:
-                error.usage_metadata = usage
-            raise error from exc
         except Exception as exc:
+            exc.add_note(
+                f"模型流状态：chunks_received={chunks_received} finish_received={finished}"
+            )
+            # 结束帧和工具参数已完整，缺失可选的用量帧不应触发模型重放。
+            if finished and isinstance(exc, (ModelConnectionError, ModelTimeoutError, TimeoutError)):
+                logger.bind(phase="model").warning(
+                    "模型响应已完整，收尾连接中断；保留响应，用量按实际收到的统计记录：{}",
+                    error_reason(exc),
+                )
+                return
+            # SDK 异常已由 ChatOpenAI 分类；仅补足框架分片计时器的标准库超时。
+            if isinstance(exc, TimeoutError):
+                error = ModelTimeoutError(str(exc))
+                if usage is not None:
+                    error.usage_metadata = usage
+                raise error from exc
             if usage is not None:
                 exc.usage_metadata = usage
             raise

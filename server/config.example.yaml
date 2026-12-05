@@ -67,7 +67,7 @@ agent:
     max_model_calls: 200        # Tutor 主智能体单轮模型调用次数上限。
     subagent_max_model_calls: 40 # Explorer、Worker 每次委派的模型调用次数上限。
     max_concurrency: 3          # 单轮图执行中允许同时运行的工具/子任务上限。
-    model_retries: 1            # 主模型和摘要模型的额外重试次数；1 表示最多尝试 2 次。
+    model_retries: 3            # 模型额外重试次数；最多尝试 4 次，按约 5/10/20 秒退避。
     shell_timeout: 7200         # 单次 Bash 命令默认超时，也是 execute 工具可指定的上限（秒）。
 
   # 独立视觉审核模型；不参与主对话模型思考开关。
