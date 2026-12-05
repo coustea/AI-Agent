@@ -64,6 +64,7 @@ def build_explorer_agent(
         ModelRetryMiddleware(
             max_retries=execution.model_retries,
             retry_on=RETRY_ERRORS,
+            initial_delay=5.0,
             on_failure="error",
         ),
         ModelTraceMiddleware("explorer", result=run_ctx.result, principal=run_ctx.principal, cfg=cfg),

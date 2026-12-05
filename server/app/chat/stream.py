@@ -92,7 +92,18 @@ async def stream_graph(
     principal: ChatPrincipal,
     cfg: AppSettings,
 ) -> AsyncIterator[AgentEvent]:
-    """读取 messages/custom/values，更新本轮统计并产出前端事件。"""
+    """按单次调用的开始、失败与完成事件维护可提交的流式输出。
+
+    Args:
+        graph: 当前请求装配的 Agent 图。
+        messages: 有效历史与本轮用户消息。
+        result: 本轮执行结果和用量统计。
+        principal: 当前会话的工作区身份。
+        cfg: 本轮使用的运行配置。
+
+    Yields:
+        前端事件；失败调用的正文和思考立即撤回，取消时保留已展示内容。
+    """
     execution = cfg.agent.execution
     context_window = cfg.agent.context.context_window
     config = {
@@ -102,7 +113,6 @@ async def stream_graph(
         "max_concurrency": execution.max_concurrency,
     }
     current_call: str | None = None
-    current_step = None
     streamed_thinking = False
     thinking_start: float | None = None
     active_tools: set[str] = set()
@@ -174,14 +184,19 @@ async def stream_graph(
 
                     if not namespace and payload.get("agent") == "tutor" and phase == "model":
                         if state == "running" and payload.get("elapsed_ms") == 0:
-                            step = payload.get("step")
-                            if current_step == step and current_call is not None:
-                                yield "message", {"text": "", "call_id": current_call, "reset": True}
-                                yield "thinking", {"text": "", "call_id": current_call, "reset": True}
                             result.partial_text = ""
                             streamed_thinking = False
                             thinking_start = None
-                            current_step, current_call = step, call_id
+                            current_call = call_id
+
+                        elif state == "failed" and call_id == current_call:
+                            yield "message", {"text": "", "call_id": call_id, "reset": True}
+                            yield "thinking", {"text": "", "call_id": call_id, "reset": True}
+                            result.partial_text = ""
+                            streamed_thinking = False
+                            if thinking_start is not None:
+                                result.thinking_ms += int((time.monotonic() - thinking_start) * 1000)
+                                thinking_start = None
 
                         elif state == "completed":
                             message = next((

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
+import sys
 import time
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
@@ -415,7 +417,16 @@ class ChatService:
         self, run_id: str, *, conversation: Conversation, user_message: Message,
         attachments: list[Attachment], enable_thinking: bool, regenerate: bool,
     ) -> None:
-        """执行唯一的准备、推理和收尾流程，事件观察者不参与任务生命周期。"""
+        """执行后台对话任务，在 macOS 上持有防空闲休眠断言直至收尾完成。
+
+        Args:
+            run_id: 已提交的运行编号。
+            conversation: 本轮所属会话及上下文快照。
+            user_message: 本轮用户输入。
+            attachments: 本轮引用的附件。
+            enable_thinking: 是否启用主模型思考。
+            regenerate: 是否重新生成上一轮回答。
+        """
         result = RunResult(run_id=run_id)
         pending: list[RunEvent] = []
         last_flush = time.monotonic()
@@ -445,7 +456,13 @@ class ChatService:
                 last_flush = time.monotonic()
                 self._notify_run(run_id)
 
+        idle_sleep_guard: asyncio.subprocess.Process | None = None
         try:
+            if sys.platform == "darwin":
+                # 每轮独立持有断言；后端异常退出时由 caffeinate 监视的 PID 释放。
+                idle_sleep_guard = await asyncio.create_subprocess_exec(
+                    "/usr/bin/caffeinate", "-i", "-w", str(os.getpid()),
+                )
             async with session_scope() as session:
                 run = await session.get(AgentRun, run_id)
                 run.status = "running"
@@ -591,6 +608,10 @@ class ChatService:
                 await asyncio.shield(cleanup)
             except asyncio.CancelledError:
                 await cleanup
+            finally:
+                if idle_sleep_guard is not None and idle_sleep_guard.returncode is None:
+                    idle_sleep_guard.terminate()
+                    await idle_sleep_guard.wait()
 
     async def events(self, run: AgentRun, after: int) -> AsyncGenerator[tuple[int, str, dict[str, Any]], None]:
         """为已验证归属的运行补发游标之后的事件，事件提交后即时唤醒且不影响后台任务。"""
