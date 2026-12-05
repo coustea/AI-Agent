@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import asyncio
 from dataclasses import replace
 from pathlib import Path
@@ -11,14 +13,13 @@ import pytest
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.exceptions import ModelConnectionError
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import BaseMessage, AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import ToolException
 from pydantic import Field
 
 from app.chat.agent import AgentRunContext
 from app.chat.agent.tutor import TutorAgent, build_tutor_agent
-from app.chat.context import PreparedTurn
 from app.chat.middleware.tool_result import format_tool_error
 from app.chat.model import (
     ModelOutputTruncatedError,
@@ -115,11 +116,12 @@ async def test_tutor_issues_multiple_tasks_and_workers_overlap(tmp_path: Path) -
         return f"{name} 已并行执行"
 
     cfg = replace(settings, skills_dir=skills)
-    agent = TutorAgent(model=ConcurrentModel(root=tmp_path), cfg=cfg)
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
+        agent = TutorAgent(cfg=cfg)
     agent.mcp_tools = [rendezvous]
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
     result = RunResult()
-    events = [event async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='并行完成两个模块')]), result)]
+    events = [event async for event in agent.stream_run([HumanMessage(content='并行完成两个模块')], result, principal=principal)]
 
     # 三个 Worker 都真实启动并完成，说明 task 调用是并发执行的。
     assert arrived == {"A", "B", "C"}
@@ -161,13 +163,14 @@ async def test_cancelling_the_run_cancels_every_subtask(tmp_path: Path) -> None:
         return f"{name} 未被取消"
 
     cfg = replace(settings, skills_dir=skills)
-    agent = TutorAgent(model=ConcurrentModel(root=tmp_path), cfg=cfg)
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
+        agent = TutorAgent(cfg=cfg)
     agent.mcp_tools = [rendezvous]
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
 
     async def run() -> None:
         """消费整轮事件，直到被外层取消。"""
-        async for _event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='并行完成两个模块')]), RunResult()):
+        async for _event in agent.stream_run([HumanMessage(content='并行完成两个模块')], RunResult(), principal=principal):
             pass
 
     task = asyncio.create_task(run())
@@ -254,11 +257,12 @@ async def test_one_worker_failure_does_not_cancel_the_other(tmp_path: Path) -> N
         return "完成"
 
     cfg = replace(settings, skills_dir=skills)
-    agent = TutorAgent(model=ConcurrentModel(root=tmp_path), cfg=cfg)
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
+        agent = TutorAgent(cfg=cfg)
     agent.mcp_tools = [rendezvous]
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
     result = RunResult()
-    events = [event async for event in agent.stream_run(PreparedTurn(principal, [HumanMessage(content='并行执行')]), result)]
+    events = [event async for event in agent.stream_run([HumanMessage(content='并行执行')], result, principal=principal)]
 
     assert started == {"A", "B", "C"}
     assert result.final_message is not None
@@ -288,7 +292,8 @@ async def test_build_tutor_agent_registers_tools_explicitly(tmp_path: Path) -> N
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     model = Model(responses=[AIMessage(content="完成")])
     cfg = replace(settings, skills_dir=skills)
-    agent = TutorAgent(model=model, cfg=cfg)
+    with patch("app.chat.agent.tutor.build_chat_model", return_value=model):
+        agent = TutorAgent(cfg=cfg)
     run_ctx = AgentRunContext(principal=principal, result=RunResult(), cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
     names = {tool.name for tool in graph.nodes["tools"].bound.tools_by_name.values()}

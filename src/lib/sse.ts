@@ -7,6 +7,7 @@ import type {
   ProgressEventData,
   ThinkingEventData,
   UsageEventData,
+  StartRunPayload,
 } from "@/types/api";
 
 export interface StreamHandlers {
@@ -171,7 +172,7 @@ export async function streamRun(
 
 export async function streamNewRun(
   conversationId: string,
-  payload: { content?: string; attachment_ids?: string[]; enable_thinking?: boolean },
+  payload: StartRunPayload,
   handlers: StreamHandlers, signal?: AbortSignal,
 ): Promise<void> {
   const run = await api.startRun(conversationId, payload);

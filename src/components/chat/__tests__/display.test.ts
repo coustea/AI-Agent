@@ -3,11 +3,29 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { ContextUsageBadge } from "@/components/chat/ContextUsageBadge";
+import { Composer } from "@/components/chat/Composer";
 import { MarkdownContent } from "@/components/chat/MarkdownContent";
 import { ToolExecutionLedger } from "@/components/chat/ToolExecutionLedger";
-import type { ToolStep } from "@/types/api";
+import type { Attachment, ToolStep } from "@/types/api";
 
 describe("display components SSR rendering", () => {
+  it.each(["image", "text"])("allows a %s attachment without a text question", (kind) => {
+    const attachment: Attachment = {
+      id: "a1", filename: kind === "image" ? "image.png" : "notes.md", kind,
+      mime: kind === "image" ? "image/png" : "text/markdown", size: 10, download_url: "/download",
+    };
+    const html = renderToStaticMarkup(createElement(Composer, {
+      value: "", onChange: () => undefined,
+      attachments: [attachment], onAttachmentsChange: () => undefined,
+      streaming: false, enableThinking: false, onToggleThinking: () => undefined,
+      workspaceCount: 0, onOpenWorkspace: () => undefined,
+      ensureConversationId: async () => "c1", onSend: async () => true, onStop: () => undefined,
+    }));
+    const sendButton = html.match(/<button[^>]*type="submit"[^>]*>/)?.[0];
+    expect(sendButton).toContain('aria-label="发送消息"');
+    expect(sendButton).not.toMatch(/\sdisabled(?:=|[ >])/);
+  });
+
   it("nests subagent tool steps under parentCallId with agent badges and extended tool verbs", () => {
     const steps: ToolStep[] = [
       {

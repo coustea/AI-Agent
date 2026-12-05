@@ -105,26 +105,43 @@ describe("messageBlocks chronological timeline reducer", () => {
     const msg: Message = {
       id: 42,
       role: "assistant",
-      content: "最终结论",
+      content: [{ type: "text", text: "最终结论" }],
       status: "completed",
       created_at: "2026-11-27T00:00:00Z",
-      blocks: [
-        { type: "text", text: "先检索资料" },
-        {
-          type: "tools",
-          steps: [{ agent: "tutor", call_id: "t1", name: "web_search", args: {query: "gdp"}, result: "135万亿", status: "completed" }],
-        },
-        { type: "text", text: "最终结论" },
+      events: [
+        { name: "message", data: { text: "先检索资料", call_id: "m1" } },
+        { name: "progress", data: { ...toolEvent("t1", "web_search", "running"), args: { query: "gdp" } } },
+        { name: "progress", data: toolEvent("t1", "web_search", "completed", "135万亿", 120) },
+        { name: "message", data: { text: "失效残片", call_id: "m2" } },
+        { name: "message", data: { text: "", reset: true, call_id: "m2" } },
+        { name: "message", data: { text: "最终结论", call_id: "m2" } },
       ],
     };
 
-    expect(blocksFromApiMessage(msg)).toEqual([
-      { type: "text", text: "先检索资料" },
+    expect(blocksFromApiMessage(msg)).toMatchObject([
+      { type: "text", text: "先检索资料", callId: "m1" },
       {
         type: "tools",
-        steps: [{ agent: "tutor", callId: "t1", name: "web_search", args: {query: "gdp"}, result: "135万亿", status: "completed" }],
+        steps: [{ agent: "tutor", callId: "t1", name: "web_search", args: {query: "gdp"}, result: "135万亿", elapsedMs: 120, status: "completed" }],
       },
-      { type: "text", text: "最终结论" },
+      { type: "text", text: "最终结论", callId: "m2" },
+    ]);
+  });
+
+  it("restores cancelled tool states and text content when no model chunks arrived", () => {
+    const msg: Message = {
+      id: 43,
+      role: "assistant",
+      content: [{ type: "text", text: "[本轮生成已停止]" }],
+      status: "cancelled",
+      created_at: "2026-12-04T00:00:00Z",
+      events: [{ name: "progress", data: toolEvent("t1", "execute", "running") }],
+    };
+    expect(blocksFromApiMessage(msg)).toMatchObject([
+      { type: "tools", steps: [{ callId: "t1", status: "cancelled" }] },
+    ]);
+    expect(blocksFromApiMessage({ ...msg, events: [] })).toEqual([
+      { type: "text", text: "[本轮生成已停止]" },
     ]);
   });
 

@@ -118,7 +118,7 @@ export function Composer({
 
   const triggerSend = async () => {
     const text = value.trim();
-    if (!text || streaming || uploadingCount > 0) return;
+    if ((!text && attachments.length === 0) || streaming || uploadingCount > 0) return;
     const toSend = attachments;
     onChange("");
     onAttachmentsChange([]);
@@ -171,7 +171,7 @@ export function Composer({
     }
   };
 
-  const canSend = Boolean(value.trim()) && uploadingCount === 0;
+  const canSend = (Boolean(value.trim()) || attachments.length > 0) && uploadingCount === 0;
 
   return (
     <div

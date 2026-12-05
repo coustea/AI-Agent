@@ -83,32 +83,30 @@ export interface AgentRun {
   created_at: string;
 }
 
-interface ApiToolStep {
-  call_id: string;
-  agent: string;
-  parent_call_id?: string | null;
-  name: string;
-  args?: Record<string, unknown>;
-  result?: string;
-  status: RunStatus;
-}
+export type InputContentBlock =
+  | { type: "text"; text: string }
+  | { type: "image" | "file"; attachment_id: string };
 
-interface ApiMessageBlock {
-  type: "text" | "tools";
-  text?: string | null;
-  steps?: ApiToolStep[] | null;
-}
+export type MessageContentBlock =
+  | { type: "text"; text: string }
+  | { type: "image" | "file"; attachment_id: string; attachment: AttachmentBrief };
+
+export type StartRunPayload =
+  | { action: "send"; content: InputContentBlock[]; enable_thinking?: boolean }
+  | { action: "regenerate"; enable_thinking?: boolean };
+
+export type MessageTimelineEvent =
+  | { name: "message"; data: MessageEventData }
+  | { name: "progress"; data: ProgressEventData };
 
 export interface Message {
   id: number;
   role: "user" | "assistant" | string;
-  content: string;
+  content: MessageContentBlock[];
   status: RunStatus;
   tokens?: number;
   usage?: UsageEventData["cumulative_usage"];
-  attachment_ids?: string[];
-  attachments?: AttachmentBrief[];
-  blocks?: ApiMessageBlock[] | null;
+  events: MessageTimelineEvent[];
   run_id?: string | null;
   error?: string;
   created_at: string;
@@ -223,7 +221,9 @@ export type MessageBlock =
   | { type: "text"; text: string; callId?: string }
   | { type: "tools"; steps: ToolStep[] };
 
-export interface ChatMessageItem extends Omit<Message, "blocks" | "status"> {
+export interface ChatMessageItem extends Omit<Message, "content" | "events" | "status"> {
+  content: string;
+  attachments?: AttachmentBrief[];
   status: RunStatus | "streaming";
   clientId: string;
   blocks?: MessageBlock[];

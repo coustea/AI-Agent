@@ -1,95 +1,27 @@
-# Mixing in HyperFrames
+# 配音与音效装配
 
-Preview and render run the same Web Audio graph, so what plays while scrubbing is what renders. Everything lives in attributes on the `<audio>` or `<video>` element.
+使用项目脚本生成并挂载音轨，不手写或叠加另一套音轨装配流程。
 
-## Level and fades
+| 音轨 | HTML id | 音量 | 分组 |
+| --- | --- | --- | --- |
+| Kokoro 旁白 | `vo-<id>` | `1` | `voiceover` |
+| 离线音效 | `sfx-<id>-<序号>` | `0.35` | `sfx` |
 
-| Attribute                       | Meaning                                                                                   |
-| ------------------------------- | ----------------------------------------------------------------------------------------- |
-| `data-volume`                   | Track gain, 1 = 0 dB                                                                      |
-| `data-fade-in`, `data-fade-out` | Edge fades in seconds                                                                     |
-| `data-playback-rate`            | Constant speed, 0.1–10, pitch preserved; give a video and its paired audio the same value |
+旁白通过 `--starts` 对齐场景起点；未指定时按顺序连续播放。音效起点为对应旁白起点加 `offset_s`，只用于可见动作，避免遮盖旁白。需要时使用 `data-fade-in`、`data-fade-out` 设置边缘淡入淡出。
 
-A crossfade is two clips on different tracks that overlap, each with a fade.
+## 字幕同步
 
-## `data-automation`: envelopes
+`audio_meta.json` 的 `voices[].words` 保存 Kokoro 真实的句级 `start/end`，不是逐词对齐。字幕绝对时间为句级起止时间加对应旁白的场景起点。使用 HTML/CSS 字幕元素与 GSAP 控制显示，不估算固定字速；先确认配音时长，再调整场景，避免字幕或旁白被截断。
 
-```html
-<audio
-  id="music"
-  data-automation='{"version":1,"lanes":[{"target":"volume","points":[{"t":0,"v":1},{"t":2.5,"v":0.35}]}]}'
-  …
-></audio>
-```
-
-- `target` is `volume`, `rate` (a speed ramp, 0.1–10, overrides `data-playback-rate`) or `fx.<nodeId>.<param>`.
-- `t` is seconds from the start of the clip, not of the composition. `v` is in the parameter's unit: 0..1 for volume, dB for a gain, Hz for a frequency.
-- A lane holds its first value back to the clip's start and its last value to its end, so a bed that starts before the voice needs an explicit full-level point at `t: 0`.
-- `curve` (-1..1) bends the segment leaving a point. 512 points per lane at most.
-- Don't also tween `volume` with GSAP on a track that has a volume lane or a `data-volume`; lint flags both.
-
-## `data-fx-chain`: effects
-
-```json
-{
-  "version": 1,
-  "nodes": [
-    { "type": "highpass", "id": "n1", "label": "Remove rumble", "params": { "frequency": 80 } },
-    {
-      "type": "peaking",
-      "id": "n2",
-      "label": "Clarity",
-      "params": { "frequency": 3000, "gain": 2.5, "q": 1 }
-    },
-    { "type": "limiter", "id": "n3", "params": { "limit": -1 } }
-  ]
-}
-```
-
-- Write the attribute double-quoted with the JSON's quotes as `&quot;`.
-- Order is signal order. `id` is what automation targets (`fx.n2.gain`); give every node one, and a `label` when it does a named job. `enabled: false` bypasses a node.
-- Effects: `gain`, `highpass`, `lowpass`, `peaking`, `lowshelf`, `highshelf`, `compressor`, `limiter`, `gate`, `saturate`, `delay`, `reverb`, `chorus`, `phaser`, `bitcrush`.
-- `compressor`, `limiter`, `gate` and `bitcrush` can't be automated; a lane on them does nothing. Automate a `gain` before them instead.
-- `reverb` and `delay` make the rendered track longer than its source; that is expected.
-
-| It sounds like              | Reach for                                   |
-| --------------------------- | ------------------------------------------- |
-| Hum, rumble, handling noise | `highpass` at 80 Hz                         |
-| Boomy, too close            | `peaking` 200 Hz, −4 dB                     |
-| Muffled                     | `peaking` 250 Hz, −3 dB                     |
-| Words hard to make out      | `peaking` 3 kHz, +2.5 dB, or duck the music |
-| Harsh                       | `peaking` 3.2 kHz, −3 dB                    |
-| Peaks clipping              | `limiter` last in the chain                 |
-
-## Music under a voice
-
-Use the generated voice spans for timing. The assembly script lowers the BGM automation gain to `0.25` during narration and restores it afterwards; the base BGM volume is `0.12`. Caption timings from Kokoro are sentence-level.
-
-## Group buses
-
-Give clips the same `data-audio-group="<id>"` to treat them as one group. An `<hf-audio-group id="<id>">` element with that id makes the group a submix bus with one `data-fx-chain`, one volume and one automation clock for every member. Keep one role per group: `voiceover`, `music`, `sfx`.
-
-## Assembly and verification (this project)
-
-Do not hand-write the `<audio>` block. The project scripts own it:
+## 执行与验收
 
 ```bash
-# TTS + Stable Audio BGM + bundled SFX → audio_meta.json, then mount <audio>
-node "$SKILLS_DIR/media-use/scripts/audio-pipeline.mjs" --project <project> \
-  --request audio_request.json --starts 0,10.8,22.9
-
-# After render: fail if narration/BGM is missing or not mixed
-node "$SKILLS_DIR/media-use/scripts/audio-verify.mjs" \
-  --meta <project>/audio_meta.json --video <project>/renders/<file>.mp4 --comp <project>/index.html
+node "$SKILLS_DIR/media-use/scripts/audio-pipeline.mjs" \
+  --project "$WORKSPACE/.temp/video/<slug>" --request audio_request.json --starts 0,10.8,22.9
 ```
 
-`audio-assemble.mjs` writes one idempotent block between
-`<!-- hf-audio:begin -->` and `<!-- hf-audio:end -->`:
+`audio-assemble.mjs` 每次替换 `<!-- hf-audio:begin -->` 与 `<!-- hf-audio:end -->` 之间的受管音轨块，重复装配不会增加重复音轨。
 
-- `vo-<id>` voice clips at `data-volume="1"`, group `voiceover`.
-- `#bgm` at `data-volume="0.12"`, group `music`, with a `volume` automation lane
-  that ducks to `0.25` under every voice span.
-- `sfx-<id>-<n>` at `data-volume="0.35"`, group `sfx`.
+最终使用 `video-finalize.mjs` 完成装配、HyperFrames 检查与渲染、FFmpeg/ffprobe 验收。验收检查旁白与音效挂载、成品音轨、旁白窗口可听见及完整时长；试听与字幕同步仍由 Agent 验收。
 
-`video-finalize.mjs` runs both steps plus `hyperframes render` and copies the file
-to `output/` only when verification passes.
+仅在全部验收通过后交付 `$WORKSPACE/output/<name>.mp4`。最终回复直接交付 MP4，工程文件与渲染中间结果保留在 `.temp/`。

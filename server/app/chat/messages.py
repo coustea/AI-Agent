@@ -36,25 +36,40 @@ class TurnImageState:
     """单轮图片编码缓存，任务结束释放。"""
 
     workspace_dir: Path
-    encoded: dict[tuple[str, int, int, str | None, str], str] = field(default_factory=dict)
-
-    def clear(self) -> None:
-        self.encoded.clear()
+    encoded: dict[tuple[str, int, int, str], tuple[str, str]] = field(default_factory=dict)
+    input_images: list[dict[str, Any]] = field(default_factory=list)
 
 
 TURN_IMAGE_STATE: ContextVar[TurnImageState | None] = ContextVar("turn_image_state", default=None)
-_IMAGE_TYPES = {"image", "image_url"}
 
 
-def has_image_inputs(messages: Sequence[BaseMessage]) -> bool:
-    return any(
-        (isinstance(message, HumanMessage) and message.additional_kwargs.get("attachment_refs"))
-        or (isinstance(message.content, list) and any(
-            isinstance(block, dict) and block.get("type") in _IMAGE_TYPES
+def attachment_reference(ref: dict[str, Any]) -> str:
+    """根据附件元数据提供原件与提取文本的阅读入口，不猜测图片内容。"""
+    stored = ref["stored"]
+    location = stored if stored.startswith(("http://", "https://")) else "/" + stored.lstrip("/")
+    text = f"附件：{ref['filename']}，原件：{location}。"
+    if ref.get("kind") == "image":
+        text += "需要查看图片细节时，按原件路径调用 review。"
+    elif ref.get("extracted_path"):
+        text += f"提取全文：/{ref['extracted_path'].lstrip('/')}。"
+    return text
+
+
+def history_messages(messages: list[BaseMessage]) -> list[BaseMessage]:
+    """将历史图片转换为带元数据的文字引用，原始快照保持不变。"""
+    history: list[BaseMessage] = []
+    for message in messages:
+        if isinstance(message.content, str):
+            history.append(message)
+            continue
+        content = [
+            {"type": "text", "text": attachment_reference(block["extras"]),
+             "extras": block["extras"]}
+            if isinstance(block, dict) and block.get("type") == "image" else block
             for block in message.content
-        ))
-        for message in messages
-    )
+        ]
+        history.append(message.model_copy(update={"content": content}))
+    return history
 
 
 async def prepare_model_messages(
@@ -63,53 +78,61 @@ async def prepare_model_messages(
     workspace_root: Path,
     cfg: AppSettings,
     allow_images: bool = False,
+    input_images: Sequence[dict[str, Any]] = (),
 ) -> list[BaseMessage]:
-    """仅在发送模型前展开当前轮图片，历史和原始消息保持不变。"""
-    if not has_image_inputs(messages):
-        return messages
-
-    last_answer = next((
-        i for i in range(len(messages) - 1, -1, -1)
-        if isinstance(messages[i], AIMessage)
-        and messages[i].text.strip() and not messages[i].tool_calls
-    ), -1)
-    notice = (
-        "需要查看图片时，请按附件路径调用 review，不能根据文件名猜测内容。"
-        if cfg.agent.vision.model else "当前消息未发送原图，且未配置视觉分析工具。"
-    )
+    """仅在供应商请求副本中编码本轮图片并去掉内部附件元数据。"""
     state = TURN_IMAGE_STATE.get()
-    prepared = []
-    for index, message in enumerate(messages):
-        refs = message.additional_kwargs.get("attachment_refs") if isinstance(message, HumanMessage) else None
-        blocks = message.content if isinstance(message.content, list) else []
-        native = allow_images and index > last_answer
-        has_inline = any(isinstance(block, dict) and block.get("type") in _IMAGE_TYPES for block in blocks)
-        if not refs and (not has_inline or native):
+    if allow_images and input_images:
+        present = {
+            block["extras"]["stored"]
+            for message in messages if isinstance(message.content, list)
+            for block in message.content
+            if isinstance(block, dict) and block.get("type") == "image"
+        }
+        missing = [block for block in input_images if block["extras"]["stored"] not in present]
+        if missing:
+            # 摘要可能已覆盖本轮提问；仅为当前模型请求恢复原图，不改变历史快照。
+            index = next(i for i in range(len(messages) - 1, -1, -1)
+                         if isinstance(messages[i], HumanMessage))
+            message = messages[index]
+            content = (list(message.content) if isinstance(message.content, list)
+                       else [{"type": "text", "text": message.content}])
+            messages = list(messages)
+            messages[index] = message.model_copy(update={"content": [*content, *missing]})
+    prepared: list[BaseMessage] = []
+    for message in messages:
+        if isinstance(message.content, str):
             prepared.append(message)
             continue
-
-        content = list(blocks) if isinstance(message.content, list) else [
-            {"type": "text", "text": message.content}
-        ]
-        if native and refs:
-            # 引用来自内部消息，直接取必填字段；路径及文件摘要仍由存储层检查。
-            for ref in refs:
+        content: list[str | dict[str, Any]] = []
+        for block in message.content:
+            if not isinstance(block, dict):
+                content.append(block)
+                continue
+            if block.get("type") == "image":
+                ref = block["extras"]
+                if not allow_images:
+                    content.append({"type": "text", "text": attachment_reference(ref)})
+                    continue
+                stored = ref["stored"]
+                if stored.startswith(("http://", "https://")):
+                    content.append({"type": "image", "url": stored})
+                    continue
+                path = (
+                    safe_join(cfg.skills_dir, stored.removeprefix("skills/"))
+                    if stored.startswith("skills/") else safe_join(workspace_root, stored)
+                )
                 data_url = await asyncio.to_thread(
                     load_image_data_url,
-                    safe_join(workspace_root, ref["stored"]),
-                    mime=ref["mime"], sha256=ref["sha256"],
+                    path,
+                    mime=ref["mime"], sha256=ref.get("sha256"),
                     max_bytes=cfg.chat.max_attachment_bytes, cache=state,
                 )
-                content.append({"type": "image_url", "image_url": {"url": data_url}})
-        elif not native:
-            content = [block for block in content if not (
-                isinstance(block, dict) and block.get("type") in _IMAGE_TYPES
-            )]
-            content.append({"type": "text", "text": notice})
-
-        extras = dict(message.additional_kwargs)
-        extras.pop("attachment_refs", None)
-        prepared.append(message.model_copy(update={"content": content, "additional_kwargs": extras}))
+                content.append({"type": "image", "base64": data_url.split(",", 1)[1],
+                                "mime_type": ref["mime"]})
+            else:
+                content.append({key: value for key, value in block.items() if key != "extras"})
+        prepared.append(message.model_copy(update={"content": content}))
     return prepared
 
 
@@ -121,7 +144,7 @@ def redact_data_url(text: str) -> str:
 def project_reasoning(
     messages: Sequence[BaseMessage], identity: str,
 ) -> list[BaseMessage]:
-    """保留最近用户消息之后、同源工具调用的思考，不修改历史原件。"""
+    """仅保留当前轮同源工具思考；空来源清理全部助手思考，供展示序列化复用。"""
     last_user = max((i for i, msg in enumerate(messages) if msg.type == "human"
                      and msg.additional_kwargs.get("lc_source") != "summarization"), default=-1)
     if last_user < 0:
@@ -189,26 +212,8 @@ def dump_messages(messages: list[BaseMessage], *, preserve_reasoning: bool = Fal
     Returns:
         保留角色、ID、工具协议和元数据的框架消息字典。
     """
-    serialized = []
-    for message in messages:
-        item = message_to_dict(message)
-        if isinstance(message, AIMessage) and not preserve_reasoning:
-            # 框架已创建独立字典，直接清理即可，不再复制整条消息对象。
-            data = item["data"]
-            data["additional_kwargs"].pop("reasoning", None)
-            data["additional_kwargs"].pop("reasoning_content", None)
-            data["additional_kwargs"].pop("protocol_reasoning", None)
-            if isinstance(data["content"], list):
-                data["content"] = [
-                    block
-                    for block in data["content"]
-                    if not (
-                        isinstance(block, dict)
-                        and block.get("type") in _REASONING_BLOCK_TYPES | {"redacted_thinking"}
-                    )
-                ]
-        serialized.append(item)
-    return serialized
+    projected = messages if preserve_reasoning else project_reasoning(messages, "")
+    return [message_to_dict(message) for message in projected]
 
 
 class ContextDataError(ValueError):

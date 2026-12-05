@@ -23,6 +23,7 @@ import type {
   Message,
   MessageEventData,
   ThinkingEventData,
+  InputContentBlock,
 } from "@/types/api";
 
 let clientIdSeq = 0;
@@ -33,9 +34,11 @@ function nextClientId(prefix: string): string {
 
 function toClientMessages(rows: Message[]): ChatMessageItem[] {
   return rows.map((m) => {
-    const { blocks: _apiBlocks, ...rest } = m;
+    const { content, events: _events, ...rest } = m;
     return {
       ...rest,
+      content: content.filter(block => block.type === "text").map(block => block.text).join(""),
+      attachments: content.flatMap(block => block.type === "text" ? [] : [block.attachment]),
       clientId: `msg-${m.id}`,
       blocks: blocksFromApiMessage(m),
       errorMessage: m.error || undefined,
@@ -276,7 +279,7 @@ export function useChat() {
       executeStream: (handlers: StreamHandlers, signal: AbortSignal) => Promise<void>,
       options: {
         onOpen?: () => void;
-        restoreOnPreOpenError?: ChatMessageItem;
+        restoreOnError?: ChatMessageItem;
         fallbackError: string;
       },
     ): Promise<boolean> => {
@@ -467,8 +470,8 @@ export function useChat() {
 
         const errMsg = err instanceof Error ? err.message : options.fallbackError;
 
-        if (options.restoreOnPreOpenError && !control.id) {
-          const snapshot = options.restoreOnPreOpenError;
+        if (options.restoreOnError) {
+          const snapshot = options.restoreOnError;
           updateAssistant(() => snapshot);
         } else {
           updateAssistant((m) => ({
@@ -519,7 +522,7 @@ export function useChat() {
   const sendMessage = useCallback(
     async (content: string, pendingAttachments: AttachmentBrief[] = []): Promise<boolean> => {
       const trimmed = content.trim();
-      if (!trimmed || streaming) return false;
+      if ((!trimmed && pendingAttachments.length === 0) || streaming) return false;
 
       let convId = activeIdRef.current;
       if (!convId) {
@@ -531,7 +534,11 @@ export function useChat() {
       const now = new Date().toISOString();
       const userClientId = nextClientId("user");
       const assistantClientId = nextClientId("assistant");
-      const attachmentIds = pendingAttachments.map((a) => a.id);
+      const input: InputContentBlock[] = trimmed ? [{ type: "text", text: trimmed }] : [];
+      input.push(...pendingAttachments.map((attachment): InputContentBlock => ({
+        type: attachment.kind === "image" ? "image" : "file",
+        attachment_id: attachment.id,
+      })));
 
       const optimisticUser: ChatMessageItem = {
         id: 0,
@@ -539,7 +546,6 @@ export function useChat() {
         role: "user",
         content: trimmed,
         status: "completed",
-        attachment_ids: attachmentIds.length > 0 ? attachmentIds : undefined,
         attachments: pendingAttachments.length > 0 ? pendingAttachments : undefined,
         localOnly: true,
         created_at: now,
@@ -565,8 +571,8 @@ export function useChat() {
           streamNewRun(
             convId,
             {
-              content: trimmed,
-              attachment_ids: attachmentIds.length > 0 ? attachmentIds : undefined,
+              action: "send",
+              content: input,
               enable_thinking: enableThinkingRef.current,
             },
             handlers,
@@ -636,12 +642,12 @@ export function useChat() {
         (handlers, signal) =>
           streamNewRun(
             convId,
-            { enable_thinking: enableThinkingRef.current },
+            { action: "regenerate", enable_thinking: enableThinkingRef.current },
             handlers,
             signal,
           ),
         {
-          restoreOnPreOpenError: targetMsg,
+          restoreOnError: targetMsg,
           fallbackError: "重新生成失败",
         },
       );

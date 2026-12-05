@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // video-finalize.mjs — the single command that turns a HyperFrames project into
-// a delivered video with narration + BGM + SFX.
+// a delivered video with narration + SFX.
 //
 //   audio-pipeline → hyperframes check → hyperframes render → audio-verify → output/
 //
@@ -11,7 +11,7 @@
 //   node video-finalize.mjs --project <dir> [--name video.mp4] [--output <dir>]
 //        [--request audio_request.json] [--meta audio_meta.json]
 //        [--starts 0,10.8,...]
-//        [--model auto|small-music|medium] [--device auto|cpu|mps|cuda] [--silent]
+//        [--silent]
 
 import { copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -36,8 +36,6 @@ const request = resolve(project, flag("request", "audio_request.json"));
 const meta = resolve(project, flag("meta", "audio_meta.json"));
 const comp = join(project, "index.html");
 const starts = flag("starts", null);
-const model = flag("model", null);
-const device = flag("device", null);
 const silent = has("silent");
 const name = flag("name", "video.mp4");
 if (name !== basename(name) || !name.endsWith(".mp4")) {
@@ -104,8 +102,6 @@ run(
     meta,
     "--comp",
     comp,
-    ...(model ? ["--model", model] : []),
-    ...(device ? ["--device", device] : []),
     ...(starts ? ["--starts", starts] : []),
     ...(silent ? ["--silent"] : []),
   ],
@@ -150,3 +146,4 @@ mkdirSync(outputDir, { recursive: true });
 const delivered = join(outputDir, name);
 copyFileSync(video, delivered);
 console.error(`✓ delivered → ${delivered}`);
+console.log(delivered);

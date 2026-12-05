@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// audio-verify.mjs — refuse to publish a video that lacks narration or BGM.
+// audio-verify.mjs — verify narration, sound effects and the rendered audio stream.
 //
 // Checks audio_meta, the mounted <audio> ids, the rendered stream, and measured
 // loudness. Writes audio_report.json and exits non-zero on any failed check.
@@ -80,8 +80,6 @@ add("audio stream policy", silent ? !streams.includes("audio") : streams.include
 
 if (!silent) {
   add("narration present", voices.length > 0, `${voices.length} voice line(s)`);
-  add("BGM present", Boolean(meta.bgm), meta.bgm?.path ?? "missing");
-  add("BGM in composition", comp.includes('id="bgm"'), meta.bgm?.path ?? "missing");
   for (const voice of voices) {
     add(`voice ${voice.id} mounted`, comp.includes(`id="vo-${voice.id}"`), voice.path ?? "");
   }
@@ -103,19 +101,11 @@ if (!silent) {
     return { start, end: cursor, duration: durations[index] };
   });
   const maxEnd = spans.reduce((max, span) => Math.max(max, span.end), 0);
-  const total = probeDuration(video) || Math.max(maxEnd, 1);
-  const first = spans[0];
-  const bgmStart = maxEnd + 0.2;
-  const bgmWindow = Math.max(0, Math.min(5, total - bgmStart));
-  if (first && bgmWindow > 1) {
-    const voiceMean = meanVolume(video, first.start, Math.max(0.5, first.duration));
-    const bgmMean = meanVolume(video, bgmStart, bgmWindow);
-    add(
-      "voice over BGM",
-      isFinite(voiceMean) && isFinite(bgmMean) && voiceMean >= bgmMean + 6,
-      `voice ${isFinite(voiceMean) ? voiceMean.toFixed(1) : "?"} dB, bgm-only ` +
-        `${isFinite(bgmMean) ? bgmMean.toFixed(1) : "?"} dB`,
-    );
+  const total = probeDuration(video);
+  add("narration fits video", total > 0 && maxEnd <= total + 0.1, `voice ends ${maxEnd}s, video ${total}s`);
+  for (const [index, span] of spans.entries()) {
+    const level = meanVolume(video, span.start, span.duration);
+    add(`voice ${voices[index].id} audible`, isFinite(level) && level > -45, `${level.toFixed(1)} dB`);
   }
 }
 

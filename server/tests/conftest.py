@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Iterator
+from dataclasses import replace
 from pathlib import Path
 import sys
 from typing import Any
+from unittest.mock import patch
 
 from httpx import ASGITransport, AsyncClient
 import pytest
@@ -20,41 +22,35 @@ if str(SERVER_ROOT) not in sys.path:
 
 from app import db as db_mod  # noqa: E402
 from app import models as _models  # noqa: E402, F401
-from app.chat.attachments import pipeline  # noqa: E402
 from app.chat.tools.vision import get_vision_client  # noqa: E402
-from app.chat.model import build_chat_model, clear_image_capability_cache  # noqa: E402
+from app.chat.model import _build_model  # noqa: E402
 from app.chat.tools.search import get_search_client  # noqa: E402
-from app.config import AppSettings  # noqa: E402
 from app.main import create_app  # noqa: E402
+from app.config import settings  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def isolate_auxiliary_models(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """隔离附件默认模型入口并清理缓存，防止外部调用与跨事件循环复用。"""
-    build_chat_model.cache_clear()
-    clear_image_capability_cache()
+def isolate_auxiliary_models() -> Iterator[None]:
+    """清理实际模型客户端缓存，防止测试跨配置和事件循环复用。"""
+    _build_model.cache_clear()
     get_vision_client.cache_clear()
     get_search_client.cache_clear()
 
-    def no_planner(_cfg: AppSettings) -> None:
-        """默认不启用文档规划，专项测试自行替换加载入口。"""
-        return None
-
-    monkeypatch.setattr(pipeline, "build_chat_model", no_planner)
     yield
-    build_chat_model.cache_clear()
-    clear_image_capability_cache()
+    _build_model.cache_clear()
     get_vision_client.cache_clear()
     get_search_client.cache_clear()
 
 
 @pytest_asyncio.fixture()
-async def test_engine(tmp_path: Path) -> AsyncGenerator[AsyncEngine, None]:
+async def test_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> AsyncGenerator[AsyncEngine, None]:
     """创建独立 SQLite 文件，允许后台任务使用不同连接并模拟连接取消。"""
     eng = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'test.sqlite'}", echo=False)
     async with eng.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
-    db_mod.set_engine(eng)
+    monkeypatch.setattr(db_mod, "engine", eng)
     try:
         yield eng
     finally:
@@ -85,19 +81,20 @@ def make_test_client(
     memory_root: Path,
 ) -> AsyncClient:
     """构造绑定测试 FastAPI 实例的异步 HTTP 客户端。"""
-    application = create_app(
-        agent=agent,
-        workspace_root=workspace_root,
-        memory_root=memory_root,
-        init_database=False,
+    agent.cfg = replace(
+        getattr(agent, "cfg", settings),
+        chat_workspace_dir=workspace_root,
+        memory_dir=memory_root,
     )
+    with patch("app.main.settings", agent.cfg), patch("app.main.TutorAgent", return_value=agent):
+        application = create_app()
     transport = ASGITransport(app=application)
     return AsyncClient(transport=transport, base_url="http://testserver")
 
 
 async def run_to_end(client: AsyncClient, url: str, **kwargs: Any) -> Any:
     """通过真实新接口启动任务并消费最终事件流，供业务回归测试复用。"""
-    kwargs.setdefault("json", {})
+    kwargs.setdefault("json", {"action": "regenerate"})
     response = await client.post(url, **kwargs)
     if response.status_code != 202:
         return response

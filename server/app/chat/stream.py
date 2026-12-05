@@ -15,7 +15,7 @@ from langchain_core.exceptions import (
     ModelRateLimitError,
     ModelTimeoutError,
 )
-from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, ToolMessage
 from langgraph.errors import GraphRecursionError
 from langgraph.graph.state import CompiledStateGraph
 
@@ -128,6 +128,9 @@ async def stream_graph(
                     result.context_messages = effective
                     if effective and isinstance(effective[-1], AIMessage) and not effective[-1].tool_calls:
                         result.final_message = effective[-1]
+                    if effective and isinstance(effective[-1], ToolMessage):
+                        # 工具终态事件早于 Graph 状态归并；只保存已完整配对的新快照。
+                        yield "checkpoint", {}
                     continue
 
                 if mode == "messages":
@@ -168,8 +171,6 @@ async def stream_graph(
                             result.peak_concurrency = max(result.peak_concurrency, len(active_tools))
                         else:
                             active_tools.discard(call_id)
-                        if state == "completed" and result.context_messages is not None:
-                            yield "checkpoint", {}
 
                     if not namespace and payload.get("agent") == "tutor" and phase == "model":
                         if state == "running" and payload.get("elapsed_ms") == 0:

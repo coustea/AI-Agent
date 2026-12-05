@@ -1,26 +1,21 @@
 #!/usr/bin/env node
-// audio.mjs — the project's audio engine: Kokoro narration + Stable Audio 3 BGM
-// + bundled SFX, written to audio_meta.json for audio-assemble.mjs to mount.
+// audio.mjs — Kokoro narration + bundled SFX, written to audio_meta.json.
 //
 //   node <MEDIA_DIR>/audio/scripts/audio.mjs --hyperframes . --request ./audio_request.json --out ./audio_meta.json
 //
 // Project rules:
 //   TTS : Kokoro only, through the bundled kokoro-tts skill (`kokoro_tts.py`).
-//   BGM : Stable Audio 3 only. No HeyGen / Lyria / MusicGen / bundled fallback.
 //   SFX : bundled 19-file library (offline; no network).
-// A failed narration line or a failed BGM generation stops the run: a video is
-// never delivered without both.
+// A failed narration line stops the run; narration is required unless explicitly silent.
 //
 // ── audio_request.json (input) ────────────────────────────────────────────────
 //   {
 //     "lang": "zh", "speed": 1.0, "voice": null,
-//     "lines": [ { "id": "01", "text": "...", "sfx": ["whoosh"] } ],
-//     "bgm": { "duration_s": 60, "prompt": "calm cinematic underscore",
-//              "model": "auto", "device": "auto" }
+//     "lines": [ { "id": "01", "text": "...", "sfx": ["whoosh"] } ]
 //   }
 //
 // ── audio_meta.json (output, id-keyed) ───────────────────────────────────────
-//   { voice_id, bgm: { path, volume, duration_s, model, device },
+//   { voice_id,
 //     voices: [ { id, path, duration_s, words: [{id,text,start,end}] } ],
 //     sfx:    [ { id, name, file, source, offset_s, duration_s, volume } ],
 //     total_duration_s }
@@ -28,7 +23,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { ffprobeDuration, resolveVoiceId, synthesizeOne, withWordIds } from "./lib/tts.mjs";
-import { generateStableAudio } from "./lib/bgm.mjs";
 import { resolveSfx } from "./lib/sfx.mjs";
 import { mapWithConcurrency } from "./lib/concurrency.mjs";
 
@@ -70,19 +64,6 @@ if (!(speed > 0 && speed <= 3))
 
 const anomalies = [];
 
-/** Read the root composition's data-duration, falling back to the first one. */
-function readRootDuration(dir) {
-  try {
-    const html = readFileSync(join(dir, "index.html"), "utf8");
-    const main = /data-composition-id=["']main["'][^>]*?data-duration=["']([\d.]+)["']/.exec(html);
-    if (main) return Number(main[1]);
-    const any = /data-duration=["']([\d.]+)["']/.exec(html);
-    return any ? Number(any[1]) : 0;
-  } catch {
-    return 0;
-  }
-}
-
 // ── TTS ───────────────────────────────────────────────────────────────────────
 const spoken = lines.filter((line) => String(line.text ?? "").trim());
 if (!spoken.length) die("audio_request.json has no narration line with text");
@@ -115,31 +96,6 @@ for (const voice of voices)
   console.error(`  voice ${voice.id}: ${voice.path} (${voice.duration_s}s, ${voice.words.length} words)`);
 const totalDuration = r3(voices.reduce((a, v) => a + (v.duration_s || 0), 0));
 
-// ── BGM ─────────────────────────────────────────────────────────────────────
-const prompt = request.bgm?.prompt || "calm cinematic tech underscore";
-const targetSeconds =
-  Number(request.bgm?.duration_s) || readRootDuration(hyperframesDir) || totalDuration || 30;
-let bgm;
-try {
-  const generated = generateStableAudio({
-    prompt,
-    durationS: targetSeconds,
-    hyperframesDir,
-    model: flag("bgm-model", request.bgm?.model || "auto"),
-    device: flag("device", request.bgm?.device || "auto"),
-  });
-  bgm = {
-    path: generated.path,
-    volume: generated.volume,
-    duration_s: generated.duration_s,
-    model: generated.model,
-    device: generated.device,
-  };
-  console.error(`  bgm: ${bgm.path} (Stable Audio ${bgm.model}, ${bgm.device})`);
-} catch (e) {
-  die(`bgm generation failed: ${e.message}`);
-}
-
 // ── SFX ─────────────────────────────────────────────────────────────────────
 const cues = lines.flatMap((line) =>
   (Array.isArray(line.sfx) ? line.sfx : [])
@@ -151,12 +107,12 @@ anomalies.push(...resolved.anomalies);
 console.error(`· sfx: ${resolved.sfx.length} cue(s) resolved from the bundled library`);
 
 // ── write audio_meta.json ─────────────────────────────────────────────────────
-const meta = { voice_id: voiceId, bgm, voices, sfx: resolved.sfx, total_duration_s: totalDuration };
+const meta = { voice_id: voiceId, voices, sfx: resolved.sfx, total_duration_s: totalDuration };
 mkdirSync(dirname(outPath), { recursive: true });
 writeFileSync(outPath, `${JSON.stringify(meta, null, 2)}\n`);
 
 console.log(`✓ audio engine → ${outPath}`);
-console.log(`  voices: ${voices.length}  ·  bgm: ${bgm.model} (${bgm.device})  ·  sfx: ${resolved.sfx.length}`);
+console.log(`  voices: ${voices.length}  ·  sfx: ${resolved.sfx.length}`);
 console.log(`  total voice duration: ${totalDuration}s`);
 if (anomalies.length) {
   console.log(`\nanomalies (non-fatal):`);

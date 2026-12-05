@@ -108,31 +108,32 @@ def estimate_context(
         tokens = 12 + estimate_text_tokens(message.type + (message.name or ""))
         blocks = [message.content] if isinstance(message.content, str) else message.content
         image_count = 0
+        attachment_tokens = 0
         for block in blocks:
+            block_tokens = 0
             if isinstance(block, str):
                 cleaned = redact_data_url(block)
-                tokens += estimate_text_tokens(cleaned)
+                block_tokens = estimate_text_tokens(cleaned)
                 image_count += cleaned.count("[omitted]")
             elif isinstance(block, dict) and block.get("type") in {"image", "image_url"}:
                 # 使用保守常量估算视觉 Token，不把 Base64 按普通文本计算。
                 image_count += 1
             else:
-                cleaned = redact_data_url(json.dumps(block, ensure_ascii=False))
-                tokens += estimate_text_tokens(cleaned)
+                payload = {key: value for key, value in block.items() if key != "extras"}
+                cleaned = redact_data_url(
+                    block["text"] if block.get("type") == "text"
+                    else json.dumps(payload, ensure_ascii=False)
+                )
+                block_tokens = estimate_text_tokens(cleaned)
                 image_count += cleaned.count("[omitted]")
-        if isinstance(message, HumanMessage) and image_count == 0:
-            # 图片尚未在模型调用前展开时，按引用数量计入上下文预算，避免展开后重复计数。
-            refs = message.additional_kwargs.get("attachment_refs")
-            if isinstance(refs, list):
-                image_count += len(refs)
+            tokens += block_tokens
+            if isinstance(block, dict) and block.get("extras", {}).get("attachment_id"):
+                attachment_tokens += block_tokens
         image_tokens = IMAGE_TOKEN_ESTIMATE * image_count
         tokens += image_tokens
         if details is not None:
             details["multimodal"] = details.get("multimodal", 0) + image_tokens
-            start = message.additional_kwargs.get("attachment_start")
-            if isinstance(message, HumanMessage) and isinstance(start, int):
-                text = message.text
-                details["attachments"] = details.get("attachments", 0) + estimate_text_tokens(text[start:])
+            details["attachments"] = details.get("attachments", 0) + attachment_tokens
         if isinstance(message, AIMessage) and message.tool_calls:
             tokens += estimate_text_tokens(json.dumps(message.tool_calls, ensure_ascii=False))
         if isinstance(message, ToolMessage):

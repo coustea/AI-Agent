@@ -61,17 +61,20 @@ class InvalidUploadError(ValueError):
 
 
 def get_attachment_kind(ext: str) -> str:
+    """按扩展名确定附件类别。"""
     return _ATTACHMENT_KINDS.get(ext.lower(), KIND_UNKNOWN)
 
 
 def sanitize_filename(name: str) -> str:
+    """清理展示文件名，不将用户文件名用作物理路径。"""
     name = name.strip().replace("\\", "/")
     cleaned = Path(name).name.replace("\x00", "")
     return cleaned[:120] if cleaned and cleaned not in {".", ".."} else "attachment"
 
 
-def get_attachment_path(attachment: Attachment, workspace_root: Path) -> Path:
-    return safe_join(workspace_root, attachment.stored)
+def get_attachment_path(attachment: Attachment, workspace_dir: Path) -> Path:
+    """解析当前会话内的附件原件路径。"""
+    return safe_join(workspace_dir, attachment.stored)
 
 
 def load_image_data_url(
@@ -93,23 +96,28 @@ def load_image_data_url(
     resolved_mime = mime or mimetypes.guess_type(resolved.name)[0]
     if not resolved_mime or not resolved_mime.startswith("image/"):
         raise ValueError("目标文件不是支持的图片类型")
-    cache_key = (str(resolved), stat.st_mtime_ns, stat.st_size, sha256, resolved_mime)
+    cache_key = (str(resolved), stat.st_mtime_ns, stat.st_size, resolved_mime)
     if cache is not None and (cached := cache.encoded.get(cache_key)) is not None:
-        return cached
+        digest, data_url = cached
+        if sha256 is not None and digest != sha256:
+            raise ValueError("图片原件 SHA-256 校验失败")
+        return data_url
     data = resolved.read_bytes()
     if not data or len(data) > limit:
         raise ValueError("图片为空或超过配置的大小限制")
-    if sha256 is not None and hashlib.sha256(data).hexdigest() != sha256:
+    digest = hashlib.sha256(data).hexdigest()
+    if sha256 is not None and digest != sha256:
         raise ValueError("图片原件 SHA-256 校验失败")
     data_url = f"data:{resolved_mime};base64,{base64.b64encode(data).decode('ascii')}"
     if cache is not None:
         if len(cache.encoded) >= 16:
             cache.encoded.pop(next(iter(cache.encoded)), None)
-        cache.encoded[cache_key] = data_url
+        cache.encoded[cache_key] = (digest, data_url)
     return data_url
 
 
 def _decode_text(data: bytes) -> str:
+    """识别支持的文本编码并读取正文。"""
     for encoding in ("utf-8-sig", "gb18030"):
         try:
             text = data.decode(encoding)
@@ -122,6 +130,7 @@ def _decode_text(data: bytes) -> str:
 
 
 def _validate_content(ext: str, data: bytes) -> None:
+    """确认上传内容与声明的图片或文档格式一致。"""
     if ext in _IMAGE_FORMATS:
         try:
             with Image.open(BytesIO(data)) as image:
@@ -164,7 +173,7 @@ def _validate_content(ext: str, data: bytes) -> None:
 
 
 def extract_document_text(
-    ext: str, data: bytes, *, timeout: float = DEFAULT_DOC_EXTRACT_TIMEOUT,
+    ext: str, data: bytes, *, temp_dir: Path | None = None, timeout: float = DEFAULT_DOC_EXTRACT_TIMEOUT,
 ) -> str:
     """提取文本、PDF、DOCX 或 DOC 内容；DOC 外部转换使用默认或指定超时。"""
     ext = ext.lower()
@@ -206,7 +215,10 @@ def extract_document_text(
         return "\n".join(lines)
 
     if ext == ".doc":
-        with tempfile.NamedTemporaryFile(suffix=".doc", delete=True) as tmp:
+        if temp_dir is None:
+            raise ValueError("DOC 转换需要会话临时目录")
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=temp_dir, suffix=".doc", delete=True) as tmp:
             tmp.write(data)
             tmp.flush()
             if converter := shutil.which("textutil"):
@@ -219,14 +231,6 @@ def extract_document_text(
             return result.stdout.strip()
 
     raise InvalidUploadError(f"不支持的文档格式：{ext}")
-
-
-def get_image_size(data: bytes) -> tuple[int | None, int | None]:
-    try:
-        with Image.open(BytesIO(data)) as image:
-            return int(image.width), int(image.height)
-    except (UnidentifiedImageError, OSError, ValueError):
-        return None, None
 
 
 def validate_upload(
@@ -255,10 +259,10 @@ def validate_upload(
     return ext
 
 
-def original_matches(attachment: Attachment, workspace_root: Path) -> bool:
+def original_matches(attachment: Attachment, workspace_dir: Path) -> bool:
     """去重命中前确认原件存在、大小和摘要均正确。"""
     try:
-        path = get_attachment_path(attachment, workspace_root)
+        path = get_attachment_path(attachment, workspace_dir)
         if not path.is_file() or path.stat().st_size != attachment.size:
             return False
         with path.open("rb") as file:
@@ -281,10 +285,10 @@ def write_atomic(path: Path, data: bytes) -> None:
             temporary.unlink(missing_ok=True)
 
 
-async def write_original(attachment: Attachment, data: bytes, workspace_root: Path) -> None:
+async def write_original(attachment: Attachment, data: bytes, workspace_dir: Path) -> None:
     """在线程中原子写入；收到取消时等待写入结束再传播取消。"""
     task = asyncio.create_task(
-        asyncio.to_thread(write_atomic, get_attachment_path(attachment, workspace_root), data)
+        asyncio.to_thread(write_atomic, get_attachment_path(attachment, workspace_dir), data)
     )
     try:
         await asyncio.shield(task)

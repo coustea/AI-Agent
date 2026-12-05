@@ -7,7 +7,6 @@
 //
 // Voice clips start at the scene starts you pass with --starts (comma list,
 // seconds). Without --starts the voices are laid out back to back in meta order.
-// BGM gets a volume-ducking data-automation lane under every voice span.
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -75,34 +74,6 @@ if (!silent) {
     );
   }
 
-  if (meta.bgm) {
-    const bgmDuration = r3(Number(meta.bgm.duration_s) || compDuration || maxEnd || 1);
-    if (compDuration && bgmDuration < compDuration) {
-      console.error(
-        `! BGM is ${bgmDuration}s but the composition is ${compDuration}s; ` +
-          `regenerate BGM with bgm.duration_s=${compDuration} or re-run with --fix-duration.`,
-      );
-    }
-    const points = [{ t: 0, v: 1 }];
-    for (const span of spans) {
-      if (span.start > 0.2) points.push({ t: r3(Math.max(0, span.start - 0.15)), v: 1 });
-      points.push({ t: span.start, v: 0.25 });
-      points.push({ t: span.end, v: 0.25 });
-      points.push({ t: r3(Math.min(bgmDuration, span.end + 0.4)), v: 1 });
-    }
-    const byTime = new Map();
-    for (const point of points.sort((a, b) => a.t - b.t)) byTime.set(point.t, point.v);
-    const lane = JSON.stringify({
-      version: 1,
-      lanes: [{ target: "volume", points: [...byTime].map(([t, v]) => ({ t, v })) }],
-    });
-    tags.push(
-      `  <audio id="bgm" class="clip" data-start="0" data-duration="${bgmDuration}" ` +
-        `data-volume="${r3(Number(meta.bgm.volume) || 0.12)}" data-audio-group="music" ` +
-        `data-automation="${esc(lane)}" src="${esc(meta.bgm.path)}"></audio>`,
-    );
-  }
-
   for (const [index, cue] of sfx.entries()) {
     const span = spanById.get(String(cue.id));
     const start = r3((span ? span.start : 0) + (Number(cue.offset_s) || 0));
@@ -134,5 +105,5 @@ if (fixDuration && maxEnd > compDuration) {
 
 writeFileSync(compPath, comp);
 console.error(
-  `✓ audio assemble → ${compPath} (${voices.length} voice, ${meta.bgm ? 1 : 0} bgm, ${sfx.length} sfx)`,
+  `✓ audio assemble → ${compPath} (${voices.length} voice, ${sfx.length} sfx)`,
 );

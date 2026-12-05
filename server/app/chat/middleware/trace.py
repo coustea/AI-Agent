@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import mimetypes
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -30,15 +34,17 @@ from langgraph.types import Command
 from loguru import logger
 
 from app.chat.messages import (
+    TURN_IMAGE_STATE,
     extract_message_text,
     prepare_model_messages,
     preview_args,
     redact_data_url,
 )
+from app.chat.attachments.storage import write_atomic
 from app.chat.middleware.tokens import emit_context_metrics, emit_usage_metrics
 from app.chat.model import validate_model_response
 from app.chat.schemas import RunResult
-from app.chat.workspace import ChatPrincipal
+from app.chat.workspace import ChatPrincipal, safe_join
 from app.config import AppSettings
 from app.logger import CURRENT_CALL_ID, error_reason, log_exception, redact_log
 
@@ -71,7 +77,46 @@ def compact_tail(text: str, limit: int = 300) -> str:
 
 
 def format_tool_args(args: dict[str, Any]) -> str:
+    """将工具参数整理为脱敏日志摘要。"""
     return compact(redact_log(json.dumps(args, ensure_ascii=False, default=str)), 300)
+
+
+async def store_tool_media[MessageT: BaseMessage](
+    message: MessageT, workspace_dir: Path,
+) -> MessageT:
+    """将外部工具的内联媒体保存为会话文件，图状态仅保留路径。"""
+    content = message.content
+    if isinstance(content, list):
+        blocks: list[str | dict[str, Any]] = []
+        for block in content:
+            if (not isinstance(block, dict) or block.get("type") not in {"image", "file"}
+                    or block.get("extras", {}).get("stored")):
+                blocks.append(block)
+                continue
+            mime = block.get("mime_type") or "application/octet-stream"
+            if "base64" in block:
+                extension = mimetypes.guess_extension(mime) or ".bin"
+                stored = f".temp/tool-media/{uuid4().hex}{extension}"
+                await asyncio.to_thread(
+                    write_atomic, safe_join(workspace_dir, stored),
+                    base64.b64decode(block["base64"]),
+                )
+                url = "/" + stored
+            else:
+                stored = url = block["url"]
+            ref = {"stored": stored, "filename": Path(stored).name,
+                   "kind": block["type"], "mime": mime}
+            if block["type"] == "image":
+                blocks.append({"type": "image", "url": url, "mime_type": mime, "extras": ref})
+            else:
+                blocks.append({"type": "text", "text": f"工具文件：{url}", "extras": ref})
+        content = blocks
+    updates: dict[str, Any] = {"content": content}
+    if (isinstance(message, ToolMessage) and isinstance(message.artifact, dict)
+            and "structured_content" in message.artifact):
+        # MCP artifact 不参与推理或界面展示，不重复保存可能含二进制的原始回执。
+        updates["artifact"] = None
+    return message.model_copy(update=updates)
 
 
 def model_result(message: AIMessage) -> str:
@@ -256,19 +301,20 @@ class ToolTraceMiddleware(AgentMiddleware):
             messages: list[BaseMessage] = []
             todos = None
             if isinstance(result, ToolMessage):
+                result = await store_tool_media(result, self._trace.principal.workspace_dir)
                 messages = [result]
             else:
-                updates = (
-                    result.update.items()
-                    if isinstance(result.update, dict)
-                    else result.update or ()
-                )
-                for key, value in updates:
-                    if key == "messages":
-                        single = isinstance(value, (BaseMessage, dict))
-                        messages.extend(convert_to_messages([value] if single else value))
-                    elif key == "todos":
-                        todos = value
+                updates = dict(result.update or ())
+                if "messages" in updates:
+                    value = updates["messages"]
+                    single = isinstance(value, (BaseMessage, dict))
+                    messages = [
+                        await store_tool_media(message, self._trace.principal.workspace_dir)
+                        for message in convert_to_messages([value] if single else value)
+                    ]
+                    updates["messages"] = messages
+                    result = replace(result, update=updates)
+                todos = updates.get("todos")
             for message in messages:
                 if not isinstance(message, ToolMessage) or message.tool_call_id != call["id"]:
                     continue
@@ -333,6 +379,9 @@ class ModelTraceMiddleware(AgentMiddleware):
                 workspace_root=self.principal.workspace_dir,
                 cfg=self.cfg,
                 allow_images=self.cfg.agent.llm.image_inputs,
+                input_images=(image_state.input_images
+                              if self.agent_name == "tutor" and (image_state := TURN_IMAGE_STATE.get())
+                              else ()),
             )
             if messages is not request.messages:
                 request = request.override(messages=messages)

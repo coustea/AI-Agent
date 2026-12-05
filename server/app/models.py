@@ -9,7 +9,6 @@ from typing import Any
 from sqlalchemy import (
     JSON,
     BigInteger,
-    Boolean,
     Column,
     ForeignKey,
     Index,
@@ -19,15 +18,12 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
-from sqlalchemy.dialects import mysql
 from sqlmodel import Field, SQLModel
 
 from app.db import UtcDateTime, utcnow
 
 # SQLite 主键自增要求 INTEGER 类型，MySQL 侧保持 BIGINT。
 _PK_BIGINT = BigInteger().with_variant(Integer, "sqlite")
-_LONGTEXT = Text().with_variant(mysql.LONGTEXT(), "mysql")
-_MEDIUMTEXT = Text().with_variant(mysql.MEDIUMTEXT(), "mysql")
 
 
 class User(SQLModel, table=True):
@@ -108,9 +104,12 @@ class Conversation(SQLModel, table=True):
     title: str = Field(
         default="新会话", sa_column=Column(String(200), nullable=False, default="新会话")
     )
-    context_messages: list[dict[str, Any]] | None = Field(
+    context_messages: list[dict[str, Any]] = Field(
         default_factory=list,
-        sa_column=Column(JSON, nullable=True),
+        sa_column=Column(JSON, nullable=False),
+    )
+    input_context: list[dict[str, Any]] | None = Field(
+        default=None, sa_column=Column(JSON, nullable=True),
     )
     context_tokens: int = Field(
         default=0,
@@ -135,10 +134,10 @@ class Conversation(SQLModel, table=True):
 
 
 class Message(SQLModel, table=True):
-    """聊天消息表；visible 区分面向用户的问答与内部工具调用轨迹。"""
+    """可见问答消息；内容块只保存文字和附件引用。"""
 
     __tablename__ = "messages"
-    __table_args__ = (Index("idx_messages_conv_vis", "conversation_id", "visible", "created_at"),)
+    __table_args__ = (Index("idx_messages_conversation", "conversation_id", "id"),)
 
     id: int | None = Field(
         default=None,
@@ -151,21 +150,12 @@ class Message(SQLModel, table=True):
             nullable=False,
         ),
     )
-    visible: bool = Field(default=True, sa_column=Column(Boolean, nullable=False, default=True))
     role: str = Field(sa_column=Column(String(16), nullable=False))
-    content: str = Field(default="", sa_column=Column(_LONGTEXT, nullable=False))
+    content: list[dict[str, Any]] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
     status: str = Field(
         default="completed", sa_column=Column(String(16), nullable=False, default="completed")
     )
     tokens: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
-    attachment_ids: list[str] | None = Field(default=None, sa_column=Column(JSON, nullable=True))
-    input_context: list[dict[str, Any]] | None = Field(
-        default=None,
-        sa_column=Column(JSON, nullable=True),
-    )
-    model_message: dict[str, Any] | None = Field(
-        default=None, sa_column=Column(JSON, nullable=True)
-    )
     created_at: datetime = Field(
         default_factory=utcnow,
         sa_column=Column(UtcDateTime(), nullable=False),
@@ -179,9 +169,18 @@ class AgentRun(SQLModel, table=True):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True, max_length=36)
     user_id: str = Field(max_length=36)
     conversation_id: str = Field(max_length=36, index=True)
+    user_message_id: int | None = Field(default=None, sa_column=Column(
+        _PK_BIGINT, ForeignKey("messages.id", ondelete="SET NULL"), nullable=True,
+    ))
+    assistant_message_id: int | None = Field(default=None, sa_column=Column(
+        _PK_BIGINT, ForeignKey("messages.id", ondelete="SET NULL"), nullable=True, index=True,
+    ))
     active_key: str | None = Field(default=None, max_length=36, unique=True)
     status: str = Field(default="queued", max_length=16, index=True)
     error: str = Field(default="", sa_column=Column(Text, nullable=False))
+    usage: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON, nullable=True))
+    elapsed_ms: int = Field(default=0, sa_column=Column(Integer, nullable=False))
+    thinking_ms: int = Field(default=0, sa_column=Column(Integer, nullable=False))
     created_at: datetime = Field(default_factory=utcnow, sa_column=Column(UtcDateTime(), nullable=False))
     finished_at: datetime | None = Field(default=None, sa_column=Column(UtcDateTime()))
 
@@ -198,21 +197,21 @@ class RunEvent(SQLModel, table=True):
 
 
 class Attachment(SQLModel, table=True):
-    """聊天附件表，统一承载文档附件与图片附件的元数据与提取文本/视觉索引。"""
+    """附件元数据；原件和提取全文均只保存会话内相对路径。"""
 
     __tablename__ = "attachments"
     __table_args__ = (
-        Index("idx_attachments_user", "user_id", "created_at"),
         Index("idx_attachments_conversation", "conversation_id"),
-        UniqueConstraint("user_id", "conversation_id", "sha256", name="uq_attachments_content"),
+        UniqueConstraint("conversation_id", "sha256", name="uq_attachments_content"),
     )
 
     id: str = Field(
         default_factory=lambda: str(uuid.uuid4()),
         sa_column=Column(String(36), primary_key=True),
     )
-    user_id: str = Field(sa_column=Column(String(36), nullable=False))
-    conversation_id: str = Field(sa_column=Column(String(36), nullable=False))
+    conversation_id: str = Field(sa_column=Column(
+        String(36), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False,
+    ))
     filename: str = Field(sa_column=Column(String(255), nullable=False))
     ext: str = Field(sa_column=Column(String(16), nullable=False))
     kind: str = Field(sa_column=Column(String(16), nullable=False))
@@ -220,9 +219,8 @@ class Attachment(SQLModel, table=True):
     size: int = Field(default=0, sa_column=Column(BigInteger, nullable=False, default=0))
     sha256: str = Field(sa_column=Column(String(64), nullable=False))
     stored: str = Field(sa_column=Column(String(255), nullable=False))
-    width: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
-    height: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
-    text: str = Field(default="", sa_column=Column(_MEDIUMTEXT, nullable=False))
+    extracted_path: str = Field(default="", sa_column=Column(String(255), nullable=False))
+    text_length: int = Field(default=0, sa_column=Column(Integer, nullable=False))
     extract_error: str = Field(default="", sa_column=Column(Text, nullable=False))
     created_at: datetime = Field(
         default_factory=utcnow,

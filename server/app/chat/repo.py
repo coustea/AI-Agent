@@ -4,24 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from langchain_core.messages import (
-    AIMessage,
-    BaseMessage,
-    HumanMessage,
-    ToolMessage,
-)
-from sqlalchemy import delete, update
+from sqlalchemy import delete
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.chat.messages import dump_messages, extract_message_text
 from app.chat.schemas import STATUS_COMPLETED
 from app.db import utcnow
 from app.models import AgentRun, Attachment, Conversation, Message
 
 ROLE_USER = "user"
 ROLE_ASSISTANT = "assistant"
-ROLE_TOOL = "tool"
 
 
 class ConversationNotFoundError(Exception):
@@ -30,30 +22,6 @@ class ConversationNotFoundError(Exception):
 
 class AttachmentNotFoundError(Exception):
     """附件不存在或不属于当前用户与会话异常。"""
-
-
-def to_message_row(message: BaseMessage, status: str, visible: bool) -> Message:
-    """将 LangChain 原生消息转换为待持久化的 `Message` ORM 实体（`model_message` 剥离思考块，不落库思考正文）。"""
-    role = (
-        ROLE_USER
-        if isinstance(message, HumanMessage)
-        else ROLE_TOOL
-        if isinstance(message, ToolMessage)
-        else ROLE_ASSISTANT
-    )
-    usage = message.usage_metadata if isinstance(message, AIMessage) else None
-    tokens = int(usage.get("output_tokens") or 0) if isinstance(usage, dict) else 0
-
-    # content 供界面展示，model_message 保留工具调用等协议字段；两者都不持久化思考正文。
-    return Message(
-        visible=visible,
-        role=role,
-        content=extract_message_text(message.content),
-        status=status,
-        tokens=tokens,
-        model_message=dump_messages([message])[0],
-        created_at=utcnow(),
-    )
 
 
 async def create_conversation(session: AsyncSession, user_id: str, title: str = "") -> Conversation:
@@ -129,29 +97,16 @@ async def save_user_turn(
     session: AsyncSession,
     conversation: Conversation,
     *,
-    content: str,
-    attachment_ids: list[str] | None = None,
+    content: list[dict[str, Any]],
     auto_title: str | None = None,
-    input_context: list[dict[str, Any]] | None = None,
 ) -> Message:
-    """在同一事务内原子写入当轮用户消息、可选更新首轮自动标题并刷新会话活跃时间。"""
-    # 只支持最后一轮重生成，旧输入快照不应随历史长度重复累积。
-    await session.exec(
-        update(Message)
-        .where(Message.conversation_id == conversation.id, Message.role == ROLE_USER)
-        .values(input_context=None)
-    )
+    """保存用户内容块和唯一的重生成输入快照。"""
     now = utcnow()
     message = Message(
-        conversation_id=conversation.id,
-        visible=True,
-        role=ROLE_USER,
-        content=content,
-        status=STATUS_COMPLETED,
-        attachment_ids=attachment_ids or None,
-        input_context=input_context,
-        created_at=now,
+        conversation_id=conversation.id, role=ROLE_USER, content=content,
+        status=STATUS_COMPLETED, created_at=now,
     )
+    conversation.input_context = conversation.context_messages
     conversation.updated_at = now
     if auto_title:
         conversation.title = auto_title[:200]
@@ -159,28 +114,6 @@ async def save_user_turn(
     session.add(conversation)
     await session.flush()
     return message
-
-
-async def save_run(
-    session: AsyncSession,
-    conversation: Conversation,
-    transcript: list[Message],
-    answer: Message,
-    *,
-    context_messages: list[dict[str, Any]],
-    context_tokens: int = 0,
-    context_breakdown: dict[str, int] | None = None,
-) -> None:
-    """保存真实轨迹、最终展示消息及有效快照，事务由 Service 提交。"""
-    for row in [*transcript, answer]:
-        row.conversation_id = conversation.id
-        session.add(row)
-    conversation.updated_at = utcnow()
-    conversation.context_messages = context_messages
-    conversation.context_tokens = context_tokens
-    conversation.context_breakdown = context_breakdown
-    session.add(conversation)
-    await session.flush()
 
 
 async def list_messages(session: AsyncSession, conversation_id: str) -> list[Message]:
@@ -195,7 +128,6 @@ async def get_last_user_message(session: AsyncSession, conversation_id: str) -> 
         select(Message)
         .where(
             Message.conversation_id == conversation_id,
-            col(Message.visible).is_(True),
             Message.role == ROLE_USER,
         )
         .order_by(col(Message.id).desc())
@@ -205,7 +137,7 @@ async def get_last_user_message(session: AsyncSession, conversation_id: str) -> 
 
 
 async def delete_messages_after(session: AsyncSession, conversation_id: str, after_id: int) -> None:
-    """硬删除指定会话中主键大于 `after_id` 的全部消息（含隐藏工具轨迹与旧回答），由调用方提交事务。"""
+    """删除重新生成成功后被替换的旧回答，由调用方提交事务。"""
     statement = delete(Message).where(Message.conversation_id == conversation_id, col(Message.id) > after_id)
     await session.exec(statement)
     await session.flush()
@@ -213,7 +145,10 @@ async def delete_messages_after(session: AsyncSession, conversation_id: str, aft
 
 async def get_attachment_for_user(session: AsyncSession, attachment_id: str, user_id: str) -> Attachment:
     """按附件 ID 与用户归属查询附件，不匹配抛出 `AttachmentNotFoundError`。"""
-    statement = select(Attachment).where(Attachment.id == attachment_id, Attachment.user_id == user_id)
+    statement = select(Attachment).join(Conversation).where(
+        Attachment.id == attachment_id, Conversation.user_id == user_id,
+        col(Conversation.deleted_at).is_(None),
+    )
     attachment = (await session.exec(statement)).first()
     if attachment is None:
         raise AttachmentNotFoundError("附件不存在")
@@ -222,17 +157,15 @@ async def get_attachment_for_user(session: AsyncSession, attachment_id: str, use
 
 async def find_attachments(
     session: AsyncSession,
-    user_id: str,
     conversation_id: str,
     attachment_ids: list[str],
 ) -> list[Attachment]:
-    """查询已规范化的附件 ID，保留首次出现顺序并按用户与会话过滤。"""
+    """在已授权会话内查询附件，保留 ID 首次出现的顺序。"""
     unique_ids = list(dict.fromkeys(attachment_ids))
     if not unique_ids:
         return []
     statement = select(Attachment).where(
         col(Attachment.id).in_(unique_ids),
-        Attachment.user_id == user_id,
         Attachment.conversation_id == conversation_id,
     )
     rows = list((await session.exec(statement)).all())
@@ -242,11 +175,10 @@ async def find_attachments(
 
 
 async def find_attachment_by_hash(
-    session: AsyncSession, user_id: str, conversation_id: str, sha256: str
+    session: AsyncSession, conversation_id: str, sha256: str
 ) -> Attachment | None:
-    """按用户、会话和内容摘要查询唯一附件，不跨会话复用。"""
+    """按会话和内容摘要查询唯一附件，不跨会话复用。"""
     statement = select(Attachment).where(
-        Attachment.user_id == user_id,
         Attachment.conversation_id == conversation_id,
         Attachment.sha256 == sha256,
     )

@@ -71,7 +71,7 @@ class ModelSettings(AgentSection):
     # 服务端固定使用的模型 ID，不允许用户逐轮切换。
     model: str = ""
     # 主模型是否支持原生图片；文本模型通过独立 review 工具处理图片。
-    image_inputs: bool = False
+    image_inputs: bool = True
     # 默认生成温度；DeepSeek 思考模式可能忽略该参数。
     temperature: Temperature = 0.2
     # 核采样概率上限；留空时使用供应商默认值。
@@ -80,8 +80,8 @@ class ModelSettings(AgentSection):
     reasoning_effort: Annotated[str, Field(min_length=1)] = "high"
     # 单次模型响应允许生成的最大 Token 数，主 Agent、子 Agent 和摘要共用。
     max_output_tokens: PositiveInt = 8192
-    # HTTP 请求超时（连接、读取、写入与连接池等待，秒）。
-    timeout: Seconds = 120
+    # HTTP 各阶段与相邻流式分片的等待上限（秒），不是整次生成的总时限。
+    timeout: Seconds = 300
 
     @property
     def source_id(self) -> str:
@@ -158,9 +158,9 @@ class ContextSettings(AgentSection):
 
     # 模型单次请求的总上下文容量；属于 Agent Harness 的输入预算管理。
     context_window: PositiveInt = 65536
-    # 为协议字段、工具 Schema 和 Token 估算误差预留的上下文比例。
+    # 为协议封装和 Token 估算误差预留的上下文比例；工具 Schema 另行计入输入。
     safety_ratio: Ratio = 0.05
-    # 单次工具输出超过该估算 Token 阈值时自动落盘并注入预览摘要。
+    # 官方工具输出落盘阈值，按约四字符一个 Token 判断；文件读取另有原生分页规则。
     tool_result_tokens: PositiveInt = 4096
     # 工具历史清理时，最近保留多少条工具结果。
     tool_results_keep: PositiveInt = 3
@@ -170,7 +170,7 @@ class ContextSettings(AgentSection):
     tool_clear_min_ratio: Ratio = 0.15
     # 达到工作预算该比例时，触发滚动摘要。
     summary_trigger_ratio: Ratio = 0.85
-    # 摘要完成后，历史消息目标保留到工作预算的该比例。
+    # 扣除当前系统提示词和工具 Schema 后，用剩余预算的该比例保留最近原始历史。
     summary_target_ratio: Ratio = 0.45
 
     @model_validator(mode="after")

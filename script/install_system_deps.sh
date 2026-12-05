@@ -8,9 +8,6 @@ ARCH=$(uname -m)
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SERVER="$ROOT/server"
 PYTHON="$SERVER/.venv/bin/python"
-SA3="$SERVER/.tools/stable-audio-3"
-BGM="$SA3/optimized/tflite"
-BGM_PY="$BGM/.venv/bin/python"
 KOKORO="$SERVER/models/kokoro"
 NODE_DIR="$HOME/.local/share/mentorly/node22"
 ANTV='@antv/mcp-server-chart@0.9.10'
@@ -354,111 +351,6 @@ install_kokoro() {
     --include 'config.json' 'kokoro-v1_1-zh.pth' 'voices/*.pt' --local-dir "$KOKORO"
 }
 
-# 公开的 TFLite 优化版：Medium + SAME-L，不安装旧 PyTorch 环境。
-bgm_source_ready() {
-  [[ -s "$BGM/requirements.txt" && -s "$BGM/scripts/sa3_tflite.py" &&
-     -s "$BGM/scripts/weights.py" && -s "$BGM/models/tokenizer.model" ]] &&
-    grep -q 'def enc_rel(' "$BGM/scripts/weights.py" &&
-    grep -q '"w8a8"' "$BGM/scripts/weights.py"
-}
-install_bgm_source() {
-  mkdir -p "$(dirname "$SA3")" || return 1
-  if [[ -d "$SA3/.git" ]]; then
-    local changes
-    changes=$(git -C "$SA3" status --porcelain --untracked-files=no) || return 1
-    [[ -z "$changes" ]] || { echo 'Stable Audio 3 有本地修改，请先处理。' >&2; return 1; }
-    git -C "$SA3" pull --ff-only
-  else
-    git clone --depth 1 https://github.com/Stability-AI/stable-audio-3.git "$SA3"
-  fi
-}
-bgm_env_ready() {
-  bgm_source_ready && [[ -x "$BGM_PY" ]] || return 1
-  uv pip check --python "$BGM_PY" || return 1
-  "$BGM_PY" - "$BGM/requirements.txt" <<'PYEOF' || return 1
-from importlib.metadata import version
-from packaging.requirements import Requirement
-import sys
-assert version("backports-strenum") == "1.2.8", "需要兼容版本 backports-strenum==1.2.8"
-for raw in open(sys.argv[1]):
-    line = raw.split('#', 1)[0].strip()
-    if line:
-        req = Requirement(line)
-        if req.marker is None or req.marker.evaluate():
-            assert req.specifier.contains(version(req.name), prereleases=True), str(req)
-from ai_edge_litert import interpreter
-import numpy, sentencepiece, soundfile, huggingface_hub
-PYEOF
-  (cd "$BGM" && "$BGM_PY" scripts/sa3_tflite.py --help >/dev/null)
-}
-install_bgm_env() {
-  bgm_source_ready || return 1
-  [[ -x "$BGM_PY" ]] || uv venv --python 3.11 "$BGM/.venv" || return 1
-  uv pip install --python "$BGM_PY" -r "$BGM/requirements.txt" packaging \
-    "backports-strenum==1.2.8"
-}
-# 使用官方公开 HTTPS 地址下载；已有本地权重或 HF 缓存优先复用。
-bgm_weights() {
-  "$BGM_PY" - "$BGM" "$SERVER/models/hf/hub" "$1" <<'PYEOF'
-import subprocess
-import sys
-from pathlib import Path
-from tempfile import NamedTemporaryFile
-from huggingface_hub import try_to_load_from_cache
-
-root, cache = map(Path, sys.argv[1:3])
-check = sys.argv[3] == 'check'
-sys.path.insert(0, str(root / 'scripts'))
-from weights import dit_rel, enc_rel, dec_rel, SHARED, FLAT_MANIFEST, REPO_ID
-
-def valid(p):
-    try:
-        with p.open('rb') as f:
-            return p.stat().st_size > 1024 and f.read(8)[4:] == b'TFL3'
-    except OSError:
-        return False
-
-files = [dit_rel('medium', 'w8a8'), enc_rel('same-l', 'w8a8'),
-         dec_rel('same-l', 'w8a8'), *(r for r, _ in SHARED)]
-for rel in files:
-    target = root / rel
-    if valid(target):
-        continue
-    if check:
-        sys.exit(f'缺失或无效：{rel}')
-    if target.exists() and not target.is_symlink():
-        sys.exit(f'请移走无效文件后重试：{target}')
-    file = FLAT_MANIFEST[rel]
-    target.parent.mkdir(parents=True, exist_ok=True)
-    # 复用此前安装器保存的缓存及 Hugging Face 默认缓存，不访问网络。
-    for cache_dir in (cache, None):
-        cached = try_to_load_from_cache(REPO_ID, file, cache_dir=cache_dir)
-        if isinstance(cached, str) and valid(Path(cached)):
-            if target.is_symlink():
-                target.unlink()
-            target.symlink_to(Path(cached).resolve())
-            break
-    else:
-        print(f'下载 {file}', flush=True)
-        url = f'https://huggingface.co/{REPO_ID}/resolve/main/{file}'
-        # 普通 HTTPS GET；不指定代理、镜像、TLS 版本或认证信息。
-        with NamedTemporaryFile(dir=target.parent, prefix='.download-', delete=False) as f:
-            temp = Path(f.name)
-        try:
-            subprocess.run(['curl', '--fail', '--location', '--retry', '2',
-                            '--output', str(temp), url], check=True)
-            if not valid(temp):
-                sys.exit(f'下载文件不是有效的 TFLite 模型：{file}')
-            temp.replace(target)
-        except subprocess.CalledProcessError as exc:
-            sys.exit(f'模型下载失败：{file}（curl exit {exc.returncode}）')
-        finally:
-            temp.unlink(missing_ok=True)
-PYEOF
-}
-bgm_model_ready() { bgm_weights check; }
-install_bgm_model() { bgm_weights install; }
-
 hyperframes_cmd() {
   if [[ -x "$ROOT/node_modules/.bin/hyperframes" ]]; then
     "$ROOT/node_modules/.bin/hyperframes" "$@"
@@ -513,16 +405,8 @@ main() {
   ensure 'Node 项目依赖' node_deps_ready install_node_deps
   ensure 'AntV MCP' antv_ready install_antv
 
-  log '音频模型'
+  log '视频配音（Kokoro）'
   ensure 'Kokoro TTS' kokoro_ready install_kokoro
-  ensure 'Stable Audio 3 源码' bgm_source_ready install_bgm_source
-  local before_bgm=$FAILED
-  ensure 'Stable Audio 3 TFLite 环境' bgm_env_ready install_bgm_env
-  if [[ $FAILED -eq $before_bgm ]]; then
-    ensure 'Medium + SAME-L 权重' bgm_model_ready install_bgm_model
-  else
-    echo '[跳过] BGM 权重：TFLite 环境尚未就绪'
-  fi
 
   log '视频渲染'
   ensure HyperFrames hyperframes_ready install_hyperframes
@@ -534,6 +418,7 @@ main() {
     return 1
   fi
   echo '全部外部依赖已就绪。'
+  echo '视频管线：HyperFrames + GSAP + Kokoro 配音 + 同步字幕 + 离线音效 + FFmpeg 校验。'
   if [[ "$OS" == Darwin ]] && ! has_cmd soffice; then
     echo '如后端无法找到 soffice，请将 LibreOffice.app/Contents/MacOS 加入 PATH。'
   fi
