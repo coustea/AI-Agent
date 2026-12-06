@@ -9,7 +9,7 @@ import pytest
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.models import LearnerProfile, User
-from app.profile import service as profile_service
+from app.services import profile as profile_service
 from tests.conftest import make_test_client
 
 

@@ -20,16 +20,17 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from langchain_core.exceptions import ModelAPIError, ModelRateLimitError, ModelTimeoutError
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from app.chat.agent import AgentRunContext
-from app.chat.agent.tutor import build_tutor_agent
-from app.chat.tools.vision import get_vision_client
-from app.chat.model import build_chat_model, configure_model_thinking
-from app.chat.schemas import RunResult
-from app.chat.messages import TURN_IMAGE_STATE, TurnImageState, history_messages
-from app.chat.stream import format_run_error, stream_graph
-from app.chat.tools.vision import review
+from app.agent.contracts import AgentRunContext
+from app.agent.tutor import build_tutor_agent
+from app.agent.tools.vision import get_vision_client
+from app.agent.model import build_chat_model, configure_model_thinking
+from app.agent.contracts import RunResult
+from app.agent.messages import TURN_IMAGE_STATE, TurnImageState, history_messages
+from app.agent.stream import format_run_error, stream_graph
+from app.agent.tools.vision import review
 from langchain_core.tools import ToolException
-from app.chat.workspace import ChatPrincipal, build_backend
+from app.agent.contracts import ChatPrincipal
+from app.agent.backend import build_backend
 from app.config import AppSettings, settings
 
 
@@ -232,7 +233,7 @@ async def test_summary_wire_parameters_follow_config(
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     result = RunResult()
-    graph = build_tutor_agent(model, AgentRunContext(principal, result, cfg))
+    graph = build_tutor_agent(model, AgentRunContext(principal, cfg))
     history = [HumanMessage(content="历史约束" * 10000), AIMessage(content="已确认"),
                HumanMessage(content="继续")]
     async for _ in stream_graph(graph, history, result, principal=principal, cfg=cfg):
@@ -257,7 +258,7 @@ async def test_vision_wire_parameters_follow_config(
         temperature=0.57, max_tokens=79, timeout=0.5, max_retries=0,
         top_p=0.81, seed=7,
     )
-    monkeypatch.setattr("app.chat.tools.vision.settings", replace(
+    monkeypatch.setattr("app.agent.tools.vision.settings", replace(
         settings, agent=replace(settings.agent, vision=vision_cfg),
     ))
     assert get_vision_client.cache_info().currsize == 0
@@ -294,7 +295,7 @@ async def test_vision_retries_http_rate_limit(
         settings.agent.vision, base_url=model_server.url, api_key="test-only", model="vision-retry",
         timeout=1.0, max_retries=1,
     )
-    monkeypatch.setattr("app.chat.tools.vision.settings", replace(
+    monkeypatch.setattr("app.agent.tools.vision.settings", replace(
         settings, agent=replace(settings.agent, vision=vision_cfg),
     ))
     client, semaphore = get_vision_client()
@@ -330,7 +331,7 @@ async def test_image_request_and_history_use_one_message_path(
     }}])
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     result = RunResult()
-    graph = build_tutor_agent(build_chat_model(cfg), AgentRunContext(principal, result, cfg))
+    graph = build_tutor_agent(build_chat_model(cfg), AgentRunContext(principal, cfg))
 
     history = history_messages([message, AIMessage(content="历史图片已经分析")])
     async for _ in stream_graph(graph, [*history, message], result, principal=principal, cfg=cfg):
@@ -349,7 +350,7 @@ async def test_image_request_and_history_use_one_message_path(
     old = model_server.requests[0]["messages"][1]["content"]
     assert all(block["type"] == "text" for block in old)
     saved = result.context_messages[2]
-    assert saved.content == message.content
+    assert saved.content == (message.content if mode == "native" else history_messages([message])[0].content)
     assert saved.content[1]["extras"]["stored"] == "image.png"
     assert "base64" not in json.dumps(saved.content)
 
@@ -362,7 +363,7 @@ async def test_vision_wire_timeout_uses_config(
         settings.agent.vision, base_url=model_server.url, api_key="test-only", model="headers",
         timeout=0.05, max_retries=0,
     )
-    monkeypatch.setattr("app.chat.tools.vision.settings", replace(
+    monkeypatch.setattr("app.agent.tools.vision.settings", replace(
         settings, agent=replace(settings.agent, vision=vision_cfg),
     ))
     client, semaphore = get_vision_client()
@@ -394,11 +395,12 @@ async def test_tool_reasoning_wire_scope(
     assert payload["reasoning_effort"] == "high"
     assistant = payload["messages"][1]
     assert assistant[field] == "选择工具" and other_field not in assistant
-    await client.ainvoke([*history, HumanMessage(content="新问题")])
+    from app.agent.messages import project_reasoning
+    await client.ainvoke(project_reasoning([*history, HumanMessage(content="新问题")], cfg.agent.llm.source_id))
     assert not {field, other_field}.intersection(model_server.requests[-1]["messages"][1])
     other = build_chat_model(local_config(model_server, "complete", timeout=5))
     assert other is not None
-    await other.ainvoke(history)
+    await other.ainvoke(project_reasoning(history, other.model_source))
     assert not {field, other_field}.intersection(model_server.requests[-1]["messages"][1])
 
 
@@ -460,7 +462,7 @@ async def test_production_retry_never_executes_partial_tool_arguments(
     model = build_chat_model(cfg)
     assert model is not None
     result = RunResult()
-    run_ctx = AgentRunContext(principal=principal, result=result, cfg=cfg)
+    run_ctx = AgentRunContext(principal=principal, cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
     events = []
     try:
@@ -481,7 +483,7 @@ async def test_production_retry_never_executes_partial_tool_arguments(
                    and data.get("attempt") == 2 for name, data in events)
         for kind in ("message", "thinking"):
             assert any(name == kind and data.get("reset") for name, data in events)
-        assert all(not message.tool_calls for message in result.transcript)
+        assert result.partial_text == ""
     finally:
         await model.root_async_client.close()
         model.root_client.close()
@@ -559,7 +561,7 @@ async def test_truncated_protocol_never_commits_or_executes_tools(
     """HTTP 200 后缺少完成标记可有限重试，完整结束但 JSON 非法则直接失败。"""
     from langchain_core.exceptions import ModelConnectionError
 
-    from app.chat.model import ModelProtocolError
+    from app.agent.model import ModelProtocolError
 
     skills = tmp_path / "skills"
     skills.mkdir()
@@ -568,7 +570,7 @@ async def test_truncated_protocol_never_commits_or_executes_tools(
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     model = build_chat_model(cfg)
     result = RunResult()
-    run_ctx = AgentRunContext(principal=principal, result=result, cfg=cfg)
+    run_ctx = AgentRunContext(principal=principal, cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
     try:
         with pytest.raises(ModelConnectionError if mode == "eof" else ModelProtocolError):
@@ -577,7 +579,7 @@ async def test_truncated_protocol_never_commits_or_executes_tools(
                 pass
         assert model_server.attempts[mode] == (2 if mode == "eof" else 1)
         assert not model_server.target.exists()
-        assert result.final_message is None and not result.transcript
+        assert result.final_message is None and result.partial_text == ""
     finally:
         await model.root_async_client.close()
         model.root_client.close()
@@ -593,7 +595,7 @@ async def test_vision_respects_retry_after_header_on_429(
         settings.agent.vision, base_url=model_server.url, api_key="test-only",
         model="vision-retry", max_retries=1,
     )
-    monkeypatch.setattr("app.chat.tools.vision.settings", replace(
+    monkeypatch.setattr("app.agent.tools.vision.settings", replace(
         settings, agent=replace(settings.agent, vision=vision_cfg),
     ))
     model, _ = get_vision_client()

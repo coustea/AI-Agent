@@ -17,7 +17,7 @@ from langchain_core.messages import ToolMessage
 from mcp.shared.exceptions import MCPError
 import pytest
 
-from app.chat.tools import mcp
+from app.agent.tools import mcp
 
 
 @pytest.mark.parametrize("failure", [None, "start", "running", "close"])
@@ -26,7 +26,7 @@ async def test_application_closes_tasks_before_mcp(
 ) -> None:
     """正常退出或启动、运行、清理失败时，MCP 都会释放且排在任务清理之后。"""
     from app import main
-    from app.chat.service import ChatService
+    from app.services.chat import ChatService
 
     events: list[str] = []
 
@@ -132,9 +132,10 @@ async def test_agents_load_skills_and_call_real_mcp(
 
     from langchain_core.messages import AIMessage, HumanMessage
 
-    from app.chat.agent.tutor import TutorAgent
-    from app.chat.schemas import RunResult
-    from app.chat.workspace import ChatPrincipal, build_backend
+    from app.agent.tutor import TutorAgent
+    from app.agent.contracts import RunResult
+    from app.agent.contracts import ChatPrincipal
+    from app.agent.backend import build_backend
     from app.config import settings
     from tests.test_chat_middleware import BoundModel
 
@@ -177,7 +178,7 @@ async def test_agents_load_skills_and_call_real_mcp(
     cfg = replace(settings, skills_dir=skills, agent=replace(
         settings.agent, tutor_mcp_tools=("external_metric",) if agent_name == "tutor" else (),
     ))
-    with patch("app.chat.agent.tutor.build_chat_model", return_value=model):
+    with patch("app.agent.tutor.build_chat_model", return_value=model):
         agent = TutorAgent(cfg=cfg)
     result = RunResult()
     async with MCPAdapter(server) as adapter:
@@ -199,9 +200,9 @@ async def test_agents_load_skills_and_call_real_mcp(
         for name, payload in events
     )
     assert any(
-        isinstance(message, ToolMessage) and message.name == "external_metric"
-        and message.status == "success"
-        for message in result.transcript
+        name == "progress" and payload["name"] == "external_metric"
+        and payload["state"] == "completed"
+        for name, payload in events
     )
 
 
@@ -271,7 +272,8 @@ async def test_antv_protocol_error_is_model_visible() -> None:
     """AntV 实际返回的 JSON-RPC 错误应成为可修正的 ToolMessage。"""
     from langchain.agents.middleware.types import ToolCallRequest
 
-    from app.chat.middleware.tool_result import build_tool_error_middleware
+    from langchain.agents.middleware import ToolErrorMiddleware
+    from app.agent.middleware.tool_result import format_tool_error
 
     request = ToolCallRequest(tool_call={"id": "bad", "name": "generate_flow_diagram", "args": {}}, tool=None, state={}, runtime=None)
 
@@ -279,7 +281,7 @@ async def test_antv_protocol_error_is_model_visible() -> None:
         """模拟实测的 AntV 缺失 data 参数错误。"""
         raise MCPError(code=-32603, message="Cannot read properties of undefined (reading nodes)")
 
-    message = await build_tool_error_middleware().awrap_tool_call(request, fail)
+    message = await ToolErrorMiddleware(on_error=format_tool_error).awrap_tool_call(request, fail)
     assert message.status == "error"
     assert message.tool_call_id == "bad"
     assert "nodes" in str(message.content)

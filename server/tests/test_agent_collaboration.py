@@ -20,9 +20,11 @@ from langchain_core.tools import BaseTool, tool
 from langchain_core.tools import ToolException
 from pydantic import Field
 
-from app.chat.agent.tutor import TutorAgent
-from app.chat.schemas import RunResult
-from app.chat.workspace import ChatPrincipal, UnsafePathError, build_backend
+from app.agent.tutor import TutorAgent
+from app.agent.contracts import RunResult
+from app.agent.contracts import ChatPrincipal
+from app.workspace import UnsafePathError
+from app.agent.backend import build_backend
 from app.config import settings
 
 
@@ -125,7 +127,7 @@ async def test_parallel_workers_discover_skills_and_preserve_main_context(tmp_pa
 
     model = CollaborationModel(root=tmp_path)
     cfg = replace(settings, skills_dir=skills)
-    with patch("app.chat.agent.tutor.build_chat_model", return_value=model):
+    with patch("app.agent.tutor.build_chat_model", return_value=model):
         agent = TutorAgent(cfg=cfg)
     agent.mcp_tools = [rendezvous]
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
@@ -152,8 +154,8 @@ async def test_parallel_workers_discover_skills_and_preserve_main_context(tmp_pa
         and p["state"] == "completed" and p["parent_call_id"] is None
         for p in progress
     )
-    tool_messages = [m for m in result.transcript if isinstance(m, ToolMessage) and m.name == "rendezvous"]
-    assert {m.additional_kwargs["parent_call_id"] for m in tool_messages} == {"task-A", "task-B"}
+    assert {p["parent_call_id"] for p in progress
+            if p["name"] == "rendezvous" and p["state"] == "completed"} == {"task-A", "task-B"}
     assert result.model_usage["tutor"]["calls"] == 3
     assert result.model_usage["worker"]["calls"] == 6
     assert result.model_usage["worker"]["total_tokens"] == 72
@@ -163,7 +165,7 @@ async def test_parallel_workers_discover_skills_and_preserve_main_context(tmp_pa
 async def test_cancel_parallel_workers_stops_graph_waiting(tmp_path: Path) -> None:
     """取消主 Graph 停止流与子任务等待，本地短命令随后自然结束。"""
     principal, skills = prepare_workspace(tmp_path)
-    with patch("app.chat.agent.tutor.build_chat_model", return_value=CollaborationModel(root=tmp_path, cancel_mode=True)):
+    with patch("app.agent.tutor.build_chat_model", return_value=CollaborationModel(root=tmp_path, cancel_mode=True)):
         agent = TutorAgent(cfg=replace(settings, skills_dir=skills))
     backend = build_backend(principal, skills_dir=skills, shell_timeout=90, role='tutor')
     result = RunResult()
@@ -202,7 +204,7 @@ async def test_worker_failure_returns_evidence_without_false_delivery(tmp_path: 
             raise ToolException("测试依赖不可用")
         return "完成"
 
-    with patch("app.chat.agent.tutor.build_chat_model", return_value=CollaborationModel(root=tmp_path)):
+    with patch("app.agent.tutor.build_chat_model", return_value=CollaborationModel(root=tmp_path)):
         agent = TutorAgent(cfg=replace(settings, skills_dir=skills))
     agent.mcp_tools = [rendezvous]
     backend = build_backend(principal, skills_dir=skills, shell_timeout=3, role='tutor')

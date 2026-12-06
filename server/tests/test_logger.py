@@ -124,16 +124,14 @@ def test_agent_layout_and_full_traceback(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """终端使用短标识，文件保留完整身份，两者均脱敏并保留异常链。"""
-    from app.chat.middleware.trace import _TraceEmitter
-    from app.chat.schemas import RunResult
-    from app.chat.workspace import ChatPrincipal
+    from app.agent.middleware.trace import _TraceEmitter
+    from app.agent.contracts import ChatPrincipal
 
     path = setup_logger(
         tmp_path, LoggingSettings(level="INFO", rotation="00:00", retention="7 days"), enqueue=False
     )
     emitter = _TraceEmitter(
         "tutor",
-        result=RunResult(),
         principal=ChatPrincipal("user-1", "conv-1", tmp_path, tmp_path),
     )
     with logger.contextualize(user_id="user-1", conversation_id="conv-1", run_id="40745fb2-full"):
@@ -179,9 +177,8 @@ async def test_concurrent_trace_logs_keep_session_identity(
     from langchain.agents.middleware.types import ToolCallRequest
     from langchain_core.messages import ToolMessage
 
-    from app.chat.middleware import trace as module
-    from app.chat.schemas import RunResult
-    from app.chat.workspace import ChatPrincipal
+    from app.agent.middleware import trace as module
+    from app.agent.contracts import ChatPrincipal
 
     path = setup_logger(
         tmp_path, LoggingSettings(level="INFO", rotation="00:00", retention="7 days"), enqueue=False
@@ -199,7 +196,6 @@ async def test_concurrent_trace_logs_keep_session_identity(
         """交错进入独立调用作用域。"""
         trace = module.ToolTraceMiddleware(
             "worker",
-            result=RunResult(),
             principal=ChatPrincipal(user, conv, tmp_path / conv, tmp_path / user),
         )
 
@@ -272,9 +268,8 @@ async def test_tool_console_layout_and_file_identity(
     from langchain.agents.middleware.types import ToolCallRequest
     from langchain_core.messages import ToolMessage
 
-    from app.chat.middleware import trace as module
-    from app.chat.schemas import RunResult
-    from app.chat.workspace import ChatPrincipal
+    from app.agent.middleware import trace as module
+    from app.agent.contracts import ChatPrincipal
 
     path = setup_logger(tmp_path, settings.logging, enqueue=False)
     frames: list[dict[str, Any]] = []
@@ -283,7 +278,7 @@ async def test_tool_console_layout_and_file_identity(
     monkeypatch.setattr(module, "get_config", lambda: {"metadata": {"lc_subagent_tool_call_id": "parent-full"}})
     monkeypatch.setattr(module.time, "perf_counter", lambda: clock[0])
     trace = module.ToolTraceMiddleware(
-        "tutor", result=RunResult(), principal=ChatPrincipal("user-full", "conv-full", tmp_path, tmp_path),
+        "tutor", principal=ChatPrincipal("user-full", "conv-full", tmp_path, tmp_path),
     )
 
     async def handle(request: ToolCallRequest) -> ToolMessage:
@@ -321,7 +316,7 @@ async def test_tool_console_layout_and_file_identity(
     file_text = path.read_text()
     assert "run_id=40745fb2-full" in file_text and f"call_id={call_id}" in file_text
     assert "parent_call_id=parent-full" in file_text and "user_id=user-full" in file_text
-    assert "app.chat.middleware.trace" in file_text
+    assert "app.agent.middleware.trace" in file_text
     assert frames[0]["args"] == args and frames[-1]["elapsed_ms"] == 10
     assert frames[-1]["state"] == ("failed" if failed else "completed")
 
@@ -336,7 +331,7 @@ async def test_tool_console_layout_and_file_identity(
 )
 def test_tool_args_redaction_preserves_json(args: dict[str, Any]) -> None:
     """参数预览在多次日志脱敏后仍为有效 JSON，凭据不泄露也不累积括号。"""
-    from app.chat.middleware.trace import format_tool_args
+    from app.agent.middleware.trace import format_tool_args
 
     text = format_tool_args(args)
     assert "private" not in text and "[redacted]" in text
@@ -346,7 +341,7 @@ def test_tool_args_redaction_preserves_json(args: dict[str, Any]) -> None:
 
 def test_tool_args_truncate_after_redaction() -> None:
     """长正文明确标注截断，后段凭据及内联图片不进入预览，源参数不变。"""
-    from app.chat.middleware.trace import format_tool_args
+    from app.agent.middleware.trace import format_tool_args
 
     args = {"content": "正文" * 400 + " password=private", "image_url": "data:image/png;base64,cHJpdmF0ZQ=="}
     text = format_tool_args(args)
@@ -387,17 +382,15 @@ async def test_trace_keeps_long_failure_and_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """单次调用日志完整保留长错误尾部、调用 ID 和源码堆栈，进度文案仍有界。"""
-    from app.chat.middleware import trace as module
-    from app.chat.schemas import RunResult
-    from app.chat.workspace import ChatPrincipal
+    from app.agent.middleware import trace as module
+    from app.agent.contracts import ChatPrincipal
 
     path = setup_logger(tmp_path, settings.logging, enqueue=False)
     frames: list[dict[str, Any]] = []
     monkeypatch.setattr(module, "get_stream_writer", lambda: frames.append)
     monkeypatch.setattr(module, "get_config", lambda: {"metadata": {}})
     emitter = module._TraceEmitter(
-        "worker", result=RunResult(),
-        principal=ChatPrincipal("full-user-id", "full-conversation-id", tmp_path, tmp_path),
+        "worker", principal=ChatPrincipal("full-user-id", "full-conversation-id", tmp_path, tmp_path),
     )
     reason = "上游失败 " + "x" * 1500 + " 真实根因 mmproj_missing password=private-value"
     with logger.contextualize(run_id="full-run-id"):
@@ -453,7 +446,7 @@ async def test_background_run_inherits_log_identity(
     """实际后台任务的附件与线程日志继承启动请求、会话和运行标识。"""
     import asyncio
 
-    from app.chat import service as module
+    from app.agent import service as module
 
     from tests.conftest import make_test_client
     from tests.test_chat_api_sse import ScriptAgent, login
@@ -483,7 +476,7 @@ def test_converted_tool_failure_keeps_original_exception(tmp_path: Path) -> None
     from langchain.agents.middleware.types import ToolCallRequest
     from langchain_core.tools import ToolException
 
-    from app.chat.middleware.tool_result import format_tool_error
+    from app.agent.middleware.tool_result import format_tool_error
 
     path = setup_logger(tmp_path, settings.logging, enqueue=False)
     request = ToolCallRequest(tool_call={"name": "review", "id": "review-call", "args": {}},
@@ -644,20 +637,20 @@ async def test_vision_usage_shares_call_id_with_lifecycle(
     from unittest.mock import Mock
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import AIMessage
-    from app.chat.tools.vision import review
-    from app.chat.middleware.tokens import AuxiliaryModelTokens
+    from app.agent.tools.vision import review
+    from app.agent.metrics import AuxiliaryModelTokens
     from app.logger import CURRENT_CALL_ID
 
     path = setup_logger(tmp_path, settings.logging, enqueue=False)
     vision_cfg = replace(settings.agent.vision, max_retries=0)
-    monkeypatch.setattr("app.chat.tools.vision.settings", replace(
+    monkeypatch.setattr("app.agent.tools.vision.settings", replace(
         settings, agent=replace(settings.agent, vision=vision_cfg),
     ))
     model = FakeMessagesListChatModel(
         responses=[AIMessage(content="private vision result", usage_metadata={"input_tokens": 4, "output_tokens": 2, "total_tokens": 6})],
         callbacks=[AuxiliaryModelTokens("vision")],
     )
-    monkeypatch.setattr("app.chat.tools.vision.get_vision_client", Mock(
+    monkeypatch.setattr("app.agent.tools.vision.get_vision_client", Mock(
         return_value=(model, asyncio.Semaphore(3)),
     ))
     token = CURRENT_CALL_ID.set("parent-tool")

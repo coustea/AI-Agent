@@ -9,11 +9,16 @@ import pytest
 from deepagents.backends import CompositeBackend, FilesystemBackend, LocalShellBackend
 from langchain_core.messages import AIMessage
 
-from app.chat.middleware.tool_guard import check_command
-from app.chat.workspace import (
-    ChatPrincipal, UnsafePathError, build_backend, guess_mime, list_output_files,
-    resolve_output_file, safe_join,
+from app.agent.middleware.tool_guard import check_command
+from app.agent.contracts import ChatPrincipal
+from app.workspace import (
+    UnsafePathError,
+    guess_mime,
+    list_output_files,
+    resolve_output_file,
+    safe_join,
 )
+from app.agent.backend import build_backend
 from tests.test_file_writing import call, filesystem, run_tools
 
 

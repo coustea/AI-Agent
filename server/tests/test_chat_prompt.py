@@ -12,15 +12,12 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 import app.config as config_mod
-from app.chat.agent.tutor import TutorAgent
+from app.agent.tutor import TutorAgent
 from deepagents.middleware.filesystem import EXECUTE_TOOL_DESCRIPTION
-from app.chat.prompt import (
-    build_xml_block,
-    join_blocks,
-    load_prompt,
-)
-from app.chat.schemas import RunResult
-from app.chat.workspace import ChatPrincipal, build_backend
+from app.agent.prompt import build_xml_block, join_blocks, load_prompt
+from app.agent.contracts import RunResult
+from app.agent.contracts import ChatPrincipal
+from app.agent.backend import build_backend
 
 
 def test_xml_block_and_compose_blocks() -> None:
@@ -111,7 +108,7 @@ def test_prompt_rejects_invalid_metadata_and_template_variables(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str, variables: tuple[str, ...],
 ) -> None:
     """错误模板在装配时明确失败，不返回空提示词或使用旧格式。"""
-    from app.chat import prompt as module
+    from app.agent import prompt as module
 
     (tmp_path / "sample.md").write_text(text)
     monkeypatch.setattr(module, "_PROMPTS_DIR", tmp_path)
@@ -155,7 +152,7 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(
         """替换实际客户端创建入口，保持生产构造函数不变。"""
         return _CapturingModel(messages=iter([AIMessage(content="ok")]))
 
-    monkeypatch.setattr("app.chat.agent.tutor.build_chat_model", build_model)
+    monkeypatch.setattr("app.agent.tutor.build_chat_model", build_model)
     agent = TutorAgent()
     principal = ChatPrincipal("u1", "c1", ws, mem)
     build_backend(principal, skills_dir=agent.cfg.skills_dir, shell_timeout=2, role="tutor")

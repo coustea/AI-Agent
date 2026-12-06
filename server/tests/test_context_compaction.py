@@ -23,14 +23,21 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.chat import repo
-from app.chat.agent import AgentRunContext
-from app.chat.agent.tutor import build_tutor_agent
-from app.chat.messages import dump_messages, history_messages, load_messages, project_reasoning, validate_messages
-from app.chat.middleware.tokens import count_context_tokens
-from app.chat.schemas import RunResult
-from app.chat.stream import stream_graph
-from app.chat.workspace import ChatPrincipal, build_backend
+from app.repositories import chat as repo
+from app.agent.contracts import AgentRunContext
+from app.agent.tutor import build_tutor_agent
+from app.agent.messages import (
+    dump_messages,
+    history_messages,
+    load_messages,
+    project_reasoning,
+    validate_messages,
+)
+from app.agent.tokens import count_context_tokens
+from app.agent.contracts import RunResult
+from app.agent.stream import stream_graph
+from app.agent.contracts import ChatPrincipal
+from app.agent.backend import build_backend
 from app.config import settings
 from app.db import init_db
 from app.models import Conversation
@@ -85,7 +92,7 @@ def test_native_roundtrip_preserves_tool_protocol_and_strips_reasoning() -> None
             artifact={"exit_code": 2},
         ),
     ]
-    restored = load_messages(dump_messages(original))
+    restored = load_messages(dump_messages(history_messages(original)))
     assert restored[1].id == "ai" and restored[1].tool_calls == original[1].tool_calls
     assert "reasoning_content" not in restored[1].additional_kwargs
     assert restored[2].artifact == {"exit_code": 2} and restored[2].status == "error"
@@ -93,8 +100,8 @@ def test_native_roundtrip_preserves_tool_protocol_and_strips_reasoning() -> None
 
 
 @pytest.mark.parametrize("structured", [False, True])
-def test_dump_messages_cleans_only_ai_reasoning_in_independent_copy(structured: bool) -> None:
-    """序列化清理覆盖全部思考块，不改原对象、非助手消息或工具协议元数据。"""
+def test_history_cleanup_precedes_snapshot_serialization(structured: bool) -> None:
+    """历史清理覆盖全部思考块，不改原对象、非助手消息或工具协议元数据。"""
     content = [
         "正文前缀",
         {"type": "text", "text": "正文内容"},
@@ -127,7 +134,7 @@ def test_dump_messages_cleans_only_ai_reasoning_in_independent_copy(structured: 
         ),
     ]
     before = [message_to_dict(message) for message in original]
-    saved = dump_messages(original)
+    saved = dump_messages(history_messages(original))
     expected = [message_to_dict(message) for message in original]
     expected_ai = expected[1]["data"]
     expected_ai["additional_kwargs"] = {"metadata": {"agent": "tutor"}}
@@ -185,7 +192,7 @@ async def test_official_summary_snapshot_roundtrips_across_runs(
                 )
             ]
         )
-        run_ctx = AgentRunContext(principal=principal, result=result, cfg=cfg)
+        run_ctx = AgentRunContext(principal=principal, cfg=cfg)
         graph = build_tutor_agent(model, run_ctx)
         async for _ in stream_graph(graph, history, result, principal=principal, cfg=cfg):
             pass
@@ -226,7 +233,7 @@ async def test_large_tool_result_is_saved_at_real_workspace_path(tmp_path: Path)
     )
     result = RunResult()
     cfg = replace(settings, skills_dir=skills)
-    run_ctx = AgentRunContext(principal=principal, result=result, cfg=cfg)
+    run_ctx = AgentRunContext(principal=principal, cfg=cfg)
     graph = build_tutor_agent(model, replace(run_ctx, mcp_tools=tuple([long_output])))
     async for _ in stream_graph(graph, [HumanMessage(content="读取工具结果")], result,
                                 principal=principal, cfg=cfg):
@@ -255,7 +262,7 @@ async def test_checkpoint_contains_the_just_completed_tool_batch(tmp_path: Path)
         ]),
         AIMessage(content="完成"),
     ])
-    graph = build_tutor_agent(model, AgentRunContext(principal, result, cfg))
+    graph = build_tutor_agent(model, AgentRunContext(principal, cfg))
     checkpoints = []
     async for name, _ in stream_graph(
         graph, [HumanMessage(content="并行写两个文件")], result,
@@ -279,7 +286,7 @@ async def test_http_multimodal_summary_is_restored_from_database(
     """真实 HTTP 三轮验证原图按需发送、摘要落库恢复和展示历史独立保存。"""
     from PIL import Image
 
-    from app.chat.agent import tutor
+    from app.agent import tutor
     from tests.conftest import make_test_client, run_to_end
     from tests.test_chat_api_sse import login, parse_sse
 
@@ -386,7 +393,7 @@ def test_pinned_framework_private_hooks_exist() -> None:
 
     assert callable(SummarizationMiddleware._apply_event_to_messages)
     assert hasattr(SummarizationMiddleware, "_input_budget")
-    assert hasattr(ContextEditingMiddleware, "_resolve_token_counter")
+    assert hasattr(ContextEditingMiddleware, "awrap_model_call")
     assert callable(private_state_field_names)
 
 
@@ -418,7 +425,7 @@ async def test_tool_history_edit_changes_request_only_and_keeps_protocol() -> No
     """旧工具清理只替换请求正文和长参数，不删除配对、不修改原始历史。"""
     from langchain.agents.middleware.types import ModelRequest, ModelResponse
 
-    from app.chat.middleware.context import RequestContextEditingMiddleware, ToolHistoryEdit
+    from app.agent.middleware.context import ToolHistoryMiddleware
 
     history: list[BaseMessage] = [HumanMessage(content="用户目标")]
     for index in range(5):
@@ -432,7 +439,8 @@ async def test_tool_history_edit_changes_request_only_and_keeps_protocol() -> No
                 status="error" if index == 0 else "success", artifact={"details": "原始附件"},
             ),
         ])
-    before = dump_messages(history, preserve_reasoning=True)
+    count_context_tokens(history)
+    before = dump_messages(history)
     captured: list[BaseMessage] = []
 
     async def handle(request: ModelRequest) -> ModelResponse:
@@ -440,9 +448,9 @@ async def test_tool_history_edit_changes_request_only_and_keeps_protocol() -> No
         captured.extend(request.messages)
         return ModelResponse(result=[AIMessage(content="完成")])
 
-    middleware = RequestContextEditingMiddleware(edits=[ToolHistoryEdit(
-        trigger=1, clear_at_least=1000, keep=1, clear_tool_inputs=True,
-    )])
+    middleware = ToolHistoryMiddleware(
+        trigger=1, clear_at_least=1000, keep=1,
+    )
     await middleware.awrap_model_call(
         ModelRequest(model=BoundModel(responses=[]), messages=history, state={"messages": history}, runtime=None),
         handle,
@@ -454,7 +462,7 @@ async def test_tool_history_edit_changes_request_only_and_keeps_protocol() -> No
     assert captured[1].tool_calls[0]["args"]["file_path"] == "/0.md"
     assert len(captured[1].tool_calls[0]["args"]["query"]) <= 301
     assert captured[-1].content == history[-1].content
-    assert dump_messages(history, preserve_reasoning=True) == before
+    assert dump_messages(history) == before
 
 
 async def test_summary_preserves_attachment_index_without_base64_or_vision_calls(
@@ -471,7 +479,7 @@ async def test_summary_preserves_attachment_index_without_base64_or_vision_calls
     img_path.write_bytes(img_bytes)
 
     vision_spy = Mock(side_effect=AssertionError("生成摘要禁止调用视觉模型"))
-    monkeypatch.setattr("app.chat.tools.vision.get_vision_client", vision_spy)
+    monkeypatch.setattr("app.agent.tools.vision.get_vision_client", vision_spy)
 
     captured_prompts: list[str] = []
 
@@ -514,7 +522,7 @@ async def test_summary_preserves_attachment_index_without_base64_or_vision_calls
         HumanMessage(content="重新讲解第一张图中的题目"),
     ]
     result = RunResult()
-    run_ctx = AgentRunContext(principal=principal, result=result, cfg=cfg)
+    run_ctx = AgentRunContext(principal=principal, cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
     async for _ in stream_graph(graph, history_messages(history), result, principal=principal, cfg=cfg):
         pass
@@ -529,3 +537,36 @@ async def test_summary_preserves_attachment_index_without_base64_or_vision_calls
     assert "attachments/math.png" in summary_text
     assert img_path.read_bytes() == img_bytes
     vision_spy.assert_not_called()
+
+
+async def test_cleared_context_persists_and_restored_costs_are_reused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """真实 Graph 提交裁剪结果，恢复后不重新估算未变正文且与独立全算一致。"""
+    from langchain.agents import create_agent
+    from app.agent.middleware.context import ToolHistoryMiddleware
+    from app.agent.middleware.model_input import ContextInputMiddleware, ModelInputMiddleware, ModelResponseMiddleware
+    from app.agent import tokens
+
+    principal = ChatPrincipal("u", "c", tmp_path, tmp_path / "memory")
+    graph = create_agent(BoundModel(responses=[AIMessage(content="完成")]), middleware=[
+        ContextInputMiddleware(allow_images=False, source_id="test"),
+        ToolHistoryMiddleware(trigger=1, clear_at_least=1, keep=0),
+        ModelInputMiddleware("tutor", principal=principal, cfg=settings),
+        ModelResponseMiddleware(source_id="test"),
+    ])
+    state = await graph.ainvoke({"messages": [
+        HumanMessage(content="问题", id="q"),
+        AIMessage(content="", id="a", tool_calls=[{"id": "read", "name": "read_file", "args": {"file_path": "/a"}}]),
+        ToolMessage(content="原始工具结果" * 200, id="t", tool_call_id="read"),
+    ]})
+    assert state["messages"][2].content == "[cleared]"
+    saved = dump_messages(state["messages"])
+    restored = load_messages(saved)
+    expected = tokens.estimate_context(restored)
+    def unexpected(text: str) -> int:
+        """任何旧正文重算都应使测试失败。"""
+        raise AssertionError("不应重新估算: " + text[:30])
+    with monkeypatch.context() as scoped:
+        scoped.setattr(tokens, "estimate_text_tokens", unexpected)
+        assert tokens.estimate_context(restored) == expected
+    fresh = [message.model_copy(update={"response_metadata": {}}) for message in restored]
+    assert tokens.estimate_context(fresh) == expected

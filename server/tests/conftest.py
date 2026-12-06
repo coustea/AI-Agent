@@ -22,9 +22,9 @@ if str(SERVER_ROOT) not in sys.path:
 
 from app import db as db_mod  # noqa: E402
 from app import models as _models  # noqa: E402, F401
-from app.chat.tools.vision import get_vision_client  # noqa: E402
-from app.chat.model import _build_model  # noqa: E402
-from app.chat.tools.search import get_search_client  # noqa: E402
+from app.agent.tools.vision import get_vision_client  # noqa: E402
+from app.agent.model import _build_model  # noqa: E402
+from app.agent.tools.search import get_search_client  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.config import settings  # noqa: E402
 
@@ -104,8 +104,9 @@ async def run_to_end(client: AsyncClient, url: str, **kwargs: Any) -> Any:
 @pytest.fixture()
 def guard(tmp_path: Path) -> Any:
     """为命令与冲突预检测试提供真实原生路由后端。"""
-    from app.chat.middleware.tool_guard import ToolGuardMiddleware
-    from app.chat.workspace import ChatPrincipal, build_backend
+    from app.agent.middleware.tool_guard import FileMutationMiddleware
+    from app.agent.contracts import ChatPrincipal
+    from app.agent.backend import build_backend
     backend = build_backend(ChatPrincipal("u", "c", tmp_path, tmp_path / "memory"),
                             skills_dir=tmp_path / "skills", shell_timeout=2, role="tutor")
-    return ToolGuardMiddleware(backend=backend, file_locks={})
+    return FileMutationMiddleware(backend=backend, file_locks={})

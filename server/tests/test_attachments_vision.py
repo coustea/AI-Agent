@@ -18,13 +18,14 @@ from langchain_core.tools import ToolException
 from PIL import Image
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.chat import repo
-from app.chat.attachments import pipeline as pipeline_mod
-from app.chat.attachments import storage as att_mod
-from app.chat.tools.vision import review
-from app.chat.messages import dump_messages
-from app.chat.service import ChatService
-from app.chat.workspace import ChatPrincipal
+from app.repositories import chat as repo
+from app.services import inputs as pipeline_mod
+from app.agent import images as image_mod
+from app.attachments import storage as att_mod
+from app.agent.tools.vision import review
+from app.agent.messages import dump_messages
+from app.services.chat import ChatService
+from app.agent.contracts import ChatPrincipal
 from app.config import settings
 from app.models import Attachment
 
@@ -63,11 +64,11 @@ async def test_native_message_keeps_original_text_and_image_paths(
     before = set((ws / "u" / conv.id).rglob("*"))
     loader = Mock(side_effect=AssertionError("构建消息不调用模型或重新提取文档"))
     monkeypatch.setattr(att_mod, "extract_document_text", loader)
-    monkeypatch.setattr("app.chat.tools.vision.get_vision_client", loader)
+    monkeypatch.setattr("app.agent.tools.vision.get_vision_client", loader)
     message = await pipeline_mod.build_user_message(
         [{"type": "text", "text": "<user>原始问题</user>"},
          {"type": "image", "attachment_id": image.id}, {"type": "file", "attachment_id": doc.id}],
-        attachments=rows, workspace_dir=ws / "u" / conv.id, text_budget=4000,
+        attachments={row.id: row for row in rows}, workspace_dir=ws / "u" / conv.id, text_budget=4000,
     )
     assert message.content[0] == {"type": "text", "text": "<user>原始问题</user>"}
     assert message.content[1]["type"] == "image" and message.content[1]["url"] == "/" + rows[0].stored
@@ -109,10 +110,10 @@ async def test_vision_error_keeps_actual_client_configuration(monkeypatch: pytes
             raise ModelTimeoutError("视觉响应读取超时")
 
     vision_cfg = replace(settings.agent.vision, model="isolated-vision", timeout=0.3)
-    monkeypatch.setattr("app.chat.tools.vision.settings", replace(
+    monkeypatch.setattr("app.agent.tools.vision.settings", replace(
         settings, agent=replace(settings.agent, vision=vision_cfg),
     ))
-    monkeypatch.setattr("app.chat.tools.vision.get_vision_client", Mock(
+    monkeypatch.setattr("app.agent.tools.vision.get_vision_client", Mock(
         return_value=(FailedVision(), asyncio.Semaphore(3)),
     ))
     with pytest.raises(ToolException) as raised:
@@ -130,17 +131,17 @@ async def test_review_accepts_local_files_and_image_urls(
     """图片工具可分析会话相对路径、绝对路径、远程 URL 和内联图片。"""
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
-    from app.chat.messages import TURN_IMAGE_STATE, TurnImageState
+    from app.agent.messages import TURN_IMAGE_STATE, TurnImageState
 
     image = tmp_path / "image.png"
     image.write_bytes(_make_png_bytes())
-    encoded = att_mod.load_image_data_url(image)
+    encoded = image_mod.load_image_data_url(image)
     inputs = {
         "relative": "image.png", "absolute": "/image.png",
         "url": "https://example.com/image.png", "data": encoded,
     }
     invoke = AsyncMock(return_value=AIMessage(content="图片内容"))
-    monkeypatch.setattr("app.chat.tools.vision.get_vision_client", Mock(
+    monkeypatch.setattr("app.agent.tools.vision.get_vision_client", Mock(
         return_value=(SimpleNamespace(ainvoke=invoke), asyncio.Semaphore(3)),
     ))
     state = TurnImageState(workspace_dir=tmp_path)
@@ -158,8 +159,8 @@ async def test_turn_image_cache_reuses_encoding_for_each_review(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """同一轮任务内复用原图编码，每次 review 均调用模型，改图后重新编码。"""
-    from app.chat.attachments import storage as att_storage
-    from app.chat.messages import TURN_IMAGE_STATE, TurnImageState, prepare_model_messages
+    from app.agent import images as att_storage
+    from app.agent.messages import TURN_IMAGE_STATE, TurnImageState, encode_model_messages
 
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -187,26 +188,26 @@ async def test_turn_image_cache_reuses_encoding_for_each_review(
             return AIMessage(content=f"审核结论-{self.calls}")
 
     vision_cfg = replace(settings.agent.vision, model="m", base_url="https://api.example.test/v1", api_key="k")
-    monkeypatch.setattr("app.chat.tools.vision.settings", replace(
+    monkeypatch.setattr("app.agent.tools.vision.settings", replace(
         settings, agent=replace(settings.agent, vision=vision_cfg),
     ))
     fake_model = _FakeModel()
-    monkeypatch.setattr("app.chat.tools.vision.get_vision_client", Mock(
+    monkeypatch.setattr("app.agent.tools.vision.get_vision_client", Mock(
         return_value=(fake_model, asyncio.Semaphore(3)),
     ))
 
     state = TurnImageState(workspace_dir=ws)
     token = TURN_IMAGE_STATE.set(state)
     try:
-        # 1) 同轮次 prepare_model_messages 多次调用只编码一次
+        # 1) 同轮次 encode_model_messages 多次调用只编码一次
         msgs = [HumanMessage(content=[{"type": "text", "text": "分析"}, {
             "type": "image", "url": "/slide.png", "mime_type": "image/png", "extras": {
                 "attachment_id": "a1", "filename": "slide.png", "stored": "slide.png",
                 "kind": "image", "mime": "image/png", "sha256": sha,
             },
         }])]
-        await prepare_model_messages(msgs, workspace_root=ws, cfg=settings, allow_images=True)
-        await prepare_model_messages(msgs, workspace_root=ws, cfg=settings, allow_images=True)
+        await encode_model_messages(msgs, workspace_root=ws, cfg=settings)
+        await encode_model_messages(msgs, workspace_root=ws, cfg=settings)
         assert encode_calls == 1
         with pytest.raises(ValueError, match="SHA-256"):
             att_storage.load_image_data_url(img, sha256="0" * 64, cache=state)
@@ -238,13 +239,13 @@ async def test_pure_text_turn_skips_image_encoding_and_vision_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """普通纯文本请求不触发图片编码、能力查询或视觉模型调用。"""
-    from app.chat.agent.tutor import TutorAgent
-    from app.chat.workspace import build_backend
-    from app.chat.schemas import RunResult
+    from app.agent.tutor import TutorAgent
+    from app.agent.backend import build_backend
+    from app.agent.contracts import RunResult
     from tests.test_context_compaction import BoundModel
 
     loader = Mock(side_effect=AssertionError("纯文本请求不应调用视觉客户端"))
-    monkeypatch.setattr("app.chat.tools.vision.get_vision_client", loader)
+    monkeypatch.setattr("app.agent.tools.vision.get_vision_client", loader)
 
     skills = tmp_path / "skills"
     skills.mkdir()
@@ -254,7 +255,7 @@ async def test_pure_text_turn_skips_image_encoding_and_vision_calls(
         """通过实际客户端创建入口提供离线模型。"""
         return BoundModel(responses=[AIMessage(content="纯文本回答")])
 
-    monkeypatch.setattr("app.chat.agent.tutor.build_chat_model", build_model)
+    monkeypatch.setattr("app.agent.tutor.build_chat_model", build_model)
     agent = TutorAgent(cfg=replace(settings, skills_dir=skills))
     result = RunResult()
     async for _ in agent.stream_run([HumanMessage(content='解释牛顿第二定律')], result, principal=principal):
@@ -268,9 +269,9 @@ async def test_review_virtual_paths_cannot_read_other_users(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str,
 ) -> None:
     """视觉工具复用现有工作区路径边界，拒绝穿越及符号链接越界。"""
-    from app.chat.messages import TURN_IMAGE_STATE, TurnImageState
+    from app.agent.messages import TURN_IMAGE_STATE, TurnImageState
     from langchain_core.tools import ToolException
-    from app.chat.tools.vision import review
+    from app.agent.tools.vision import review
     workspace = tmp_path / "session"
     workspace.mkdir()
     outside = tmp_path / "other-user" / "image.png"
@@ -278,7 +279,7 @@ async def test_review_virtual_paths_cannot_read_other_users(
     outside.write_bytes(_make_png_bytes())
     (workspace / "link.png").symlink_to(outside)
     client = Mock(side_effect=AssertionError("不应发出视觉请求"))
-    monkeypatch.setattr("app.chat.tools.vision.get_vision_client", client)
+    monkeypatch.setattr("app.agent.tools.vision.get_vision_client", client)
     token = TURN_IMAGE_STATE.set(TurnImageState(workspace_dir=workspace))
     try:
         with pytest.raises(ToolException, match="无法读取"):

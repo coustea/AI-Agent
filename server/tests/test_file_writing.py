@@ -18,13 +18,15 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
-from app.chat.agent.tutor import TutorAgent
-from app.chat.messages import dump_messages, load_messages
-from app.chat.middleware.filesystem import WorkspaceFilesystemMiddleware
-from app.chat.middleware.tool_guard import ToolGuardMiddleware, check_command
-from app.chat.middleware.tool_result import build_tool_error_middleware
-from app.chat.schemas import RunResult
-from app.chat.workspace import ChatPrincipal, build_backend
+from app.agent.tutor import TutorAgent
+from app.agent.messages import dump_messages, load_messages
+from app.agent.middleware.filesystem import WorkspaceFilesystemMiddleware
+from app.agent.middleware.tool_guard import FileMutationMiddleware, check_command
+from langchain.agents.middleware import ToolErrorMiddleware
+from app.agent.middleware.tool_result import format_tool_error
+from app.agent.contracts import RunResult
+from app.agent.contracts import ChatPrincipal
+from app.agent.backend import build_backend
 from app.config import settings
 
 
@@ -55,8 +57,8 @@ async def run_tools(
 ) -> list[ToolMessage]:
     """经由原生 Schema、权限、冲突保护和文件工具执行测试决策。"""
     graph = create_agent(FileModel(responses=[*calls, AIMessage(content="完成")]), middleware=[
-        build_tool_error_middleware(), filesystem(backend, role),
-        ToolGuardMiddleware(backend=backend, file_locks={} if locks is None else locks),
+        ToolErrorMiddleware(on_error=format_tool_error), filesystem(backend, role),
+        FileMutationMiddleware(backend=backend, file_locks={} if locks is None else locks),
     ])
     output = await graph.ainvoke({"messages": [HumanMessage(content="操作文件")]})
     return [m for m in output["messages"] if isinstance(m, ToolMessage)]
@@ -183,7 +185,7 @@ async def test_production_agents_write_and_edit(backend: CompositeBackend, deleg
     if delegate:
         responses = [call("task", {"subagent_type": "worker", "description": "编写局部文件"}, "task"), *responses, AIMessage(content="验收完成")]
     cfg = replace(settings, skills_dir=backend.routes["/skills/"].cwd)
-    with patch("app.chat.agent.tutor.build_chat_model", return_value=FileModel(responses=responses)):
+    with patch("app.agent.tutor.build_chat_model", return_value=FileModel(responses=responses)):
         agent = TutorAgent(cfg=cfg)
     principal = ChatPrincipal("u", "c", backend.default.cwd, backend.routes["/memory/"].cwd)
     result = RunResult()
@@ -271,7 +273,7 @@ async def test_native_binary_archive_rehydrates_model_input(backend: CompositeBa
     from PIL import Image
     from langchain.agents.middleware import AgentMiddleware
     from langchain.agents.middleware.types import ModelRequest, ModelResponse
-    from app.chat.messages import prepare_model_messages
+    from app.agent.messages import encode_model_messages
     from app.config import settings
     captured: list[ModelRequest] = []
 
@@ -280,9 +282,9 @@ async def test_native_binary_archive_rehydrates_model_input(backend: CompositeBa
 
         async def awrap_model_call(self, request: ModelRequest, handler: Any) -> ModelResponse:
             """捕获生产请求边界实际展开后的图片块。"""
-            prepared = request.override(messages=await prepare_model_messages(
+            prepared = request.override(messages=await encode_model_messages(
                 request.messages, workspace_root=backend.default.cwd,
-                cfg=settings, allow_images=True,
+                cfg=settings,
             ))
             captured.append(prepared)
             return await handler(prepared)
