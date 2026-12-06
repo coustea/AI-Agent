@@ -1,3 +1,5 @@
+// proxy.go 负责校验上游 URL、改写代理请求、注入供应商认证并处理流式响应和传输错误。
+
 package relay
 
 import (
@@ -10,16 +12,20 @@ import (
 	"strings"
 
 	"github.com/coustea/ModelGate/internal/config"
+	"github.com/coustea/ModelGate/internal/logger"
 	"go.uber.org/zap"
 )
 
+// newProxy 为指定供应商构建支持普通 JSON 和 SSE 响应的反向代理。
+// 代理统一改写上游路径与请求头；客户端取消直接结束，其他上游请求错误返回 502。
 func newProxy(name string, cfg config.Provider) (*httputil.ReverseProxy, error) {
+	// 启动时拼好完整对话接口地址，避免每次请求重复解析供应商配置。
 	target, err := chatCompletionsURL(cfg.BaseURL)
 	if err != nil {
 		return nil, err
 	}
-	logger := zap.L().With(zap.String("provider", name))
-	proxyLog, err := zap.NewStdLogAt(logger, zap.ErrorLevel)
+	// 代理内部的响应复制错误使用标准库日志接口，此出口固定附带供应商名称。
+	proxyLog, err := zap.NewStdLogAt(zap.L().With(zap.String("provider", name)), zap.ErrorLevel)
 	if err != nil {
 		return nil, fmt.Errorf("configure proxy error log: %w", err)
 	}
@@ -29,6 +35,7 @@ func newProxy(name string, cfg config.Provider) (*httputil.ReverseProxy, error) 
 		// 立即刷新上游数据，让客户端在生成结束前就能收到 SSE 事件。
 		FlushInterval: -1,
 		Rewrite: func(r *httputil.ProxyRequest) {
+			// 只改写发往上游的请求，客户端原请求仍供访问日志和取消信号传递使用。
 			r.SetURL(target)
 			// SetURL 会拼上网关路由，这里只保留供应商接口路径和客户端查询参数。
 			r.Out.URL.Path = target.Path
@@ -38,16 +45,21 @@ func newProxy(name string, cfg config.Provider) (*httputil.ReverseProxy, error) 
 			r.Out.Header = make(http.Header)
 			r.Out.Header.Set("Content-Type", "application/json")
 			r.Out.Header.Set("Accept", "application/json, text/event-stream")
+			// 请求体不做解压或重新编码，因此必须保留原有的内容编码说明。
 			if encoding := r.In.Header.Get("Content-Encoding"); encoding != "" {
 				r.Out.Header.Set("Content-Encoding", encoding)
 			}
+			// 上游认证只使用服务端保存的密钥，客户端提供的认证头不会被沿用。
 			if cfg.APIKey != "" {
 				r.Out.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 			}
 		},
+		// 写回响应前调整网关控制的响应头，状态码和响应体仍由代理透传。
 		ModifyResponse: disableSSEBuffering,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			requestLog := logger.With(
+			// 传输失败日志补充实际访问的上游目标，同时复用 Context 中的请求 ID。
+			requestLog := logger.FromContext(r.Context()).With(
+				zap.String("provider", name),
 				zap.String("upstream_host", r.URL.Host),
 				zap.String("upstream_path", r.URL.Path),
 				zap.Error(err),
@@ -59,6 +71,7 @@ func newProxy(name string, cfg config.Provider) (*httputil.ReverseProxy, error) 
 			}
 			requestLog.Error("upstream request failed", zap.String("method", r.Method))
 
+			// 此处处理传输错误并返回 502；上游正常返回的 4xx、5xx 不走这个分支。
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadGateway)
 			_ = json.NewEncoder(w).Encode(map[string]map[string]string{
@@ -71,7 +84,11 @@ func newProxy(name string, cfg config.Provider) (*httputil.ReverseProxy, error) 
 	}, nil
 }
 
+// disableSSEBuffering 移除上游请求 ID，并为 SSE 响应添加关闭下游代理缓冲的提示。
 func disableSSEBuffering(resp *http.Response) error {
+	// 请求 ID 由网关生成，避免上游响应头引入另一个 ID。
+	resp.Header.Del("X-Request-ID")
+	// 兼容 Content-Type 中的大小写及 charset 参数，仅对 SSE 响应添加关闭缓冲提示。
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.HasPrefix(contentType, "text/event-stream") {
 		// 提示下游 Nginx 关闭缓冲，及时传递每个事件。
@@ -80,17 +97,23 @@ func disableSSEBuffering(resp *http.Response) error {
 	return nil
 }
 
+// chatCompletionsURL 校验供应商 HTTP(S) 根地址并追加对话接口路径。
+// 根地址不得包含完整接口路径、内嵌认证、查询参数或片段。
 func chatCompletionsURL(baseURL string) (*url.URL, error) {
+	// 先清理配置值的首尾空白，再解析成可逐项校验的 URL。
 	target, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil {
 		return nil, fmt.Errorf("parse base_url: %w", err)
 	}
+	// 必须提供完整的 HTTP(S) 地址，相对路径和其他协议不能作为代理目标。
 	if target.Host == "" || (target.Scheme != "http" && target.Scheme != "https") {
 		return nil, fmt.Errorf("invalid provider base_url")
 	}
+	// 根地址只负责定位接口，认证由 APIKey 管理，查询参数由具体请求携带。
 	if target.User != nil || target.RawQuery != "" || target.Fragment != "" {
 		return nil, fmt.Errorf("base_url must not contain credentials, query or fragment")
 	}
+	// 保留 /v1、/api/v1 等供应商前缀，但拒绝完整接口路径，避免重复追加。
 	basePath := strings.TrimRight(target.Path, "/")
 	if strings.HasSuffix(basePath, "/chat/completions") {
 		return nil, fmt.Errorf("base_url must not include /chat/completions")
@@ -98,6 +121,7 @@ func chatCompletionsURL(baseURL string) (*url.URL, error) {
 
 	// 根地址也从 / 开始拼接，保证转发请求的路径以斜杠开头。
 	target.Path = path.Join("/", basePath, "chat/completions")
+	// 路径已经重新拼接，清除旧的转义路径，让 URL 根据新的 Path 生成编码。
 	target.RawPath = ""
 	return target, nil
 }

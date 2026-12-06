@@ -4,7 +4,7 @@ ModelGate 是一个用 Go 和 Gin 编写的模型网关。客户端通过同一�
 
 ## 快速开始
 
-安装 Go 1.26 或更高版本。仓库已包含 `config.yaml` 和 `provider.json`，克隆后即可在项目根目录启动网关。
+安装 Go 1.26 或更高版本，并启动 Redis（默认连接 `127.0.0.1:6379`）。仓库已包含 `config.yaml` 和 `provider.json`，在项目根目录启动网关。
 
 ```bash
 git clone https://gitee.com/cousteaLsj/model-gate.git
@@ -60,6 +60,7 @@ curl -sS -N http://127.0.0.1:9090/v1/chat/completions \
 | [config.yaml](config.yaml) | `app.server.host`、`port` | HTTP 监听地址和端口 |
 | [config.yaml](config.yaml) | `app.log.level`、`path` | 仓库配置为 `debug`，日志同时写入控制台和 `./logs/app.log` |
 | [config.yaml](config.yaml) | `app.log.max_size`、`max_backups`、`max_age`、`compress` | 单个日志文件上限（MB）、最多保留的旧文件数、保留天数和是否压缩 |
+| [config.yaml](config.yaml) | `database.redis.host`、`port`、`db`、`pool_size` | Redis 地址、数据库和连接池大小；`pool_size: 0` 使用客户端默认值，启动时检查连接 |
 | `provider.json` | `base_url`、`api_key` | 每个供应商的 API 根地址和密钥，格式见 [provider.example.json](provider.example.json) |
 
 例如，`base_url` 为 `https://integrate.api.nvidia.com/v1` 时，网关会将请求发往 `https://integrate.api.nvidia.com/v1/chat/completions`。根地址只接受 HTTP 或 HTTPS，请勿包含完整的对话接口路径、用户名密码、查询参数或片段。

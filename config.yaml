@@ -10,3 +10,11 @@ app:
     max_backups: 10 # 最多保存10份旧日志文件
     max_age: 30 # 旧日志保存30天
     compress: true  # 转轮后对日志进行压缩
+
+
+database:
+  redis:
+    host: "127.0.0.1"
+    port: 6379
+    db: 0
+    pool_size: 0
