@@ -93,9 +93,9 @@ Application startup is centered on `server/app/main.py`:
 
 ### API boundaries
 
-Route grouping (trust `server/app/main.py` and each domain `api.py`):
+Route grouping (trust `server/app/main.py` and `controllers/*.py`):
 - `/api/v1/auth/*` — register, login, profile (auth domain)
-- `/api/v1/*` chat routes under `server/app/chat/api.py`
+- `/api/v1/*` chat routes under `server/app/controllers/chat.py`
 - System: `/healthz`, `/readyz`
 
 Unified response envelope: success `{"code": 0, "message": "ok", "data": ...}`; failure `code` is HTTP status × 100. Except register/login and health checks, all endpoints require `Authorization: Bearer <JWT>`.
@@ -113,7 +113,7 @@ MySQL via `aiomysql`.
 `server/app/models.py` is the single source of truth for schema. `init_db()` runs `SQLModel.metadata.create_all` at startup — creates missing tables but never alters existing ones. After changing a column type or length, drop and recreate the database.
 
 MySQL-specific conventions:
-- Time columns use `UtcDateTime` (`server/app/infra/types.py`): stored as UTC `DATETIME(6)`, read back as aware UTC.
+- Time columns use `UtcDateTime` (`server/app/db.py`): stored as UTC `DATETIME(6)`, read back as aware UTC.
 - JSON columns use `sqlalchemy.JSON` and are not indexed — MySQL only indexes JSON through generated columns on a JSON path.
 - UUID primary keys are `String(36)` holding the standard hyphenated uuid string.
 - `pool_pre_ping` is intentionally off: SQLAlchemy's pymysql dialect calls `ping()` without arguments on PyMySQL >= 1.1, while aiomysql's async adapter requires the `reconnect` argument. `pool_recycle` handles stale connections instead.
@@ -124,13 +124,15 @@ Database session usage is intentionally split:
 - `get_session()` — FastAPI dependency injection for request handlers (`server/app/db.py`)
 - `session_scope()` — background tasks / manual async context manager with commit/rollback handling
 
-Auth resolution in `server/app/auth/security.py` depends on the request-scoped `AsyncSession` from `get_session()`. Avoid swapping auth dependencies over to `session_scope()`. Auth is JWT-based and checked against the `ActiveToken` whitelist table.
+JWT middleware validates the token and sets a request identity context. `server/app/security.py::get_current_user` reads that identity without querying the database. Business services use request-scoped sessions or background `session_scope()`.
 
 ### Shared backend conventions
 
 - API responses use the `ok`/`fail` helpers in `server/app/response.py`, producing the `{code, message, data}` envelope.
-- Prompt loading is centralized and warmed during app startup.
-- LLM access through the LLM singleton; uses OpenAI-compatible API.
+- Ordinary business uses `controllers/` → `services/` → `repositories/chat.py` / `models.py`; HTTP DTOs live in `schemas/`.
+- Independent `app/agent/` owns Tutor/Worker/Explorer, model clients, prompts, tools and context middleware. It does not import HTTP schemas or database/business modules.
+- Services prepare inputs, invoke Agent and persist events/results; middleware is explicitly assembled per Agent.
+- Upload storage lives in `attachments/storage.py`, input preparation in `services/inputs.py`, shared file/path operations in `workspace.py`, and model image encoding in `agent/images.py`.
 - Chat uploads and generated working files live under paths derived from `server/config.yaml`.
 - Python code: 4-space indent, type hints, snake_case modules, Google Python Style Guide.
 - Frontend `.tsx` files: React functional components with hooks, TypeScript.
@@ -141,9 +143,9 @@ Auth resolution in `server/app/auth/security.py` depends on the request-scoped `
 2. `server/README.md` — backend system libraries, configuration, startup, API & test commands
 3. `server/app/main.py` — FastAPI app construction, lifespan, router mounting
 4. `server/app/db.py` — database session dependencies
-5. `server/app/auth/security.py` — JWT auth resolution
-6. `server/app/chat/api.py` — chat SSE entrypoint
-7. `server/app/chat/service.py` — chat service orchestration
+5. `server/app/security.py` — JWT auth resolution
+6. `server/app/controllers/chat.py` — chat SSE entrypoint
+7. `server/app/services/chat.py` — chat service orchestration
 8. `server/app/response.py` — response envelope helpers
 9. `vite.config.ts` — frontend dev server, proxy, aliases
 10. `server/app/models.py` — database schema source of truth

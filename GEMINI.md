@@ -64,7 +64,7 @@ A comprehensive AI-powered learning platform leveraging Multi-Agent Systems (MAS
 - `server/app/main.py`: App initialization and route mounting.
 - `server/config.yaml`: Centralized configuration.
 - `server/app/infra/models.py`: Authoritative database schema definitions.
-- `server/app/chat/agent.py`: Core logic for the AI Tutor.
+- `server/app/agent/tutor.py`: Core logic for the AI Tutor.
 - `server/app/resource/service.py`: Orchestration of multi-agent resource generation.
 
 ### Frontend Entry Points

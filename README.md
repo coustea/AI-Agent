@@ -2,6 +2,8 @@
 
 Mentorly 是一个通用 AI 学习辅导系统：前端为 React 19 + TypeScript + Vite 单页应用，后端为 FastAPI + SQLModel + MySQL 异步服务。核心是 DeepAgents / LangGraph 驱动的 Tutor、Worker、Explorer 多智能体，支持 Skills、MCP、联网检索、文件与命令操作、视觉审核，并可把 PPT、文档、视频、图表等产物直接写入会话工作区。
 
+后端普通业务按 `controllers → services → repositories/models` 分层，HTTP 数据模型放在 `schemas`；推理、工具、中间件及上下文处理独立放在 `server/app/agent`。详细目录和职责见 [后端分层说明](server/README.md#后端分层与-agent-边界)。
+
 > **本文档聚焦 Agent 产物生成所需的外部依赖**：系统库、Python 包、Kokoro TTS 模型、HyperFrames 视频渲染 CLI 与浏览器。
 >
 > 所有依赖必须在**启动服务前**由部署者手动安装完成；Agent 在生成任务期间不安装依赖、不下载模型。请先自行安装 Python ≥3.13、uv、Node.js ≥22、git、curl、MySQL，再运行安装脚本。
