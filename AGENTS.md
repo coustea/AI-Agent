@@ -59,25 +59,26 @@ Frontend has no tests.
 ## Architecture
 
 ### Startup & Routing
-`server/app/main.py` (create_app → lifespan → install_routes). No `app_factory.py` or `lifecycle.py`.
+`server/app/main.py` directly registers `controllers` routers and owns lifespan and dependency assembly. No separate `routes.py`, `app_factory.py` or `lifecycle.py`.
 
-API prefixes (from `server/app/routes.py`):
-- `/api/v1/users` — auth
-- `/api/v1/ai/*` — chat, resource, path, dashboard, evaluation, quiz/quiz-bank/wrong-questions
+API prefixes (registered in `main.py`):
+- `/api/v1/auth/*` — register/login
+- `/api/v1/profile`, `/api/v1/learner-profile` — account/learner profile
+- `/api/v1/conversations`, `/api/v1/runs`, `/api/v1/attachments` — chat and files
 
-All responses use `HttpResponse` envelope: `{code, message, data}` (see `app/infra/response.py`).
+All responses use `{code, message, data}` via `app/response.py`, except native SSE/file transfers.
 
 ### Auth
-JWT + `ActiveToken` whitelist. `get_current_user` / `get_current_user_flexible` in `app/auth/security.py` inject the request-scoped `AsyncSession` directly — **never** use `session_scope()` inside auth deps (causes detached-User greenlet errors).
+`app/middleware/jwt.py` validates JWT and sets the request identity context; `app/security.py::get_current_user` reads it. Auth helpers do not query the database. Business operations use request-scoped `get_session()` or background `session_scope()` as appropriate.
 
 ### Database
 MySQL via `aiomysql`. Single source of truth:
-- `server/app/infra/models.py` — SQLModel definitions
+- `server/app/models.py` — SQLModel definitions
 
 `init_db()` runs `SQLModel.metadata.create_all` at startup, which creates missing tables but **never alters existing ones**. After changing a column type or length, drop and recreate the database.
 
 MySQL-specific conventions:
-- Time columns use `UtcDateTime` (`app/infra/types.py`) — stored as UTC `DATETIME(6)`, read back as aware UTC
+- Time columns use `UtcDateTime` (`app/db.py`) — stored as UTC `DATETIME(6)`, read back as aware UTC
 - JSON columns use `sqlalchemy.JSON`; they are **not indexed** (MySQL only indexes JSON via generated columns + JSON path)
 - UUID primary keys are `String(36)` holding the standard hyphenated uuid string
 - `pool_pre_ping` is intentionally disabled (SQLAlchemy 2.0.49 + aiomysql signature mismatch); `pool_recycle` covers stale connections
@@ -87,10 +88,14 @@ Session patterns:
 - `session_scope()` — context manager, auto-commit, for background tasks
 
 ### Configuration
-`server/config.yaml` only (no `.env`). Loaded by `app/config.py`. Key groups: `app`, `database`, `jwt`, `models`, `spark`, `search`, `paths`, `knowledge`, `memory`, `chat`.
+`server/config.yaml` only (no `.env`). Loaded by `app/config.py`. Key groups: `app`, `database`, `jwt`, `agent`, `search`, `chat`.
 
 ### Backend module pattern
-Each domain under `server/app/` follows `api.py` → `service.py` → schemas. The `infra/` module holds shared infrastructure: `database.py`, `models.py`, `llm.py`, `response.py`, `prompts/`, `logging.py`, `context.py`.
+Ordinary backend business follows `controllers/{auth,profile,chat}.py` → `services/{auth,profile,chat}.py` → `repositories/chat.py` / `models.py`. HTTP DTOs live in `schemas/`. Controllers own HTTP/SSE transport; services own business rules, authorization and transactions. Do not add pass-through repository classes for simple existing queries.
+
+`app/agent/` is independent: Tutor/Worker/Explorer, model client, prompts, tools, execution backends, stream events and context middleware. Its contracts live in `agent/contracts.py`. Agent code must not import controllers, services, HTTP schemas, repositories, ORM models or database sessions. Services prepare messages and authorized paths, invoke Agent, then persist results and events. Each Agent explicitly assembles its own middleware; do not extract shared assembly middleware.
+
+Upload parsing/storage lives in `attachments/storage.py`; ORM-based input preparation lives in `services/inputs.py`; shared path and file operations live in `workspace.py`. Model-request image encoding lives in `agent/images.py`. There are no compatibility packages under the removed `app/chat`, `app/auth` or `app/profile` paths.
 
 ## Commit Convention
 Short conventional prefixes: `feat:`, `fix:`, `refactor:`. Chinese or English summaries. Keep commits focused.
