@@ -19,9 +19,9 @@ from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app import db
-from app.chat.schemas import AgentEvent, RunResult
-from app.chat.service import ChatService
-from app.chat.workspace import ChatPrincipal
+from app.agent.contracts import AgentEvent, RunResult
+from app.services.chat import ChatService
+from app.agent.contracts import ChatPrincipal
 from app.config import settings
 from app.models import AgentRun, Attachment, Conversation, Message, RunEvent
 from tests.conftest import make_test_client

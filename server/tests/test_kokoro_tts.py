@@ -223,7 +223,8 @@ def test_cli_help_works_without_kokoro_installed() -> None:
 
 async def test_skill_script_runs_from_agent_workspace(tmp_path: Path) -> None:
     """从真实 Bash 工作区执行只读技能脚本，无需切换到后端目录。"""
-    from app.chat.workspace import ChatPrincipal, build_backend
+    from app.agent.contracts import ChatPrincipal
+    from app.agent.backend import build_backend
 
     backend = build_backend(ChatPrincipal('u', 'c', tmp_path / 'workspace', tmp_path / 'memory'), skills_dir=SERVER_DIR / '.agents/skills', shell_timeout=5, role='tutor')
     result = await backend.aexecute(

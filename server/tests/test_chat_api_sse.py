@@ -18,10 +18,12 @@ from loguru import logger
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.chat import repo
-from app.chat.schemas import RunResult, AgentEvent, SendRunReq
-from app.chat.service import ChatService, ConversationBusyError
-from app.chat.workspace import ChatPrincipal, build_backend
+from app.repositories import chat as repo
+from app.agent.contracts import RunResult, AgentEvent
+from app.schemas.chat import SendRunReq
+from app.services.chat import ChatService, ConversationBusyError
+from app.agent.contracts import ChatPrincipal
+from app.agent.backend import build_backend
 from app.config import settings
 from app.models import AgentRun, Conversation, Message, RunEvent
 from tests.conftest import make_test_client, run_to_end
@@ -55,28 +57,6 @@ class ScriptAgent:
             await backend.awrite("/output/demo.md", "# Demo\nHello Mentorly")
         if self.release is not None:
             await self.release.wait()
-        result.transcript.extend(
-            [
-                AIMessage(
-                    content="先生成文件",
-                    id="decision",
-                    additional_kwargs={"agent": "tutor"},
-                    tool_calls=[
-                        {
-                            "id": "c1",
-                            "name": "write_file",
-                            "args": {"file_path": "/output/demo.md", "content": "代码" * 500},
-                        }
-                    ],
-                ),
-                ToolMessage(
-                    content="已保存",
-                    name="write_file",
-                    tool_call_id="c1",
-                    additional_kwargs={"state": "completed"},
-                ),
-            ]
-        )
         yield "progress", {
             "type": "progress", "agent": "tutor", "phase": "tool", "name": "write_file",
             "call_id": "c1", "state": "running", "elapsed_ms": 0,
@@ -218,7 +198,9 @@ async def test_chat_full_sse_flow_and_workspace_download(
         assert agent.inputs[-1][-2].id == "native-final"
         async with AsyncSession(test_engine) as session:
             stored = await session.get(Conversation, conv)
-            assert stored.context_messages[-1]["data"]["response_metadata"] == {"native": True}
+            metadata = stored.context_messages[-1]["data"]["response_metadata"]
+        assert metadata["native"] is True
+        assert "_text_token_estimate" not in metadata  # Fake Agent 不执行模型输入计数。
         assert (
             await client.patch(url, headers=headers, json={"title": "新标题"})
         ).status_code == 200
@@ -389,7 +371,7 @@ async def test_profile_sync_failure_does_not_reclassify_committed_answer(
     log_messages: list[str],
 ) -> None:
     """对话提交后画像失败只记录独立错误，不把已保存消息标为失败。"""
-    from app.profile import service as profile
+    from app.services import profile as profile
 
     class Updating(ScriptAgent):
         """模拟 Agent 在对话中更新画像文件。"""
@@ -459,7 +441,7 @@ async def test_preparation_failure_keeps_existing_context_metrics(
     db_session: AsyncSession, test_engine: Any, temp_roots: tuple[Path, Path]
 ) -> None:
     """没有新的实际请求时，不用默认统计覆盖已有有效上下文。"""
-    from app.chat.messages import dump_messages
+    from app.agent.messages import dump_messages
 
     conv = await repo.create_conversation(db_session, "u", "统计保留")
     conv.context_messages = dump_messages([HumanMessage(content="上轮输入")])

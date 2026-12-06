@@ -16,11 +16,11 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.chat import repo
-from app.chat.attachments import storage as storage_mod
-from app.chat.attachments.pipeline import build_user_message
-from app.chat.attachments.storage import InvalidUploadError, get_attachment_path
-from app.chat.service import ChatService
+from app.repositories import chat as repo
+from app.attachments import storage as storage_mod
+from app.services.inputs import build_user_message
+from app.attachments.storage import InvalidUploadError, get_attachment_path
+from app.services.chat import ChatService
 from app.models import Attachment
 from app.config import settings
 from tests.conftest import make_test_client, run_to_end
@@ -127,7 +127,7 @@ async def test_dedup_restore_and_parse_cache(
         assert restored.text_length == len("已解析缓存")
     message = await build_user_message(
         [{"type": "text", "text": "读取"}, {"type": "file", "attachment_id": att.id}],
-        workspace_dir=ws / "u" / conv_id, attachments=[att], text_budget=4000,
+        workspace_dir=ws / "u" / conv_id, attachments={att.id: att}, text_budget=4000,
     )
     assert "/attachments/" + Path(att.stored).name in str(message.content)
     assert "已解析缓存" in str(message.content)
@@ -263,7 +263,7 @@ async def test_doc_converter_timeout_preserves_original_and_warning(
     assert response.extract_error and get_attachment_path(attachment, workspace).read_bytes() == data
     assert response.text_length == 0
     message = await build_user_message(
-        [{"type": "file", "attachment_id": attachment.id}], attachments=[attachment],
+        [{"type": "file", "attachment_id": attachment.id}], attachments={attachment.id: attachment},
         workspace_dir=workspace, text_budget=4000,
     )
     assert response.extract_error in str(message.content)
@@ -438,7 +438,7 @@ async def test_cancelled_upload_waits_for_disk_then_cleans_candidate(
     """取消上传先等待实际磁盘写入，再回滚清理，防止后台线程留下孤儿文件。"""
     import threading
 
-    from app.chat.attachments import storage
+    from app.attachments import storage
 
     started, release = threading.Event(), threading.Event()
     write = storage.write_atomic
@@ -499,7 +499,7 @@ def test_doc_converter_keeps_exit_code_and_stderr(tmp_path: Path, monkeypatch: p
     """DOC 转换失败保留可定位的退出码和 stderr，不暴露文档正文。"""
     import subprocess
 
-    from app.chat.attachments import storage
+    from app.attachments import storage
     from app.logger import error_reason
 
     def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:

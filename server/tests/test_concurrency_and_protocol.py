@@ -18,16 +18,13 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import ToolException
 from pydantic import Field
 
-from app.chat.agent import AgentRunContext
-from app.chat.agent.tutor import TutorAgent, build_tutor_agent
-from app.chat.middleware.tool_result import format_tool_error
-from app.chat.model import (
-    ModelOutputTruncatedError,
-    ModelProtocolError,
-    validate_model_response,
-)
-from app.chat.schemas import RunResult
-from app.chat.workspace import ChatPrincipal, build_backend
+from app.agent.contracts import AgentRunContext
+from app.agent.tutor import TutorAgent, build_tutor_agent
+from app.agent.middleware.tool_result import format_tool_error
+from app.agent.model import ModelOutputTruncatedError, ModelProtocolError, validate_model_response
+from app.agent.contracts import RunResult
+from app.agent.contracts import ChatPrincipal
+from app.agent.backend import build_backend
 from app.config import settings
 
 
@@ -116,7 +113,7 @@ async def test_tutor_issues_multiple_tasks_and_workers_overlap(tmp_path: Path) -
         return f"{name} 已并行执行"
 
     cfg = replace(settings, skills_dir=skills)
-    with patch("app.chat.agent.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
+    with patch("app.agent.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
         agent = TutorAgent(cfg=cfg)
     agent.mcp_tools = [rendezvous]
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
@@ -163,7 +160,7 @@ async def test_cancelling_the_run_cancels_every_subtask(tmp_path: Path) -> None:
         return f"{name} 未被取消"
 
     cfg = replace(settings, skills_dir=skills)
-    with patch("app.chat.agent.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
+    with patch("app.agent.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
         agent = TutorAgent(cfg=cfg)
     agent.mcp_tools = [rendezvous]
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
@@ -257,7 +254,7 @@ async def test_one_worker_failure_does_not_cancel_the_other(tmp_path: Path) -> N
         return "完成"
 
     cfg = replace(settings, skills_dir=skills)
-    with patch("app.chat.agent.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
+    with patch("app.agent.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
         agent = TutorAgent(cfg=cfg)
     agent.mcp_tools = [rendezvous]
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
@@ -292,9 +289,9 @@ async def test_build_tutor_agent_registers_tools_explicitly(tmp_path: Path) -> N
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     model = Model(responses=[AIMessage(content="完成")])
     cfg = replace(settings, skills_dir=skills)
-    with patch("app.chat.agent.tutor.build_chat_model", return_value=model):
+    with patch("app.agent.tutor.build_chat_model", return_value=model):
         agent = TutorAgent(cfg=cfg)
-    run_ctx = AgentRunContext(principal=principal, result=RunResult(), cfg=cfg)
+    run_ctx = AgentRunContext(principal=principal, cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
     names = {tool.name for tool in graph.nodes["tools"].bound.tools_by_name.values()}
     # 项目内置工具：联网检索与视觉审核按配置显式注册。
@@ -314,13 +311,13 @@ async def test_build_tutor_agent_registers_tools_explicitly(tmp_path: Path) -> N
     ],
 )
 async def test_relative_and_absolute_paths_resolve_to_the_same_file(
-    tmp_path: Path, first: str, second: str, blocked: bool, guard: ToolGuardMiddleware) -> None:
+    tmp_path: Path, first: str, second: str, blocked: bool, guard: FileMutationMiddleware) -> None:
     """同一响应对同一物理文件的两次修改被拒绝，相对路径不以进程 cwd 解析。"""
     from types import SimpleNamespace
 
     from langchain.agents.middleware.types import ToolCallRequest
 
-    from app.chat.middleware.tool_guard import ToolGuardMiddleware
+    from app.agent.middleware.tool_guard import FileMutationMiddleware
 
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     principal.workspace_dir.mkdir(parents=True)
@@ -349,8 +346,8 @@ async def test_snapshot_keeps_messages_created_after_summarization(tmp_path: Pat
     """摘要后产生的新工具结果与最终回答持续进入有效快照，不被摘要事件永久锁定。"""
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 
-    from app.chat.messages import dump_messages, load_messages, validate_messages
-    from app.chat.stream import stream_graph
+    from app.agent.messages import dump_messages, load_messages, validate_messages
+    from app.agent.stream import stream_graph
 
     class Model(FakeMessagesListChatModel):
         """允许绑定工具的离线模型。"""
@@ -387,7 +384,7 @@ async def test_snapshot_keeps_messages_created_after_summarization(tmp_path: Pat
         AIMessage(content="最终回答：已完成"),
     ])
     result = RunResult()
-    run_ctx = AgentRunContext(principal=principal, result=result, cfg=cfg)
+    run_ctx = AgentRunContext(principal=principal, cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
     async for _ in stream_graph(graph, history, result, principal=principal, cfg=cfg):
         pass

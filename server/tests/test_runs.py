@@ -19,9 +19,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.chat.schemas import RunResult, AgentEvent, SendRunReq
-from app.chat.service import AgentUnavailableError, ChatService, buffer_event
-from app.chat.workspace import ChatPrincipal, build_backend
+from app.agent.contracts import RunResult, AgentEvent
+from app.schemas.chat import SendRunReq
+from app.services.chat import AgentUnavailableError, ChatService, buffer_event
+from app.agent.contracts import ChatPrincipal
+from app.agent.backend import build_backend
 from app.config import settings
 from app.models import AgentRun, RunEvent
 from tests.conftest import make_test_client
@@ -47,9 +49,9 @@ class CommandAgent:
         self.calls += 1
         result.context_messages = list(messages)
         self.started.set()
-        from app.chat.agent.tutor import TutorAgent
+        from app.agent.tutor import TutorAgent
         from tests.test_file_writing import FileModel
-        with patch("app.chat.agent.tutor.build_chat_model", return_value=FileModel(responses=[
+        with patch("app.agent.tutor.build_chat_model", return_value=FileModel(responses=[
             AIMessage(content="", tool_calls=[{"id": "command", "name": "execute", "args": {"command": self.command}}]),
             AIMessage(content="已验证执行完成"),
         ])):
@@ -184,7 +186,7 @@ async def test_terminal_run_cannot_be_overwritten(
     test_engine: Any, temp_roots: tuple[Path, Path],
 ) -> None:
     """完成后的取消和重复收尾不能修改终态或追加矛盾事件。"""
-    from app.chat import repo
+    from app.repositories import chat as repo
 
     agent = ScriptAgent()
     agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
@@ -208,7 +210,7 @@ async def test_conversation_lock_refreshes_loaded_state(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """互斥查询使用 MySQL 行锁，并刷新会话中已经加载的身份映射。"""
-    from app.chat import repo
+    from app.repositories import chat as repo
 
     conversation = await repo.create_conversation(db_session, "u")
     await db_session.commit()
@@ -230,7 +232,7 @@ async def test_immediate_cancel_and_shutdown_release_queued_run(
     test_engine: Any, temp_roots: tuple[Path, Path],
 ) -> None:
     """任务尚未开始时停止也必须提交终态并释放唯一约束。"""
-    from app.chat import repo
+    from app.repositories import chat as repo
 
     agent = ScriptAgent()
     agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
@@ -254,7 +256,7 @@ async def test_shutdown_during_submission_does_not_start_a_late_task(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """提交事务期间发生服务关闭，持久化的运行必须中断且不能启动后台任务。"""
-    from app.chat import repo
+    from app.repositories import chat as repo
 
     agent = ScriptAgent()
     agent = agent
@@ -283,7 +285,7 @@ async def test_unrelated_integrity_error_is_not_reported_as_busy(
     db_session: AsyncSession, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """只有真实会话占用才能返回冲突，其余数据库约束错误必须保留根因。"""
-    from app.chat import repo
+    from app.repositories import chat as repo
 
     agent = ScriptAgent()
     agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])

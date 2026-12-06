@@ -22,12 +22,13 @@ from langchain.agents.middleware import ClearToolUsesEdit
 from langchain_core.exceptions import ContextOverflowError, ModelConnectionError
 from langchain_core.messages import BaseMessage, AIMessage, HumanMessage, ToolMessage
 
-from app.chat.agent.tutor import TutorAgent
-from app.chat.messages import validate_messages
-from app.chat.middleware.tokens import count_context_tokens
-from app.chat.schemas import RunResult
-from app.chat.tools import vision as vision_tools
-from app.chat.workspace import ChatPrincipal, build_backend
+from app.agent.tutor import TutorAgent
+from app.agent.messages import validate_messages
+from app.agent.tokens import count_context_tokens
+from app.agent.contracts import RunResult
+from app.agent.tools import vision as vision_tools
+from app.agent.contracts import ChatPrincipal
+from app.agent.backend import build_backend
 from app.config import VisionSettings, settings
 from tests.test_context_compaction import BoundModel
 
@@ -50,7 +51,7 @@ async def test_text_agent_analyzes_image_only_through_review(
         vision=VisionSettings(base_url="http://127.0.0.1:1/v1", api_key="test", model="test"),
     ))
     cfg = replace(cfg, agent=replace(cfg.agent, llm=replace(cfg.agent.llm, image_inputs=False)))
-    with patch("app.chat.agent.tutor.build_chat_model", return_value=BoundModel(responses=[
+    with patch("app.agent.tutor.build_chat_model", return_value=BoundModel(responses=[
         AIMessage(content="", tool_calls=[{
             "id": "look", "name": "review", "args": {"image_url": "/image.png", "prompt": "分析报错"},
         }]),
@@ -81,13 +82,13 @@ async def test_text_agent_analyzes_image_only_through_review(
 
 async def test_explorer_archives_large_results_without_granting_write_tools(tmp_path: Path) -> None:
     """只读 Explorer 的大检索结果可归档，模型仍无法调用文件修改或命令工具。"""
-    from app.chat.agent import AgentRunContext
-    from app.chat.agent.explorer import build_explorer_agent
-    from app.chat.middleware.filesystem import WorkspaceFilesystemMiddleware
+    from app.agent.contracts import AgentRunContext
+    from app.agent.explorer import build_explorer_agent
+    from app.agent.middleware.filesystem import WorkspaceFilesystemMiddleware
 
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     backend = build_backend(principal, skills_dir=tmp_path / 'skills', shell_timeout=2, role='tutor')
-    spec = build_explorer_agent(BoundModel(responses=[]), AgentRunContext(principal, RunResult(), settings))
+    spec = build_explorer_agent(BoundModel(responses=[]), AgentRunContext(principal, settings))
     filesystem = next(item for item in spec["middleware"] if isinstance(item, WorkspaceFilesystemMiddleware))
     original = ToolMessage(content="大检索结果" * 10000, tool_call_id="large", name="grep")
     result = await filesystem._aintercept_large_tool_result(original)
@@ -146,7 +147,7 @@ async def test_failure_keeps_known_usage_and_complete_tool_checkpoint(tmp_path: 
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     cfg = replace(settings, skills_dir=skills, agent=replace(settings.agent, execution=replace(settings.agent.execution, model_retries=0)))
-    with patch("app.chat.agent.tutor.build_chat_model", return_value=Model(messages=responses())):
+    with patch("app.agent.tutor.build_chat_model", return_value=Model(messages=responses())):
         agent = TutorAgent(cfg=cfg)
     result = RunResult()
     with pytest.raises(ModelConnectionError):
@@ -171,7 +172,7 @@ async def test_irreducible_current_user_is_rejected_without_truncation(tmp_path:
         llm=replace(settings.agent.llm, max_output_tokens=512),
     ))
     current = HumanMessage(content="不可删除的用户条件" * 10000)
-    with patch("app.chat.agent.tutor.build_chat_model", return_value=BoundModel(responses=[AIMessage(content="摘要")])):
+    with patch("app.agent.tutor.build_chat_model", return_value=BoundModel(responses=[AIMessage(content="摘要")])):
         agent = TutorAgent(cfg=cfg)
     with pytest.raises(ContextOverflowError):
         async for _ in agent.stream_run([current], RunResult(), principal=principal):
@@ -224,7 +225,7 @@ subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
         AIMessage(content="", tool_calls=[{"id": "run", "name": "execute", "args": {"command": shlex.quote(sys.executable) + " generate.py"}}]),
         AIMessage(content="代码、文档、幻灯片和视频已生成"),
     ]
-    with patch("app.chat.agent.tutor.build_chat_model", return_value=BoundModel(responses=responses)):
+    with patch("app.agent.tutor.build_chat_model", return_value=BoundModel(responses=responses)):
         agent = TutorAgent(cfg=replace(settings, skills_dir=skills))
     result = RunResult()
     async for _ in agent.stream_run([HumanMessage(content='生成测试产物')], result, principal=principal):
@@ -232,7 +233,7 @@ subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
     from docx import Document
     from pptx import Presentation
     output = principal.workspace_dir / "output"
-    assert all(m.artifact["exit_code"] == 0 for m in result.transcript if isinstance(m, ToolMessage) and m.name == "execute")
+    assert all(m.artifact["exit_code"] == 0 for m in result.context_messages if isinstance(m, ToolMessage) and m.name == "execute")
     assert "三次握手" in Document(output / "lesson.docx").paragraphs[0].text
     assert len(Presentation(output / "lesson.pptx").slides) == 1
     verify = await backend.aexecute(shlex.quote(sys.executable) + " output/module_b.py")
@@ -248,7 +249,7 @@ async def test_failed_run_persists_known_usage_in_sse_and_message_history(
 ) -> None:
     """HTTP 失败终态与重新加载历史均保留已知消耗，并标明统计不完整。"""
     from collections.abc import AsyncIterator
-    from app.chat.schemas import AgentEvent
+    from app.agent.contracts import AgentEvent
     from deepagents.backends import CompositeBackend
     from tests.conftest import make_test_client
     from tests.test_chat_api_sse import ScriptAgent, login, parse_sse
@@ -287,9 +288,9 @@ async def test_failed_run_persists_known_usage_in_sse_and_message_history(
 
 async def test_summary_usage_is_counted_with_main_usage(tmp_path: Path) -> None:
     """官方摘要子图与主请求通过同一无状态上报接口记录 usage，各自真实消耗只累计一次。"""
-    from app.chat.agent import AgentRunContext
-    from app.chat.agent.tutor import build_tutor_agent
-    from app.chat.stream import stream_graph
+    from app.agent.contracts import AgentRunContext
+    from app.agent.tutor import build_tutor_agent
+    from app.agent.stream import stream_graph
 
     skills = tmp_path / "skills"
     skills.mkdir()
@@ -308,7 +309,7 @@ async def test_summary_usage_is_counted_with_main_usage(tmp_path: Path) -> None:
     history = [HumanMessage(content="重要旧约束" * 2000), AIMessage(content="已确认"),
                HumanMessage(content="后续资料" * 2000), AIMessage(content="已读取"), HumanMessage(content="继续")]
     result = RunResult()
-    run_ctx = AgentRunContext(principal=principal, result=result, cfg=cfg)
+    run_ctx = AgentRunContext(principal=principal, cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
     async for _ in stream_graph(graph, history, result, principal=principal, cfg=cfg):
         pass
@@ -325,8 +326,8 @@ async def test_service_saves_completed_checkpoint_before_next_model_finishes(
     """工具执行完成后，数据库已保存上一阶段完整工具消息组，支持进程中断恢复。"""
     from collections.abc import AsyncIterator
     from sqlmodel.ext.asyncio.session import AsyncSession
-    from app.chat.messages import load_messages
-    from app.chat.schemas import AgentEvent
+    from app.agent.messages import load_messages
+    from app.agent.contracts import AgentEvent
     from app.models import Conversation
     from tests.conftest import make_test_client
     from tests.test_chat_api_sse import ScriptAgent, login

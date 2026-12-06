@@ -8,13 +8,8 @@ from typing import Any
 import pytest
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.chat import repo
-from app.chat.workspace import (
-    MAX_OUTPUT_BYTES,
-    UnsafePathError,
-    list_output_files,
-    resolve_output_file,
-)
+from app.repositories import chat as repo
+from app.workspace import MAX_OUTPUT_BYTES, UnsafePathError, list_output_files, resolve_output_file
 from tests.conftest import make_test_client
 from tests.test_chat_api_sse import ScriptAgent, login
 
