@@ -66,8 +66,8 @@ export function ContextUsageBadge({
       <DropdownMenuTrigger asChild>
         <button
           type="button"
-          aria-label={`当前上下文 ${formatTokenCount(safeTokens)} / ${formatTokenCount(windowSize)} (${pctText})`}
-          title="查看上下文大小与构成"
+          aria-label={`文本上下文估算 ${formatTokenCount(safeTokens)} / ${formatTokenCount(windowSize)} (${pctText})`}
+          title="查看文本上下文估算与构成"
           className={cn(
             "inline-flex h-8 items-center gap-1.5 rounded-lg px-2 font-mono text-[11.5px] tabular-nums transition-colors hover:bg-muted",
             isDanger
@@ -115,7 +115,7 @@ export function ContextUsageBadge({
 
       <DropdownMenuContent align="end" className="w-72 p-3">
         <div className="flex items-baseline justify-between gap-2">
-          <span className="text-xs font-medium text-foreground">上下文占用</span>
+          <span className="text-xs font-medium text-foreground">文本上下文估算</span>
           <span
             className={cn(
               "font-mono text-xs font-medium tabular-nums",
@@ -192,7 +192,7 @@ export function ContextUsageBadge({
           </div>
         ) : (
           <p className="mt-2.5 text-[11px] leading-relaxed text-muted-foreground">
-            发送消息后将实时展示当前上下文大小与构成。
+            发送消息后将实时展示文本上下文估算大小与构成。
           </p>
         )}
 
