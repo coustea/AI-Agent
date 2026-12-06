@@ -12,9 +12,9 @@ from loguru import logger
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app.auth.security import AuthError, current_user_ctx, decode_token
 from app.logger import error_reason, log_exception
 from app.response import fail
+from app.security import AuthError, current_user_ctx, decode_token
 
 _PUBLIC_PATHS = frozenset({"/healthz", "/readyz", "/api/v1/auth/register", "/api/v1/auth/login"})
 
