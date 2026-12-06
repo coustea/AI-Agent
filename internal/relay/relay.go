@@ -7,45 +7,45 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 
-	"github.com/coustea/ModelGate/internal/provider"
+	"github.com/coustea/ModelGate/internal/config"
 )
 
-// Relay 管理所有供应商代理。
 type Relay struct {
-	providers map[string]*httputil.ReverseProxy
+	proxies map[string]*httputil.ReverseProxy
 }
 
-// New 初始化所有供应商代理。
-func New(
-	cfg map[string]provider.Provider,
-	transport http.RoundTripper,
-) (*Relay, error) {
-	if len(cfg) == 0 {
-		return nil, fmt.Errorf("no providers configured")
-	}
-
-	providers := make(map[string]*httputil.ReverseProxy, len(cfg))
-
-	for name, item := range cfg {
-		proxy, err := provider.NewProxy(item, transport)
+func New(providers map[string]config.Provider) (*Relay, error) {
+	// 启动时为每个供应商建立代理，处理请求时只查表。
+	proxies := make(map[string]*httputil.ReverseProxy, len(providers))
+	for name, cfg := range providers {
+		proxy, err := newProxy(name, cfg)
 		if err != nil {
 			return nil, fmt.Errorf("provider %s: %w", name, err)
 		}
 
-		providers[name] = proxy
+		proxies[name] = proxy
+
+		zap.L().Info(
+			"provider proxy initialized",
+			zap.String("provider", name),
+			zap.String("base_url", cfg.BaseURL),
+		)
 	}
 
-	return &Relay{
-		providers: providers,
-	}, nil
+	return &Relay{proxies: proxies}, nil
 }
 
-// ChatCompletions 根据 X-Provider 选择上游供应商。
 func (r *Relay) ChatCompletions(c *gin.Context) {
 	name := strings.TrimSpace(c.GetHeader("X-Provider"))
 
 	if name == "" {
+		zap.L().Warn(
+			"missing X-Provider header",
+			zap.String("client_ip", c.ClientIP()),
+		)
+
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error": gin.H{
 				"message": "X-Provider header is required",
@@ -55,8 +55,14 @@ func (r *Relay) ChatCompletions(c *gin.Context) {
 		return
 	}
 
-	proxy, ok := r.providers[name]
+	proxy, ok := r.proxies[name]
 	if !ok {
+		zap.L().Warn(
+			"provider not found",
+			zap.String("provider", name),
+			zap.String("client_ip", c.ClientIP()),
+		)
+
 		c.JSON(http.StatusNotFound, gin.H{
 			"error": gin.H{
 				"message": "provider not found",
@@ -66,6 +72,12 @@ func (r *Relay) ChatCompletions(c *gin.Context) {
 		return
 	}
 
-	// 不修改请求体，直接转发。
+	zap.L().Debug(
+		"relay request",
+		zap.String("provider", name),
+		zap.String("client_ip", c.ClientIP()),
+	)
+
+	// 传入原始请求，让客户端断开连接时也能取消上游请求。
 	proxy.ServeHTTP(c.Writer, c.Request)
 }

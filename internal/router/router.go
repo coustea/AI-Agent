@@ -5,20 +5,20 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/coustea/ModelGate/internal/middleware"
 	"github.com/coustea/ModelGate/internal/relay"
 )
 
 func New(r *relay.Relay) *gin.Engine {
 	engine := gin.New()
+	_ = engine.SetTrustedProxies(nil)
+	// 访问日志包住 Recovery，才能记录 panic 恢复后的最终状态码。
+	engine.Use(middleware.HTTPLog, middleware.Recovery)
 
-	// 健康检查。
 	engine.GET("/health", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{
-			"status": "ok",
-		})
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 
-	// 固定 OpenAI API 地址。
 	engine.POST("/v1/chat/completions", r.ChatCompletions)
 
 	return engine

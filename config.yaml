@@ -1,6 +1,12 @@
-
 app:
   server:
     host: "127.0.0.1"
     port: 9090
-    timeout: 30
+
+  log:
+    level: debug
+    path: ./logs/app.log
+    max_size: 100  # 达到100MB时进行切割
+    max_backups: 10 # 最多保存10份旧日志文件
+    max_age: 30 # 旧日志保存30天
+    compress: true  # 转轮后对日志进行压缩

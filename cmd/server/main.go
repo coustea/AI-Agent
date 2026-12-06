@@ -1,64 +1,48 @@
 package main
 
 import (
-	"log"
 	"net"
-	"net/http"
 	"strconv"
-	"time"
 
 	"github.com/coustea/ModelGate/internal/config"
-	"github.com/coustea/ModelGate/internal/provider"
+	"github.com/coustea/ModelGate/internal/logger"
 	"github.com/coustea/ModelGate/internal/relay"
 	"github.com/coustea/ModelGate/internal/router"
+	"go.uber.org/zap"
 )
 
 func main() {
-	// 加载系统配置。
+	// 配置加载失败时也通过 Zap 记录到 stderr。
+	logger.InitBootstrap()
+	defer func() { _ = zap.L().Sync() }()
+
 	cfg, err := config.Load("config.yaml")
 	if err != nil {
-		log.Fatal(err)
+		zap.L().Fatal("load config failed", zap.Error(err))
 	}
 
-	// 加载供应商配置。
-	providers, err := provider.Load("provider.json")
+	if err := logger.Init(cfg.App.Logger); err != nil {
+		zap.L().Fatal("initialize logger failed", zap.Error(err))
+	}
+
+	providers, err := config.LoadProviders("provider.json")
 	if err != nil {
-		log.Fatal(err)
+		zap.L().Fatal("load providers failed", zap.Error(err))
 	}
 
-	serverConfig := cfg.App.Server
-	timeout := time.Duration(serverConfig.Timeout) * time.Second
-
-	// HTTP Transport。
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-
-	// 初始化 Relay。
-	relayService, err := relay.New(providers, transport)
+	relayService, err := relay.New(providers)
 	if err != nil {
-		log.Fatal(err)
+		zap.L().Fatal("initialize relay failed", zap.Error(err))
 	}
 
-	// 初始化 Gin。
 	engine := router.New(relayService)
 
-	// 构建监听地址。
-	address := net.JoinHostPort(
-		serverConfig.Host,
-		strconv.Itoa(serverConfig.Port),
-	)
+	server := cfg.App.Server
+	address := net.JoinHostPort(server.Host, strconv.Itoa(server.Port))
 
-	// HTTP Server。
-	server := &http.Server{
-		Addr:        address,
-		Handler:     engine,
-		ReadTimeout: timeout,
-		IdleTimeout: timeout,
-	}
+	zap.L().Info("ModelGate listening", zap.String("address", address))
 
-	log.Printf("ModelGate listening on %s", address)
-
-	if err := server.ListenAndServe(); err != nil &&
-		err != http.ErrServerClosed {
-		log.Fatal(err)
+	if err := engine.Run(address); err != nil {
+		zap.L().Fatal("gin server stopped", zap.Error(err))
 	}
 }
