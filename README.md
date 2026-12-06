@@ -4,19 +4,11 @@ ModelGate 是一个用 Go 和 Gin 编写的模型网关。客户端通过同一�
 
 ## 快速开始
 
-准备 Go 1.26 或更高版本。首次克隆后，在项目根目录创建本地供应商配置：
+安装 Go 1.26 或更高版本。仓库已包含 `config.yaml` 和 `provider.json`，克隆后即可在项目根目录启动网关。
 
 ```bash
 git clone https://gitee.com/cousteaLsj/model-gate.git
 cd model-gate
-cp provider.example.json provider.json
-```
-
-打开 `provider.json`，在 `nvidia.api_key` 中填入自己的供应商密钥。也可以替换供应商名称和 API 根地址，连接其他兼容服务。`provider.json` 已加入 Git 忽略规则。
-
-在同一目录启动网关：
-
-```bash
 go run ./cmd/server
 ```
 

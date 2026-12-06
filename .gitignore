@@ -7,9 +7,6 @@
 *.log
 /logs/
 
-# 本地供应商密钥
-/provider.json
-
 # IDE
 .idea/
 .vscode/
