@@ -19,24 +19,24 @@ try:
     from app.config import settings
 
     setup_logger(settings.logs_dir, settings.logging)
-    from app.auth.api import router as auth_router
-    from app.auth.security import AuthError
-    from app.chat import repo as chat_repo
-    from app.chat.agent.tutor import TutorAgent
-    from app.chat.api import router as chat_router
-    from app.chat.attachments.storage import InvalidUploadError
-    from app.chat.tools.mcp import load_mcp_tools
-    from app.chat.service import (
+    from app.agent.tools.mcp import load_mcp_tools
+    from app.agent.tutor import TutorAgent
+    from app.attachments.storage import InvalidUploadError
+    from app.controllers.auth import router as auth_router
+    from app.controllers.chat import router as chat_router
+    from app.controllers.profile import router as profile_router
+    from app.db import check_db_ready, close_db, init_db
+    from app.middleware.jwt import JWTAuthMiddleware
+    from app.repositories import chat as chat_repo
+    from app.response import fail, ok
+    from app.security import AuthError
+    from app.services.chat import (
         AgentUnavailableError,
         ChatService,
         ConversationBusyError,
         EmptyQuestionError,
         RegenerateUnavailableError,
     )
-    from app.db import check_db_ready, close_db, init_db
-    from app.middleware.jwt import JWTAuthMiddleware
-    from app.profile.api import router as profile_router
-    from app.response import fail, ok
 except Exception as exc:
     log_exception(exc, "应用装配失败；原因：{}", error_reason(exc))
     logger.complete()
