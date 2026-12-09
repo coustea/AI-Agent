@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
-from sqlalchemy import delete
+from sqlalchemy import case, delete, func, or_
+from sqlalchemy.orm import defer
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.db import utcnow
-from app.models import AgentRun, Attachment, Conversation, Message
+from app.core.database import utcnow
+from app.models import (
+    AgentRun,
+    Attachment,
+    AttachmentAnalysis,
+    AttachmentAnalysisItem,
+    Conversation,
+    Message,
+    MessageAttachment,
+)
 
 ROLE_USER = "user"
 ROLE_ASSISTANT = "assistant"
@@ -33,8 +43,32 @@ async def create_conversation(session: AsyncSession, user_id: str, title: str = 
     return conversation
 
 
+async def assert_conversation_access(
+    session: AsyncSession,
+    conversation_id: str,
+    user_id: str,
+) -> None:
+    """仅查询主键列校验未软删除会话的用户归属，不读取 context_messages 与 input_context 快照。"""
+    statement = (
+        select(Conversation.id)
+        .where(
+            Conversation.id == conversation_id,
+            Conversation.user_id == user_id,
+            col(Conversation.deleted_at).is_(None),
+        )
+        .limit(1)
+    )
+    if (await session.exec(statement)).first() is None:
+        raise ConversationNotFoundError("会话不存在")
+
+
 async def get_conversation(
-    session: AsyncSession, conversation_id: str, user_id: str, *, lock: bool = False,
+    session: AsyncSession,
+    conversation_id: str,
+    user_id: str,
+    *,
+    lock: bool = False,
+    include_snapshots: bool = True,
 ) -> Conversation:
     """按 ID 与归属用户查询未软删除的会话；不存在或无权访问时抛出 `ConversationNotFoundError`。"""
     statement = select(Conversation).where(
@@ -42,6 +76,11 @@ async def get_conversation(
         Conversation.user_id == user_id,
         col(Conversation.deleted_at).is_(None),
     )
+    if not include_snapshots:
+        statement = statement.options(
+            defer(Conversation.context_messages),
+            defer(Conversation.input_context),
+        )
     if lock:
         statement = statement.with_for_update().execution_options(populate_existing=True)
     conversation = (await session.exec(statement)).first()
@@ -53,7 +92,7 @@ async def get_conversation(
 async def list_conversations(
     session: AsyncSession, user_id: str, limit: int = 50
 ) -> list[Conversation]:
-    """按最近活跃时间倒序列出当前用户的有效会话。
+    """按最近活跃时间倒序列出当前用户的有效会话（跳过大体积上下文快照列）。
 
     Args:
         session: 当前数据库会话。
@@ -65,6 +104,10 @@ async def list_conversations(
     """
     statement = (
         select(Conversation)
+        .options(
+            defer(Conversation.context_messages),
+            defer(Conversation.input_context),
+        )
         .where(Conversation.user_id == user_id, col(Conversation.deleted_at).is_(None))
         .order_by(col(Conversation.updated_at).desc())
         .limit(limit)
@@ -78,14 +121,24 @@ async def get_active_run(session: AsyncSession, conversation_id: str) -> AgentRu
     return (await session.exec(statement)).first()
 
 
+async def list_active_runs(session: AsyncSession, user_id: str) -> list[AgentRun]:
+    """一次查询当前用户全部活跃运行，避免会话列表 N+1 查询。"""
+    statement = select(AgentRun).where(
+        AgentRun.user_id == user_id,
+        col(AgentRun.active_key).is_not(None),
+    )
+    return list((await session.exec(statement)).all())
+
+
 async def save_user_turn(
     session: AsyncSession,
     conversation: Conversation,
     *,
     content: list[dict[str, Any]],
     auto_title: str | None = None,
+    attachments_by_id: dict[str, Attachment] | None = None,
 ) -> Message:
-    """保存用户内容块和唯一的重生成输入快照。"""
+    """保存用户内容块、附件发送位置投影与重生成输入快照，均在同一事务内写入。"""
     now = utcnow()
     message = Message(
         conversation_id=conversation.id, role=ROLE_USER, content=content,
@@ -98,12 +151,83 @@ async def save_user_turn(
     session.add(message)
     session.add(conversation)
     await session.flush()
+
+    attachment_blocks = [
+        (block_index, block["attachment_id"])
+        for block_index, block in enumerate(content, start=1)
+        if isinstance(block, dict)
+        and block.get("type") in {"image", "file"}
+        and isinstance(block.get("attachment_id"), str)
+    ]
+    if attachment_blocks and message.id is not None:
+        # 仅在含附件的消息上写入不可变位置投影，纯文本聊天零额外查询。
+        lookup = attachments_by_id
+        if lookup is None:
+            loaded = await find_attachments(
+                session, conversation.id, [aid for _, aid in attachment_blocks],
+            )
+            lookup = {item.id: item for item in loaded}
+        msg_count = (await session.exec(
+            select(func.count(col(Message.id))).where(
+                Message.conversation_id == conversation.id,
+                Message.role == ROLE_USER,
+                col(Message.id) <= message.id,
+            )
+        )).one()
+        seq_row = (await session.exec(
+            select(
+                func.coalesce(func.max(MessageAttachment.send_seq), 0),
+                func.coalesce(
+                    func.max(case((MessageAttachment.attachment_kind == "image", MessageAttachment.kind_seq), else_=0)),
+                    0,
+                ),
+                func.coalesce(
+                    func.max(case((MessageAttachment.attachment_kind != "image", MessageAttachment.kind_seq), else_=0)),
+                    0,
+                ),
+            ).where(MessageAttachment.conversation_id == conversation.id)
+        )).one()
+        send_seq, image_seq, doc_seq = int(seq_row[0]), int(seq_row[1]), int(seq_row[2])
+        raw_text = "".join(
+            str(block.get("text") or "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+        excerpt = re.sub(r"\s+", " ", raw_text).strip()[:160]
+        for block_index, aid in attachment_blocks:
+            att = lookup.get(aid)
+            if att is None:
+                continue
+            send_seq += 1
+            if att.kind == "image":
+                image_seq += 1
+                kind_seq = image_seq
+            else:
+                doc_seq += 1
+                kind_seq = doc_seq
+            session.add(MessageAttachment(
+                conversation_id=conversation.id,
+                message_id=message.id,
+                message_index=int(msg_count),
+                block_index=block_index,
+                send_seq=send_seq,
+                kind_seq=kind_seq,
+                attachment_id=att.id,
+                attachment_kind=att.kind,
+                message_excerpt=excerpt,
+                created_at=now,
+            ))
+        await session.flush()
     return message
 
 
-async def list_messages(session: AsyncSession, conversation_id: str) -> list[Message]:
-    """按数据库主键读取完整展示历史，不参与模型上下文恢复。"""
+async def list_messages(
+    session: AsyncSession, conversation_id: str, *, limit: int = 0,
+) -> list[Message]:
+    """按数据库主键读取可见展示历史，不参与模型上下文恢复。"""
     statement = select(Message).where(Message.conversation_id == conversation_id).order_by(col(Message.id))
+    if limit > 0:
+        statement = statement.limit(limit)
     return list((await session.exec(statement)).all())
 
 
@@ -168,3 +292,195 @@ async def find_attachment_by_hash(
         Attachment.sha256 == sha256,
     )
     return (await session.exec(statement)).first()
+
+
+async def resolve_sent_attachment_id(
+    session: AsyncSession,
+    conversation_id: str,
+    max_user_message_id: int,
+    ref_or_id: str,
+) -> str | None:
+    """按索引点查截至当前提问已实际发送的附件 ID（支持附件 ID、原件路径或提取全文路径）。"""
+    key = ref_or_id.strip().lstrip("/")
+    if not key:
+        return None
+    statement = (
+        select(Attachment.id)
+        .join(MessageAttachment, MessageAttachment.attachment_id == Attachment.id)
+        .where(
+            Attachment.conversation_id == conversation_id,
+            MessageAttachment.conversation_id == conversation_id,
+            col(MessageAttachment.message_id) <= max_user_message_id,
+            or_(
+                Attachment.id == key,
+                Attachment.stored == key,
+                Attachment.extracted_path == key,
+            ),
+        )
+        .limit(1)
+    )
+    return (await session.exec(statement)).first()
+
+
+async def filter_sent_attachment_ids(
+    session: AsyncSession,
+    conversation_id: str,
+    max_user_message_id: int,
+    candidate_ids: list[str],
+) -> set[str]:
+    """批量校验候选附件 ID 是否在截至本轮提问的当前会话消息中实际发送过。"""
+    unique_ids = list(dict.fromkeys(aid for aid in candidate_ids if aid))
+    if not unique_ids:
+        return set()
+    statement = (
+        select(MessageAttachment.attachment_id)
+        .where(
+            MessageAttachment.conversation_id == conversation_id,
+            col(MessageAttachment.message_id) <= max_user_message_id,
+            col(MessageAttachment.attachment_id).in_(unique_ids),
+        )
+        .distinct()
+    )
+    return set((await session.exec(statement)).all())
+
+
+async def resolve_user_message_id_by_position(
+    session: AsyncSession,
+    conversation_id: str,
+    max_user_message_id: int,
+    position: int,
+) -> int | None:
+    """按 1 基正序或负序位置单条查询用户消息主键，不加载全会话消息。"""
+    if position == 0:
+        return None
+    order_col = col(Message.id).asc() if position > 0 else col(Message.id).desc()
+    offset = position - 1 if position > 0 else (-position) - 1
+    statement = (
+        select(Message.id)
+        .where(
+            Message.conversation_id == conversation_id,
+            Message.role == ROLE_USER,
+            col(Message.id) <= max_user_message_id,
+        )
+        .order_by(order_col)
+        .offset(offset)
+        .limit(1)
+    )
+    return (await session.exec(statement)).first()
+
+
+async def count_attachment_analyses(
+    session: AsyncSession,
+    conversation_id: str,
+    *,
+    attachment_ids: list[str],
+    before_assistant_message_id: int,
+) -> dict[str, int]:
+    """使用数据库聚合统计各附件在当前轮次之前已完成的有效分析数量，不读取分析正文。"""
+    unique_ids = list(dict.fromkeys(attachment_ids))
+    if not unique_ids:
+        return {}
+    statement = (
+        select(
+            AttachmentAnalysisItem.attachment_id,
+            func.count(func.distinct(AttachmentAnalysis.id)),
+        )
+        .join(AttachmentAnalysis, AttachmentAnalysis.id == AttachmentAnalysisItem.analysis_id)
+        .join(Message, AttachmentAnalysis.assistant_message_id == Message.id)
+        .where(
+            AttachmentAnalysis.conversation_id == conversation_id,
+            col(AttachmentAnalysisItem.attachment_id).in_(unique_ids),
+            col(AttachmentAnalysis.assistant_message_id) < before_assistant_message_id,
+            Message.status == "completed",
+        )
+        .group_by(AttachmentAnalysisItem.attachment_id)
+    )
+    rows = (await session.exec(statement)).all()
+    return {str(aid): int(cnt) for aid, cnt in rows}
+
+
+async def list_completed_analyses_bounded(
+    session: AsyncSession,
+    conversation_id: str,
+    *,
+    attachment_ids: list[str],
+    before_assistant_message_id: int,
+    per_attachment_limit: int = 5,
+) -> list[tuple[str, AttachmentAnalysis]]:
+    """按附件限量读取当前轮次之前最近已完成的有效分析分组，避免单次查询拉取无限正文。"""
+    unique_ids = list(dict.fromkeys(attachment_ids))
+    if not unique_ids or per_attachment_limit <= 0:
+        return []
+    ranked = (
+        select(
+            AttachmentAnalysisItem.attachment_id.label("att_id"),
+            AttachmentAnalysis.id.label("analysis_id"),
+            func.row_number()
+            .over(
+                partition_by=AttachmentAnalysisItem.attachment_id,
+                order_by=col(AttachmentAnalysis.id).desc(),
+            )
+            .label("rn"),
+        )
+        .join(AttachmentAnalysis, AttachmentAnalysis.id == AttachmentAnalysisItem.analysis_id)
+        .join(Message, AttachmentAnalysis.assistant_message_id == Message.id)
+        .where(
+            AttachmentAnalysis.conversation_id == conversation_id,
+            col(AttachmentAnalysisItem.attachment_id).in_(unique_ids),
+            col(AttachmentAnalysis.assistant_message_id) < before_assistant_message_id,
+            Message.status == "completed",
+        )
+        .subquery()
+    )
+    statement = (
+        select(ranked.c.att_id, AttachmentAnalysis)
+        .join(AttachmentAnalysis, AttachmentAnalysis.id == ranked.c.analysis_id)
+        .where(ranked.c.rn <= per_attachment_limit)
+        .order_by(col(AttachmentAnalysis.id).asc())
+    )
+    rows = (await session.exec(statement)).all()
+    return [(str(att_id), analysis) for att_id, analysis in rows]
+
+
+async def list_analysis_item_ids(
+    session: AsyncSession,
+    analysis_ids: list[int],
+) -> dict[int, list[str]]:
+    """按分析分组主键批量读取精确关联的有序附件 ID 列表。"""
+    unique_ids = list(dict.fromkeys(analysis_ids))
+    if not unique_ids:
+        return {}
+    statement = (
+        select(AttachmentAnalysisItem.analysis_id, AttachmentAnalysisItem.attachment_id)
+        .where(col(AttachmentAnalysisItem.analysis_id).in_(unique_ids))
+        .order_by(col(AttachmentAnalysisItem.analysis_id).asc(), col(AttachmentAnalysisItem.position).asc())
+    )
+    grouped: dict[int, list[str]] = {}
+    for analysis_id, attachment_id in (await session.exec(statement)).all():
+        grouped.setdefault(int(analysis_id), []).append(str(attachment_id))
+    return grouped
+
+
+async def delete_analyses_after(
+    session: AsyncSession,
+    conversation_id: str,
+    user_message_id: int,
+) -> None:
+    """删除重生成成功后被替换的旧回答所关联的分析分组与明细，由调用方提交事务。"""
+    target_ids = (
+        select(AttachmentAnalysis.id)
+        .where(
+            AttachmentAnalysis.conversation_id == conversation_id,
+            col(AttachmentAnalysis.assistant_message_id) > user_message_id,
+        )
+    )
+    await session.exec(
+        delete(AttachmentAnalysisItem).where(col(AttachmentAnalysisItem.analysis_id).in_(target_ids))
+    )
+    await session.exec(
+        delete(AttachmentAnalysis).where(
+            AttachmentAnalysis.conversation_id == conversation_id,
+            col(AttachmentAnalysis.assistant_message_id) > user_message_id,
+        )
+    )
+    await session.flush()

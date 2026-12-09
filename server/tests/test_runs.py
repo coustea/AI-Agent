@@ -7,7 +7,9 @@ from unittest.mock import patch
 from dataclasses import replace
 
 import asyncio
+import json
 import os
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -19,14 +21,19 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.agent.contracts import RunResult, AgentEvent
+from app.agent.runtime.contracts import (
+    STATUS_COMPLETED,
+    AgentOutput,
+    ChatPrincipal,
+    RunOutcome,
+    StreamEvent,
+)
 from app.schemas.chat import SendRunReq
-from app.services.chat import AgentUnavailableError, ChatService, buffer_event
-from app.agent.contracts import ChatPrincipal
-from app.agent.backend import build_backend
-from app.config import settings
+from app.services.runs import AgentUnavailableError, RunService, buffer_event
+from app.agent.runtime.backend import build_backend
+from app.core.config import settings
 from app.models import AgentRun, RunEvent
-from tests.conftest import make_test_client
+from tests.conftest import make_test_client, run_to_end
 from tests.test_chat_api_sse import ScriptAgent, login, parse_sse
 
 
@@ -43,24 +50,63 @@ class CommandAgent:
         self.started = asyncio.Event()
 
     async def stream_run(
-        self, messages: list[BaseMessage], result: RunResult, *, principal: ChatPrincipal, enable_thinking: bool = False,
-    ) -> AsyncIterator[AgentEvent]:
+        self,
+        messages: list[BaseMessage],
+        *,
+        principal: ChatPrincipal,
+        enable_thinking: bool = False,
+        find_attachments: Any = None,
+        resolve_attachment: Any = None,
+        checkpoint_interval: float | None = 0.0,
+    ) -> AsyncIterator[AgentOutput]:
         """先执行命令，再模拟一次最终决策，等待期间不增加计数。"""
+        from app.agent.harness.context.messages import build_snapshot
         self.calls += 1
-        result.context_messages = list(messages)
         self.started.set()
-        from app.agent.tutor import TutorAgent
+        from app.agent.roles.tutor import TutorAgent
         from tests.test_file_writing import FileModel
-        with patch("app.agent.tutor.build_chat_model", return_value=FileModel(responses=[
+        with patch("app.agent.roles.tutor.build_chat_model", return_value=FileModel(responses=[
             AIMessage(content="", tool_calls=[{"id": "command", "name": "execute", "args": {"command": self.command}}]),
             AIMessage(content="已验证执行完成"),
         ])):
             agent = TutorAgent(cfg=settings)
-        async for event in agent.stream_run(messages, result, principal=principal, enable_thinking=enable_thinking):
-            yield event
+        outcome: RunOutcome | None = None
+        async for item in agent.stream_run(
+            messages,
+            principal=principal,
+            enable_thinking=enable_thinking,
+            find_attachments=find_attachments,
+            resolve_attachment=resolve_attachment,
+            checkpoint_interval=checkpoint_interval,
+        ):
+            if isinstance(item, RunOutcome):
+                outcome = item
+            else:
+                yield item
+        if outcome is None or outcome.status != STATUS_COMPLETED:
+            if outcome is not None:
+                yield outcome
+            return
         self.calls += 1
-        result.final_message = AIMessage(content="已验证执行完成")
-        yield "message", {"text": "已验证执行完成", "call_id": "m2"}
+        final = AIMessage(content="已验证执行完成")
+        yield StreamEvent("message", {"text": "已验证执行完成", "call_id": "m2"})
+        base_messages = outcome.snapshot.messages if outcome and outcome.snapshot else messages
+        yield RunOutcome(
+            status=STATUS_COMPLETED,
+            final_message=final,
+            snapshot=build_snapshot([*base_messages, final]),
+            request_tokens=outcome.request_tokens if outcome else 0,
+            request_breakdown=outcome.request_breakdown if outcome else None,
+            input_tokens=outcome.input_tokens if outcome else None,
+            output_tokens=outcome.output_tokens if outcome else None,
+            total_tokens=outcome.total_tokens if outcome else None,
+            cached_tokens=outcome.cached_tokens if outcome else 0,
+            model_calls=outcome.model_calls if outcome else 0,
+            model_usage=outcome.model_usage if outcome else {},
+            tool_calls=outcome.tool_calls if outcome else (),
+            peak_concurrency=outcome.peak_concurrency if outcome else 0,
+            thinking_ms=outcome.thinking_ms if outcome else 0,
+        )
 
 
 async def test_idle_sse_pings_without_cancelling_execution(
@@ -141,7 +187,7 @@ async def test_http_disconnect_replays_tool_events_and_checks_ownership(
 async def test_cancel_stops_graph_and_persists_terminal_state(
     test_engine: Any, temp_roots: tuple[Path, Path],
 ) -> None:
-    """取消图及运行状态保持幂等，原生命令线程可继续直至自然结束。"""
+    """取消图及运行状态保持幂等，并立即终止本轮前台命令及其子进程组，防止延迟写入。"""
     agent = CommandAgent("(sleep .5; echo escaped > output/escaped.txt) & wait")
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
         headers = await login(client)
@@ -153,7 +199,7 @@ async def test_cancel_stops_graph_and_persists_terminal_state(
             stopped = await client.post(f"/api/v1/runs/{run['id']}/cancel", headers=headers)
             assert stopped.json()["data"]["status"] == "cancelled"
         await asyncio.sleep(.55)
-        assert list(temp_roots[0].rglob("escaped.txt"))
+        assert not list(temp_roots[0].rglob("escaped.txt"))
         async with AsyncSession(test_engine, expire_on_commit=False) as session:
             current = await session.get(AgentRun, run["id"])
             assert current.status == "cancelled" and current.active_key is None
@@ -171,7 +217,7 @@ async def test_restart_marks_unfinished_and_does_not_reexecute(
     agent = CommandAgent("false")
     agent = agent
     agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
-    service = ChatService(agent=agent)
+    service = RunService(agent=agent)
     await service.start()
     async with AsyncSession(test_engine, expire_on_commit=False) as session:
         restored = await session.get(AgentRun, pending.id)
@@ -190,7 +236,7 @@ async def test_terminal_run_cannot_be_overwritten(
 
     agent = ScriptAgent()
     agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
-    service = ChatService(agent=agent)
+    service = RunService(agent=agent)
     async with AsyncSession(test_engine, expire_on_commit=False) as session:
         conversation = await repo.create_conversation(session, "u")
         run = AgentRun(user_id="u", conversation_id=conversation.id, status="completed")
@@ -198,7 +244,7 @@ async def test_terminal_run_cannot_be_overwritten(
         await session.commit()
     stopped = await service.cancel_run("u", run.id)
     assert stopped.status == "completed"
-    finished = await service._finish_run(run.id, "interrupted", "late shutdown", [
+    finished = await service.finish_run(run.id, "interrupted", "late shutdown", [
         RunEvent(run_id=run.id, name="error", data={"message": "late error"}),
     ])
     assert finished.status == "completed" and not finished.error
@@ -236,7 +282,7 @@ async def test_immediate_cancel_and_shutdown_release_queued_run(
 
     agent = ScriptAgent()
     agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
-    service = ChatService(agent=agent)
+    service = RunService(agent=agent)
     async with AsyncSession(test_engine, expire_on_commit=False) as session:
         conv = await repo.create_conversation(session, "u")
         await session.commit()
@@ -261,7 +307,7 @@ async def test_shutdown_during_submission_does_not_start_a_late_task(
     agent = ScriptAgent()
     agent = agent
     agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
-    service = ChatService(agent=agent)
+    service = RunService(agent=agent)
     conversation = await repo.create_conversation(db_session, "u")
     await db_session.commit()
     commit = db_session.commit
@@ -289,7 +335,7 @@ async def test_unrelated_integrity_error_is_not_reported_as_busy(
 
     agent = ScriptAgent()
     agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
-    service = ChatService(agent=agent)
+    service = RunService(agent=agent)
     conversation = await repo.create_conversation(db_session, "u")
     await db_session.commit()
     error = IntegrityError("INSERT message", {}, ValueError("unrelated constraint"))
@@ -340,3 +386,621 @@ def test_stream_delta_events_merge_until_boundary() -> None:
         ("message", {"call_id": "c1", "text": "新回答"}),
         ("thinking", {"call_id": "c1", "text": "思考"}),
     ]
+
+
+async def test_concurrent_conversations_execute_in_parallel_and_report_active_runs(
+    test_engine: Any, temp_roots: tuple[Path, Path],
+) -> None:
+    """多会话并发执行异步 Shell 命令不互相阻塞，且列表准确返回活跃运行状态。"""
+    agent = CommandAgent("sleep .5 && printf done > output/result.txt")
+    async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
+        headers = await login(client)
+        conv1 = (await client.post("/api/v1/conversations", headers=headers, json={"title": "会话一"})).json()["data"]["id"]
+        conv2 = (await client.post("/api/v1/conversations", headers=headers, json={"title": "会话二"})).json()["data"]["id"]
+
+        started = time.monotonic()
+        r1, r2 = await asyncio.gather(
+            client.post(f"/api/v1/conversations/{conv1}/runs", headers=headers,
+                        json={"action": "send", "content": [{"type": "text", "text": "任务一"}]}),
+            client.post(f"/api/v1/conversations/{conv2}/runs", headers=headers,
+                        json={"action": "send", "content": [{"type": "text", "text": "任务二"}]}),
+        )
+        assert r1.status_code == 202 and r2.status_code == 202
+        run1 = r1.json()["data"]["id"]
+        run2 = r2.json()["data"]["id"]
+
+        await asyncio.sleep(0.05)
+        convs = (await client.get("/api/v1/conversations", headers=headers)).json()["data"]
+        active_map = {item["id"]: item["active_run"] for item in convs}
+        assert active_map[conv1] is not None and active_map[conv1]["id"] == run1 and active_map[conv1]["action"] == "send"
+        assert active_map[conv2] is not None and active_map[conv2]["id"] == run2 and active_map[conv2]["action"] == "send"
+
+        e1, e2 = await asyncio.gather(
+            client.get(f"/api/v1/runs/{run1}/events", headers=headers),
+            client.get(f"/api/v1/runs/{run2}/events", headers=headers),
+        )
+        elapsed = time.monotonic() - started
+        assert parse_sse(e1.text)[-1][1]["status"] == "completed"
+        assert parse_sse(e2.text)[-1][1]["status"] == "completed"
+        # 两个 sleep .5 并行总耗时应显著低于串行耗时下限 (1.0s)
+        assert elapsed < 0.92
+        assert len(list(temp_roots[0].rglob("output/result.txt"))) == 2
+
+        convs_after = (await client.get("/api/v1/conversations", headers=headers)).json()["data"]
+        assert all(item["active_run"] is None for item in convs_after)
+
+
+async def test_user_run_stream_pushes_snapshot_and_isolates_users(
+    test_engine: Any, temp_roots: tuple[Path, Path],
+) -> None:
+    """用户级状态 SSE 推送活跃快照及多会话实时状态流转，并严格按用户隔离。"""
+    from contextlib import aclosing
+
+    agent = ScriptAgent()
+    async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
+        headers_a = await login(client)
+        reg_b = await client.post("/api/v1/auth/register", json={
+            "username": "OtherB", "email": "otherb@example.com", "password": "password123",
+        })
+        headers_b = {"Authorization": "Bearer " + reg_b.json()["data"]["token"]}
+
+        conv_a1 = (await client.post("/api/v1/conversations", headers=headers_a)).json()["data"]["id"]
+        conv_a2 = (await client.post("/api/v1/conversations", headers=headers_a)).json()["data"]["id"]
+        conv_b = (await client.post("/api/v1/conversations", headers=headers_b)).json()["data"]["id"]
+
+        # 验证认证鉴权后的真实 HTTP SSE 路由与跨用户隔离（ASGITransport 需流结束才返回响应体，由 close() 收尾）。
+        run_service = client._transport.app.state.run_service  # type: ignore[attr-defined]
+        stream_task = asyncio.create_task(client.get("/api/v1/runs/stream", headers=headers_a))
+        await asyncio.sleep(0.05)
+
+        # 同时验证直接消费异步生成器在无关闭时首帧 snapshot 立即可达。
+        user_a_id = (await client.get("/api/v1/profile", headers=headers_a)).json()["data"]["id"]
+        async with aclosing(run_service.user_run_events(user_a_id)) as direct_stream:
+            first_event = await asyncio.wait_for(anext(direct_stream), timeout=1.0)
+            assert first_event == {"type": "snapshot", "runs": []}
+
+        # 用户 B 的运行不能出现在用户 A 的流中
+        await run_to_end(client, f"/api/v1/conversations/{conv_b}/runs", headers=headers_b,
+                         json={"action": "send", "content": [{"type": "text", "text": "用户B任务"}]})
+
+        await asyncio.gather(
+            run_to_end(client, f"/api/v1/conversations/{conv_a1}/runs", headers=headers_a,
+                       json={"action": "send", "content": [{"type": "text", "text": "用户A任务1"}]}),
+            run_to_end(client, f"/api/v1/conversations/{conv_a2}/runs", headers=headers_a,
+                       json={"action": "send", "content": [{"type": "text", "text": "用户A任务2"}]}),
+        )
+        await run_service.close()
+        response = await asyncio.wait_for(stream_task, timeout=2.0)
+        assert response.status_code == 200
+        frames = parse_sse(response.text)
+        assert frames[0] == ("snapshot", {"type": "snapshot", "runs": []})
+        status_events = [payload for name, payload in frames if name == "run_status"]
+        assert all(ev["conversation_id"] in {conv_a1, conv_a2} for ev in status_events)
+        assert {ev["conversation_id"] for ev in status_events if ev["status"] == "completed"} == {conv_a1, conv_a2}
+
+
+async def test_concurrent_new_user_profile_memory_init_and_sync(
+    test_engine: Any, temp_roots: tuple[Path, Path],
+) -> None:
+    """新用户多会话并发初始化与同步学习画像/AGENTS.md 不产生主键冲突或损坏。"""
+    from app.models import LearnerProfile, User
+    from app.services import profile as profile_service
+
+    _, memory_root = temp_roots
+    async with AsyncSession(test_engine, expire_on_commit=False) as session:
+        user = User(email="concurrent@example.com", username="Conc", password_hash="unused")
+        session.add(user)
+        await session.commit()
+        user_id = user.id
+
+    async def worker() -> Path:
+        """在独立数据库会话中并发初始化并同步同一用户画像记忆文件。"""
+        async with AsyncSession(test_engine, expire_on_commit=False) as session:
+            path = await profile_service.ensure_memory(session, user_id, memory_root)
+            await profile_service.sync_memory_from_disk(session, user_id, memory_root)
+            return path
+
+    paths = await asyncio.gather(*(worker() for _ in range(4)))
+    assert len(set(paths)) == 1
+    assert "学习者基础画像" in paths[0].read_text(encoding="utf-8")
+    async with AsyncSession(test_engine, expire_on_commit=False) as session:
+        assert await session.get(LearnerProfile, user_id) is not None
+
+
+async def test_init_context_failure_and_init_cancel_release_session_and_end_sse(
+    test_engine: Any, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验收 1：上下文初始化故障、初始化中取消和服务关闭后，运行落终态、SSE 正常结束且会话立即解锁。"""
+    from app.services import profile as profile_service
+
+    real_ensure = profile_service.ensure_memory
+    calls = 0
+
+    async def fail_first(*args: Any, **kwargs: Any) -> Path:
+        """首次调用模拟磁盘故障，后续恢复正常。"""
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("模拟磁盘只读导致画像初始化失败")
+        return await real_ensure(*args, **kwargs)
+
+    monkeypatch.setattr(profile_service, "ensure_memory", fail_first)
+    agent = ScriptAgent()
+    async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
+        headers = await login(client)
+        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+
+        # 1) 初始化抛出 OSError：运行标记 failed、active_key 释放、SSE 收到 error+end 并立即结束。
+        first = await client.post(
+            f"/api/v1/conversations/{conv}/runs",
+            headers=headers,
+            json={"action": "send", "content": [{"type": "text", "text": "首次触发初始化故障"}]},
+        )
+        assert first.status_code == 202
+        failed_run_id = first.json()["data"]["id"]
+        sse_resp = await asyncio.wait_for(
+            client.get(f"/api/v1/runs/{failed_run_id}/events", headers=headers),
+            timeout=5.0,
+        )
+        frames = parse_sse(sse_resp.text)
+        assert any(name == "error" and "OSError" in data.get("message", "") for name, data in frames)
+        async with AsyncSession(test_engine, expire_on_commit=False) as session:
+            failed_run = await session.get(AgentRun, failed_run_id)
+            assert failed_run is not None
+            assert failed_run.status == "failed" and failed_run.active_key is None
+
+        # 2) 同会话立即发送下一条消息，不能出现 ConversationBusyError，且正常完成。
+        second = await run_to_end(
+            client,
+            f"/api/v1/conversations/{conv}/runs",
+            headers=headers,
+            json={"action": "send", "content": [{"type": "text", "text": "故障恢复后立即续聊"}]},
+        )
+        assert second.status_code == 200
+        assert parse_sse(second.text)[-1][0] == "done"
+
+        # 3) 初始化阻塞期间触发取消：释放占用并正常结束 SSE。
+        entered = asyncio.Event()
+        gate = asyncio.Event()
+
+        async def block_init(*args: Any, **kwargs: Any) -> Path:
+            """阻塞在上下文初始化阶段以验证中途取消。"""
+            entered.set()
+            await gate.wait()
+            return await real_ensure(*args, **kwargs)
+
+        monkeypatch.setattr(profile_service, "ensure_memory", block_init)
+        third = await client.post(
+            f"/api/v1/conversations/{conv}/runs",
+            headers=headers,
+            json={"action": "send", "content": [{"type": "text", "text": "初始化中被取消"}]},
+        )
+        assert third.status_code == 202
+        third_id = third.json()["data"]["id"]
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        cancelled = await client.post(f"/api/v1/runs/{third_id}/cancel", headers=headers)
+        assert cancelled.json()["data"]["status"] == "cancelled"
+        async with AsyncSession(test_engine, expire_on_commit=False) as session:
+            third_run = await session.get(AgentRun, third_id)
+            assert third_run is not None
+            assert third_run.status == "cancelled" and third_run.active_key is None
+        sse_third = await asyncio.wait_for(
+            client.get(f"/api/v1/runs/{third_id}/events", headers=headers),
+            timeout=5.0,
+        )
+        assert "event: end" in sse_third.text
+
+
+async def test_shell_process_group_stops_on_cancel_timeout_and_close(
+    test_engine: Any, temp_roots: tuple[Path, Path], tmp_path: Path,
+) -> None:
+    """验收 2：取消、超时与服务关闭后，前台命令及其子进程组全部停止，工作区绝无延迟写入。"""
+    from app.agent.runtime.backend import AsyncLocalShellBackend, ProcessTracker
+
+    # (a) 直接验证超时终止进程组（含忽略 SIGTERM 的子进程）
+    timeout_dir = tmp_path / "timeout_ws"
+    timeout_dir.mkdir()
+    tracker = ProcessTracker()
+    shell = AsyncLocalShellBackend(
+        root_dir=timeout_dir, timeout=1, inherit_env=True, process_tracker=tracker,
+    )
+    timeout_cmd = (
+        "python3 -c \"import pathlib, signal, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "pathlib.Path('started.flag').write_text('1'); "
+        "time.sleep(1.5); "
+        "pathlib.Path('done.flag').write_text('late')\""
+    )
+    res = await shell.aexecute(timeout_cmd, timeout=1)
+    assert res.exit_code == 124
+    assert (timeout_dir / "started.flag").exists()
+    await asyncio.sleep(1.8)
+    assert not (timeout_dir / "done.flag").exists()
+
+    # (b) 验证显式取消终止进程组且不留延迟写入（等待超过原写入时间）
+    cancel_cmd = (
+        "touch output/started.flag && "
+        "(sleep 0.9; echo late > output/done.flag) & wait"
+    )
+    agent_cancel = CommandAgent(cancel_cmd)
+    async with make_test_client(agent=agent_cancel, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
+        headers = await login(client)
+        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        run = (await client.post(
+            f"/api/v1/conversations/{conv}/runs",
+            headers=headers,
+            json={"action": "send", "content": [{"type": "text", "text": "运行长命令"}]},
+        )).json()["data"]
+        deadline = time.monotonic() + 5.0
+        while not list(temp_roots[0].rglob("started.flag")) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert list(temp_roots[0].rglob("started.flag"))
+        stopped = await client.post(f"/api/v1/runs/{run['id']}/cancel", headers=headers)
+        assert stopped.json()["data"]["status"] == "cancelled"
+        await asyncio.sleep(1.2)
+        assert not list(temp_roots[0].rglob("done.flag"))
+
+    # (c) 验证服务关闭（close）终止进程组且不留延迟写入
+    close_root = tmp_path / "close_ws"
+    close_mem = tmp_path / "close_mem"
+    close_root.mkdir()
+    close_mem.mkdir()
+    close_cmd = (
+        "touch output/close_started.flag && "
+        "(sleep 0.9; echo late > output/close_done.flag) & wait"
+    )
+    agent_close = CommandAgent(close_cmd)
+    async with make_test_client(agent=agent_close, workspace_root=close_root, memory_root=close_mem) as client:
+        close_user = await client.post(
+            "/api/v1/auth/register",
+            json={"username": "Closer", "email": "closer@example.com", "password": "password123"},
+        )
+        headers_close = {"Authorization": "Bearer " + close_user.json()["data"]["token"]}
+        conv = (await client.post("/api/v1/conversations", headers=headers_close)).json()["data"]["id"]
+        run = (await client.post(
+            f"/api/v1/conversations/{conv}/runs",
+            headers=headers_close,
+            json={"action": "send", "content": [{"type": "text", "text": "关闭前运行命令"}]},
+        )).json()["data"]
+        deadline = time.monotonic() + 5.0
+        while not list(close_root.rglob("close_started.flag")) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert list(close_root.rglob("close_started.flag"))
+        run_service: RunService = client._transport.app.state.run_service
+        await run_service.close()
+        async with AsyncSession(test_engine, expire_on_commit=False) as session:
+            closed_run = await session.get(AgentRun, run["id"])
+            assert closed_run is not None
+            assert closed_run.status == "interrupted" and closed_run.active_key is None
+    await asyncio.sleep(1.2)
+    assert not list(close_root.rglob("close_done.flag"))
+
+
+async def test_shell_parent_exits_early_orphan_child_reaped_and_other_session_unaffected(
+    test_engine: Any, temp_roots: tuple[Path, Path], tmp_path: Path,
+) -> None:
+    """回归 2：Shell 启动继承管道的后台子进程后立即退出，取消与超时都能彻底回收该进程组且不影响另一会话。"""
+    import os
+    import sys
+    from app.agent.runtime.backend import AsyncLocalShellBackend, ProcessTracker
+
+    # (a) 超时场景：父 Shell 立即 exit 0，子进程忽略 SIGTERM 并继承输出管道继续运行
+    timeout_dir = tmp_path / "orphan_timeout"
+    other_dir = tmp_path / "concurrent_other"
+    timeout_dir.mkdir()
+    other_dir.mkdir()
+    tracker_a = ProcessTracker()
+    tracker_b = ProcessTracker()
+    shell_a = AsyncLocalShellBackend(
+        root_dir=timeout_dir, timeout=1, inherit_env=True, process_tracker=tracker_a,
+    )
+    shell_b = AsyncLocalShellBackend(
+        root_dir=other_dir, timeout=5, inherit_env=True, process_tracker=tracker_b,
+    )
+    orphan_timeout_cmd = (
+        f"{sys.executable} -c \""
+        "import os, pathlib, signal, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "pathlib.Path('child.pid').write_text(str(os.getpid())); "
+        "time.sleep(1.5); "
+        "pathlib.Path('late.txt').write_text('late')"
+        "\" & exit 0"
+    )
+    other_cmd = (
+        f"{sys.executable} -c \""
+        "import pathlib, time; time.sleep(0.5); pathlib.Path('other.txt').write_text('alive')\""
+    )
+    res_a, res_b = await asyncio.gather(
+        shell_a.aexecute(orphan_timeout_cmd, timeout=1),
+        shell_b.aexecute(other_cmd, timeout=5),
+    )
+    assert res_a.exit_code == 124
+    assert res_b.exit_code == 0 and (other_dir / "other.txt").read_text() == "alive"
+    child_pid_timeout = int((timeout_dir / "child.pid").read_text().strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid_timeout, 0)
+    await asyncio.sleep(1.7)
+    assert not (timeout_dir / "late.txt").exists()
+
+    # (b) 会话级取消场景：会话 A 父 Shell 立即 exit 0 留下继承管道的子进程，会话 B 同步正常运行
+    cancel_orphan_cmd = (
+        f"{sys.executable} -c \""
+        "import os, pathlib, time; "
+        "pathlib.Path('output/orphan_child.pid').write_text(str(os.getpid())); "
+        "time.sleep(0.8); "
+        "pathlib.Path('output/orphan_late.txt').write_text('late')"
+        "\" & exit 0"
+    )
+    other_session_cmd = (
+        f"{sys.executable} -c \""
+        "import pathlib, time; time.sleep(0.45); pathlib.Path('output/session_b.txt').write_text('ok')\""
+    )
+
+    class MultiConvCommandAgent(ScriptAgent):
+        """按提问内容在两个会话内分别执行不同真实 Shell 命令。"""
+
+        async def stream_run(
+            self,
+            messages: list[BaseMessage],
+            *,
+            principal: ChatPrincipal,
+            enable_thinking: bool = False,
+            find_attachments: Any = None,
+            resolve_attachment: Any = None,
+            checkpoint_interval: float | None = 0.0,
+        ) -> AsyncIterator[AgentOutput]:
+            """走真实 TutorAgent 与 ProcessTracker 执行 Shell 命令。"""
+            from app.agent.roles.tutor import TutorAgent
+            from tests.test_file_writing import FileModel
+
+            prompt_text = str(messages[-1].content)
+            cmd = cancel_orphan_cmd if "SESSION_A" in prompt_text else other_session_cmd
+            with patch("app.agent.roles.tutor.build_chat_model", return_value=FileModel(responses=[
+                AIMessage(content="", tool_calls=[{"id": "exec-1", "name": "execute", "args": {"command": cmd}}]),
+                AIMessage(content="执行结束"),
+            ])):
+                tutor = TutorAgent(cfg=settings)
+            async for item in tutor.stream_run(
+                messages,
+                principal=principal,
+                enable_thinking=enable_thinking,
+                find_attachments=find_attachments,
+                resolve_attachment=resolve_attachment,
+                checkpoint_interval=checkpoint_interval,
+            ):
+                yield item
+
+    async with make_test_client(
+        agent=MultiConvCommandAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1],
+    ) as client:
+        headers = await login(client)
+        conv_a = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        conv_b = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        run_a = (await client.post(
+            f"/api/v1/conversations/{conv_a}/runs",
+            headers=headers,
+            json={"action": "send", "content": [{"type": "text", "text": "SESSION_A"}]},
+        )).json()["data"]
+        run_b = (await client.post(
+            f"/api/v1/conversations/{conv_b}/runs",
+            headers=headers,
+            json={"action": "send", "content": [{"type": "text", "text": "SESSION_B"}]},
+        )).json()["data"]
+
+        deadline = time.monotonic() + 5.0
+        pid_files: list[Path] = []
+        while not pid_files and time.monotonic() < deadline:
+            pid_files = list(temp_roots[0].rglob("orphan_child.pid"))
+            await asyncio.sleep(0.02)
+        assert pid_files
+        child_pid_cancel = int(pid_files[0].read_text().strip())
+        # 给父 Shell 一点时间完成立即退出（exit 0），确保触发“主进程已退出但子进程仍持管道”的精确时序。
+        await asyncio.sleep(0.1)
+
+        stopped = await client.post(f"/api/v1/runs/{run_a['id']}/cancel", headers=headers)
+        assert stopped.json()["data"]["status"] == "cancelled"
+        assert stopped.json()["data"]["active_key"] is None
+        with pytest.raises(ProcessLookupError):
+            os.kill(child_pid_cancel, 0)
+
+        # 会话 B 继续正常完成并落盘产物。
+        sse_b = await client.get(f"/api/v1/runs/{run_b['id']}/events", headers=headers)
+        assert "event: done" in sse_b.text
+        b_files = list(temp_roots[0].rglob("session_b.txt"))
+        assert b_files and b_files[0].read_text() == "ok"
+
+        # 等待超过子进程原定延迟写入时间，确认会话 A 工作区无残留写入。
+        await asyncio.sleep(0.9)
+        assert not list(temp_roots[0].rglob("orphan_late.txt"))
+
+
+async def test_cancel_during_event_or_checkpoint_write_preserves_valid_text_and_honors_reset(
+    test_engine: Any, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归 3：在 Service 写事件或检查点 await 期间取消，保留最后有效正文且重试 reset 的旧分片不得残留。"""
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from app.agent.harness.context.messages import build_snapshot, load_messages
+    from app.agent.runtime.contracts import RunCheckpoint
+    from app.models import Conversation
+
+    # (a) 场景 1：客户端已收到正文，在 Service 下一次 _record_event 写库暂停点取消。
+    class PauseOnSecondEventAgent(ScriptAgent):
+        """先发已送达正文，再发下一事件并在生产端挂起，不产出 RunOutcome。"""
+
+        async def stream_run(
+            self,
+            messages: list[BaseMessage],
+            *,
+            principal: ChatPrincipal,
+            enable_thinking: bool = False,
+            find_attachments: Any = None,
+            resolve_attachment: Any = None,
+            checkpoint_interval: float | None = 0.0,
+        ) -> AsyncIterator[AgentOutput]:
+            """发出首段正文后继续发进度事件。"""
+            yield StreamEvent("message", {"text": "已送达客户端的正文", "call_id": "m1"})
+            yield StreamEvent("progress", {
+                "type": "progress", "agent": "tutor", "call_id": "p1", "phase": "tool",
+                "name": "ls", "state": "running", "elapsed_ms": 0,
+            })
+            await asyncio.Event().wait()
+
+    orig_record = RunService._record_event
+    paused_event = asyncio.Event()
+    release_event = asyncio.Event()
+
+    async def gated_record_event(
+        self: RunService, pending: list[Any], run_id: str, name: str, data: dict[str, Any],
+        last_flush: float, *, force: bool = False,
+    ) -> float:
+        """首段正文先立即刷库保证可见，随后在下一事件写库前确定性挂起等待取消。"""
+        if name == "message":
+            return await orig_record(self, pending, run_id, name, data, last_flush, force=True)
+        if name == "progress" and data.get("call_id") == "p1":
+            paused_event.set()
+            await release_event.wait()
+        return await orig_record(self, pending, run_id, name, data, last_flush, force=force)
+
+    monkeypatch.setattr(RunService, "_record_event", gated_record_event)
+    async with make_test_client(
+        agent=PauseOnSecondEventAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1],
+    ) as client:
+        headers = await login(client)
+        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        run = (await client.post(
+            f"/api/v1/conversations/{conv}/runs",
+            headers=headers,
+            json={"action": "send", "content": [{"type": "text", "text": "事件写库期取消"}]},
+        )).json()["data"]
+        await asyncio.wait_for(paused_event.wait(), timeout=5.0)
+        # 客户端此时已能从持久事件中读到首段正文。
+        async with AsyncSession(test_engine, expire_on_commit=False) as session:
+            from app.models import RunEvent
+            ev_rows = (await session.exec(select(RunEvent).where(RunEvent.run_id == run["id"]))).all()
+            assert any(e.name == "message" and e.data.get("text") == "已送达客户端的正文" for e in ev_rows)
+        cancelled = await client.post(f"/api/v1/runs/{run['id']}/cancel", headers=headers)
+        assert cancelled.json()["data"]["status"] == "cancelled"
+        assert cancelled.json()["data"]["active_key"] is None
+        msgs = (await client.get(f"/api/v1/conversations/{conv}/messages", headers=headers)).json()["data"]
+        assert msgs[-1]["role"] == "assistant"
+        assert msgs[-1]["status"] == "cancelled"
+        assert msgs[-1]["content"] == [{"type": "text", "text": "已送达客户端的正文"}]
+
+    monkeypatch.setattr(RunService, "_record_event", orig_record)
+
+    # (b) 场景 2：客户端已收到正文，在 Service _save_checkpoint 写库暂停点取消。
+    class PauseOnCheckpointAgent(ScriptAgent):
+        """先发正文，再交付已配对工具检查点，生产端尚未交付 RunOutcome。"""
+
+        async def stream_run(
+            self,
+            messages: list[BaseMessage],
+            *,
+            principal: ChatPrincipal,
+            enable_thinking: bool = False,
+            find_attachments: Any = None,
+            resolve_attachment: Any = None,
+            checkpoint_interval: float | None = 0.0,
+        ) -> AsyncIterator[AgentOutput]:
+            """发出正文后交付有效工具检查点。"""
+            yield StreamEvent("message", {"text": "检查点前有效正文", "call_id": "m1"})
+            cp_msgs = [
+                *messages,
+                AIMessage(content="检查点前有效正文", tool_calls=[{"id": "t1", "name": "ls", "args": {}}]),
+                ToolMessage(content="ok", name="ls", tool_call_id="t1"),
+            ]
+            yield RunCheckpoint(snapshot=build_snapshot(cp_msgs))
+            await asyncio.Event().wait()
+
+    orig_save_cp = RunService._save_checkpoint
+    cp_paused = asyncio.Event()
+    cp_release = asyncio.Event()
+
+    async def gated_save_checkpoint(self: RunService, loaded: Any, checkpoint: RunCheckpoint) -> None:
+        """在检查点保存 await 点挂起等待取消。"""
+        cp_paused.set()
+        await cp_release.wait()
+        await orig_save_cp(self, loaded, checkpoint)
+
+    monkeypatch.setattr(RunService, "_save_checkpoint", gated_save_checkpoint)
+    async with make_test_client(
+        agent=PauseOnCheckpointAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1],
+    ) as client:
+        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        run = (await client.post(
+            f"/api/v1/conversations/{conv}/runs",
+            headers=headers,
+            json={"action": "send", "content": [{"type": "text", "text": "检查点写库期取消"}]},
+        )).json()["data"]
+        await asyncio.wait_for(cp_paused.wait(), timeout=5.0)
+        cancelled = await client.post(f"/api/v1/runs/{run['id']}/cancel", headers=headers)
+        assert cancelled.json()["data"]["status"] == "cancelled"
+        assert cancelled.json()["data"]["active_key"] is None
+        msgs = (await client.get(f"/api/v1/conversations/{conv}/messages", headers=headers)).json()["data"]
+        assert msgs[-1]["content"] == [{"type": "text", "text": "检查点前有效正文"}]
+        async with AsyncSession(test_engine, expire_on_commit=False) as session:
+            conv_row = await session.get(Conversation, conv)
+            assert conv_row is not None
+            restored = load_messages(conv_row.context_messages)
+            assert isinstance(restored[-1], ToolMessage) and restored[-1].tool_call_id == "t1"
+
+    monkeypatch.setattr(RunService, "_save_checkpoint", orig_save_cp)
+
+    # (c) 场景 3：旧分片 → reset → 新分片 → 写库期取消，最终只保存新分片且快照不含旧分片。
+    class ResetThenPauseAgent(ScriptAgent):
+        """模拟重试撤回旧分片、输出新分片并在下一次写库时挂起。"""
+
+        async def stream_run(
+            self,
+            messages: list[BaseMessage],
+            *,
+            principal: ChatPrincipal,
+            enable_thinking: bool = False,
+            find_attachments: Any = None,
+            resolve_attachment: Any = None,
+            checkpoint_interval: float | None = 0.0,
+        ) -> AsyncIterator[AgentOutput]:
+            """依次发出旧分片、reset、新分片和触发挂起的进度事件。"""
+            yield StreamEvent("message", {"text": "旧分片脏文本", "call_id": "attempt-1"})
+            yield StreamEvent("message", {"text": "", "call_id": "attempt-1", "reset": True})
+            yield StreamEvent("message", {"text": "新分片有效正文", "call_id": "attempt-2"})
+            yield StreamEvent("progress", {
+                "type": "progress", "agent": "tutor", "call_id": "pause-after-reset",
+                "phase": "tool", "name": "ls", "state": "running", "elapsed_ms": 0,
+            })
+            await asyncio.Event().wait()
+
+    reset_paused = asyncio.Event()
+    reset_release = asyncio.Event()
+
+    async def gated_reset_record(
+        self: RunService, pending: list[Any], run_id: str, name: str, data: dict[str, Any],
+        last_flush: float, *, force: bool = False,
+    ) -> float:
+        """放行消息分片，在新分片之后的进度写库点挂起等待取消。"""
+        if name == "progress" and data.get("call_id") == "pause-after-reset":
+            reset_paused.set()
+            await reset_release.wait()
+        return await orig_record(self, pending, run_id, name, data, last_flush, force=force)
+
+    monkeypatch.setattr(RunService, "_record_event", gated_reset_record)
+    async with make_test_client(
+        agent=ResetThenPauseAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1],
+    ) as client:
+        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        run = (await client.post(
+            f"/api/v1/conversations/{conv}/runs",
+            headers=headers,
+            json={"action": "send", "content": [{"type": "text", "text": "验证 reset 后取消"}]},
+        )).json()["data"]
+        await asyncio.wait_for(reset_paused.wait(), timeout=5.0)
+        cancelled = await client.post(f"/api/v1/runs/{run['id']}/cancel", headers=headers)
+        assert cancelled.json()["data"]["status"] == "cancelled"
+        assert cancelled.json()["data"]["active_key"] is None
+        msgs = (await client.get(f"/api/v1/conversations/{conv}/messages", headers=headers)).json()["data"]
+        assert msgs[-1]["content"] == [{"type": "text", "text": "新分片有效正文"}]
+        assert "旧分片脏文本" not in msgs[-1]["content"][0]["text"]
+        async with AsyncSession(test_engine, expire_on_commit=False) as session:
+            conv_row = await session.get(Conversation, conv)
+            assert conv_row is not None
+            assert "旧分片脏文本" not in str(conv_row.context_messages)

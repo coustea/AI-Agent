@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from langchain_core.tools import BaseTool
 import pytest_asyncio
 import uvicorn
 from fastapi import FastAPI, Request
@@ -20,18 +21,18 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from langchain_core.exceptions import ModelAPIError, ModelRateLimitError, ModelTimeoutError
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from app.agent.contracts import AgentRunContext
-from app.agent.tutor import build_tutor_agent
+from app.agent.runtime.contracts import AgentRunContext, ChatPrincipal, RunOutcome, StreamEvent
+from app.agent.roles.tutor import build_tutor_agent
 from app.agent.tools.vision import get_vision_client
-from app.agent.model import build_chat_model, configure_model_thinking
-from app.agent.contracts import RunResult
-from app.agent.messages import TURN_IMAGE_STATE, TurnImageState, history_messages
-from app.agent.stream import format_run_error, stream_graph
-from app.agent.tools.vision import review
+from app.agent.runtime.model import build_chat_model, configure_model_thinking
+from app.agent.harness.context.images import TURN_ATTACHMENT_STATE, TurnAttachmentState
+from app.agent.harness.context.messages import snapshot_messages
+from app.agent.runtime.errors import format_run_error
+from app.agent.runtime.stream import stream_graph
 from langchain_core.tools import ToolException
-from app.agent.contracts import ChatPrincipal
-from app.agent.backend import build_backend
-from app.config import AppSettings, settings
+from app.agent.runtime.contracts import ChatPrincipal
+from app.agent.runtime.backend import build_backend
+from app.core.config import AppSettings, settings
 
 
 @pytest_asyncio.fixture
@@ -232,14 +233,15 @@ async def test_summary_wire_parameters_follow_config(
     model = configure_model_thinking(base, cfg, enable_thinking=main_thinking)
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
-    result = RunResult()
+    outcome: RunOutcome | None = None
     graph = build_tutor_agent(model, AgentRunContext(principal, cfg))
     history = [HumanMessage(content="历史约束" * 10000), AIMessage(content="已确认"),
                HumanMessage(content="继续")]
-    async for _ in stream_graph(graph, history, result, principal=principal, cfg=cfg):
-        pass
-    assert result.final_message.content == "完成"
-    assert result.context_messages[0].additional_kwargs["lc_source"] == "summarization"
+    async for item in stream_graph(graph, history, principal=principal, cfg=cfg):
+        if isinstance(item, RunOutcome):
+            outcome = item
+    assert outcome is not None and outcome.final_message.content == "完成" and outcome.snapshot is not None
+    assert outcome.snapshot.messages[0].additional_kwargs["lc_source"] == "summarization"
     summary_request, main_request = model_server.requests
     assert summary_request["thinking"]["type"] == "disabled"
     assert main_request["thinking"]["type"] == ("enabled" if main_thinking else "disabled")
@@ -250,6 +252,7 @@ async def test_summary_wire_parameters_follow_config(
 
 
 async def test_vision_wire_parameters_follow_config(
+    review: BaseTool,
     model_server: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """图片分析和审核共享客户端，真实请求使用配置中的视觉生成参数。"""
@@ -265,29 +268,30 @@ async def test_vision_wire_parameters_follow_config(
     client, semaphore = get_vision_client()
     assert get_vision_client() == (client, semaphore)
     try:
-        assert await review.ainvoke({"image_url": "data:image/png;base64,aW1hZ2U=", "prompt": "分析图片"}) == "完成"
+        assert await review.ainvoke({"image_url": "https://example.test/image.png", "prompt": "分析图片"}) == "完成"
         image = tmp_path / "image.png"
         image.write_bytes(b"image")
-        state_token = TURN_IMAGE_STATE.set(TurnImageState(workspace_dir=tmp_path))
+        state_token = TURN_ATTACHMENT_STATE.set(TurnAttachmentState())
         try:
             assert await review.ainvoke({"image_url": "image.png", "prompt": "审核"}) == "完成"
         finally:
-            TURN_IMAGE_STATE.reset(state_token)
+            TURN_ATTACHMENT_STATE.reset(state_token)
     finally:
         await client.root_async_client.close()
     assert len(model_server.requests) == 2
     assert model_server.headers == ["Bearer test-only", "Bearer test-only"]
-    for payload in model_server.requests:
+    for payload, expected_image in zip(model_server.requests, ("https://example.test/image.png", "data:image/png;base64,aW1hZ2U="), strict=True):
         assert payload["temperature"] == 0.57
         assert payload.get("max_tokens", payload.get("max_completion_tokens")) == 79
         assert payload["top_p"] == 0.81 and payload["seed"] == 7
         assert payload["model"] == "complete" and payload["stream"] is False
         assert payload["messages"][-1]["content"][1] == {
-            "type": "image_url", "image_url": {"url": "data:image/png;base64,aW1hZ2U="},
+            "type": "image_url", "image_url": {"url": expected_image},
         }
 
 
 async def test_vision_retries_http_rate_limit(
+    review: BaseTool,
     model_server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """OpenAI 兼容服务返回限流时，遵循应用配置重试并返回图片分析正文。"""
@@ -300,7 +304,7 @@ async def test_vision_retries_http_rate_limit(
     ))
     client, semaphore = get_vision_client()
     try:
-        assert await review.ainvoke({"image_url": "data:image/png;base64,aW1hZ2U=", "prompt": "分析图片"}) == "完成"
+        assert await review.ainvoke({"image_url": "https://example.test/image.png", "prompt": "分析图片"}) == "完成"
     finally:
         await client.root_async_client.close()
     assert model_server.attempts["vision-retry"] == 2
@@ -330,32 +334,35 @@ async def test_image_request_and_history_use_one_message_path(
         "sha256": hashlib.sha256(image).hexdigest(), "kind": "image",
     }}])
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
-    result = RunResult()
+    outcome: RunOutcome | None = None
     graph = build_tutor_agent(build_chat_model(cfg), AgentRunContext(principal, cfg))
 
-    history = history_messages([message, AIMessage(content="历史图片已经分析")])
-    async for _ in stream_graph(graph, [*history, message], result, principal=principal, cfg=cfg):
-        pass
+    history = snapshot_messages([message, AIMessage(content="历史图片已经分析")])
+    async for item in stream_graph(graph, [*history, message], principal=principal, cfg=cfg):
+        if isinstance(item, RunOutcome):
+            outcome = item
 
     assert len(model_server.requests) == 1
-    assert result.final_message.content == "完成"
+    assert outcome is not None and outcome.final_message.content == "完成"
     content = model_server.requests[0]["messages"][-1]["content"]
     image_blocks = [block for block in content if block["type"] == "image_url"]
     assert bool(image_blocks) is (mode == "native")
     if image_blocks:
         assert image_blocks[0]["image_url"]["url"].startswith("data:image/png;base64,")
     else:
-        assert "review" in json.dumps(content, ensure_ascii=False)
+        assert "/image.png" in json.dumps(content, ensure_ascii=False)
     assert "extras" not in json.dumps(content)
     old = model_server.requests[0]["messages"][1]["content"]
     assert all(block["type"] == "text" for block in old)
-    saved = result.context_messages[2]
-    assert saved.content == (message.content if mode == "native" else history_messages([message])[0].content)
+    assert outcome.snapshot is not None
+    saved = outcome.snapshot.messages[2]
+    assert saved.content == snapshot_messages([message])[0].content
     assert saved.content[1]["extras"]["stored"] == "image.png"
     assert "base64" not in json.dumps(saved.content)
 
 
 async def test_vision_wire_timeout_uses_config(
+    review: BaseTool,
     model_server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """视觉请求使用配置中的短超时且关闭额外重试，不等待服务端延迟结束。"""
@@ -369,7 +376,7 @@ async def test_vision_wire_timeout_uses_config(
     client, semaphore = get_vision_client()
     try:
         with pytest.raises(ToolException, match="视觉模型暂时不可用") as raised:
-            await review.ainvoke({"image_url": "data:image/png;base64,aW1hZ2U=", "prompt": "分析图片"})
+            await review.ainvoke({"image_url": "https://example.test/image.png", "prompt": "分析图片"})
     finally:
         await client.root_async_client.close()
     assert isinstance(raised.value.__cause__, ModelTimeoutError)
@@ -395,7 +402,7 @@ async def test_tool_reasoning_wire_scope(
     assert payload["reasoning_effort"] == "high"
     assistant = payload["messages"][1]
     assert assistant[field] == "选择工具" and other_field not in assistant
-    from app.agent.messages import project_reasoning
+    from app.agent.harness.context.messages import project_reasoning
     await client.ainvoke(project_reasoning([*history, HumanMessage(content="新问题")], cfg.agent.llm.source_id))
     assert not {field, other_field}.intersection(model_server.requests[-1]["messages"][1])
     other = build_chat_model(local_config(model_server, "complete", timeout=5))
@@ -461,29 +468,33 @@ async def test_production_retry_never_executes_partial_tool_arguments(
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     model = build_chat_model(cfg)
     assert model is not None
-    result = RunResult()
+    outcome: RunOutcome | None = None
     run_ctx = AgentRunContext(principal=principal, cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
     events = []
     try:
-        try:
-            async for event in stream_graph(
-                graph, [HumanMessage(content="测试")], result, principal=principal, cfg=cfg,
-            ):
-                events.append(event)
-        except ModelTimeoutError:
-            assert mode == "partial"
+        async for item in stream_graph(
+            graph, [HumanMessage(content="测试")], principal=principal, cfg=cfg,
+        ):
+            if isinstance(item, RunOutcome):
+                outcome = item
+            elif isinstance(item, StreamEvent):
+                events.append((item.name, item.data))
+        assert outcome is not None
+        if mode == "partial":
+            assert outcome.status == "failed" and isinstance(outcome.exception, ModelTimeoutError)
         else:
-            assert mode == "retry" and result.final_message.content == "完成"
+            assert outcome.status == "completed" and outcome.final_message is not None
+            assert outcome.final_message.content == "完成"
         assert model_server.attempts[mode] == 2
-        assert result.model_calls == 2
+        assert outcome is not None and outcome.model_calls == 2
         assert not model_server.target.exists()
-        assert "write_file" not in result.tool_calls
+        assert "write_file" not in outcome.tool_calls
         assert any(name == "progress" and data.get("phase") == "model"
                    and data.get("attempt") == 2 for name, data in events)
         for kind in ("message", "thinking"):
             assert any(name == kind and data.get("reset") for name, data in events)
-        assert result.partial_text == ""
+        assert outcome.partial_text == ""
     finally:
         await model.root_async_client.close()
         model.root_client.close()
@@ -511,7 +522,7 @@ def test_model_config_rejects_full_endpoint(
     monkeypatch: pytest.MonkeyPatch, section: str, suffix: str,
 ) -> None:
     """主模型与视觉模型在配置加载时拒绝会造成重复路径的完整端点。"""
-    from app import config
+    from app.core import config
 
     agent = {**config._RAW["agent"], section: {
         **config._RAW["agent"][section], "base_url": "https://example.test/v2" + suffix,
@@ -530,7 +541,7 @@ def test_model_config_accepts_base_url(
     monkeypatch: pytest.MonkeyPatch, section: str, base_url: str,
 ) -> None:
     """合法基础路径与全部留空的禁用模型配置保持原有语义。"""
-    from app import config
+    from app.core import config
 
     connection = {"base_url": base_url, "api_key": "test" if base_url else "",
                   "model": "test" if base_url else ""}
@@ -544,7 +555,7 @@ def test_model_timeout_rejects_invalid_config(
     monkeypatch: pytest.MonkeyPatch, value: float,
 ) -> None:
     """非法超时在配置边界明确拒绝，避免底层静默关闭或替换保护。"""
-    from app import config
+    from app.core import config
 
     raw = {**config._RAW, "agent": {
         **config._RAW["agent"], "llm": {**config._RAW["agent"]["llm"], "timeout": value},
@@ -561,7 +572,7 @@ async def test_truncated_protocol_never_commits_or_executes_tools(
     """HTTP 200 后缺少完成标记可有限重试，完整结束但 JSON 非法则直接失败。"""
     from langchain_core.exceptions import ModelConnectionError
 
-    from app.agent.model import ModelProtocolError
+    from app.agent.runtime.model import ModelProtocolError
 
     skills = tmp_path / "skills"
     skills.mkdir()
@@ -569,23 +580,27 @@ async def test_truncated_protocol_never_commits_or_executes_tools(
     principal = ChatPrincipal("u", "c", tmp_path, tmp_path / "memory")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     model = build_chat_model(cfg)
-    result = RunResult()
+    outcome: RunOutcome | None = None
     run_ctx = AgentRunContext(principal=principal, cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
     try:
-        with pytest.raises(ModelConnectionError if mode == "eof" else ModelProtocolError):
-            async for _ in stream_graph(graph, [HumanMessage(content="测试协议")], result,
-                                        principal=principal, cfg=cfg):
-                pass
+        async for item in stream_graph(graph, [HumanMessage(content="测试协议")],
+                                       principal=principal, cfg=cfg):
+            if isinstance(item, RunOutcome):
+                outcome = item
+        expected_exc = ModelConnectionError if mode == "eof" else ModelProtocolError
+        assert outcome is not None and outcome.status == "failed"
+        assert isinstance(outcome.exception, expected_exc)
         assert model_server.attempts[mode] == (2 if mode == "eof" else 1)
         assert not model_server.target.exists()
-        assert result.final_message is None and result.partial_text == ""
+        assert outcome.final_message is None and outcome.partial_text == ""
     finally:
         await model.root_async_client.close()
         model.root_client.close()
 
 
 async def test_vision_respects_retry_after_header_on_429(
+    review: BaseTool,
     model_server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """真实 SDK 遵循 HTTP 429 的 Retry-After，工具不再自行维护冷却窗口。"""
@@ -602,7 +617,7 @@ async def test_vision_respects_retry_after_header_on_429(
     started = time.monotonic()
     try:
         assert await review.ainvoke({
-            "image_url": "data:image/png;base64,aW1hZ2U=", "prompt": "分析图片",
+            "image_url": "https://example.test/image.png", "prompt": "分析图片",
         }) == "完成"
     finally:
         await model.root_async_client.close()

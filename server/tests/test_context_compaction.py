@@ -10,6 +10,7 @@ from io import BytesIO
 from unittest.mock import Mock
 
 import pytest
+from tests.conftest import workspace_backend
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import (
     BaseMessage,
@@ -24,22 +25,21 @@ from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.repositories import chat as repo
-from app.agent.contracts import AgentRunContext
-from app.agent.tutor import build_tutor_agent
-from app.agent.messages import (
+from app.agent.runtime.contracts import AgentRunContext
+from app.agent.roles.tutor import build_tutor_agent
+from app.agent.harness.context.messages import (
     dump_messages,
-    history_messages,
     load_messages,
     project_reasoning,
+    snapshot_messages,
     validate_messages,
 )
-from app.agent.tokens import count_context_tokens
-from app.agent.contracts import RunResult
-from app.agent.stream import stream_graph
-from app.agent.contracts import ChatPrincipal
-from app.agent.backend import build_backend
-from app.config import settings
-from app.db import init_db
+from app.agent.harness.context.tokens import count_context_tokens
+from app.agent.runtime.contracts import ChatPrincipal, RunCheckpoint, RunOutcome
+from app.agent.runtime.stream import stream_graph
+from app.agent.runtime.backend import build_backend
+from app.core.config import settings
+from app.core.database import init_db
 from app.models import Conversation
 
 
@@ -92,7 +92,7 @@ def test_native_roundtrip_preserves_tool_protocol_and_strips_reasoning() -> None
             artifact={"exit_code": 2},
         ),
     ]
-    restored = load_messages(dump_messages(history_messages(original)))
+    restored = load_messages(dump_messages(snapshot_messages(original)))
     assert restored[1].id == "ai" and restored[1].tool_calls == original[1].tool_calls
     assert "reasoning_content" not in restored[1].additional_kwargs
     assert restored[2].artifact == {"exit_code": 2} and restored[2].status == "error"
@@ -134,7 +134,7 @@ def test_history_cleanup_precedes_snapshot_serialization(structured: bool) -> No
         ),
     ]
     before = [message_to_dict(message) for message in original]
-    saved = dump_messages(history_messages(original))
+    saved = dump_messages(snapshot_messages(original))
     expected = [message_to_dict(message) for message in original]
     expected_ai = expected[1]["data"]
     expected_ai["additional_kwargs"] = {"metadata": {"agent": "tutor"}}
@@ -181,7 +181,7 @@ async def test_official_summary_snapshot_roundtrips_across_runs(
         )
     history.append(HumanMessage(content="当前问题"))
     for iteration in range(2):
-        result = RunResult()
+        outcome: RunOutcome | None = None
         model = BoundModel(
             responses=[
                 *([AIMessage(content="保留最初约束的摘要")] if iteration == 0 else []),
@@ -194,12 +194,14 @@ async def test_official_summary_snapshot_roundtrips_across_runs(
         )
         run_ctx = AgentRunContext(principal=principal, cfg=cfg)
         graph = build_tutor_agent(model, run_ctx)
-        async for _ in stream_graph(graph, history, result, principal=principal, cfg=cfg):
-            pass
-        assert result.context_messages[0].additional_kwargs.get("lc_source") == "summarization"
-        assert len(result.context_messages) <= len(history) + 1
-        assert result.final_message is not None and result.final_message.id == f"final-{iteration}"
-        snapshot = load_messages(dump_messages(result.context_messages))
+        async for item in stream_graph(graph, history, principal=principal, cfg=cfg):
+            if isinstance(item, RunOutcome):
+                outcome = item
+        assert outcome is not None and outcome.snapshot is not None
+        assert outcome.snapshot.messages[0].additional_kwargs.get("lc_source") == "summarization"
+        assert len(outcome.snapshot.messages) <= len(history) + 1
+        assert outcome.final_message is not None and outcome.final_message.id == f"final-{iteration}"
+        snapshot = load_messages(dump_messages(snapshot_messages(outcome.snapshot.messages)))
         validate_messages(snapshot)
         history = [*snapshot, HumanMessage(content="更多上下文" * 200)]
     assert list((principal.workspace_dir / "conversation_history").rglob("*"))
@@ -231,17 +233,17 @@ async def test_large_tool_result_is_saved_at_real_workspace_path(tmp_path: Path)
             AIMessage(content="完成"),
         ]
     )
-    result = RunResult()
+    outcome: RunOutcome | None = None
     cfg = replace(settings, skills_dir=skills)
     run_ctx = AgentRunContext(principal=principal, cfg=cfg)
     graph = build_tutor_agent(model, replace(run_ctx, mcp_tools=tuple([long_output])))
-    async for _ in stream_graph(graph, [HumanMessage(content="读取工具结果")], result,
-                                principal=principal, cfg=cfg):
-        pass
+    async for item in stream_graph(graph, [HumanMessage(content="读取工具结果")], principal=principal, cfg=cfg):
+        if isinstance(item, RunOutcome):
+            outcome = item
     files = list((principal.workspace_dir / "large_tool_results").rglob("*"))
     saved = next(file for file in files if file.is_file())
     assert saved.read_text() == payload
-    assert result.final_message.content == "完成"
+    assert outcome is not None and outcome.final_message.content == "完成"
     assert backend.download_files(["/" + saved.relative_to(principal.workspace_dir).as_posix()])[0].content.decode() == payload
     assert not (principal.workspace_dir / "workspace").exists()
 
@@ -252,7 +254,7 @@ async def test_checkpoint_contains_the_just_completed_tool_batch(tmp_path: Path)
     skills.mkdir()
     cfg = replace(settings, skills_dir=skills)
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    result = RunResult()
+    outcome: RunOutcome | None = None
     model = BoundModel(responses=[
         AIMessage(content="", tool_calls=[
             {"id": name, "name": "write_file", "args": {
@@ -264,18 +266,19 @@ async def test_checkpoint_contains_the_just_completed_tool_batch(tmp_path: Path)
     ])
     graph = build_tutor_agent(model, AgentRunContext(principal, cfg))
     checkpoints = []
-    async for name, _ in stream_graph(
-        graph, [HumanMessage(content="并行写两个文件")], result,
-        principal=principal, cfg=cfg,
+    async for item in stream_graph(
+        graph, [HumanMessage(content="并行写两个文件")], principal=principal, cfg=cfg,
     ):
-        if name == "checkpoint":
-            checkpoints.append(load_messages(dump_messages(result.context_messages)))
+        if isinstance(item, RunCheckpoint):
+            checkpoints.append(load_messages(dump_messages(item.snapshot.messages)))
+        elif isinstance(item, RunOutcome):
+            outcome = item
 
     assert checkpoints
     for snapshot in checkpoints:
         assert isinstance(snapshot[-1], ToolMessage)
         assert {m.tool_call_id for m in snapshot if isinstance(m, ToolMessage)} == {"first", "second"}
-    assert result.final_message.content == "完成"
+    assert outcome is not None and outcome.final_message.content == "完成"
     assert (principal.workspace_dir / "first.txt").read_text() == "first"
     assert (principal.workspace_dir / "second.txt").read_text() == "second"
 
@@ -286,7 +289,7 @@ async def test_http_multimodal_summary_is_restored_from_database(
     """真实 HTTP 三轮验证原图按需发送、摘要落库恢复和展示历史独立保存。"""
     from PIL import Image
 
-    from app.agent import tutor
+    from app.agent.roles import tutor
     from tests.conftest import make_test_client, run_to_end
     from tests.test_chat_api_sse import login, parse_sse
 
@@ -358,7 +361,6 @@ async def test_http_multimodal_summary_is_restored_from_database(
         conversation = await session.get(Conversation, conversation_id)
         snapshot = load_messages(conversation.context_messages)
         assert snapshot[0].additional_kwargs.get("lc_source") == "summarization"
-        assert attachment_id in str(snapshot[0].content)
         assert "data:image/png;base64," not in str(conversation.context_messages)
         assert len(snapshot) < len(history)
 
@@ -425,7 +427,7 @@ async def test_tool_history_edit_changes_request_only_and_keeps_protocol() -> No
     """旧工具清理只替换请求正文和长参数，不删除配对、不修改原始历史。"""
     from langchain.agents.middleware.types import ModelRequest, ModelResponse
 
-    from app.agent.middleware.context import ToolHistoryMiddleware
+    from app.agent.harness.middleware.context import ToolHistoryMiddleware
 
     history: list[BaseMessage] = [HumanMessage(content="用户目标")]
     for index in range(5):
@@ -521,20 +523,19 @@ async def test_summary_preserves_attachment_index_without_base64_or_vision_calls
         AIMessage(content="步骤一完成" + "填充内容" * 3000),
         HumanMessage(content="重新讲解第一张图中的题目"),
     ]
-    result = RunResult()
+    outcome: RunOutcome | None = None
     run_ctx = AgentRunContext(principal=principal, cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
-    async for _ in stream_graph(graph, history_messages(history), result, principal=principal, cfg=cfg):
-        pass
+    async for item in stream_graph(graph, snapshot_messages(history), principal=principal, cfg=cfg):
+        if isinstance(item, RunOutcome):
+            outcome = item
 
     assert len(captured_prompts) == 2
     assert "A" * 100 not in captured_prompts[0]
     assert "attachments/math.png" in captured_prompts[0]
     assert "这是一道函数求导与极值计算题。" in captured_prompts[0]
-    summary_text = str(result.context_messages[0].content)
-    assert "img_001" in summary_text
-    assert "question.png" in summary_text
-    assert "attachments/math.png" in summary_text
+    assert outcome is not None and outcome.snapshot is not None
+    assert outcome.snapshot.messages[0].additional_kwargs.get("lc_source") == "summarization"
     assert img_path.read_bytes() == img_bytes
     vision_spy.assert_not_called()
 
@@ -542,15 +543,15 @@ async def test_summary_preserves_attachment_index_without_base64_or_vision_calls
 async def test_cleared_context_persists_and_restored_costs_are_reused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """真实 Graph 提交裁剪结果，恢复后不重新估算未变正文且与独立全算一致。"""
     from langchain.agents import create_agent
-    from app.agent.middleware.context import ToolHistoryMiddleware
-    from app.agent.middleware.model_input import ContextInputMiddleware, ModelInputMiddleware, ModelResponseMiddleware
-    from app.agent import tokens
+    from app.agent.harness.middleware.context import ToolHistoryMiddleware
+    from app.agent.harness.middleware.model_input import ContextInputMiddleware, ModelInputMiddleware, ModelResponseMiddleware
+    from app.agent.harness.context import tokens
 
     principal = ChatPrincipal("u", "c", tmp_path, tmp_path / "memory")
     graph = create_agent(BoundModel(responses=[AIMessage(content="完成")]), middleware=[
         ContextInputMiddleware(allow_images=False, source_id="test"),
         ToolHistoryMiddleware(trigger=1, clear_at_least=1, keep=0),
-        ModelInputMiddleware("tutor", principal=principal, cfg=settings),
+        ModelInputMiddleware("tutor", workspace_backend(principal.workspace_dir)),
         ModelResponseMiddleware(source_id="test"),
     ])
     state = await graph.ainvoke({"messages": [

@@ -22,14 +22,14 @@ from langchain.agents.middleware import ClearToolUsesEdit
 from langchain_core.exceptions import ContextOverflowError, ModelConnectionError
 from langchain_core.messages import BaseMessage, AIMessage, HumanMessage, ToolMessage
 
-from app.agent.tutor import TutorAgent
-from app.agent.messages import validate_messages
-from app.agent.tokens import count_context_tokens
-from app.agent.contracts import RunResult
+from app.agent.roles.tutor import TutorAgent
+from app.agent.harness.context.messages import validate_messages
+from app.agent.harness.context.tokens import count_context_tokens
+from app.agent.runtime.contracts import AgentOutput, ChatPrincipal, RunCheckpoint, RunOutcome, StreamEvent
 from app.agent.tools import vision as vision_tools
-from app.agent.contracts import ChatPrincipal
-from app.agent.backend import build_backend
-from app.config import VisionSettings, settings
+from app.agent.runtime.contracts import ChatPrincipal
+from app.agent.runtime.backend import build_backend
+from app.core.config import VisionSettings, settings
 from tests.test_context_compaction import BoundModel
 
 
@@ -43,7 +43,10 @@ async def test_text_agent_analyzes_image_only_through_review(
     principal.workspace_dir.mkdir()
     path = principal.workspace_dir / "image.png"
     path.write_bytes(b"image")
-    analyze = AsyncMock(return_value=AIMessage(content="图中第 2 行缺少空值检查"))
+    analyze = AsyncMock(return_value=AIMessage(
+        content="图中第 2 行缺少空值检查",
+        usage_metadata={"input_tokens": 9, "output_tokens": 6, "total_tokens": 15},
+    ))
     loader = Mock(return_value=(SimpleNamespace(ainvoke=analyze), asyncio.Semaphore(3)))
     monkeypatch.setattr(vision_tools, "get_vision_client", loader)
     cfg = replace(settings, skills_dir=skills, agent=replace(
@@ -51,7 +54,7 @@ async def test_text_agent_analyzes_image_only_through_review(
         vision=VisionSettings(base_url="http://127.0.0.1:1/v1", api_key="test", model="test"),
     ))
     cfg = replace(cfg, agent=replace(cfg.agent, llm=replace(cfg.agent.llm, image_inputs=False)))
-    with patch("app.agent.tutor.build_chat_model", return_value=BoundModel(responses=[
+    with patch("app.agent.roles.tutor.build_chat_model", return_value=BoundModel(responses=[
         AIMessage(content="", tool_calls=[{
             "id": "look", "name": "review", "args": {"image_url": "/image.png", "prompt": "分析报错"},
         }]),
@@ -64,27 +67,27 @@ async def test_text_agent_analyzes_image_only_through_review(
             "attachment_id": "image", "sha256": hashlib.sha256(b"image").hexdigest(),
         },
     }])
-    result = RunResult()
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
-    loader.assert_not_called()
-    async for _ in agent.stream_run([message], result, principal=principal):
-        pass
+    outcome: RunOutcome | None = None
+    async for item in agent.stream_run([message], principal=principal):
+        if isinstance(item, RunOutcome):
+            outcome = item
     analyze.assert_awaited_once()
     content = analyze.call_args.args[0][0].content
     assert content[0] == {"type": "text", "text": "分析报错"}
     assert content[1]["image_url"]["url"].startswith("data:image/png;base64,")
     loader.assert_called_once_with()
-    assert result.final_message.content == "请在第 2 行增加空值检查。"
+    assert outcome is not None and outcome.snapshot is not None and outcome.model_usage["vision"]["total_tokens"] == 15
+    assert outcome.final_message.content == "请在第 2 行增加空值检查。"
     assert any(isinstance(item, ToolMessage) and "空值检查" in item.content
-               for item in result.context_messages)
-    assert result.context_messages[0].content[1]["extras"]["stored"] == "image.png"
+               for item in outcome.snapshot.messages)
+    assert outcome.snapshot.messages[0].content[1]["extras"]["stored"] == "image.png"
 
 
 async def test_explorer_archives_large_results_without_granting_write_tools(tmp_path: Path) -> None:
     """只读 Explorer 的大检索结果可归档，模型仍无法调用文件修改或命令工具。"""
-    from app.agent.contracts import AgentRunContext
-    from app.agent.explorer import build_explorer_agent
-    from app.agent.middleware.filesystem import WorkspaceFilesystemMiddleware
+    from app.agent.runtime.contracts import AgentRunContext
+    from app.agent.roles.explorer import build_explorer_agent
+    from app.agent.harness.middleware.filesystem import WorkspaceFilesystemMiddleware
 
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     backend = build_backend(principal, skills_dir=tmp_path / 'skills', shell_timeout=2, role='tutor')
@@ -147,16 +150,18 @@ async def test_failure_keeps_known_usage_and_complete_tool_checkpoint(tmp_path: 
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     cfg = replace(settings, skills_dir=skills, agent=replace(settings.agent, execution=replace(settings.agent.execution, model_retries=0)))
-    with patch("app.agent.tutor.build_chat_model", return_value=Model(messages=responses())):
+    with patch("app.agent.roles.tutor.build_chat_model", return_value=Model(messages=responses())):
         agent = TutorAgent(cfg=cfg)
-    result = RunResult()
-    with pytest.raises(ModelConnectionError):
-        async for _ in agent.stream_run([HumanMessage(content='生成')], result, principal=principal):
-            pass
-    assert result.total_tokens == 12 and result.model_calls == 2
-    assert result.final_message is None
-    validate_messages(result.context_messages)
-    assert any(isinstance(m, ToolMessage) and m.tool_call_id == "saved" for m in result.context_messages)
+    outcome: RunOutcome | None = None
+    async for item in agent.stream_run([HumanMessage(content='生成')], principal=principal):
+        if isinstance(item, RunOutcome):
+            outcome = item
+    assert outcome is not None and outcome.status == "failed"
+    assert isinstance(outcome.exception, ModelConnectionError)
+    assert outcome.total_tokens == 12 and outcome.model_calls == 2
+    assert outcome.final_message is None and outcome.snapshot is not None
+    validate_messages(outcome.snapshot.messages)
+    assert any(isinstance(m, ToolMessage) and m.tool_call_id == "saved" for m in outcome.snapshot.messages)
     assert (principal.workspace_dir / "saved.txt").read_text() == "已完成"
 
 
@@ -172,11 +177,14 @@ async def test_irreducible_current_user_is_rejected_without_truncation(tmp_path:
         llm=replace(settings.agent.llm, max_output_tokens=512),
     ))
     current = HumanMessage(content="不可删除的用户条件" * 10000)
-    with patch("app.agent.tutor.build_chat_model", return_value=BoundModel(responses=[AIMessage(content="摘要")])):
+    with patch("app.agent.roles.tutor.build_chat_model", return_value=BoundModel(responses=[AIMessage(content="摘要")])):
         agent = TutorAgent(cfg=cfg)
-    with pytest.raises(ContextOverflowError):
-        async for _ in agent.stream_run([current], RunResult(), principal=principal):
-            pass
+    outcome: RunOutcome | None = None
+    async for item in agent.stream_run([current], principal=principal):
+        if isinstance(item, RunOutcome):
+            outcome = item
+    assert outcome is not None and outcome.status == "failed"
+    assert isinstance(outcome.exception, ContextOverflowError)
     assert current.content == "不可删除的用户条件" * 10000
 
 
@@ -225,15 +233,17 @@ subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
         AIMessage(content="", tool_calls=[{"id": "run", "name": "execute", "args": {"command": shlex.quote(sys.executable) + " generate.py"}}]),
         AIMessage(content="代码、文档、幻灯片和视频已生成"),
     ]
-    with patch("app.agent.tutor.build_chat_model", return_value=BoundModel(responses=responses)):
+    with patch("app.agent.roles.tutor.build_chat_model", return_value=BoundModel(responses=responses)):
         agent = TutorAgent(cfg=replace(settings, skills_dir=skills))
-    result = RunResult()
-    async for _ in agent.stream_run([HumanMessage(content='生成测试产物')], result, principal=principal):
-        pass
+    outcome: RunOutcome | None = None
+    async for item in agent.stream_run([HumanMessage(content='生成测试产物')], principal=principal):
+        if isinstance(item, RunOutcome):
+            outcome = item
     from docx import Document
     from pptx import Presentation
     output = principal.workspace_dir / "output"
-    assert all(m.artifact["exit_code"] == 0 for m in result.context_messages if isinstance(m, ToolMessage) and m.name == "execute")
+    assert outcome is not None and outcome.snapshot is not None
+    assert all(m.artifact["exit_code"] == 0 for m in outcome.snapshot.messages if isinstance(m, ToolMessage) and m.name == "execute")
     assert "三次握手" in Document(output / "lesson.docx").paragraphs[0].text
     assert len(Presentation(output / "lesson.pptx").slides) == 1
     verify = await backend.aexecute(shlex.quote(sys.executable) + " output/module_b.py")
@@ -241,7 +251,7 @@ subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
     probe = await backend.aexecute(shlex.quote(shutil.which("ffprobe")) + " -v error -show_entries format=duration -of json output/animation.mp4")
     assert probe.exit_code == 0
     assert abs(float(json.JSONDecoder().raw_decode(probe.output)[0]["format"]["duration"]) - 60) < 0.1
-    assert result.model_calls == 3 and result.final_message is not None
+    assert outcome.model_calls == 3 and outcome.final_message is not None
 
 
 async def test_failed_run_persists_known_usage_in_sse_and_message_history(
@@ -249,7 +259,6 @@ async def test_failed_run_persists_known_usage_in_sse_and_message_history(
 ) -> None:
     """HTTP 失败终态与重新加载历史均保留已知消耗，并标明统计不完整。"""
     from collections.abc import AsyncIterator
-    from app.agent.contracts import AgentEvent
     from deepagents.backends import CompositeBackend
     from tests.conftest import make_test_client
     from tests.test_chat_api_sse import ScriptAgent, login, parse_sse
@@ -258,14 +267,49 @@ async def test_failed_run_persists_known_usage_in_sse_and_message_history(
         """在失败前模拟已获得一次完整供应商 usage。"""
 
         async def stream_run(
-            self, messages: list[BaseMessage], result: RunResult, *, principal: ChatPrincipal, enable_thinking: bool = False,
-        ) -> AsyncIterator[AgentEvent]:
+            self,
+            messages: list[BaseMessage],
+            *,
+            principal: ChatPrincipal,
+            enable_thinking: bool = False,
+            find_attachments: Any = None,
+            resolve_attachment: Any = None,
+            checkpoint_interval: float | None = 0.0,
+        ) -> AsyncIterator[AgentOutput]:
             """保留真实 Service 持久化，只隔离模型外呼。"""
-            result.input_tokens, result.output_tokens, result.total_tokens = 10, 2, 12
-            result.model_calls = 2
-            result.model_usage = {"tutor": {"calls": 2, "usage_calls": 1}}
-            async for event in super().stream_run(messages, result, principal=principal, enable_thinking=enable_thinking):
-                yield event
+            from app.agent.harness.context.messages import build_snapshot
+            try:
+                async for item in super().stream_run(
+                    messages,
+                    principal=principal,
+                    enable_thinking=enable_thinking,
+                    find_attachments=find_attachments,
+                    resolve_attachment=resolve_attachment,
+                    checkpoint_interval=checkpoint_interval,
+                ):
+                    if isinstance(item, RunOutcome):
+                        yield replace(
+                            item,
+                            input_tokens=10,
+                            output_tokens=2,
+                            total_tokens=12,
+                            model_calls=2,
+                            model_usage={"tutor": {"calls": 2, "usage_calls": 1}},
+                        )
+                    else:
+                        yield item
+            except RuntimeError:
+                yield RunOutcome(
+                    status="failed",
+                    partial_text="未完成的正文",
+                    snapshot=build_snapshot(messages),
+                    input_tokens=10,
+                    output_tokens=2,
+                    total_tokens=12,
+                    model_calls=2,
+                    model_usage={"tutor": {"calls": 2, "usage_calls": 1}},
+                )
+                raise
 
     agent = MeteredFailure()
     agent.fail = True
@@ -288,9 +332,9 @@ async def test_failed_run_persists_known_usage_in_sse_and_message_history(
 
 async def test_summary_usage_is_counted_with_main_usage(tmp_path: Path) -> None:
     """官方摘要子图与主请求通过同一无状态上报接口记录 usage，各自真实消耗只累计一次。"""
-    from app.agent.contracts import AgentRunContext
-    from app.agent.tutor import build_tutor_agent
-    from app.agent.stream import stream_graph
+    from app.agent.runtime.contracts import AgentRunContext
+    from app.agent.roles.tutor import build_tutor_agent
+    from app.agent.runtime.stream import stream_graph
 
     skills = tmp_path / "skills"
     skills.mkdir()
@@ -308,16 +352,17 @@ async def test_summary_usage_is_counted_with_main_usage(tmp_path: Path) -> None:
     ])
     history = [HumanMessage(content="重要旧约束" * 2000), AIMessage(content="已确认"),
                HumanMessage(content="后续资料" * 2000), AIMessage(content="已读取"), HumanMessage(content="继续")]
-    result = RunResult()
+    outcome: RunOutcome | None = None
     run_ctx = AgentRunContext(principal=principal, cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
-    async for _ in stream_graph(graph, history, result, principal=principal, cfg=cfg):
-        pass
-    assert result.total_tokens == 123 and result.model_calls == 2
-    assert result.model_usage["tutor_summary"]["total_tokens"] == 111
-    assert result.model_usage["tutor"]["total_tokens"] == 12
-    assert result.final_message.content == "完成"
-    assert result.context_messages[0].additional_kwargs["lc_source"] == "summarization"
+    async for item in stream_graph(graph, history, principal=principal, cfg=cfg):
+        if isinstance(item, RunOutcome):
+            outcome = item
+    assert outcome is not None and outcome.total_tokens == 123 and outcome.model_calls == 2
+    assert outcome.model_usage["tutor_summary"]["total_tokens"] == 111
+    assert outcome.model_usage["tutor"]["total_tokens"] == 12
+    assert outcome.final_message.content == "完成" and outcome.snapshot is not None
+    assert outcome.snapshot.messages[0].additional_kwargs["lc_source"] == "summarization"
 
 
 async def test_service_saves_completed_checkpoint_before_next_model_finishes(
@@ -326,8 +371,7 @@ async def test_service_saves_completed_checkpoint_before_next_model_finishes(
     """工具执行完成后，数据库已保存上一阶段完整工具消息组，支持进程中断恢复。"""
     from collections.abc import AsyncIterator
     from sqlmodel.ext.asyncio.session import AsyncSession
-    from app.agent.messages import load_messages
-    from app.agent.contracts import AgentEvent
+    from app.agent.harness.context.messages import build_snapshot, load_messages
     from app.models import Conversation
     from tests.conftest import make_test_client
     from tests.test_chat_api_sse import ScriptAgent, login
@@ -336,14 +380,22 @@ async def test_service_saves_completed_checkpoint_before_next_model_finishes(
         """只隔离模型等待，保留后台运行与数据库提交链路。"""
 
         async def stream_run(
-            self, messages: list[BaseMessage], result: RunResult, *, principal: ChatPrincipal, enable_thinking: bool = False,
-        ) -> AsyncIterator[AgentEvent]:
+            self,
+            messages: list[BaseMessage],
+            *,
+            principal: ChatPrincipal,
+            enable_thinking: bool = False,
+            find_attachments: Any = None,
+            resolve_attachment: Any = None,
+            checkpoint_interval: float | None = 0.0,
+        ) -> AsyncIterator[AgentOutput]:
             """发布新模型边界后暂停，让测试读取尚未完成运行的检查点。"""
-            result.context_messages = [*messages,
+            ctx = [
+                *messages,
                 AIMessage(content="", tool_calls=[{"id": "done", "name": "write_file", "args": {}}]),
                 ToolMessage(content="已完成文件", name="write_file", tool_call_id="done"),
             ]
-            yield "checkpoint", {}
+            yield RunCheckpoint(snapshot=build_snapshot(ctx))
             self.started.set()
             await asyncio.Event().wait()
 

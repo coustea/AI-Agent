@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 from httpx import ASGITransport, AsyncClient
 import pytest
+from deepagents.backends import CompositeBackend
+from langchain_core.tools import BaseTool
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlmodel import SQLModel
@@ -20,13 +22,27 @@ SERVER_ROOT = Path(__file__).resolve().parents[1]
 if str(SERVER_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVER_ROOT))
 
-from app import db as db_mod  # noqa: E402
+from app.core import database as db_mod  # noqa: E402
 from app import models as _models  # noqa: E402, F401
-from app.agent.tools.vision import get_vision_client  # noqa: E402
-from app.agent.model import _build_model  # noqa: E402
+from app.agent.runtime.backend import build_backend
+from app.agent.runtime.contracts import ChatPrincipal
+from app.agent.tools.vision import build_review_tool, get_vision_client  # noqa: E402
+from app.agent.runtime.model import _build_model  # noqa: E402
 from app.agent.tools.search import get_search_client  # noqa: E402
 from app.main import create_app  # noqa: E402
-from app.config import settings  # noqa: E402
+from app.core.config import settings  # noqa: E402
+
+
+def workspace_backend(root: Path) -> CompositeBackend:
+    """按测试提供的会话目录装配 Tutor 的真实文件挂载。"""
+    return build_backend(ChatPrincipal("u", "c", root, root / "private-memory"),
+                         skills_dir=root / "test-skills", shell_timeout=2, role="tutor")
+
+
+@pytest.fixture()
+def review(tmp_path: Path) -> BaseTool:
+    """为独立视觉调用绑定本次测试的工作区。"""
+    return build_review_tool(workspace_backend(tmp_path))
 
 
 @pytest.fixture(autouse=True)
@@ -104,9 +120,9 @@ async def run_to_end(client: AsyncClient, url: str, **kwargs: Any) -> Any:
 @pytest.fixture()
 def guard(tmp_path: Path) -> Any:
     """为命令与冲突预检测试提供真实原生路由后端。"""
-    from app.agent.middleware.tool_guard import FileMutationMiddleware
-    from app.agent.contracts import ChatPrincipal
-    from app.agent.backend import build_backend
+    from app.agent.harness.middleware.tool_guard import FileMutationMiddleware
+    from app.agent.runtime.contracts import ChatPrincipal
+    from app.agent.runtime.backend import build_backend
     backend = build_backend(ChatPrincipal("u", "c", tmp_path, tmp_path / "memory"),
                             skills_dir=tmp_path / "skills", shell_timeout=2, role="tutor")
-    return FileMutationMiddleware(backend=backend, file_locks={})
+    return FileMutationMiddleware(backend=backend)

@@ -18,14 +18,12 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import ToolException
 from pydantic import Field
 
-from app.agent.contracts import AgentRunContext
-from app.agent.tutor import TutorAgent, build_tutor_agent
-from app.agent.middleware.tool_result import format_tool_error
-from app.agent.model import ModelOutputTruncatedError, ModelProtocolError, validate_model_response
-from app.agent.contracts import RunResult
-from app.agent.contracts import ChatPrincipal
-from app.agent.backend import build_backend
-from app.config import settings
+from app.agent.runtime.contracts import AgentRunContext, ChatPrincipal, RunOutcome, StreamEvent
+from app.agent.roles.tutor import TutorAgent, build_tutor_agent
+from app.agent.runtime.errors import format_tool_error
+from app.agent.runtime.model import ModelOutputTruncatedError, ModelProtocolError, validate_model_response
+from app.agent.runtime.backend import build_backend
+from app.core.config import settings
 
 
 class ConcurrentModel(BaseChatModel):
@@ -113,24 +111,29 @@ async def test_tutor_issues_multiple_tasks_and_workers_overlap(tmp_path: Path) -
         return f"{name} 已并行执行"
 
     cfg = replace(settings, skills_dir=skills)
-    with patch("app.agent.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
+    with patch("app.agent.roles.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
         agent = TutorAgent(cfg=cfg)
     agent.mcp_tools = [rendezvous]
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
-    result = RunResult()
-    events = [event async for event in agent.stream_run([HumanMessage(content='并行完成两个模块')], result, principal=principal)]
+    outcome: RunOutcome | None = None
+    events: list[tuple[str, dict[str, Any]]] = []
+    async for item in agent.stream_run([HumanMessage(content='并行完成两个模块')], principal=principal):
+        if isinstance(item, RunOutcome):
+            outcome = item
+        elif isinstance(item, StreamEvent):
+            events.append((item.name, item.data))
 
     # 三个 Worker 都真实启动并完成，说明 task 调用是并发执行的。
     assert arrived == {"A", "B", "C"}
     # 并发度来自实际工具进度事件，而不是配置声明。
-    assert result.peak_concurrency >= 3
+    assert outcome is not None and outcome.peak_concurrency >= 3
     task_progress = [
         data for kind, data in events
         if kind == "progress" and data["name"] == "task" and data["state"] == "completed"
     ]
     assert {data["parent_call_id"] for data in task_progress} == {None}
     assert len(task_progress) == 3
-    assert result.final_message is not None and "主代理汇总" in str(result.final_message.content)
+    assert outcome.final_message is not None and "主代理汇总" in str(outcome.final_message.content)
     assert {path.name for path in (principal.workspace_dir).glob("*.md")} == {"A.md", "B.md", "C.md"}
     # 主代理只调用一次模型来发出三个 task，而不是串行三次。
     tutor_inputs = [m for m in agent.model.captured if "Mentorly 学习助手" in str(m[0].content)]
@@ -160,22 +163,26 @@ async def test_cancelling_the_run_cancels_every_subtask(tmp_path: Path) -> None:
         return f"{name} 未被取消"
 
     cfg = replace(settings, skills_dir=skills)
-    with patch("app.agent.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
+    with patch("app.agent.roles.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
         agent = TutorAgent(cfg=cfg)
     agent.mcp_tools = [rendezvous]
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
 
+    cancelled_outcome: RunOutcome | None = None
+
     async def run() -> None:
-        """消费整轮事件，直到被外层取消。"""
-        async for _event in agent.stream_run([HumanMessage(content='并行完成两个模块')], RunResult(), principal=principal):
-            pass
+        """消费整轮事件，直到被外层取消并收到唯一取消终态。"""
+        nonlocal cancelled_outcome
+        async for event in agent.stream_run([HumanMessage(content='并行完成两个模块')], principal=principal):
+            if isinstance(event, RunOutcome):
+                cancelled_outcome = event
 
     task = asyncio.create_task(run())
     await asyncio.wait_for(entered.wait(), 10)
     task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    await task
 
+    assert cancelled_outcome is not None and cancelled_outcome.status == "cancelled"
     assert started == {"A", "B", "C"}
     # 取消沿图传播到每个正在执行的子任务，而不是只停止主循环。
     assert cancelled == {"A", "B", "C"}
@@ -254,17 +261,22 @@ async def test_one_worker_failure_does_not_cancel_the_other(tmp_path: Path) -> N
         return "完成"
 
     cfg = replace(settings, skills_dir=skills)
-    with patch("app.agent.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
+    with patch("app.agent.roles.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
         agent = TutorAgent(cfg=cfg)
     agent.mcp_tools = [rendezvous]
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
-    result = RunResult()
-    events = [event async for event in agent.stream_run([HumanMessage(content='并行执行')], result, principal=principal)]
+    outcome: RunOutcome | None = None
+    events: list[tuple[str, dict[str, Any]]] = []
+    async for item in agent.stream_run([HumanMessage(content='并行执行')], principal=principal):
+        if isinstance(item, RunOutcome):
+            outcome = item
+        elif isinstance(item, StreamEvent):
+            events.append((item.name, item.data))
 
     assert started == {"A", "B", "C"}
-    assert result.final_message is not None
+    assert outcome is not None and outcome.final_message is not None
     # Tutor 同时收到成功与失败结果。
-    summary = str(result.final_message.content)
+    summary = str(outcome.final_message.content)
     assert "阻塞" in summary and "完成" in summary
     assert (principal.workspace_dir / "A.md").is_file()
     assert (principal.workspace_dir / "C.md").is_file()
@@ -289,7 +301,7 @@ async def test_build_tutor_agent_registers_tools_explicitly(tmp_path: Path) -> N
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     model = Model(responses=[AIMessage(content="完成")])
     cfg = replace(settings, skills_dir=skills)
-    with patch("app.agent.tutor.build_chat_model", return_value=model):
+    with patch("app.agent.roles.tutor.build_chat_model", return_value=model):
         agent = TutorAgent(cfg=cfg)
     run_ctx = AgentRunContext(principal=principal, cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
@@ -317,7 +329,7 @@ async def test_relative_and_absolute_paths_resolve_to_the_same_file(
 
     from langchain.agents.middleware.types import ToolCallRequest
 
-    from app.agent.middleware.tool_guard import FileMutationMiddleware
+    from app.agent.harness.middleware.tool_guard import FileMutationMiddleware
 
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     principal.workspace_dir.mkdir(parents=True)
@@ -346,8 +358,8 @@ async def test_snapshot_keeps_messages_created_after_summarization(tmp_path: Pat
     """摘要后产生的新工具结果与最终回答持续进入有效快照，不被摘要事件永久锁定。"""
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 
-    from app.agent.messages import dump_messages, load_messages, validate_messages
-    from app.agent.stream import stream_graph
+    from app.agent.harness.context.messages import dump_messages, load_messages, validate_messages
+    from app.agent.runtime.stream import stream_graph
 
     class Model(FakeMessagesListChatModel):
         """允许绑定工具的离线模型。"""
@@ -383,16 +395,18 @@ async def test_snapshot_keeps_messages_created_after_summarization(tmp_path: Pat
         }}]),
         AIMessage(content="最终回答：已完成"),
     ])
-    result = RunResult()
+    outcome: RunOutcome | None = None
     run_ctx = AgentRunContext(principal=principal, cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
-    async for _ in stream_graph(graph, history, result, principal=principal, cfg=cfg):
-        pass
-    snapshot = result.context_messages
+    async for item in stream_graph(graph, history, principal=principal, cfg=cfg):
+        if isinstance(item, RunOutcome):
+            outcome = item
+    assert outcome is not None and outcome.snapshot is not None
+    snapshot = outcome.snapshot.messages
     assert snapshot[0].additional_kwargs.get("lc_source") == "summarization"
     # 摘要之后产生的工具结果与最终回答都必须在有效快照里。
     assert any(isinstance(m, ToolMessage) and m.tool_call_id == "new" for m in snapshot)
-    assert result.final_message is not None and "最终回答" in str(result.final_message.content)
+    assert outcome.final_message is not None and "最终回答" in str(outcome.final_message.content)
     assert any("最终回答" in str(m.content) for m in snapshot)
     validate_messages(load_messages(dump_messages(snapshot)))
 

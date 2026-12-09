@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 
 from loguru import logger
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.core.security import create_token, hash_password, verify_password
 from app.models import User
 from app.schemas.auth import LoginReq, LoginResp, RegisterReq, UserResp
-from app.security import create_token, hash_password, verify_password
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -57,18 +59,26 @@ async def register(session: AsyncSession, req: RegisterReq) -> LoginResp:
     if len(username) < 2:
         raise ValueError("用户名长度不能少于 2 个字符")
 
+    if len(req.password.encode("utf-8")) > 72:
+        raise ValueError("密码长度不能超过 72 字节")
+
     existing = (await session.exec(select(User).where(User.email == email))).first()
     if existing is not None:
         raise EmailTakenError("该邮箱已被注册")
 
+    password_hash = await asyncio.to_thread(hash_password, req.password)
     user = User(
         email=email,
         username=username,
-        password_hash=hash_password(req.password),
+        password_hash=password_hash,
         status=1,
     )
     session.add(user)
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise EmailTakenError("该邮箱已被注册") from exc
     logger.bind(user_id=user.id).info("用户注册成功")
     return LoginResp(token=create_token(user), user=_to_user_resp(user))
 
@@ -77,7 +87,7 @@ async def login(session: AsyncSession, req: LoginReq) -> LoginResp:
     """校验邮箱与密码并签发 JWT Token。"""
     email = req.email.strip().lower()
     user = (await session.exec(select(User).where(User.email == email))).first()
-    if user is None or not verify_password(req.password, user.password_hash):
+    if user is None or not await asyncio.to_thread(verify_password, req.password, user.password_hash):
         raise InvalidCredentialsError("邮箱或密码错误")
     if user.status != 1:
         raise UserDisabledError("当前账号已被禁用")

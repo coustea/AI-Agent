@@ -8,7 +8,7 @@ from typing import Any
 from langchain_core.tools import ToolException, tool
 from langchain_tavily import TavilySearch
 
-from app.config import settings
+from app.core.config import settings
 
 # 单条检索结果保留的正文字符数：摘要足够支撑判断，避免把整页内容塞进上下文。
 _RESULT_CHARS = 400
