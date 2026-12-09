@@ -82,6 +82,7 @@ paths:
   workspace: "workspace"          # 用户工作区和会话产物根目录。
   skills: ".agents/skills"         # Agent Skills 目录。
   logs: "logs"                     # 应用日志目录。
+  knowledge_base: "knowledge_base" # 本地计算机专业知识库根目录（语料与索引）。
 
 # ------------------------------ 日志 -----------------------------------------
 logging:
