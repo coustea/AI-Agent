@@ -16,11 +16,12 @@ import {
   formatInteger,
   previewModeOf,
 } from "@/lib/files";
-import { extractCopyText, formatAgentLabel } from "@/lib/messageBlocks";
+import { extractCopyText, extractUserCopyText, formatAgentLabel } from "@/lib/messageBlocks";
 import type {
   AttachmentBrief,
   ChatMessageItem,
   MessageBlock,
+  MessageContentBlock,
   PreviewableFile,
   ProgressEventData,
 } from "@/types/api";
@@ -152,28 +153,80 @@ const MessageRow = memo(function MessageRow({
   onPreviewAttachment,
 }: MessageRowProps) {
   if (msg.role === "user") {
+    const orderedBlocks: MessageContentBlock[] =
+      msg.contentBlocks && msg.contentBlocks.length > 0
+        ? msg.contentBlocks
+        : [
+            ...(msg.attachments ?? []).map(
+              (att): MessageContentBlock => ({
+                type: att.kind === "image" ? "image" : "file",
+                attachment_id: att.id,
+                attachment: att,
+              }),
+            ),
+            ...(msg.content ? [{ type: "text" as const, text: msg.content }] : []),
+          ];
+
+    type AttachmentBlock = Extract<MessageContentBlock, { type: "image" | "file" }>;
+    type Segment =
+      | { kind: "text"; text: string; key: string }
+      | { kind: "attachments"; items: Array<{ block: AttachmentBlock; key: string }>; key: string };
+
+    // 按原始消息块顺序渲染，仅将紧邻的连续附件排在一行，绝不打乱图文交错顺序。
+    const segments: Segment[] = [];
+    orderedBlocks.forEach((block, idx) => {
+      if (block.type === "text") {
+        if (!block.text) return;
+        segments.push({ kind: "text", text: block.text, key: `${msg.clientId}-text-${idx}` });
+        return;
+      }
+      if (!block.attachment) return;
+      const last = segments[segments.length - 1];
+      const item = { block, key: `${msg.clientId}-att-${block.attachment_id}-${idx}` };
+      if (last?.kind === "attachments") {
+        last.items.push(item);
+      } else {
+        segments.push({ kind: "attachments", items: [item], key: `${msg.clientId}-atts-${idx}` });
+      }
+    });
+
+    const userCopyText = extractUserCopyText(orderedBlocks, msg.content);
+
     return (
-      <article className="group flex flex-col items-end gap-1.5">
-        {msg.attachments && msg.attachments.length > 0 && (
-          <div className="flex max-w-[90%] flex-wrap justify-end gap-2">
-            {msg.attachments.map((att) => (
-              <MessageAttachmentItem
-                key={att.id}
-                item={att}
-                onPreview={onPreviewAttachment}
-              />
-            ))}
-          </div>
+      <article data-role="user" className="group flex flex-col items-end gap-2">
+        {segments.map((segment) =>
+          segment.kind === "text" ? (
+            <div
+              key={segment.key}
+              data-block-type="text"
+              className="max-w-[80%] rounded-[20px] bg-secondary px-4.5 py-2.5 text-[15px] leading-[1.68] whitespace-pre-wrap break-words text-foreground"
+            >
+              {segment.text}
+            </div>
+          ) : (
+            <div
+              key={segment.key}
+              className="flex max-w-[90%] flex-wrap justify-end gap-2"
+            >
+              {segment.items.map(({ block, key }) => (
+                <div
+                  key={key}
+                  data-block-type={block.type}
+                  data-attachment-id={block.attachment_id}
+                >
+                  <MessageAttachmentItem
+                    item={block.attachment}
+                    onPreview={onPreviewAttachment}
+                  />
+                </div>
+              ))}
+            </div>
+          ),
         )}
-        {msg.content && (
-          <>
-            <div className="max-w-[80%] rounded-[20px] bg-secondary px-4.5 py-2.5 text-[15px] leading-[1.68] whitespace-pre-wrap break-words text-foreground">
-              {msg.content}
-            </div>
-            <div className="hover-reveal">
-              <CopyButton text={msg.content} label="复制提问" />
-            </div>
-          </>
+        {userCopyText && (
+          <div className="hover-reveal">
+            <CopyButton text={userCopyText} label="复制提问" />
+          </div>
         )}
       </article>
     );

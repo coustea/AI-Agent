@@ -34,6 +34,10 @@ export function setUnauthorizedHandler(fn: (() => void) | null): void {
   onUnauthorizedCallback = fn;
 }
 
+export function notifyUnauthorized(): void {
+  onUnauthorizedCallback?.();
+}
+
 export function getAuthToken(): string | null {
   try {
     return localStorage.getItem(TOKEN_STORAGE_KEY);
@@ -203,10 +207,6 @@ export const api = {
     return requestJson<AgentRun>(`/api/v1/conversations/${encodeURIComponent(conversationId)}/runs`, {
       method: "POST", body: JSON.stringify(payload),
     });
-  },
-
-  latestRun(conversationId: string, signal?: AbortSignal) {
-    return requestJson<AgentRun | undefined>(`/api/v1/conversations/${encodeURIComponent(conversationId)}/runs/latest`, { signal });
   },
 
   cancelRun(runId: string) {

@@ -2,6 +2,7 @@ import { useMemo, useState, type FormEvent } from "react";
 import {
   Brain,
   Check,
+  Loader2,
   LogOut,
   Monitor,
   Moon,
@@ -286,8 +287,16 @@ export function ConversationSidebar({
                                 : "text-muted-foreground hover:bg-muted/70 hover:text-foreground",
                             )}
                           >
-                            <span className="min-w-0 flex-1 truncate">
-                              {conv.title || "新会话"}
+                            <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                              {conv.active_run && (
+                                <Loader2
+                                  className="size-3.5 shrink-0 animate-spin text-accent"
+                                  aria-label="正在生成"
+                                />
+                              )}
+                              <span className="min-w-0 flex-1 truncate">
+                                {conv.title || "新会话"}
+                              </span>
                             </span>
                           </button>
 
