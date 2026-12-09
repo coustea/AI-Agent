@@ -167,6 +167,9 @@ export function validateAttachmentFile(file: File): string | null {
   if (!ALLOWED_ATTACHMENT_EXTS.includes(ext as (typeof ALLOWED_ATTACHMENT_EXTS)[number])) {
     return `仅支持 ${ALLOWED_ATTACHMENT_EXTS.join(" / ")} 格式`;
   }
+  if (file.size <= 0) {
+    return "文件内容为空";
+  }
   if (file.size > MAX_ATTACHMENT_BYTES) {
     return "单个附件不能超过 10 MB";
   }

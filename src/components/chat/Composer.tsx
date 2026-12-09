@@ -3,15 +3,16 @@ import {
   useRef,
   useState,
   type ClipboardEvent,
-  type Dispatch,
   type DragEvent,
   type FormEvent,
   type KeyboardEvent,
-  type SetStateAction,
 } from "react";
 import {
   ArrowUp,
   Brain,
+  ChevronDown,
+  ChevronUp,
+  CopyPlus,
   FolderOpen,
   Loader2,
   Paperclip,
@@ -26,14 +27,31 @@ import {
   MAX_ATTACHMENTS_PER_MESSAGE,
   validateAttachmentFile,
 } from "@/lib/files";
+import {
+  draftTextLength,
+  draftUniqueAttachmentIds,
+  hasDraftContent,
+  moveDraftBlock,
+  removeDraftBlock,
+  updateDraftTextBlock,
+  type DraftCursorTarget,
+} from "@/lib/messageBlocks";
 import { cn } from "@/lib/utils";
-import type { Attachment } from "@/types/api";
+import type { Attachment, ComposerDraftBlock } from "@/types/api";
+
+const MAX_TEXT_CHARS = 20000;
 
 interface ComposerProps {
-  value: string;
-  onChange: (next: string) => void;
-  attachments: Attachment[];
-  onAttachmentsChange: Dispatch<SetStateAction<Attachment[]>>;
+  conversationId: string | null;
+  blocks: ComposerDraftBlock[];
+  onChangeBlocks: (
+    next: ComposerDraftBlock[] | ((prev: ComposerDraftBlock[]) => ComposerDraftBlock[]),
+  ) => void;
+  onInsertAttachment: (
+    conversationId: string,
+    attachment: Attachment,
+    target?: DraftCursorTarget | null,
+  ) => string;
   streaming: boolean;
   centered?: boolean;
   enableThinking: boolean;
@@ -41,15 +59,15 @@ interface ComposerProps {
   workspaceCount: number;
   onOpenWorkspace: () => void;
   ensureConversationId: () => Promise<string | null>;
-  onSend: (content: string, attachments: Attachment[]) => Promise<boolean>;
+  onSend: (blocks: ComposerDraftBlock[]) => Promise<boolean>;
   onStop: () => void;
 }
 
 export function Composer({
-  value,
-  onChange,
-  attachments,
-  onAttachmentsChange,
+  conversationId,
+  blocks,
+  onChangeBlocks,
+  onInsertAttachment,
   streaming,
   centered = false,
   enableThinking,
@@ -60,18 +78,77 @@ export function Composer({
   onSend,
   onStop,
 }: ComposerProps) {
-  const [uploadingCount, setUploadingCount] = useState(0);
+  const [uploadingByConv, setUploadingByConv] = useState<Record<string, number>>({});
+  const [creatingForUpload, setCreatingForUpload] = useState(0);
   const [dragging, setDragging] = useState(false);
 
+  const uploadingCount =
+    (conversationId ? (uploadingByConv[conversationId] ?? 0) : 0) + creatingForUpload;
+  const totalChars = draftTextLength(blocks);
+  const uniqueAttachmentIds = draftUniqueAttachmentIds(blocks);
+  const hasAttachments = blocks.some((b) => b.type !== "text");
+
+  const formRef = useRef<HTMLFormElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const blocksRef = useRef<ComposerDraftBlock[]>(blocks);
+  const prevConvIdRef = useRef<string | null>(conversationId);
+  const activeCursorRef = useRef<DraftCursorTarget | null>(null);
+  const pendingFocusIdRef = useRef<string | null>(null);
+  const textareaRefs = useRef<Map<string, HTMLTextAreaElement>>(new Map());
+
+  blocksRef.current = blocks;
 
   useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, centered ? 220 : 200)}px`;
-  }, [value, centered]);
+    const prev = prevConvIdRef.current;
+    prevConvIdRef.current = conversationId;
+    // 切换不同已有会话时清空旧光标引用；从草稿态首次创建会话（null -> convId）保留原草稿与光标。
+    if (prev !== null && prev !== conversationId) {
+      activeCursorRef.current = null;
+      pendingFocusIdRef.current = null;
+    }
+  }, [conversationId]);
+
+  useEffect(() => {
+    const maxHeight = hasAttachments ? 160 : centered ? 220 : 200;
+    for (const block of blocks) {
+      if (block.type !== "text") continue;
+      const el = textareaRefs.current.get(block.id);
+      if (!el) continue;
+      el.style.height = "auto";
+      el.style.height = `${Math.min(el.scrollHeight, maxHeight)}px`;
+    }
+    const focusId = pendingFocusIdRef.current;
+    if (focusId) {
+      const target = textareaRefs.current.get(focusId);
+      if (target) {
+        pendingFocusIdRef.current = null;
+        target.focus();
+        activeCursorRef.current = {
+          blockId: focusId,
+          selectionStart: target.selectionStart ?? 0,
+          selectionEnd: target.selectionEnd ?? 0,
+        };
+      }
+    }
+  }, [blocks, centered, hasAttachments]);
+
+  const rememberCursor = (blockId: string, el: HTMLTextAreaElement) => {
+    activeCursorRef.current = {
+      blockId,
+      selectionStart: el.selectionStart ?? el.value.length,
+      selectionEnd: el.selectionEnd ?? el.value.length,
+    };
+  };
+
+  const handleTextChange = (blockId: string, nextValue: string) => {
+    const otherChars = blocksRef.current.reduce(
+      (sum, b) => (b.type === "text" && b.id !== blockId ? sum + b.text.length : sum),
+      0,
+    );
+    const allowed = Math.max(0, MAX_TEXT_CHARS - otherChars);
+    const clamped = nextValue.length > allowed ? nextValue.slice(0, allowed) : nextValue;
+    onChangeBlocks((prev) => updateDraftTextBlock(prev, blockId, clamped));
+  };
 
   const uploadFiles = async (fileList: FileList | File[]) => {
     const incoming = Array.from(fileList);
@@ -88,45 +165,78 @@ export function Composer({
     }
     if (validFiles.length === 0) return;
 
-    const convId = await ensureConversationId();
+    setCreatingForUpload((n) => n + 1);
+    let convId: string | null = null;
+    try {
+      convId = await ensureConversationId();
+    } finally {
+      setCreatingForUpload((n) => Math.max(0, n - 1));
+    }
     if (!convId) return;
 
-    const selectedIds = new Set(attachments.map((att) => att.id));
+    let currentTarget = prevConvIdRef.current === convId ? activeCursorRef.current : null;
+    const knownUniqueIds = new Set(
+      prevConvIdRef.current === convId ? draftUniqueAttachmentIds(blocksRef.current) : [],
+    );
+
     for (const file of validFiles) {
-      if (selectedIds.size >= MAX_ATTACHMENTS_PER_MESSAGE) {
-        toast.warning(`单条消息最多附带 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件`);
-        break;
-      }
-      setUploadingCount((n) => n + 1);
+      setUploadingByConv((prev) => ({ ...prev, [convId]: (prev[convId] ?? 0) + 1 }));
       try {
         const uploaded = await api.uploadAttachment(convId, file);
-        selectedIds.add(uploaded.id);
-        onAttachmentsChange((prev) => {
-          if (prev.some((att) => att.id === uploaded.id)) return prev;
-          return prev.length < MAX_ATTACHMENTS_PER_MESSAGE ? [...prev, uploaded] : prev;
-        });
+        const latestIds =
+          prevConvIdRef.current === convId
+            ? new Set([...knownUniqueIds, ...draftUniqueAttachmentIds(blocksRef.current)])
+            : knownUniqueIds;
+        if (!latestIds.has(uploaded.id) && latestIds.size >= MAX_ATTACHMENTS_PER_MESSAGE) {
+          toast.warning(`单条消息最多附带 ${MAX_ATTACHMENTS_PER_MESSAGE} 个不同附件`);
+          continue;
+        }
+        knownUniqueIds.add(uploaded.id);
+        const nextFocusId = onInsertAttachment(convId, uploaded, currentTarget);
+        if (nextFocusId) {
+          currentTarget = { blockId: nextFocusId, selectionStart: 0, selectionEnd: 0 };
+          if (prevConvIdRef.current === convId) {
+            pendingFocusIdRef.current = nextFocusId;
+            activeCursorRef.current = currentTarget;
+          }
+        }
         if (uploaded.extract_error) {
           toast.warning(`《${uploaded.filename}》文本提取失败：${uploaded.extract_error}`);
         }
       } catch (err) {
         toast.error(`${file.name} 上传失败：${err instanceof Error ? err.message : "未知错误"}`);
       } finally {
-        setUploadingCount((n) => Math.max(0, n - 1));
+        setUploadingByConv((prev) => {
+          const next = Math.max(0, (prev[convId] ?? 1) - 1);
+          if (next === 0) {
+            const copy = { ...prev };
+            delete copy[convId];
+            return copy;
+          }
+          return { ...prev, [convId]: next };
+        });
       }
     }
   };
 
-  const triggerSend = async () => {
-    const text = value.trim();
-    if ((!text && attachments.length === 0) || streaming || uploadingCount > 0) return;
-    const toSend = attachments;
-    onChange("");
-    onAttachmentsChange([]);
-    const ok = await onSend(text, toSend);
-    if (!ok) {
-      onChange(text);
-      onAttachmentsChange(toSend);
+  const handleDuplicateAttachment = async (attachment: Attachment) => {
+    const convId = conversationId ?? (await ensureConversationId());
+    if (!convId) return;
+    const nextFocusId = onInsertAttachment(
+      convId,
+      attachment,
+      prevConvIdRef.current === convId ? activeCursorRef.current : null,
+    );
+    if (nextFocusId && prevConvIdRef.current === convId) {
+      pendingFocusIdRef.current = nextFocusId;
+      activeCursorRef.current = { blockId: nextFocusId, selectionStart: 0, selectionEnd: 0 };
     }
+  };
+
+  const triggerSend = async () => {
+    if (!hasDraftContent(blocksRef.current) || streaming || uploadingCount > 0) return;
+    activeCursorRef.current = null;
+    await onSend(blocksRef.current);
   };
 
   const handleSubmit = (e: FormEvent) => {
@@ -135,11 +245,15 @@ export function Composer({
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    // IME 组合输入期间绝不拦截 Enter，避免中文选词误发
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === "Enter" && !e.shiftKey) {
+      // IME 组合输入期间绝不拦截 Enter，避免中文选词误发。
+      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
       e.preventDefault();
-      void triggerSend();
+      if (typeof formRef.current?.requestSubmit === "function") {
+        formRef.current.requestSubmit();
+      } else {
+        void triggerSend();
+      }
     }
   };
 
@@ -157,7 +271,8 @@ export function Composer({
     }
   };
 
-  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+  const handlePaste = (blockId: string, e: ClipboardEvent<HTMLTextAreaElement>) => {
+    rememberCursor(blockId, e.currentTarget);
     const files: File[] = [];
     for (const item of Array.from(e.clipboardData.items || [])) {
       if (item.kind === "file") {
@@ -171,7 +286,8 @@ export function Composer({
     }
   };
 
-  const canSend = (Boolean(value.trim()) || attachments.length > 0) && uploadingCount === 0;
+  const canSend = hasDraftContent(blocks) && uploadingCount === 0;
+  let attachmentSeq = 0;
 
   return (
     <div
@@ -180,6 +296,7 @@ export function Composer({
       )}
     >
       <form
+        ref={formRef}
         onSubmit={handleSubmit}
         onDragOver={(e) => {
           e.preventDefault();
@@ -194,44 +311,121 @@ export function Composer({
             : "border-border/90 focus-within:border-foreground/30 focus-within:ring-2 focus-within:ring-ring/15",
         )}
       >
-        {attachments.length > 0 && (
-          <div className="flex flex-wrap gap-2.5 border-b border-border/70 px-3.5 pt-3 pb-3">
-            {attachments.map((att) => (
-              <FileCard
-                key={att.id}
-                filename={att.filename}
-                size={att.size}
-                variant="composer"
-                extractError={att.extract_error}
-                onRemove={() =>
-                  onAttachmentsChange((prev) => prev.filter((a) => a.id !== att.id))
-                }
-              />
-            ))}
-          </div>
-        )}
-
-        <div className="px-4 pt-3.5 pb-1">
-          <label htmlFor="chat-composer" className="sr-only">
-            输入学习问题或创作任务
-          </label>
-          <textarea
-            ref={textareaRef}
-            id="chat-composer"
-            name="content"
-            rows={centered ? 3 : 2}
-            maxLength={20000}
-            value={value}
-            onChange={(e) => onChange(e.target.value)}
-            onKeyDown={handleKeyDown}
-            onPaste={handlePaste}
-            placeholder={
-              dragging
+        <div
+          data-testid="composer-blocks"
+          className={cn(
+            "px-4 pt-3.5 pb-1",
+            hasAttachments && "max-h-[320px] space-y-2.5 overflow-y-auto thin-scrollbar",
+          )}
+        >
+          {blocks.map((block, idx) => {
+            if (block.type === "text") {
+              const inputId = idx === 0 ? "chat-composer" : `chat-composer-${block.id}`;
+              const isOnlyBlock = blocks.length === 1;
+              const isLastBlock = idx === blocks.length - 1;
+              const placeholder = dragging
                 ? "释放文件以上传到当前对话（支持文档 .doc/.docx/.pdf/.md 与图片 .png/.jpg/.webp）"
-                : "向 Mentorly 提问、粘贴截图或代码，或拖拽学习文档到这里…"
+                : isOnlyBlock
+                  ? "向 Mentorly 提问、粘贴截图或代码，或拖拽学习文档到这里…"
+                  : isLastBlock
+                    ? "继续输入后续文字，或再次添加附件（按当前顺序发送）…"
+                    : "输入说明文字…";
+              return (
+                <div key={block.id} data-block-type="text" data-block-index={idx}>
+                  <label htmlFor={inputId} className="sr-only">
+                    {idx === 0 ? "输入学习问题或创作任务" : `第 ${idx + 1} 段消息文字`}
+                  </label>
+                  <textarea
+                    ref={(el) => {
+                      if (el) textareaRefs.current.set(block.id, el);
+                      else textareaRefs.current.delete(block.id);
+                    }}
+                    id={inputId}
+                    name={idx === 0 ? "content" : `content-${idx}`}
+                    rows={isOnlyBlock ? (centered ? 3 : 2) : 1}
+                    enterKeyHint="send"
+                    value={block.text}
+                    onFocus={(e) => rememberCursor(block.id, e.currentTarget)}
+                    onClick={(e) => rememberCursor(block.id, e.currentTarget)}
+                    onKeyUp={(e) => rememberCursor(block.id, e.currentTarget)}
+                    onSelect={(e) => rememberCursor(block.id, e.currentTarget)}
+                    onChange={(e) => {
+                      rememberCursor(block.id, e.currentTarget);
+                      handleTextChange(block.id, e.target.value);
+                    }}
+                    onKeyDown={handleKeyDown}
+                    onPaste={(e) => handlePaste(block.id, e)}
+                    placeholder={placeholder}
+                    className="block max-h-[220px] w-full resize-none bg-transparent text-[14.5px] leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none"
+                  />
+                </div>
+              );
             }
-            className="block max-h-[220px] w-full resize-none bg-transparent text-[14.5px] leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none"
-          />
+
+            attachmentSeq += 1;
+            const currentOrder = attachmentSeq;
+            const canMoveUp = idx > 0;
+            const nextBlock = blocks[idx + 1];
+            const canMoveDown =
+              idx < blocks.length - 1 &&
+              !(
+                idx === blocks.length - 2 &&
+                nextBlock?.type === "text" &&
+                nextBlock.text.length === 0
+              );
+
+            return (
+              <div
+                key={block.id}
+                data-block-type={block.type}
+                data-block-index={idx}
+                data-attachment-id={block.attachment.id}
+                className="flex flex-wrap items-center gap-2"
+              >
+                <span className="inline-flex h-6 min-w-6 shrink-0 items-center justify-center rounded-full bg-muted px-1.5 font-mono text-[11px] font-medium tabular-nums text-muted-foreground">
+                  #{currentOrder}
+                </span>
+                <FileCard
+                  filename={block.attachment.filename}
+                  size={block.attachment.size}
+                  variant="composer"
+                  extractError={block.attachment.extract_error}
+                  onRemove={() => onChangeBlocks((prev) => removeDraftBlock(prev, block.id))}
+                />
+                <div className="flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    disabled={!canMoveUp}
+                    aria-label={`上移附件 ${block.attachment.filename}`}
+                    title="上移"
+                    onClick={() => onChangeBlocks((prev) => moveDraftBlock(prev, block.id, -1))}
+                    className="inline-flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-30"
+                  >
+                    <ChevronUp className="size-3.5" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canMoveDown}
+                    aria-label={`下移附件 ${block.attachment.filename}`}
+                    title="下移"
+                    onClick={() => onChangeBlocks((prev) => moveDraftBlock(prev, block.id, 1))}
+                    className="inline-flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-30"
+                  >
+                    <ChevronDown className="size-3.5" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`再次引用附件 ${block.attachment.filename}`}
+                    title="在当前位置再次引用"
+                    onClick={() => void handleDuplicateAttachment(block.attachment)}
+                    className="inline-flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                  >
+                    <CopyPlus className="size-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
         </div>
 
         <div className="flex items-center justify-between gap-2 px-3 pt-1.5 pb-2.5">
@@ -252,7 +446,7 @@ export function Composer({
 
             <button
               type="button"
-              disabled={uploadingCount > 0 || attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE}
+              disabled={uploadingCount > 0}
               onClick={() => fileInputRef.current?.click()}
               className="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-45"
             >
@@ -264,8 +458,8 @@ export function Composer({
               <span>
                 {uploadingCount > 0
                   ? `上传中 (${uploadingCount})…`
-                  : attachments.length > 0
-                    ? `附件 ${attachments.length}/${MAX_ATTACHMENTS_PER_MESSAGE}`
+                  : uniqueAttachmentIds.size > 0
+                    ? `附件 ${uniqueAttachmentIds.size}/${MAX_ATTACHMENTS_PER_MESSAGE}`
                     : "添加附件"}
               </span>
             </button>
@@ -301,9 +495,9 @@ export function Composer({
           </div>
 
           <div className="flex items-center gap-2.5">
-            {value.length > 200 ? (
+            {totalChars > 200 ? (
               <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-                {value.length} / 20000
+                {totalChars} / {MAX_TEXT_CHARS}
               </span>
             ) : (
               <span className="hidden text-[11px] text-muted-foreground sm:inline">

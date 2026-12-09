@@ -49,12 +49,20 @@ export interface ContextBreakdown {
   tool_results: number;
 }
 
+export interface ActiveRunBrief {
+  id: string;
+  status: "queued" | "running";
+  action: "send" | "regenerate";
+  created_at: string;
+}
+
 export interface Conversation {
   id: string;
   title: string;
   context_tokens: number;
   context_window: number;
   context_breakdown?: ContextBreakdown | null;
+  active_run?: ActiveRunBrief | null;
   created_at: string;
   updated_at: string;
 }
@@ -75,17 +83,44 @@ export interface Attachment extends AttachmentBrief {
 
 type RunStatus = "running" | "completed" | "failed" | "cancelled";
 
+export type TerminalOrActiveRunStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "interrupted";
+
 export interface AgentRun {
   id: string;
   conversation_id: string;
-  status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
+  status: TerminalOrActiveRunStatus;
+  action: "send" | "regenerate";
   error: string;
   created_at: string;
+}
+
+export interface UserRunStatusEvent {
+  conversation_id: string;
+  run_id: string;
+  status: TerminalOrActiveRunStatus;
+  action: "send" | "regenerate";
+  created_at: string;
+  title?: string;
+  error: string;
+}
+
+export interface UserRunSnapshotEvent {
+  runs: UserRunStatusEvent[];
 }
 
 export type InputContentBlock =
   | { type: "text"; text: string }
   | { type: "image" | "file"; attachment_id: string };
+
+export type ComposerDraftBlock =
+  | { id: string; type: "text"; text: string }
+  | { id: string; type: "image" | "file"; attachment: Attachment };
 
 export type MessageContentBlock =
   | { type: "text"; text: string }
@@ -175,6 +210,8 @@ export interface UsageEventData {
     input_tokens: number | null;
     output_tokens: number | null;
     total_tokens: number | null;
+    cached_tokens?: number | null;
+    model_calls?: number | null;
     complete?: boolean;
   };
 }
@@ -223,6 +260,7 @@ export type MessageBlock =
 
 export interface ChatMessageItem extends Omit<Message, "content" | "events" | "status"> {
   content: string;
+  contentBlocks?: MessageContentBlock[];
   attachments?: AttachmentBrief[];
   status: RunStatus | "streaming";
   clientId: string;

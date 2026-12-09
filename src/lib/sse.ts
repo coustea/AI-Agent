@@ -1,4 +1,4 @@
-import { api, ApiError, authHeaders, parseErrorResponse } from "@/lib/api";
+import { ApiError, authHeaders, notifyUnauthorized, parseErrorResponse } from "@/lib/api";
 import type {
   ContextEventData,
   DoneEventData,
@@ -7,7 +7,8 @@ import type {
   ProgressEventData,
   ThinkingEventData,
   UsageEventData,
-  StartRunPayload,
+  UserRunSnapshotEvent,
+  UserRunStatusEvent,
 } from "@/types/api";
 
 export interface StreamHandlers {
@@ -95,15 +96,16 @@ export function dispatchSseFrame(frame: ParsedSseFrame, handlers: StreamHandlers
   }
 }
 
-async function consumeSseStream(
-  runId: string,
-  after: number,
+async function consumeSseResponse(
+  url: string,
   consume: (frame: ParsedSseFrame) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/events?after=${after}`, {
-    headers: authHeaders({ Accept: "text/event-stream" }), signal,
+  const res = await fetch(url, {
+    headers: authHeaders({ Accept: "text/event-stream" }),
+    signal,
   });
+  if (res.status === 401) notifyUnauthorized();
   if (!res.ok) throw await parseErrorResponse(res);
   if (!res.body) throw new ApiError(res.status, 50000, "服务端未返回事件流", res.headers.get("X-Request-ID"));
   const reader = res.body.getReader();
@@ -131,50 +133,104 @@ async function consumeSseStream(
   }
 }
 
+function isTransientSseError(error: unknown): boolean {
+  if (error instanceof TypeError) return true;
+  return error instanceof ApiError && (error.status === 502 || error.status === 503 || error.status === 504);
+}
+
+async function waitReconnectDelay(signal?: AbortSignal): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const abort = () => { clearTimeout(timer); reject(signal?.reason); };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, 1000);
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+
+export interface StreamRunOptions {
+  after?: number;
+  saved?: boolean;
+  onCursor?: (cursor: number) => void;
+}
+
 export async function streamRun(
-  runId: string, handlers: StreamHandlers, signal?: AbortSignal,
+  runId: string,
+  handlers: StreamHandlers,
+  signal?: AbortSignal,
+  options?: StreamRunOptions,
 ): Promise<void> {
-  let cursor = 0;
+  let cursor = options?.after ?? 0;
   let ended = false;
-  let saved = false;
+  let saved = options?.saved ?? false;
   handlers.onOpen?.(runId);
   while (!ended) {
     signal?.throwIfAborted();
     try {
-      await consumeSseStream(runId, cursor, (frame) => {
-        const data = JSON.parse(frame.data) as { cursor: number; status?: string; message?: string };
-        if (frame.event === "end") {
-          ended = true;
-          handlers.onEnd?.(data);
-          if (!saved && data.status !== "cancelled") throw new Error(data.message || "运行已结束，未获得已保存的回答");
-          return;
-        }
-        if (data.cursor <= cursor) return;
-        dispatchSseFrame(frame, handlers);
-        cursor = data.cursor;
-        if (frame.event === "done") saved = true;
-      }, signal);
+      await consumeSseResponse(
+        `/api/v1/runs/${encodeURIComponent(runId)}/events?after=${cursor}`,
+        (frame) => {
+          const data = JSON.parse(frame.data) as { cursor: number; status?: string; message?: string };
+          if (frame.event === "end") {
+            ended = true;
+            handlers.onEnd?.(data);
+            if (!saved && data.status !== "cancelled") {
+              throw new Error(data.message || "运行已结束，未获得已保存的回答");
+            }
+            return;
+          }
+          if (data.cursor <= cursor) return;
+          dispatchSseFrame(frame, handlers);
+          cursor = data.cursor;
+          options?.onCursor?.(cursor);
+          if (frame.event === "done") saved = true;
+        },
+        signal,
+      );
       if (!ended) throw new TypeError("事件连接已断开");
     } catch (error) {
-      if (signal?.aborted || !(error instanceof TypeError)) throw error;
+      if (signal?.aborted || !isTransientSseError(error)) throw error;
       // 只重连观察流，绝不重新提交运行。
-      await new Promise<void>((resolve, reject) => {
-        const abort = () => { clearTimeout(timer); reject(signal?.reason); };
-        const timer = setTimeout(() => {
-          signal?.removeEventListener("abort", abort);
-          resolve();
-        }, 1000);
-        signal?.addEventListener("abort", abort, { once: true });
-      });
+      await waitReconnectDelay(signal);
     }
   }
 }
 
-export async function streamNewRun(
-  conversationId: string,
-  payload: StartRunPayload,
-  handlers: StreamHandlers, signal?: AbortSignal,
+export interface UserRunStreamHandlers {
+  onSnapshot?: (data: UserRunSnapshotEvent) => void;
+  onStatus?: (data: UserRunStatusEvent) => void;
+}
+
+export async function streamUserRunEvents(
+  handlers: UserRunStreamHandlers,
+  signal?: AbortSignal,
 ): Promise<void> {
-  const run = await api.startRun(conversationId, payload);
-  await streamRun(run.id, handlers, signal);
+  while (!signal?.aborted) {
+    signal?.throwIfAborted();
+    try {
+      await consumeSseResponse(
+        "/api/v1/runs/stream",
+        (frame) => {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(frame.data);
+          } catch {
+            throw new Error("服务端返回了损坏的 SSE 数据");
+          }
+          if (frame.event === "snapshot") {
+            handlers.onSnapshot?.(parsed as UserRunSnapshotEvent);
+          } else if (frame.event === "run_status") {
+            handlers.onStatus?.(parsed as UserRunStatusEvent);
+          }
+        },
+        signal,
+      );
+      if (signal?.aborted) return;
+      throw new TypeError("状态连接已断开");
+    } catch (error) {
+      if (signal?.aborted || !isTransientSseError(error)) throw error;
+      await waitReconnectDelay(signal);
+    }
+  }
 }

@@ -293,11 +293,9 @@ describe("persistent run transport", () => {
     }
   });
 
-  it("reconnects with the last cursor, ignores duplicates, and never restarts the run", async () => {
-    const { streamNewRun } = await import("@/lib/sse");
-    const { api } = await import("@/lib/api");
+  it("reconnects with the last cursor, ignores duplicates, and reports updated cursor", async () => {
+    const { streamRun } = await import("@/lib/sse");
     vi.useFakeTimers();
-    const start = vi.spyOn(api, "startRun").mockResolvedValue({ id: "r1", conversation_id: "c1", status: "running", error: "", created_at: "" });
     const frame = (event: string, data: object) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     const first = frame("message", { cursor: 1, text: "第一段" });
     const second = first + frame("message", { cursor: 2, text: "第二段" }) + frame("done", { cursor: 3, status: "completed" }) + frame("end", { cursor: 3, status: "completed" });
@@ -305,24 +303,38 @@ describe("persistent run transport", () => {
     vi.stubGlobal("fetch", fetcher);
     const onMessage = vi.fn();
     const onDone = vi.fn();
+    const onCursor = vi.fn();
     try {
-      const payload = {
-        action: "send" as const,
-        content: [{ type: "text" as const, text: "测试" }, { type: "image" as const, attachment_id: "image-1" }],
-      };
-      const running = streamNewRun("c1", payload, { onMessage, onDone });
+      const running = streamRun("r1", { onMessage, onDone }, undefined, { after: 0, onCursor });
       await vi.advanceTimersByTimeAsync(1100);
       await running;
-      expect(start).toHaveBeenCalledTimes(1);
-      expect(start).toHaveBeenCalledWith("c1", payload);
       expect(fetcher).toHaveBeenCalledTimes(2);
       expect(fetcher.mock.calls[1][0]).toContain("after=1");
       expect(onMessage.mock.calls.map(([data]) => data.text)).toEqual(["第一段", "第二段"]);
       expect(onDone).toHaveBeenCalledTimes(1);
+      expect(onCursor).toHaveBeenLastCalledWith(3);
     } finally {
-      start.mockRestore();
       vi.unstubAllGlobals();
       vi.useRealTimers();
+    }
+  });
+
+  it("dispatches user run snapshot and run_status updates", async () => {
+    const { streamUserRunEvents } = await import("@/lib/sse");
+    const ctrl = new AbortController();
+    const onSnapshot = vi.fn();
+    const onStatus = vi.fn(() => ctrl.abort());
+    const body = [
+      'event: snapshot\ndata: {"runs":[{"conversation_id":"c1","run_id":"r1","status":"running","action":"send","created_at":"2026-01-01T00:00:00Z","error":""}]}\n\n',
+      'event: run_status\ndata: {"conversation_id":"c1","run_id":"r1","status":"completed","action":"send","created_at":"2026-01-01T00:00:00Z","error":""}\n\n',
+    ].join("");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body)));
+    try {
+      await streamUserRunEvents({ onSnapshot, onStatus }, ctrl.signal);
+      expect(onSnapshot).toHaveBeenCalledTimes(1);
+      expect(onStatus).toHaveBeenCalledWith(expect.objectContaining({ conversation_id: "c1", status: "completed" }));
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 

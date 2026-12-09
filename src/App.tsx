@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { Toaster as SonnerToaster } from "sonner";
 
@@ -15,7 +15,7 @@ import { WorkspacePanel } from "@/components/workspace/WorkspacePanel";
 import { AuthProvider, useAuth } from "@/hooks/useAuth";
 import { useChat } from "@/hooks/useChat";
 import { useTheme } from "@/hooks/useTheme";
-import type { Attachment, PreviewableFile, WorkspaceFile } from "@/types/api";
+import type { PreviewableFile, WorkspaceFile } from "@/types/api";
 
 const TOAST_CLASS_NAMES = {
   toast: "!rounded-xl !border !border-border !bg-card !text-foreground !shadow-md !text-xs",
@@ -26,8 +26,6 @@ const TOAST_CLASS_NAMES = {
 function WorkspaceApp() {
   const { user, logout } = useAuth();
   const { theme, isDark, setTheme } = useTheme();
-  const [draft, setDraft] = useState("");
-  const [pendingAttachments, setPendingAttachments] = useState<Attachment[]>([]);
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
   const [desktopWorkspaceOpen, setDesktopWorkspaceOpen] = useState(true);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -51,17 +49,23 @@ function WorkspaceApp() {
 
   const chat = useChat();
   const { activeId, createConversation, retryMessage, clearOutputNewFlag } = chat;
+  const activeIdRef = useRef<string | null>(activeId);
+  activeIdRef.current = activeId;
+  const creatingConvRef = useRef<Promise<string | null> | null>(null);
 
   const ensureConversationId = useCallback(async () => {
-    if (activeId) return activeId;
-    const created = await createConversation();
-    return created?.id ?? null;
-  }, [activeId, createConversation]);
-
-  const resetDraft = useCallback(() => {
-    setDraft("");
-    setPendingAttachments([]);
-  }, []);
+    if (activeIdRef.current) return activeIdRef.current;
+    if (creatingConvRef.current) return creatingConvRef.current;
+    const pending = createConversation(true)
+      .then((created) => created?.id ?? null)
+      .finally(() => {
+        if (creatingConvRef.current === pending) {
+          creatingConvRef.current = null;
+        }
+      });
+    creatingConvRef.current = pending;
+    return pending;
+  }, [createConversation]);
 
   const handleToggleWorkspace = () => {
     if (isDesktopXl) {
@@ -99,20 +103,15 @@ function WorkspaceApp() {
       activeId={chat.activeId}
       theme={theme}
       onSelect={(id) => {
-        if (id !== chat.activeId) resetDraft();
         chat.selectConversation(id);
         setMobileSidebarOpen(false);
       }}
       onCreate={() => {
-        resetDraft();
         void chat.createConversation();
         setMobileSidebarOpen(false);
       }}
       onRename={chat.renameConversation}
-      onDelete={(id) => {
-        if (id === chat.activeId) resetDraft();
-        return chat.deleteConversation(id);
-      }}
+      onDelete={(id) => chat.deleteConversation(id)}
       onThemeChange={setTheme}
       onOpenProfile={() => {
         setMobileSidebarOpen(false);
@@ -139,10 +138,10 @@ function WorkspaceApp() {
 
   const composerNode = (
     <Composer
-      value={draft}
-      onChange={setDraft}
-      attachments={pendingAttachments}
-      onAttachmentsChange={setPendingAttachments}
+      conversationId={chat.activeId}
+      blocks={chat.draftBlocks}
+      onChangeBlocks={chat.setDraftBlocks}
+      onInsertAttachment={chat.insertAttachment}
       streaming={chat.streaming}
       centered={isEmpty}
       enableThinking={chat.enableThinking}
@@ -193,7 +192,6 @@ function WorkspaceApp() {
           onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
           onOpenDesktopSidebar={() => setDesktopSidebarOpen(true)}
           onCreateConversation={() => {
-            resetDraft();
             void chat.createConversation();
           }}
           onToggleWorkspace={handleToggleWorkspace}
@@ -203,7 +201,7 @@ function WorkspaceApp() {
           <div className="min-h-0 flex-1 overflow-y-auto">
             <EmptyState
               username={user.username}
-              onPickPrompt={(text) => setDraft(text)}
+              onPickPrompt={(text) => chat.setDraftText(text)}
               composer={composerNode}
             />
           </div>

@@ -5,8 +5,26 @@ import { describe, expect, it } from "vitest";
 import { ContextUsageBadge } from "@/components/chat/ContextUsageBadge";
 import { Composer } from "@/components/chat/Composer";
 import { MarkdownContent } from "@/components/chat/MarkdownContent";
+import { MessageList } from "@/components/chat/MessageList";
 import { ToolExecutionLedger } from "@/components/chat/ToolExecutionLedger";
-import type { Attachment, ToolStep } from "@/types/api";
+import {
+  applySessionUpdate,
+  createEmptySession,
+  DRAFT_KEY,
+  EMPTY_SESSION,
+  getDraftSession,
+  type ConversationSession,
+} from "@/hooks/useChat";
+import {
+  buildInputContentBlocks,
+  buildOptimisticUserContent,
+  createEmptyDraftBlocks,
+  insertAttachmentIntoDraft,
+  moveDraftBlock,
+  removeDraftBlock,
+  updateDraftTextBlock,
+} from "@/lib/messageBlocks";
+import type { Attachment, ChatMessageItem, ComposerDraftBlock, ToolStep } from "@/types/api";
 
 describe("display components SSR rendering", () => {
   it.each(["image", "text"])("allows a %s attachment without a text question", (kind) => {
@@ -14,9 +32,15 @@ describe("display components SSR rendering", () => {
       id: "a1", filename: kind === "image" ? "image.png" : "notes.md", kind,
       mime: kind === "image" ? "image/png" : "text/markdown", size: 10, download_url: "/download",
     };
+    const blocks: ComposerDraftBlock[] = [
+      { id: "att-1", type: kind === "image" ? "image" : "file", attachment },
+      { id: "text-1", type: "text", text: "" },
+    ];
     const html = renderToStaticMarkup(createElement(Composer, {
-      value: "", onChange: () => undefined,
-      attachments: [attachment], onAttachmentsChange: () => undefined,
+      conversationId: "c1",
+      blocks,
+      onChangeBlocks: () => undefined,
+      onInsertAttachment: () => "",
       streaming: false, enableThinking: false, onToggleThinking: () => undefined,
       workspaceCount: 0, onOpenWorkspace: () => undefined,
       ensureConversationId: async () => "c1", onSend: async () => true, onStop: () => undefined,
@@ -24,6 +48,83 @@ describe("display components SSR rendering", () => {
     const sendButton = html.match(/<button[^>]*type="submit"[^>]*>/)?.[0];
     expect(sendButton).toContain('aria-label="发送消息"');
     expect(sendButton).not.toMatch(/\sdisabled(?:=|[ >])/);
+  });
+
+  it("preserves interleaved text/image order across draft editing, payload serialization, and message rendering", () => {
+    const imgA: Attachment = {
+      id: "img-a", filename: "shot.png", kind: "image", mime: "image/png", size: 120, download_url: "/d/a",
+    };
+    const imgB: Attachment = {
+      id: "img-b", filename: "shot.png", kind: "image", mime: "image/png", size: 140, download_url: "/d/b",
+    };
+
+    let draft = createEmptyDraftBlocks();
+    draft = updateDraftTextBlock(draft, draft[0].id, "说明 A");
+    const step1 = insertAttachmentIntoDraft(draft, imgA, {
+      blockId: draft[0].id, selectionStart: 4, selectionEnd: 4,
+    });
+    draft = updateDraftTextBlock(step1.blocks, step1.focusBlockId, "说明 B");
+    const step2 = insertAttachmentIntoDraft(draft, imgB, {
+      blockId: step1.focusBlockId, selectionStart: 4, selectionEnd: 4,
+    });
+    // 重复引用图 A
+    const step3 = insertAttachmentIntoDraft(step2.blocks, imgA, {
+      blockId: step2.focusBlockId, selectionStart: 0, selectionEnd: 0,
+    });
+
+    expect(buildInputContentBlocks(step3.blocks)).toEqual([
+      { type: "text", text: "说明 A" },
+      { type: "image", attachment_id: "img-a" },
+      { type: "text", text: "说明 B" },
+      { type: "image", attachment_id: "img-b" },
+      { type: "image", attachment_id: "img-a" },
+    ]);
+
+    // 移除第二次重复引用，不影响第一次引用
+    const duplicateBlock = step3.blocks.filter((b) => b.type === "image")[2];
+    const afterRemove = removeDraftBlock(step3.blocks, duplicateBlock.id);
+    expect(buildInputContentBlocks(afterRemove)).toEqual([
+      { type: "text", text: "说明 A" },
+      { type: "image", attachment_id: "img-a" },
+      { type: "text", text: "说明 B" },
+      { type: "image", attachment_id: "img-b" },
+    ]);
+
+    // 上移图 B 到“说明 B”之前
+    const imgBBlock = afterRemove.find((b) => b.type === "image" && b.attachment.id === "img-b")!;
+    const afterMove = moveDraftBlock(afterRemove, imgBBlock.id, -1);
+    expect(buildInputContentBlocks(afterMove)).toEqual([
+      { type: "text", text: "说明 A" },
+      { type: "image", attachment_id: "img-a" },
+      { type: "image", attachment_id: "img-b" },
+      { type: "text", text: "说明 B" },
+    ]);
+
+    // 校验 MessageList 按严格原始顺序渲染交错图文消息
+    const userMsg: ChatMessageItem = {
+      id: 1,
+      clientId: "msg-1",
+      role: "user",
+      content: "说明 A\n\n说明 B",
+      contentBlocks: buildOptimisticUserContent(afterRemove),
+      status: "completed",
+      created_at: new Date().toISOString(),
+    };
+    const html = renderToStaticMarkup(createElement(MessageList, {
+      messages: [userMsg],
+      loading: false,
+      streaming: false,
+      onRetry: () => undefined,
+      onPreviewAttachment: () => undefined,
+    }));
+    const idxTextA = html.indexOf("说明 A");
+    const idxImgA = html.indexOf('data-attachment-id="img-a"');
+    const idxTextB = html.indexOf("说明 B");
+    const idxImgB = html.indexOf('data-attachment-id="img-b"');
+    expect(idxTextA).toBeGreaterThan(-1);
+    expect(idxImgA).toBeGreaterThan(idxTextA);
+    expect(idxTextB).toBeGreaterThan(idxImgA);
+    expect(idxImgB).toBeGreaterThan(idxTextB);
   });
 
   it("nests subagent tool steps under parentCallId with agent badges and extended tool verbs", () => {
@@ -145,6 +246,79 @@ describe("display components SSR rendering", () => {
       }),
     );
     expect(streamingListHtml).not.toContain("--streamdown-caret");
+  });
+
+  it("keeps first draft input for new account, after deleting last conversation, across isolated sessions, and between images", () => {
+    // 1) 新账号无会话：首次渲染与首次更新命中同一草稿块 ID，输入“你好”能保留并正确序列化。
+    let sessions: Record<string, ConversationSession> = {};
+    const initialDraft = getDraftSession(sessions, null).draftBlocks;
+    expect(initialDraft).toHaveLength(1);
+    const firstBlockId = initialDraft[0].id;
+    sessions = applySessionUpdate(sessions, DRAFT_KEY, (s) => ({
+      ...s,
+      draftBlocks: updateDraftTextBlock(s.draftBlocks, firstBlockId, "你好"),
+    }));
+    expect(buildInputContentBlocks(getDraftSession(sessions, null).draftBlocks)).toEqual([
+      { type: "text", text: "你好" },
+    ]);
+    // 确认共享空草稿常量未被污染。
+    expect(EMPTY_SESSION.draftBlocks[0].type === "text" && EMPTY_SESSION.draftBlocks[0].text).toBe("");
+
+    // 2) 不同会话草稿完全隔离。
+    sessions = applySessionUpdate(sessions, "conv-a", (s) => ({
+      ...s,
+      draftBlocks: updateDraftTextBlock(s.draftBlocks, getDraftSession(sessions, "conv-a").draftBlocks[0].id, "会话A草稿"),
+    }));
+    sessions = applySessionUpdate(sessions, "conv-b", (s) => ({
+      ...s,
+      draftBlocks: updateDraftTextBlock(s.draftBlocks, getDraftSession(sessions, "conv-b").draftBlocks[0].id, "会话B草稿"),
+    }));
+    expect(buildInputContentBlocks(getDraftSession(sessions, "conv-a").draftBlocks)).toEqual([
+      { type: "text", text: "会话A草稿" },
+    ]);
+    expect(buildInputContentBlocks(getDraftSession(sessions, "conv-b").draftBlocks)).toEqual([
+      { type: "text", text: "会话B草稿" },
+    ]);
+
+    // 3) 删除最后一个会话回到空状态（activeId = null），清空原会话后仍能正常输入。
+    const afterDelete: Record<string, ConversationSession> = { ...sessions };
+    delete afterDelete["conv-a"];
+    delete afterDelete["conv-b"];
+    afterDelete[DRAFT_KEY] = { ...createEmptySession(), draftBlocks: createEmptyDraftBlocks() };
+    const postDeleteId = getDraftSession(afterDelete, null).draftBlocks[0].id;
+    const updatedAfterDelete = applySessionUpdate(afterDelete, DRAFT_KEY, (s) => ({
+      ...s,
+      draftBlocks: updateDraftTextBlock(s.draftBlocks, postDeleteId, "删除后再输入"),
+    }));
+    expect(buildInputContentBlocks(getDraftSession(updatedAfterDelete, null).draftBlocks)).toEqual([
+      { type: "text", text: "删除后再输入" },
+    ]);
+
+    // 4) 在两张图片之间编辑文字，仅更新目标文本块；传入不存在的块 ID 不得误改第一段文字。
+    const img1: Attachment = {
+      id: "i1", filename: "a.png", kind: "image", mime: "image/png", size: 10, download_url: "/1",
+    };
+    const img2: Attachment = {
+      id: "i2", filename: "b.png", kind: "image", mime: "image/png", size: 10, download_url: "/2",
+    };
+    let blocks = createEmptyDraftBlocks();
+    blocks = updateDraftTextBlock(blocks, blocks[0].id, "前文");
+    const r1 = insertAttachmentIntoDraft(blocks, img1, { blockId: blocks[0].id, selectionStart: 2, selectionEnd: 2 });
+    blocks = updateDraftTextBlock(r1.blocks, r1.focusBlockId, "中间原文");
+    const r2 = insertAttachmentIntoDraft(blocks, img2, { blockId: r1.focusBlockId, selectionStart: 4, selectionEnd: 4 });
+    blocks = updateDraftTextBlock(r2.blocks, r2.focusBlockId, "后文");
+    const midBlock = blocks[2];
+    expect(midBlock.type).toBe("text");
+    const editedMid = updateDraftTextBlock(blocks, midBlock.id, "只改中间");
+    expect(buildInputContentBlocks(editedMid)).toEqual([
+      { type: "text", text: "前文" },
+      { type: "image", attachment_id: "i1" },
+      { type: "text", text: "只改中间" },
+      { type: "image", attachment_id: "i2" },
+      { type: "text", text: "后文" },
+    ]);
+    // 未知块 ID 不得降级修改第一个文本块。
+    expect(updateDraftTextBlock(editedMid, "non-existent-id", "误改")).toBe(editedMid);
   });
 
   it("renders ContextUsageBadge with aligned 72% / 85% thresholds", () => {
