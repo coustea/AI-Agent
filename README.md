@@ -2,7 +2,7 @@
 
 Mentorly 是一个通用 AI 学习辅导系统：前端为 React 19 + TypeScript + Vite 单页应用，后端为 FastAPI + SQLModel + MySQL 异步服务。核心是 DeepAgents / LangGraph 驱动的 Tutor、Worker、Explorer 多智能体，支持 Skills、MCP、联网检索、文件与命令操作、视觉审核，并可把 PPT、文档、视频、图表等产物直接写入会话工作区。
 
-后端普通业务按 `controllers → services → repositories/models` 分层，HTTP 数据模型放在 `schemas`；推理、工具、中间件及上下文处理独立放在 `server/app/agent`。详细目录和职责见 [后端分层说明](server/README.md#后端分层与-agent-边界)。
+后端普通业务按 `api → services → repositories/models` 分层，公共基础设施位于 `core/`，文件与工作空间位于 `storage/`，HTTP 数据模型放在 `schemas/`；推理、工具、中间件及上下文处理独立放在 `server/app/agent/`（`runtime/`、`harness/`、`roles/`、`tools/`、`prompts/`）。详细目录和职责见 [后端分层说明](server/README.md#后端分层与-agent-边界)。
 
 > **本文档聚焦 Agent 产物生成所需的外部依赖**：系统库、Python 包、Kokoro TTS 模型、HyperFrames 视频渲染 CLI 与浏览器。
 >
@@ -244,7 +244,6 @@ Agent 的 Shell 使用 `LocalShellBackend(inherit_env=True)`，原生继承宿�
 - [配置与数据库](server/README.md#92-配置与数据库)：`config.yaml`、MCP 与数据库。
 - [启动服务](server/README.md#93-启动服务)：后端与前端启动命令。
 - [API 与测试](server/README.md#94-api-与测试)：接口约定与测试命令。
-- [Workspace / Filesystem 适配记录](server/WORKSPACE_REFACTOR.md)。
 
 ### 架构简述
 
