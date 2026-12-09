@@ -18,10 +18,11 @@ from langchain.mcp import MCPAdapter
 from langchain_core.tools import BaseTool
 from loguru import logger
 
-from app.logger import error_reason, log_exception
+from app.core.config import SERVER_DIR
+from app.core.logger import error_reason, log_exception
 
 
-DEFAULT_MCP_CONFIG = Path(__file__).resolve().parents[3] / "config" / "mcp.json"
+DEFAULT_MCP_CONFIG = SERVER_DIR / "config" / "mcp.json"
 
 
 @asynccontextmanager

@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import (
     JSON,
     BigInteger,
+    Boolean,
     Column,
     ForeignKey,
     Index,
@@ -20,7 +21,7 @@ from sqlalchemy import (
 )
 from sqlmodel import Field, SQLModel
 
-from app.db import UtcDateTime, utcnow
+from app.core.database import UtcDateTime, utcnow
 
 # SQLite 主键自增要求 INTEGER 类型，MySQL 侧保持 BIGINT。
 _PK_BIGINT = BigInteger().with_variant(Integer, "sqlite")
@@ -177,6 +178,11 @@ class AgentRun(SQLModel, table=True):
     ))
     active_key: str | None = Field(default=None, max_length=36, unique=True)
     status: str = Field(default="queued", max_length=16, index=True)
+    action: str = Field(default="send", max_length=16)
+    enable_thinking: bool = Field(
+        default=False,
+        sa_column=Column(Boolean, nullable=False, default=False),
+    )
     error: str = Field(default="", sa_column=Column(Text, nullable=False))
     usage: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON, nullable=True))
     elapsed_ms: int = Field(default=0, sa_column=Column(Integer, nullable=False))
@@ -226,3 +232,129 @@ class Attachment(SQLModel, table=True):
         default_factory=utcnow,
         sa_column=Column(UtcDateTime(), nullable=False),
     )
+
+
+class MessageAttachment(SQLModel, table=True):
+    """用户消息中附件发送位置的不可变索引投影，与 messages.content 在同一事务写入。"""
+
+    __tablename__ = "message_attachments"
+    __table_args__ = (
+        UniqueConstraint("message_id", "block_index", name="uq_message_attachments_block"),
+        Index("idx_msg_att_conv_msg", "conversation_id", "message_id", "block_index"),
+        Index("idx_msg_att_conv_att", "conversation_id", "attachment_id", "message_id"),
+        Index("idx_msg_att_conv_send", "conversation_id", "send_seq"),
+        Index("idx_msg_att_conv_kind", "conversation_id", "attachment_kind", "kind_seq"),
+    )
+
+    id: int | None = Field(
+        default=None,
+        sa_column=Column(_PK_BIGINT, primary_key=True, autoincrement=True),
+    )
+    conversation_id: str = Field(
+        sa_column=Column(
+            String(36),
+            ForeignKey("conversations.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+    )
+    message_id: int = Field(
+        sa_column=Column(
+            _PK_BIGINT,
+            ForeignKey("messages.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+    )
+    message_index: int = Field(sa_column=Column(Integer, nullable=False))
+    block_index: int = Field(sa_column=Column(Integer, nullable=False))
+    send_seq: int = Field(sa_column=Column(Integer, nullable=False))
+    kind_seq: int = Field(sa_column=Column(Integer, nullable=False))
+    attachment_id: str = Field(
+        sa_column=Column(
+            String(36),
+            ForeignKey("attachments.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+    )
+    attachment_kind: str = Field(sa_column=Column(String(16), nullable=False))
+    message_excerpt: str = Field(default="", sa_column=Column(String(200), nullable=False, default=""))
+    created_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(UtcDateTime(), nullable=False),
+    )
+
+
+class AttachmentAnalysis(SQLModel, table=True):
+    """一次独立的附件分析分组；通过 attachment_analysis_items 精确关联涉及的一或多个附件。"""
+
+    __tablename__ = "attachment_analyses"
+    __table_args__ = (
+        Index("idx_attachment_analyses_conv_answer", "conversation_id", "assistant_message_id", "id"),
+        Index("idx_attachment_analyses_run", "run_id"),
+    )
+
+    id: int | None = Field(
+        default=None,
+        sa_column=Column(_PK_BIGINT, primary_key=True, autoincrement=True),
+    )
+    conversation_id: str = Field(
+        sa_column=Column(
+            String(36),
+            ForeignKey("conversations.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+    )
+    user_message_id: int = Field(
+        sa_column=Column(
+            _PK_BIGINT,
+            ForeignKey("messages.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+    )
+    assistant_message_id: int = Field(
+        sa_column=Column(
+            _PK_BIGINT,
+            ForeignKey("messages.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+    )
+    run_id: str = Field(
+        sa_column=Column(
+            String(36),
+            ForeignKey("agent_runs.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+    )
+    source: str = Field(sa_column=Column(String(32), nullable=False))
+    agent: str = Field(default="tutor", sa_column=Column(String(32), nullable=False, default="tutor"))
+    scope: str = Field(default="single", sa_column=Column(String(16), nullable=False, default="single"))
+    prompt: str = Field(default="", sa_column=Column(Text, nullable=False, default=""))
+    result_text: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    created_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(UtcDateTime(), nullable=False),
+    )
+
+
+class AttachmentAnalysisItem(SQLModel, table=True):
+    """单次分析分组内的有序附件关联，隔离同轮回答中的多组独立分析。"""
+
+    __tablename__ = "attachment_analysis_items"
+    __table_args__ = (
+        Index("idx_analysis_items_att", "attachment_id", "analysis_id"),
+    )
+
+    analysis_id: int = Field(
+        sa_column=Column(
+            _PK_BIGINT,
+            ForeignKey("attachment_analyses.id", ondelete="CASCADE"),
+            primary_key=True,
+        ),
+    )
+    attachment_id: str = Field(
+        sa_column=Column(
+            String(36),
+            ForeignKey("attachments.id", ondelete="CASCADE"),
+            primary_key=True,
+        ),
+    )
+    position: int = Field(default=1, sa_column=Column(Integer, nullable=False, default=1))

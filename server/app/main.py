@@ -1,42 +1,40 @@
-"""FastAPI 应用入口：生命周期初始化、JWT 认证中间件、异常处理与模块依赖装配。"""
+"""FastAPI 应用入口：生命周期初始化、JWT 认证中间件、异常处理与路由挂载。"""
 
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 
-from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from loguru import logger
 
-from app.logger import error_reason, log_exception, setup_console_logger, setup_logger
+from app.core.logger import error_reason, log_exception, setup_console_logger, setup_logger
 
 # 配置校验和客户端构建发生前，启动错误也必须经过同一脱敏出口。
 setup_console_logger()
 try:
-    from app.config import settings
+    from app.core.config import settings
 
     setup_logger(settings.logs_dir, settings.logging)
+    from app.agent.roles.tutor import TutorAgent
     from app.agent.tools.mcp import load_mcp_tools
-    from app.agent.tutor import TutorAgent
-    from app.attachments.storage import InvalidUploadError
-    from app.controllers.auth import router as auth_router
-    from app.controllers.chat import router as chat_router
-    from app.controllers.profile import router as profile_router
-    from app.db import check_db_ready, close_db, init_db
-    from app.middleware.jwt import JWTAuthMiddleware
+    from app.api.middleware.jwt import JWTAuthMiddleware
+    from app.api.response import fail
+    from app.api.router import api_router
+    from app.core.database import close_db, init_db
+    from app.core.security import AuthError
     from app.repositories import chat as chat_repo
-    from app.response import fail, ok
-    from app.security import AuthError
-    from app.services.chat import (
+    from app.services.runs import (
         AgentUnavailableError,
-        ChatService,
         ConversationBusyError,
         EmptyQuestionError,
         RegenerateUnavailableError,
+        RunService,
     )
+    from app.storage.files import InvalidUploadError
 except Exception as exc:
     log_exception(exc, "应用装配失败；原因：{}", error_reason(exc))
     logger.complete()
@@ -77,36 +75,17 @@ async def _http_exception_handler(request: Request, exc: HTTPException) -> JSONR
     return fail(exc.status_code, str(exc.detail))
 
 
-system_router = APIRouter()
-
-
-@system_router.get("/healthz")
-async def healthz() -> JSONResponse:
-    """存活探测接口。"""
-    return ok({"status": "ok"})
-
-
-@system_router.get("/readyz")
-async def readyz() -> JSONResponse:
-    """数据库就绪探测接口。"""
-    try:
-        await check_db_ready()
-    except Exception as exc:
-        log_exception(exc, "数据库就绪探测未通过；原因：{}", error_reason(exc), level="WARNING")
-        return fail(503, "数据库未就绪")
-    return ok({"status": "ready"})
-
-
 def create_app() -> FastAPI:
     """装配正式运行的应用及其生命周期。"""
     cfg = settings
     tutor = TutorAgent(cfg=cfg)
     ws_root = cfg.chat_workspace_dir
     mem_root = cfg.memory_dir
-    chat_service = ChatService(agent=tutor)
+    run_service = RunService(agent=tutor)
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        """管理数据库、MCP 工具与后台运行服务的启动与优雅关闭。"""
         try:
             async with AsyncExitStack() as stack:
                 stack.push_async_callback(close_db)
@@ -114,9 +93,14 @@ def create_app() -> FastAPI:
                 mem_root.mkdir(parents=True, exist_ok=True)
                 await init_db()
                 tutor.mcp_tools = await stack.enter_async_context(load_mcp_tools())
-                stack.push_async_callback(chat_service.close)
-                await chat_service.start()
-                logger.info("服务启动 app={} model={} mcp_tools={}", cfg.app_name, cfg.agent.llm.model, len(tutor.mcp_tools))
+                stack.push_async_callback(run_service.close)
+                await run_service.start()
+                logger.info(
+                    "服务启动 app={} model={} mcp_tools={}",
+                    cfg.app_name,
+                    cfg.agent.llm.model,
+                    len(tutor.mcp_tools),
+                )
                 yield
         except Exception as exc:
             log_exception(exc, "应用生命周期失败；原因：{}", error_reason(exc))
@@ -127,7 +111,7 @@ def create_app() -> FastAPI:
 
     application = FastAPI(title=cfg.app_name, lifespan=_lifespan)
     application.state.memory_root = mem_root
-    application.state.chat_service = chat_service
+    application.state.run_service = run_service
     application.add_middleware(JWTAuthMiddleware)
     application.add_middleware(
         CORSMiddleware,
@@ -143,10 +127,7 @@ def create_app() -> FastAPI:
     for error in _CHAT_ERRORS:
         application.add_exception_handler(error, _chat_error_handler)
 
-    application.include_router(system_router)
-    application.include_router(auth_router, prefix="/api/v1", tags=["auth"])
-    application.include_router(profile_router, prefix="/api/v1", tags=["profile"])
-    application.include_router(chat_router, prefix="/api/v1", tags=["chat"])
+    application.include_router(api_router)
     return application
 
 

@@ -8,23 +8,23 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from langchain_core.tools import BaseTool
 from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.exceptions import ModelRateLimitError
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import ToolException
 
-from app.agent.tutor import TutorAgent
+from app.agent.roles.tutor import TutorAgent
 from app.services import inputs as pipeline
-from app.attachments import storage
+from app.storage import files as storage
 from app.agent.tools.vision import get_vision_client
 from langchain.agents.middleware import ToolErrorMiddleware
-from app.agent.middleware.tool_result import format_tool_error
-from app.agent.model import ReasoningChatOpenAI
-from app.agent.prompt import load_prompt
+from app.agent.runtime.errors import format_tool_error
+from app.agent.runtime.model import ReasoningChatOpenAI
+from app.agent.prompts.loader import load_prompt
 from app.agent.tools.search import web_search
-from app.agent.tools.vision import review
-from app.agent.contracts import ChatPrincipal
-from app.config import VisionSettings, settings
+from app.agent.runtime.contracts import ChatPrincipal
+from app.core.config import VisionSettings, settings
 from app.models import Attachment
 
 
@@ -91,14 +91,12 @@ def fake_vision(monkeypatch: pytest.MonkeyPatch) -> type[FakeVisionClient]:
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-def test_review_registration_reuses_global_tool_without_loading_client(
+def test_review_registration_binds_workspace_without_loading_client(
     tmp_path: Path, enabled: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """系统装配按运行配置注册同一个全局视觉工具，构图不会加载客户端。"""
-    from app.agent.contracts import AgentRunContext
-    from app.agent.contracts import RunResult
-    from app.agent.tutor import build_tutor_agent
-    from app.agent.contracts import ChatPrincipal
+    """系统装配按运行配置注册会话视觉工具，构图不会加载客户端。"""
+    from app.agent.runtime.contracts import AgentRunContext, ChatPrincipal
+    from app.agent.roles.tutor import build_tutor_agent
     vision_cfg = VisionSettings(base_url="http://127.0.0.1:1/v1", api_key="test", model="test") if enabled else VisionSettings()
     cfg = replace(settings, agent=replace(settings.agent, vision=vision_cfg))
     local_cfg = replace(cfg, skills_dir=tmp_path / "skills")
@@ -108,11 +106,12 @@ def test_review_registration_reuses_global_tool_without_loading_client(
         tools = graph.nodes["tools"].bound.tools_by_name
         assert ("review" in tools) == enabled
         if enabled:
-            assert tools["review"] is review
+            assert set(tools["review"].args) == {"image_url", "prompt"}
     assert get_vision_client.cache_info().currsize == 0
 
 
 async def test_vision_retry_budget_is_given_to_sdk_and_failure_is_tool_error(
+    review: BaseTool,
     fake_vision: type[FakeVisionClient], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """全局重试次数交给 SDK，工具不叠加重试并以工具错误报告失败。"""
@@ -121,7 +120,7 @@ async def test_vision_retry_budget_is_given_to_sdk_and_failure_is_tool_error(
     monkeypatch.setattr("app.agent.tools.vision.settings", cfg)
     fake_vision.failures = 99
     with pytest.raises(ToolException, match="视觉模型暂时不可用") as raised:
-        await review.ainvoke({"image_url": "data:image/png;base64,aW1hZ2U=", "prompt": "检查版式"})
+        await review.ainvoke({"image_url": "https://example.test/image.png", "prompt": "检查版式"})
     assert fake_vision.calls == 1
     assert fake_vision.options["max_retries"] == 2
     assert isinstance(raised.value.__cause__, ModelRateLimitError)
@@ -129,6 +128,7 @@ async def test_vision_retry_budget_is_given_to_sdk_and_failure_is_tool_error(
 
 @pytest.mark.parametrize("concurrency", [1, 3])
 async def test_vision_concurrency_is_bounded(
+    review: BaseTool,
     fake_vision: type[FakeVisionClient], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     concurrency: int,
 ) -> None:
@@ -255,7 +255,7 @@ def test_workspace_prompt_batches_deterministic_steps() -> None:
 
 def test_vision_settings_are_configurable() -> None:
     """视觉并发上限与共享输入预算均可配置且有合法下限。"""
-    from app.config import load_settings
+    from app.core.config import load_settings
 
     assert load_settings().agent.vision.max_concurrency >= 1
     assert settings.agent.input_budget > 0
@@ -263,7 +263,7 @@ def test_vision_settings_are_configurable() -> None:
 
 async def test_tool_history_edit_keeps_arguments_instead_of_empty_object() -> None:
     """历史工具清理保留键名与路径，避免模型模仿空参数并丢失文件位置。"""
-    from app.agent.middleware.context import ToolHistoryMiddleware
+    from app.agent.harness.middleware.context import ToolHistoryMiddleware
 
     edit = ToolHistoryMiddleware(trigger=1, keep=0)
     call = {

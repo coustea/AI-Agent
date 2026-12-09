@@ -10,8 +10,8 @@ from httpx import ASGITransport, AsyncClient
 from starlette.types import Receive, Scope, Send
 import pytest
 
-from app.security import AuthError, AuthIdentity, create_token, current_user_ctx, get_current_user
-from app.middleware.jwt import JWTAuthMiddleware
+from app.core.security import AuthError, AuthIdentity, create_token, current_user_ctx, get_current_user
+from app.api.middleware.jwt import JWTAuthMiddleware
 from app.models import User
 from tests.conftest import make_test_client
 

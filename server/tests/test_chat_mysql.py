@@ -18,11 +18,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app import db
-from app.agent.contracts import AgentEvent, RunResult
-from app.services.chat import ChatService
-from app.agent.contracts import ChatPrincipal
-from app.config import settings
+from app.core import database as db
+from app.agent.runtime.contracts import AgentOutput, ChatPrincipal, RunOutcome, STATUS_COMPLETED, StreamEvent
+from app.services.runs import RunService
+from app.core.config import settings
 from app.models import AgentRun, Attachment, Conversation, Message, RunEvent
 from tests.conftest import make_test_client
 
@@ -57,16 +56,25 @@ class ImageAgent:
     cfg = settings
 
     async def stream_run(
-        self, messages: list[BaseMessage], result: RunResult,
-        *, principal: ChatPrincipal, enable_thinking: bool = False,
-    ) -> AsyncIterator[AgentEvent]:
+        self,
+        messages: list[BaseMessage],
+        *,
+        principal: ChatPrincipal,
+        enable_thinking: bool = False,
+        find_attachments: Any = None,
+        resolve_attachment: Any = None,
+        checkpoint_interval: float | None = 0.0,
+    ) -> AsyncIterator[AgentOutput]:
         """保存输入快照并按顺序发工具及正文事件。"""
-        result.final_message = AIMessage(content="看到了图片")
-        result.context_messages = [*messages, result.final_message]
+        from app.agent.harness.context.messages import build_snapshot
+        final = AIMessage(content="看到了图片")
         for state in ("running", "completed"):
-            yield "progress", {"phase": "tool", "agent": "tutor", "call_id": "review-1",
-                               "name": "review", "state": state, "args": {"image_url": "/attachments/a.png"}}
-        yield "message", {"text": "看到了图片", "call_id": "answer"}
+            yield StreamEvent("progress", {
+                "phase": "tool", "agent": "tutor", "call_id": "review-1",
+                "name": "review", "state": state, "args": {"image_url": "/attachments/a.png"},
+            })
+        yield StreamEvent("message", {"text": "看到了图片", "call_id": "answer"})
+        yield RunOutcome(status=STATUS_COMPLETED, final_message=final, snapshot=build_snapshot([*messages, final]))
 
 
 async def test_mysql_image_history_and_atomic_result(
@@ -119,12 +127,23 @@ async def test_mysql_image_history_and_atomic_result(
         saved_context = conv.context_messages
         user = next(row for row in rows if row.role == "user")
     # 模拟最终提交前数据库异常，答案、快照和运行状态不能部分更新。
-    service = ChatService(agent=agent)
-    result = RunResult(status="completed", final_message=AIMessage(content="不能被保存"),
-                       context_messages=[])
+    from app.agent.harness.context.messages import build_snapshot
+    service = RunService(agent=agent)
+    outcome = RunOutcome(
+        status="completed",
+        final_message=AIMessage(content="不能被保存"),
+        snapshot=build_snapshot([]),
+    )
     with pytest.raises(RuntimeError, match="rollback"):
         async with db.session_scope() as session:
-            await service.save_result(session, conv, result, user_message_id=user.id, regenerate=True)
+            await service.save_run_result(
+                session,
+                user_id=conv.user_id,
+                conversation_id=conv_id,
+                user_message_id=user.id,
+                regenerate=True,
+                outcome=outcome,
+            )
             raise RuntimeError("rollback")
     async with AsyncSession(mysql_engine) as session:
         assert (await session.get(Conversation, conv_id)).context_messages == saved_context

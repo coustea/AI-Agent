@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import Path
 
 from loguru import logger
+from sqlalchemy.exc import IntegrityError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.db import utcnow
+from app.core.database import utcnow
 from app.models import LearnerProfile
 from app.schemas.profile import LearnerProfileResp, LearnerProfileUpdateReq
-from app.workspace import safe_join
+from app.storage.workspace import path_lock, safe_join, write_atomic
 
 _MEMORY_START = "<!-- AGENT_MEMORY_START -->"
 _MEMORY_END = "<!-- AGENT_MEMORY_END -->"
@@ -51,16 +53,16 @@ def _clean_tags(items: list[str], limit: int) -> list[str]:
     return out
 
 
+_EMPTY_NOTES_PLACEHOLDER = "- 暂无记录（对话中发现长期学习偏好、薄弱点或纠正时请用 edit_file 追加在此处）"
+
+
 def render_agents_md(profile: LearnerProfile) -> str:
     """将结构化学习画像与长期记忆笔记渲染为标准 AGENTS.md 正文。"""
     level_desc = _LEVEL_LABELS.get(profile.proficiency_level, profile.proficiency_level)
     style_desc = _STYLE_LABELS.get(profile.learning_style, profile.learning_style)
     langs = "、".join(profile.preferred_languages) if profile.preferred_languages else "未指定"
     weaks = "、".join(profile.weak_points) if profile.weak_points else "暂无"
-    notes = (
-        profile.memory_notes.strip()
-        or "- 暂无记录（对话中发现长期学习偏好、薄弱点或纠正时请用 edit_file 追加在此处）"
-    )
+    notes = profile.memory_notes.strip() or _EMPTY_NOTES_PLACEHOLDER
 
     return (
         "# 学习者画像与长期记忆\n\n"
@@ -86,10 +88,12 @@ def extract_memory_notes(content: str) -> str | None:
     )
     match = pattern.search(content)
     if match:
-        return match.group(1).strip()
+        extracted = match.group(1).strip()
+        return "" if extracted == _EMPTY_NOTES_PLACEHOLDER else extracted
     if _MEMORY_HEADING in content:
         _, _, tail = content.partition(_MEMORY_HEADING)
-        return tail.strip()
+        extracted = tail.strip()
+        return "" if extracted == _EMPTY_NOTES_PLACEHOLDER else extracted
     return None
 
 
@@ -113,23 +117,33 @@ def _to_resp(profile: LearnerProfile) -> LearnerProfileResp:
 
 
 async def _get_or_create(session: AsyncSession, user_id: str) -> LearnerProfile:
-    """读取或懒创建用户的默认学习者画像记录。"""
+    """读取或懒创建用户的默认学习者画像记录（使用 SAVEPOINT 避免破坏外层事务）。"""
     profile = await session.get(LearnerProfile, user_id)
     if profile is not None:
         return profile
     profile = LearnerProfile(user_id=user_id, updated_at=utcnow())
-    session.add(profile)
-    await session.commit()
-    return profile
+    try:
+        async with session.begin_nested():
+            session.add(profile)
+            await session.flush()
+        return profile
+    except IntegrityError:
+        existing = await session.get(LearnerProfile, user_id)
+        if existing is None:
+            raise
+        return existing
 
 
 async def ensure_memory(session: AsyncSession, user_id: str, memory_root: Path) -> Path:
     """只在用户画像文件缺失时从数据库创建，不重复执行磁盘回写。"""
     path = user_agents_md_path(user_id, memory_root)
-    if not path.exists():
-        profile = await _get_or_create(session, user_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(render_agents_md(profile), encoding="utf-8")
+    if path.exists():
+        return path
+    async with path_lock(path):
+        if not path.exists():
+            profile = await _get_or_create(session, user_id)
+            await session.commit()
+            await asyncio.to_thread(write_atomic, path, render_agents_md(profile).encode("utf-8"))
     return path
 
 
@@ -139,21 +153,24 @@ async def sync_memory_from_disk(
     memory_root: Path,
 ) -> tuple[LearnerProfile, Path]:
     """确保用户 `AGENTS.md` 存在，并将运行期通过 `edit_file` 修改的记忆段落回写至 MySQL。"""
-    profile = await _get_or_create(session, user_id)
     path = user_agents_md_path(user_id, memory_root)
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(render_agents_md(profile), encoding="utf-8")
-        return profile, path
+    async with path_lock(path):
+        profile = await _get_or_create(session, user_id)
+        if not path.exists():
+            await session.commit()
+            await asyncio.to_thread(write_atomic, path, render_agents_md(profile).encode("utf-8"))
+            return profile, path
 
-    raw = path.read_text(encoding="utf-8")
-    notes = extract_memory_notes(raw)
-    if notes is not None and notes != profile.memory_notes.strip():
-        profile.memory_notes = notes
-        profile.updated_at = utcnow()
-        session.add(profile)
-        await session.commit()
-        logger.bind(user_id=user_id).info("同步长期记忆至数据库 chars={}", len(notes))
+        raw = await asyncio.to_thread(path.read_text, encoding="utf-8")
+        notes = extract_memory_notes(raw)
+        if notes is not None and notes != profile.memory_notes.strip():
+            profile.memory_notes = notes
+            profile.updated_at = utcnow()
+            session.add(profile)
+            await session.commit()
+            logger.bind(user_id=user_id).info("同步长期记忆至数据库 chars={}", len(notes))
+        else:
+            await session.commit()
     return profile, path
 
 
@@ -174,19 +191,18 @@ async def update_learner_profile(
     memory_root: Path,
 ) -> LearnerProfileResp:
     """更新学习者画像并即时覆写 /memory/AGENTS.md 供下一轮 Agent 生效。"""
-    profile = await _get_or_create(session, user_id)
-    profile.background = req.background.strip()
-    profile.learning_goal = req.learning_goal.strip()
-    profile.proficiency_level = req.proficiency_level
-    profile.learning_style = req.learning_style
-    profile.preferred_languages = _clean_tags(req.preferred_languages, 20)
-    profile.weak_points = _clean_tags(req.weak_points, 30)
-    profile.memory_notes = req.memory_notes.strip()
-    profile.updated_at = utcnow()
-    session.add(profile)
-    await session.commit()
-
     path = user_agents_md_path(user_id, memory_root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_agents_md(profile), encoding="utf-8")
+    async with path_lock(path):
+        profile = await _get_or_create(session, user_id)
+        profile.background = req.background.strip()
+        profile.learning_goal = req.learning_goal.strip()
+        profile.proficiency_level = req.proficiency_level
+        profile.learning_style = req.learning_style
+        profile.preferred_languages = _clean_tags(req.preferred_languages, 20)
+        profile.weak_points = _clean_tags(req.weak_points, 30)
+        profile.memory_notes = req.memory_notes.strip()
+        profile.updated_at = utcnow()
+        session.add(profile)
+        await session.commit()
+        await asyncio.to_thread(write_atomic, path, render_agents_md(profile).encode("utf-8"))
     return _to_resp(profile)

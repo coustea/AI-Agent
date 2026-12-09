@@ -18,16 +18,15 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
-from app.agent.tutor import TutorAgent
-from app.agent.messages import dump_messages, load_messages
-from app.agent.middleware.filesystem import WorkspaceFilesystemMiddleware
-from app.agent.middleware.tool_guard import FileMutationMiddleware, check_command
+from app.agent.roles.tutor import TutorAgent
+from app.agent.harness.context.messages import dump_messages, load_messages
+from app.agent.harness.middleware.filesystem import WorkspaceFilesystemMiddleware
+from app.agent.harness.middleware.tool_guard import FileMutationMiddleware, check_command
 from langchain.agents.middleware import ToolErrorMiddleware
-from app.agent.middleware.tool_result import format_tool_error
-from app.agent.contracts import RunResult
-from app.agent.contracts import ChatPrincipal
-from app.agent.backend import build_backend
-from app.config import settings
+from app.agent.runtime.errors import format_tool_error
+from app.agent.runtime.contracts import ChatPrincipal, RunOutcome
+from app.agent.runtime.backend import build_backend
+from app.core.config import settings
 
 
 class FileModel(FakeMessagesListChatModel):
@@ -53,12 +52,11 @@ def filesystem(backend: CompositeBackend, role: str = "tutor") -> WorkspaceFiles
 
 async def run_tools(
     backend: CompositeBackend, calls: list[AIMessage], *, role: str = "tutor",
-    locks: dict[Path, asyncio.Lock] | None = None,
 ) -> list[ToolMessage]:
     """经由原生 Schema、权限、冲突保护和文件工具执行测试决策。"""
     graph = create_agent(FileModel(responses=[*calls, AIMessage(content="完成")]), middleware=[
         ToolErrorMiddleware(on_error=format_tool_error), filesystem(backend, role),
-        FileMutationMiddleware(backend=backend, file_locks={} if locks is None else locks),
+        FileMutationMiddleware(backend=backend),
     ])
     output = await graph.ainvoke({"messages": [HumanMessage(content="操作文件")]})
     return [m for m in output["messages"] if isinstance(m, ToolMessage)]
@@ -147,12 +145,11 @@ async def test_concurrent_edits_share_file_lock_across_backends(
     other = build_backend(principal, skills_dir=backend.routes["/skills/"].cwd, shell_timeout=2, role="worker")
     tokens = [f"old-{i:02d}" for i in range(12)]
     await backend.awrite("shared.txt", "\n".join(tokens))
-    locks: dict[Path, asyncio.Lock] = {}
     results = await asyncio.gather(*[
         run_tools(backend if i % 2 else other, [call("edit_file", {
             "file_path": "/shared.txt" if i % 2 else "shared.txt", "old_string": token,
             "new_string": token.replace("old", "new"),
-        }, str(i))], locks=locks)
+        }, str(i))])
         for i, token in enumerate(tokens)
     ])
     assert all(items[0].status == "success" for items in results)
@@ -185,14 +182,15 @@ async def test_production_agents_write_and_edit(backend: CompositeBackend, deleg
     if delegate:
         responses = [call("task", {"subagent_type": "worker", "description": "编写局部文件"}, "task"), *responses, AIMessage(content="验收完成")]
     cfg = replace(settings, skills_dir=backend.routes["/skills/"].cwd)
-    with patch("app.agent.tutor.build_chat_model", return_value=FileModel(responses=responses)):
+    with patch("app.agent.roles.tutor.build_chat_model", return_value=FileModel(responses=responses)):
         agent = TutorAgent(cfg=cfg)
     principal = ChatPrincipal("u", "c", backend.default.cwd, backend.routes["/memory/"].cwd)
-    result = RunResult()
-    async for _ in agent.stream_run([HumanMessage(content="编写文件")], result, principal=principal):
-        pass
+    outcome: RunOutcome | None = None
+    async for item in agent.stream_run([HumanMessage(content="编写文件")], principal=principal):
+        if isinstance(item, RunOutcome):
+            outcome = item
     assert (backend.default.cwd / "output/a.txt").read_text() == "完成"
-    assert result.tool_calls.count("write_file") == result.tool_calls.count("edit_file") == 1
+    assert outcome is not None and outcome.tool_calls.count("write_file") == outcome.tool_calls.count("edit_file") == 1
 
 
 def test_exported_schemas_are_native(backend: CompositeBackend) -> None:
@@ -221,8 +219,9 @@ async def test_explicit_bash_pipefail_keeps_failed_install_status(backend: Compo
 async def test_cancelled_edit_waits_for_file_commit_before_unlock(
     backend: CompositeBackend, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """取消仍等待文件线程结束，之后才释放本轮文件锁。"""
+    """取消仍等待文件线程结束，之后才释放共享路径锁。"""
     import deepagents.backends.filesystem as native
+    from app.storage.workspace import path_lock
     started, release = threading.Event(), threading.Event()
     original = native.perform_string_replacement
 
@@ -234,21 +233,21 @@ async def test_cancelled_edit_waits_for_file_commit_before_unlock(
 
     monkeypatch.setattr(native, "perform_string_replacement", delayed)
     await backend.awrite("file.txt", "原件")
-    locks: dict[Path, asyncio.Lock] = {}
+    target_lock = path_lock(backend.default.cwd / "file.txt")
     task = asyncio.create_task(run_tools(backend, [call("edit_file", {
         "file_path": "/file.txt", "old_string": "原件", "new_string": "完成",
-    })], locks=locks))
+    })]))
     try:
         assert await asyncio.to_thread(started.wait, 2)
         task.cancel()
         await asyncio.sleep(0.02)
-        assert not task.done() and locks[backend.default.cwd / "file.txt"].locked()
+        assert not task.done() and target_lock.locked()
     finally:
         release.set()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert (backend.default.cwd / "file.txt").read_text() == "完成"
-    assert not locks[backend.default.cwd / "file.txt"].locked()
+    assert not target_lock.locked()
 
 
 def test_main_uses_app_instance_without_file_watching(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -273,8 +272,8 @@ async def test_native_binary_archive_rehydrates_model_input(backend: CompositeBa
     from PIL import Image
     from langchain.agents.middleware import AgentMiddleware
     from langchain.agents.middleware.types import ModelRequest, ModelResponse
-    from app.agent.messages import encode_model_messages
-    from app.config import settings
+    from app.agent.harness.context.images import encode_model_messages
+    from app.core.config import settings
     captured: list[ModelRequest] = []
 
     class CaptureInput(AgentMiddleware):
@@ -283,8 +282,7 @@ async def test_native_binary_archive_rehydrates_model_input(backend: CompositeBa
         async def awrap_model_call(self, request: ModelRequest, handler: Any) -> ModelResponse:
             """捕获生产请求边界实际展开后的图片块。"""
             prepared = request.override(messages=await encode_model_messages(
-                request.messages, workspace_root=backend.default.cwd,
-                cfg=settings,
+                request.messages, backend,
             ))
             captured.append(prepared)
             return await handler(prepared)

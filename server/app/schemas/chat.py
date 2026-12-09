@@ -40,7 +40,7 @@ class SendRunReq(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: Literal["send"]
-    content: list[TextContent | AttachmentContent] = Field(min_length=1)
+    content: list[TextContent | AttachmentContent] = Field(min_length=1, max_length=50)
     enable_thinking: bool = False
 
 
@@ -66,6 +66,15 @@ class ContextBreakdownResp(BaseModel):
     tool_results: int = 0
 
 
+class ActiveRunBrief(BaseModel):
+    """会话列表内展示的活跃运行摘要。"""
+
+    id: str
+    status: str
+    action: str
+    created_at: datetime
+
+
 class ConversationResp(BaseModel):
     """会话列表项及创建成功响应。"""
 
@@ -74,6 +83,7 @@ class ConversationResp(BaseModel):
     context_tokens: int = 0
     context_window: int = 0
     context_breakdown: ContextBreakdownResp | None = None
+    active_run: ActiveRunBrief | None = None
     created_at: datetime
     updated_at: datetime
 

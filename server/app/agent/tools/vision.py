@@ -7,18 +7,26 @@ import time
 from functools import cache
 from uuid import uuid4
 
-from langchain_openai import ChatOpenAI
+from deepagents.backends import CompositeBackend
 from langchain_core.exceptions import ModelAPIError
 from langchain_core.messages import HumanMessage
-from langchain_core.tools import ToolException, tool
+from langchain_core.tools import BaseTool, ToolException, tool
+from langchain_openai import ChatOpenAI
 from loguru import logger
 
-from app.agent.images import load_image_data_url
-from app.agent.messages import TURN_IMAGE_STATE, extract_message_text
-from app.agent.metrics import AuxiliaryModelTokens
-from app.config import settings
-from app.logger import CURRENT_CALL_ID, error_reason, log_exception, redact_log
-from app.workspace import safe_join
+from app.agent.harness.context.images import (
+    TURN_ATTACHMENT_STATE,
+    encode_image,
+    image_source,
+    mark_current_attachment_accessed,
+)
+from app.agent.harness.context.messages import extract_message_text
+from app.agent.harness.context.tokens import estimate_context
+from app.agent.harness.metrics import emit_attachment_analysis, emit_context_metrics, emit_usage_metrics
+from app.agent.runtime.backend import resolve_target
+from app.agent.runtime.contracts import AttachmentResolver
+from app.core.config import settings
+from app.core.logger import CURRENT_CALL_ID, error_reason, log_exception, redact_log
 
 
 @cache
@@ -39,40 +47,87 @@ def get_vision_client() -> tuple[ChatOpenAI, asyncio.Semaphore]:
         seed=cfg.seed,
         reasoning_effort=cfg.reasoning_effort,
         use_responses_api=False,
-        callbacks=[AuxiliaryModelTokens("vision")],
     )
     return model, asyncio.Semaphore(cfg.max_concurrency)
 
 
-@tool
-async def review(image_url: str, prompt: str) -> str:
-    """分析图片、识别公式文字或审核图表/排版/关键帧；需要看图时调用本工具。
+async def _match_sent_attachment(
+    payload: str,
+    backend: CompositeBackend,
+    resolve_attachment: AttachmentResolver | None,
+) -> str | None:
+    """将本地图片路径解析为当前会话已发送附件 ID；外部地址或工作区生成图返回 None。"""
+    if resolve_attachment is None or payload.startswith(("http://", "https://")):
+        return None
+    path = resolve_target(payload, backend)
+    workspace_dir = backend.default.cwd.resolve()
+    if path.is_relative_to(workspace_dir):
+        relative = path.relative_to(workspace_dir).as_posix()
+        if (matched := await resolve_attachment(relative)) is not None:
+            return matched
+    return await resolve_attachment(payload.lstrip("/"))
 
-    Args:
-        image_url: 工作区虚拟图片路径、HTTP/HTTPS 图片地址或 base64 data URL。
-        prompt: 需要视觉模型检查的具体内容与判定标准。
 
-    Returns:
-        视觉模型的检查结论。
+def build_review_tool(
+    backend: CompositeBackend,
+    *,
+    agent_name: str = "tutor",
+    resolve_attachment: AttachmentResolver | None = None,
+) -> BaseTool:
+    """将视觉工具绑定到当前角色的文件挂载，客户端和并发额度全局共享。"""
 
-    Raises:
-        ToolException: 图片不可读取，或视觉服务调用失败。
-    """
-    payload = image_url.strip()
-    if not payload.startswith(("http://", "https://", "data:image/")):
-        state = TURN_IMAGE_STATE.get()
-        if state is None:
-            raise ToolException("当前没有可用的会话工作区")
+    @tool
+    async def review(image_url: str, prompt: str) -> str:
+        """分析图片、识别公式文字或审核图表/排版/关键帧；需要看图时调用本工具。
+
+        Args:
+            image_url: 当前角色可读取的图片虚拟路径，或 HTTP/HTTPS 图片地址。
+            prompt: 需要视觉模型检查的具体内容与判定标准。
+
+        Returns:
+            视觉模型的检查结论。
+
+        Raises:
+            ToolException: 图片不可读取，或视觉服务调用失败。
+        """
+        attachment_id: str | None = None
         try:
-            path = safe_join(state.workspace_dir, payload.lstrip("/"))
-            payload = await asyncio.to_thread(load_image_data_url, path, cache=state)
+            payload = image_source(image_url)
+            if not payload.startswith(("http://", "https://")):
+                path = resolve_target(payload, backend)
+                attachment_id = await _match_sent_attachment(payload, backend, resolve_attachment)
+                mime, encoded = await asyncio.to_thread(
+                    encode_image, path, cache=TURN_ATTACHMENT_STATE.get(),
+                )
+                payload = f"data:{mime};base64,{encoded}"
         except (OSError, ValueError) as exc:
             raise ToolException(f"无法读取目标图片：{redact_log(str(exc))}") from exc
 
+        result = await analyze_image(payload, prompt)
+        # 只有已定位到本会话已发送附件且调用成功时才登记持久化分析分组。
+        if attachment_id is not None:
+            mark_current_attachment_accessed(agent_name, attachment_id)
+            emit_attachment_analysis(
+                attachment_ids=(attachment_id,),
+                source="review",
+                agent=agent_name,
+                scope="single",
+                prompt=prompt,
+                result_text=result,
+                tool_call_id=CURRENT_CALL_ID.get(),
+            )
+        return result
+
+    return review
+
+
+async def analyze_image(payload: str, prompt: str) -> str:
+    """发送已准备的图片，记录一次视觉请求及其实际用量。"""
     cfg = settings.agent.vision
     call_id = uuid4()
     started = time.monotonic()
-    call_log = logger.bind(agent="vision", call_id=str(call_id), parent_call_id=CURRENT_CALL_ID.get())
+    labels = {"call_id": str(call_id), "parent_call_id": CURRENT_CALL_ID.get()}
+    call_log = logger.bind(agent="vision", **labels)
     call_log.info("视觉请求开始 model={} timeout={}s", cfg.model, cfg.timeout)
     try:
         model, semaphore = get_vision_client()
@@ -81,7 +136,9 @@ async def review(image_url: str, prompt: str) -> str:
             {"type": "image_url", "image_url": {"url": payload}},
         ])
         async with semaphore:
+            emit_context_metrics("vision", estimate_context([message]), details={}, **labels)
             response = await model.ainvoke([message], config={"run_id": call_id})
+        emit_usage_metrics("vision", response.usage_metadata, **labels)
         result = extract_message_text(response.content).strip()
         if not result:
             raise ModelAPIError("视觉模型未返回有效内容")
@@ -92,7 +149,7 @@ async def review(image_url: str, prompt: str) -> str:
     except Exception as exc:
         log_exception(
             exc, "视觉请求失败 model={}；原因：{}", cfg.model, error_reason(exc),
-            agent="vision", call_id=str(call_id), parent_call_id=CURRENT_CALL_ID.get(),
+            agent="vision", **labels,
         )
         reason = redact_log(str(exc)).strip().splitlines()
         raise ToolException(

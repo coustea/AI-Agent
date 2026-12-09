@@ -11,13 +11,13 @@ import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-import app.config as config_mod
-from app.agent.tutor import TutorAgent
+import app.core.config as config_mod
+from app.agent.roles.tutor import TutorAgent
 from deepagents.middleware.filesystem import EXECUTE_TOOL_DESCRIPTION
-from app.agent.prompt import build_xml_block, join_blocks, load_prompt
-from app.agent.contracts import RunResult
-from app.agent.contracts import ChatPrincipal
-from app.agent.backend import build_backend
+from app.agent.prompts.loader import build_xml_block, join_blocks, load_prompt
+from app.agent.harness.context.messages import extract_message_text
+from app.agent.runtime.contracts import ChatPrincipal
+from app.agent.runtime.backend import build_backend
 
 
 def test_xml_block_and_compose_blocks() -> None:
@@ -60,33 +60,29 @@ def test_static_prompt_loading_and_tutor_environment() -> None:
     with pytest.raises(FileNotFoundError):
         load_prompt("tutor")
     tutor = load_prompt("agents/tutor").body
-    assert "同一次模型响应" in tutor and "并发委派无依赖模块" in tutor
+    assert "同一次模型响应" in tutor and "并行委派" in tutor
     assert "禁止调用任何工具" not in tutor and "<action_policy>" not in tutor
-    assert "未直接提供的 MCP 操作交给 worker" in tutor
-    assert "禁止把用户的完整需求或全部功能整体交给 Worker" in tutor
+    assert "`write_todos`" in tutor and "`task`" in tutor
+    assert "验收条件" in tutor and "子智能体只收到委派内容" in tutor
     worker = load_prompt("agents/worker")
-    assert "只负责一个边界明确的局部模块" in worker.description
-    assert "不接管整体任务" in worker.body
+    assert "工作包" in worker.description and "验收证据" in worker.description
+    assert "局部模块" not in worker.description
     workspace = load_prompt("workspace").body
     assert "`write_file` 写入完整内容" in workspace and "1000" not in workspace
     assert ".venv/bin/python" in workspace and "不提供操作系统级沙箱隔离" in workspace
     assert "继承宿主机系统环境变量" in workspace and "不在代码中注入" in workspace and "变量不会跨调用保留" in workspace
-    assert "端到端直接渲染并交付完整的 `.mp4` 成品" in workspace
-    assert "不得启动 `hyperframes preview`" in workspace
-    assert "禁止直接写入 `output/`" in workspace
     assert "/.temp/" in workspace and "仅放顶层最终成品文件" in workspace
     assert "1000" not in load_prompt("middleware/skills").body
-    assert "必须先调用 `write_todos`" in tutor and "再通过 `task`" in tutor
-    assert "不为满足形式重复调用" in tutor
-    assert "不把整部视频交给一个 Worker" in tutor
+    assert "续" in tutor and "已有产物" in tutor
+    media = (config_mod.settings.skills_dir / "media-use" / "SKILL.md").read_text()
     for library in ("HyperFrames", "HTML/CSS/SVG", "GSAP", "Kokoro", "FFmpeg"):
-        assert library in workspace
-    assert "禁止使用 Edge TTS" in workspace
-    assert "必须亲自读取" in workspace and "不能仅依赖 Explorer 的摘要" in workspace
-    assert "video-finalize.mjs" in workspace
+        assert library in media
+    assert "禁止使用 Edge TTS" in media
+    assert "/skills/hyperframes/SKILL.md" in media and "/skills/kokoro-tts/SKILL.md" in media
+    assert "video-finalize.mjs" in media and "hyperframes preview" in media
     todo = load_prompt("middleware/todo").body
-    assert "旧 Todo 或历史方案与当前固定技术栈冲突" in todo
-    assert "不重复创建或委派已完成工作" in todo
+    assert "pending" in todo and "in_progress" in todo and "completed" in todo
+    assert "`task`" not in todo
 
 
 def test_summary_prompt_supports_deepagents_format() -> None:
@@ -108,7 +104,7 @@ def test_prompt_rejects_invalid_metadata_and_template_variables(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str, variables: tuple[str, ...],
 ) -> None:
     """错误模板在装配时明确失败，不返回空提示词或使用旧格式。"""
-    from app.agent import prompt as module
+    from app.agent.prompts import loader as module
 
     (tmp_path / "sample.md").write_text(text)
     monkeypatch.setattr(module, "_PROMPTS_DIR", tmp_path)
@@ -152,16 +148,16 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(
         """替换实际客户端创建入口，保持生产构造函数不变。"""
         return _CapturingModel(messages=iter([AIMessage(content="ok")]))
 
-    monkeypatch.setattr("app.agent.tutor.build_chat_model", build_model)
+    monkeypatch.setattr("app.agent.roles.tutor.build_chat_model", build_model)
     agent = TutorAgent()
     principal = ChatPrincipal("u1", "c1", ws, mem)
     build_backend(principal, skills_dir=agent.cfg.skills_dir, shell_timeout=2, role="tutor")
-    async for _ in agent.stream_run([HumanMessage(content="解释一下 goroutine")], RunResult(), principal=principal):
+    async for _ in agent.stream_run([HumanMessage(content="解释一下 goroutine")], principal=principal):
         pass
 
     sys_msgs = [m for m in captured["messages"] if isinstance(m, SystemMessage)]
     assert len(sys_msgs) == 1
-    sys_text = str(sys_msgs[0].content)
+    sys_text = extract_message_text(sys_msgs[0].content)
     assert "# 协调子任务" in sys_text
     assert "# 任务进度" in sys_text
     assert "# 长期记忆" in sys_text
@@ -193,9 +189,8 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(
     execute = next(t for t in captured["tools"] if t.name == "execute")
     assert execute.description == EXECUTE_TOOL_DESCRIPTION
     assert "# 运行环境与命令规范" in sys_text
-    assert "# 视频制作固定技术栈" in sys_text
-    assert "禁止使用 Edge TTS" in sys_text
-    assert "必须先调用 `write_todos`" in sys_text
+    assert "# 视频制作固定技术栈" not in sys_text
+    assert load_prompt("agents/tutor").body in sys_text
     assert any(t.name == "task" for t in captured["tools"])
 
 

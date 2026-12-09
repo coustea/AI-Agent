@@ -19,12 +19,18 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.repositories import chat as repo
-from app.agent.contracts import RunResult, AgentEvent
+from app.agent.runtime.contracts import (
+    STATUS_COMPLETED,
+    AgentOutput,
+    ChatPrincipal,
+    RunOutcome,
+    StreamEvent,
+)
 from app.schemas.chat import SendRunReq
-from app.services.chat import ChatService, ConversationBusyError
-from app.agent.contracts import ChatPrincipal
-from app.agent.backend import build_backend
-from app.config import settings
+from app.services import chat as chat_service
+from app.services.runs import ConversationBusyError, RunService
+from app.agent.runtime.backend import build_backend
+from app.core.config import settings
 from app.models import AgentRun, Conversation, Message, RunEvent
 from tests.conftest import make_test_client, run_to_end
 
@@ -44,25 +50,36 @@ class ScriptAgent:
         self.release: asyncio.Event | None = None
 
     async def stream_run(
-        self, messages: list[BaseMessage], result: RunResult, *, principal: ChatPrincipal, enable_thinking: bool = False
-    ) -> AsyncIterator[AgentEvent]:
+        self,
+        messages: list[BaseMessage],
+        *,
+        principal: ChatPrincipal,
+        enable_thinking: bool = False,
+        find_attachments: Any = None,
+        resolve_attachment: Any = None,
+        checkpoint_interval: float | None = 0.0,
+    ) -> AsyncIterator[AgentOutput]:
         """生成真实工具轨迹和完整回答，失败前保留已执行文件副作用。"""
+        from app.agent.harness.context.messages import build_snapshot
         backend = build_backend(principal, skills_dir=settings.skills_dir,
                                 shell_timeout=settings.agent.execution.shell_timeout, role="tutor")
         self.inputs.append(messages)
         self.principals.append(principal)
-        result.context_messages = list(messages)
         self.started.set()
         if not (principal.workspace_dir / "output/demo.md").exists():
             await backend.awrite("/output/demo.md", "# Demo\nHello Mentorly")
         if self.release is not None:
-            await self.release.wait()
-        yield "progress", {
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                yield RunOutcome(status="cancelled", error="任务已停止", snapshot=build_snapshot(messages))
+                return
+        yield StreamEvent("progress", {
             "type": "progress", "agent": "tutor", "phase": "tool", "name": "write_file",
             "call_id": "c1", "state": "running", "elapsed_ms": 0,
             "args": {"file_path": "/output/demo.md", "content": "代码" * 150 + "…"},
-        }
-        yield (
+        })
+        yield StreamEvent(
             "progress",
             {
                 "type": "progress",
@@ -76,15 +93,24 @@ class ScriptAgent:
             },
         )
         if self.fail:
-            result.partial_text = "未完成的正文"
-            raise RuntimeError("模拟运行失败")
+            yield RunOutcome(
+                status="failed",
+                error="模拟运行失败",
+                partial_text="未完成的正文",
+                snapshot=build_snapshot(messages),
+            )
+            return
         if enable_thinking:
-            yield "thinking", {"text": "供应商思考", "call_id": "m1"}
-        result.final_message = AIMessage(
+            yield StreamEvent("thinking", {"text": "供应商思考", "call_id": "m1"})
+        final = AIMessage(
             content="完整回答", id="native-final", response_metadata={"native": True}
         )
-        result.context_messages.append(result.final_message)
-        yield "message", {"text": "完整回答", "call_id": "m1"}
+        yield StreamEvent("message", {"text": "完整回答", "call_id": "m1"})
+        yield RunOutcome(
+            status=STATUS_COMPLETED,
+            final_message=final,
+            snapshot=build_snapshot([*messages, final]),
+        )
 
 
 def parse_sse(raw: str) -> list[tuple[str, dict]]:
@@ -153,9 +179,7 @@ async def test_tool_history_reads_events_for_linked_answer(
         RunEvent(run_id=run.id, name="progress", data={"phase": "prepare"}),
     ])
     await db_session.flush()
-    agent = ScriptAgent()
-    agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
-    rows = await ChatService(agent=agent).list_messages(db_session, conv.id, "u")
+    rows = await chat_service.list_messages(db_session, conv.id, "u")
     assert rows[0].run_id == run.id
     assert [item["name"] for item in rows[0].events] == ["message", "progress"]
     assert rows[0].events[1]["data"] == event
@@ -200,7 +224,7 @@ async def test_chat_full_sse_flow_and_workspace_download(
             stored = await session.get(Conversation, conv)
             metadata = stored.context_messages[-1]["data"]["response_metadata"]
         assert metadata["native"] is True
-        assert "_text_token_estimate" not in metadata  # Fake Agent 不执行模型输入计数。
+        assert stored.context_tokens > 0 and "_text_token_estimate" in metadata
         assert (
             await client.patch(url, headers=headers, json={"title": "新标题"})
         ).status_code == 200
@@ -223,8 +247,18 @@ async def test_video_and_document_live_outputs_and_download(test_engine: Any, te
             self.published = asyncio.Event()
             self.release = asyncio.Event()
 
-        async def stream_run(self, messages: list[BaseMessage], result: RunResult, *, principal: ChatPrincipal, enable_thinking: bool = False) -> AsyncIterator[AgentEvent]:
+        async def stream_run(
+            self,
+            messages: list[BaseMessage],
+            *,
+            principal: ChatPrincipal,
+            enable_thinking: bool = False,
+            find_attachments: Any = None,
+            resolve_attachment: Any = None,
+            checkpoint_interval: float | None = 0.0,
+        ) -> AsyncIterator[AgentOutput]:
             """生成实际可解析文件，经过同一个显式发布工具后再完成回答。"""
+            from app.agent.harness.context.messages import build_snapshot
             output = principal.workspace_dir / "output"
             output.mkdir(parents=True, exist_ok=True)
             video = output / "演示.mp4"
@@ -236,9 +270,9 @@ async def test_video_and_document_live_outputs_and_download(test_engine: Any, te
                 pdf.save(document)
             self.published.set()
             await self.release.wait()
-            result.context_messages = list(messages)
-            result.final_message = AIMessage(content="视频与讲义已完成", id="media-final")
-            yield "message", {"text": "视频与讲义已完成", "call_id": "final"}
+            final = AIMessage(content="视频与讲义已完成", id="media-final")
+            yield StreamEvent("message", {"text": "视频与讲义已完成", "call_id": "final"})
+            yield RunOutcome(status=STATUS_COMPLETED, final_message=final, snapshot=build_snapshot([*messages, final]))
 
     agent = MediaAgent()
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
@@ -311,7 +345,7 @@ async def test_save_failure_reports_error_without_done(
         """模拟保存阶段系统错误。"""
         raise RuntimeError("database failed")
 
-    monkeypatch.setattr(ChatService, "save_result", fail)
+    monkeypatch.setattr(RunService, "save_run_result", fail)
     async with make_test_client(
         agent=ScriptAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1]
     ) as client:
@@ -336,7 +370,7 @@ async def test_disconnected_observer_does_not_cancel_and_explicit_stop_saves(
     agent = ScriptAgent()
     agent.release = asyncio.Event()
     agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
-    service = ChatService(agent=agent)
+    service = RunService(agent=agent)
     conv = await repo.create_conversation(db_session, "u", "测试")
     await db_session.commit()
     run = await service.start_run(db_session, user_id="u", conversation_id=conv.id,
@@ -349,13 +383,13 @@ async def test_disconnected_observer_does_not_cancel_and_explicit_stop_saves(
     with pytest.raises(ConversationBusyError):
         await service.start_run(db_session, user_id="u", conversation_id=conv.id,
                                 payload=SendRunReq(action="send", content=[{"type": "text", "text": "冲突"}]))
-    other = ChatService(agent=agent)
+    other = RunService(agent=agent)
     async with AsyncSession(test_engine, expire_on_commit=False) as other_session:
         with pytest.raises(ConversationBusyError):
             await other.start_run(other_session, user_id="u", conversation_id=conv.id,
                                  payload=SendRunReq(action="send", content=[{"type": "text", "text": "数据库互斥"}]))
         with pytest.raises(ConversationBusyError):
-            await other.delete_conversation(other_session, conv.id, "u")
+            await chat_service.delete_conversation(other_session, conv.id, "u")
     stopped = await service.cancel_run("u", run.id)
     assert stopped.status == "cancelled" and not service._tasks
     async with AsyncSession(test_engine) as session:
@@ -377,11 +411,25 @@ async def test_profile_sync_failure_does_not_reclassify_committed_answer(
         """模拟 Agent 在对话中更新画像文件。"""
 
         async def stream_run(
-            self, messages: list[BaseMessage], result: RunResult, *, principal: ChatPrincipal, enable_thinking: bool = False
-        ) -> AsyncIterator[AgentEvent]:
+            self,
+            messages: list[BaseMessage],
+            *,
+            principal: ChatPrincipal,
+            enable_thinking: bool = False,
+            find_attachments: Any = None,
+            resolve_attachment: Any = None,
+            checkpoint_interval: float | None = 0.0,
+        ) -> AsyncIterator[AgentOutput]:
             """更新文件后执行原有脚本响应。"""
             (principal.memory_dir / "AGENTS.md").write_text("修改后的记忆")
-            async for event in super().stream_run(messages, result, principal=principal, enable_thinking=enable_thinking):
+            async for event in super().stream_run(
+                messages,
+                principal=principal,
+                enable_thinking=enable_thinking,
+                find_attachments=find_attachments,
+                resolve_attachment=resolve_attachment,
+                checkpoint_interval=checkpoint_interval,
+            ):
                 yield event
 
     async def fail(*args: Any, **kwargs: Any) -> Any:
@@ -424,14 +472,14 @@ async def test_failed_regeneration_save_rolls_back_original_answer(
         await run_to_end(client, url + "/runs", headers=headers, json={'action': 'send', 'content': [{'type': 'text', 'text': "原问题"}]})
         before = (await client.get(url + "/messages", headers=headers)).json()["data"]
 
-        save = ChatService.save_result
+        save = RunService.save_run_result
 
-        async def fail(self: ChatService, *args: Any, **kwargs: Any) -> None:
+        async def fail(self: RunService, *args: Any, **kwargs: Any) -> Any:
             """在删除旧回答并写入新回答后模拟失败，验证整笔事务回滚。"""
             await save(self, *args, **kwargs)
             raise RuntimeError("transaction failed")
 
-        monkeypatch.setattr(ChatService, "save_result", fail)
+        monkeypatch.setattr(RunService, "save_run_result", fail)
         events = parse_sse((await run_to_end(client, url + "/runs", headers=headers, json={"action": "regenerate"})).text)
         assert events[-1][0] == "error" and all(name != "done" for name, _ in events)
         assert (await client.get(url + "/messages", headers=headers)).json()["data"] == before
@@ -441,7 +489,7 @@ async def test_preparation_failure_keeps_existing_context_metrics(
     db_session: AsyncSession, test_engine: Any, temp_roots: tuple[Path, Path]
 ) -> None:
     """没有新的实际请求时，不用默认统计覆盖已有有效上下文。"""
-    from app.agent.messages import dump_messages
+    from app.agent.harness.context.messages import dump_messages
 
     conv = await repo.create_conversation(db_session, "u", "统计保留")
     conv.context_messages = dump_messages([HumanMessage(content="上轮输入")])
@@ -451,17 +499,25 @@ async def test_preparation_failure_keeps_existing_context_metrics(
     await db_session.commit()
     agent = ScriptAgent()
     agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
-    service = ChatService(agent=agent)
+    service = RunService(agent=agent)
     question = await repo.save_user_turn(db_session, conv, content=[{"type": "text", "text": "问题"}])
     run = AgentRun(user_id="u", conversation_id=conv.id, user_message_id=question.id)
     db_session.add(run)
     await db_session.commit()
-    result = RunResult(run_id=run.id, status="failed", error="准备失败")
-    await service.save_result(db_session, conv, result, user_message_id=question.id, regenerate=False)
+    outcome = RunOutcome(status="failed", error="准备失败")
+    await service.save_run_result(
+        db_session,
+        user_id="u",
+        conversation_id=conv.id,
+        user_message_id=question.id,
+        regenerate=False,
+        outcome=outcome,
+        run_id=run.id,
+    )
     await db_session.commit()
     async with AsyncSession(test_engine) as session:
         restored = await session.get(Conversation, conv.id)
-        assert restored.context_tokens == 314 and result.context_tokens == 314
+        assert restored.context_tokens == 314
         assert restored.context_breakdown == {"user": 314}
 
 
@@ -485,7 +541,7 @@ async def test_finalization_errors_report_exact_operation(
     async def fail(*args: Any, **kwargs: Any) -> None:
         """为保存阶段注入不同的真实存储异常。"""
         raise PermissionError("目标文件权限不足") if stage == "磁盘" else ConnectionRefusedError("数据库拒绝连接")
-    monkeypatch.setattr(ChatService, "save_result", fail)
+    monkeypatch.setattr(RunService, "save_run_result", fail)
     async with make_test_client(agent=ScriptAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
         headers = await login(client)
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
@@ -506,8 +562,16 @@ async def test_message_reload_keeps_run_diagnostics(
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
         headers = await login(client)
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
-        await run_to_end(client, f"/api/v1/conversations/{conv}/runs", headers=headers, json={'action': 'send', 'content': [{'type': 'text', 'text': "测试运行定位"}]})
-        run = (await client.get(f"/api/v1/conversations/{conv}/runs/latest", headers=headers)).json()["data"]
+        started = await client.post(
+            f"/api/v1/conversations/{conv}/runs",
+            headers=headers,
+            json={"action": "send", "content": [{"type": "text", "text": "测试运行定位"}]},
+        )
+        assert started.status_code == 202
+        run_id = started.json()["data"]["id"]
+        assert (await client.get(f"/api/v1/conversations/{conv}/runs/latest", headers=headers)).status_code == 404
+        await client.get(f"/api/v1/runs/{run_id}/events", headers=headers)
+        run = (await client.get(f"/api/v1/runs/{run_id}", headers=headers)).json()["data"]
         messages = (await client.get(f"/api/v1/conversations/{conv}/messages", headers=headers)).json()["data"]
     answer = messages[-1]
     assert answer["run_id"] == run["id"]

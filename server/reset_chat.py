@@ -6,15 +6,32 @@ import asyncio
 from sqlalchemy.engine import make_url
 from sqlmodel import SQLModel
 
-from app.config import settings
-from app.db import engine
-from app.models import AgentRun, Attachment, Conversation, Message, RunEvent
+from app.core.config import settings
+from app.core.database import engine
+from app.models import (
+    AgentRun,
+    Attachment,
+    AttachmentAnalysis,
+    AttachmentAnalysisItem,
+    Conversation,
+    Message,
+    MessageAttachment,
+    RunEvent,
+)
 
 
 async def reset_chat() -> None:
-    """重建五张聊天表，按外键依赖顺序删除和创建。"""
-    tables = [Conversation.__table__, Message.__table__, AgentRun.__table__,
-              RunEvent.__table__, Attachment.__table__]
+    """重建聊天、附件发送位置与分析分组表，按外键依赖顺序删除和创建。"""
+    tables = [
+        Conversation.__table__,
+        Message.__table__,
+        AgentRun.__table__,
+        RunEvent.__table__,
+        Attachment.__table__,
+        MessageAttachment.__table__,
+        AttachmentAnalysis.__table__,
+        AttachmentAnalysisItem.__table__,
+    ]
     try:
         async with engine.begin() as connection:
             await connection.run_sync(SQLModel.metadata.drop_all, tables=tables)
@@ -32,7 +49,7 @@ def main() -> None:
     print(f"目标：{url.host}:{url.port}/{url.database}；保留用户、画像和磁盘文件。")
     if args.apply:
         asyncio.run(reset_chat())
-        print("五张聊天表已重建。")
+        print("聊天表已重建。")
     else:
         print("未修改数据库；执行重建请指定 --apply。")
 

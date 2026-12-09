@@ -20,12 +20,11 @@ from langchain_core.tools import BaseTool, tool
 from langchain_core.tools import ToolException
 from pydantic import Field
 
-from app.agent.tutor import TutorAgent
-from app.agent.contracts import RunResult
-from app.agent.contracts import ChatPrincipal
-from app.workspace import UnsafePathError
-from app.agent.backend import build_backend
-from app.config import settings
+from app.agent.roles.tutor import TutorAgent
+from app.agent.runtime.contracts import ChatPrincipal, RunOutcome, StreamEvent
+from app.storage.workspace import UnsafePathError
+from app.agent.runtime.backend import build_backend
+from app.core.config import settings
 
 
 class CollaborationModel(BaseChatModel):
@@ -127,24 +126,29 @@ async def test_parallel_workers_discover_skills_and_preserve_main_context(tmp_pa
 
     model = CollaborationModel(root=tmp_path)
     cfg = replace(settings, skills_dir=skills)
-    with patch("app.agent.tutor.build_chat_model", return_value=model):
+    with patch("app.agent.roles.tutor.build_chat_model", return_value=model):
         agent = TutorAgent(cfg=cfg)
     agent.mcp_tools = [rendezvous]
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
-    result = RunResult()
-    events = [event async for event in agent.stream_run([HumanMessage(content='并行编写并依序验证')], result, principal=principal)]
+    outcome: RunOutcome | None = None
+    events: list[tuple[str, dict[str, Any]]] = []
+    async for item in agent.stream_run([HumanMessage(content='并行编写并依序验证')], principal=principal):
+        if isinstance(item, RunOutcome):
+            outcome = item
+        elif isinstance(item, StreamEvent):
+            events.append((item.name, item.data))
     assert arrived == {"A", "B"}
-    assert result.final_message is not None and result.final_message.content == "主代理验收完成"
-    assert result.context_messages is not None
-    assert all("动态技能正文" not in str(message.content) for message in result.context_messages)
+    assert outcome is not None and outcome.final_message is not None and outcome.final_message.content == "主代理验收完成"
+    assert outcome.snapshot is not None
+    assert all("动态技能正文" not in str(message.content) for message in outcome.snapshot.messages)
     assert {path.name for path in (principal.workspace_dir / "output").iterdir()} == {"A.md", "B.md"}
     worker_inputs = [messages for messages in model.captured if "任务执行智能体" in str(messages[0].content)]
     assert worker_inputs
     for messages in worker_inputs:
         system = str(messages[0].content)
         assert "new-capability" in system
-        assert "# 视频制作固定技术栈" in system
-        assert "Kokoro" in system and "禁止使用 Edge TTS" in system
+        assert "# 工作区与路径" in system
+        assert "# 视频制作固定技术栈" not in system
         assert "用户私有学习记忆" not in system and 'memory="' not in system
     progress = [payload for name, payload in events if name == "progress"]
     starts = {p["parent_call_id"] for p in progress if p["name"] == "rendezvous" and p["state"] == "running"}
@@ -156,24 +160,26 @@ async def test_parallel_workers_discover_skills_and_preserve_main_context(tmp_pa
     )
     assert {p["parent_call_id"] for p in progress
             if p["name"] == "rendezvous" and p["state"] == "completed"} == {"task-A", "task-B"}
-    assert result.model_usage["tutor"]["calls"] == 3
-    assert result.model_usage["worker"]["calls"] == 6
-    assert result.model_usage["worker"]["total_tokens"] == 72
+    assert outcome.model_usage["tutor"]["calls"] == 3
+    assert outcome.model_usage["worker"]["calls"] == 6
+    assert outcome.model_usage["worker"]["total_tokens"] == 72
     assert [data["text"] for name, data in events if name == "message"] == ["主代理验收完成"]
 
 
 async def test_cancel_parallel_workers_stops_graph_waiting(tmp_path: Path) -> None:
     """取消主 Graph 停止流与子任务等待，本地短命令随后自然结束。"""
     principal, skills = prepare_workspace(tmp_path)
-    with patch("app.agent.tutor.build_chat_model", return_value=CollaborationModel(root=tmp_path, cancel_mode=True)):
+    with patch("app.agent.roles.tutor.build_chat_model", return_value=CollaborationModel(root=tmp_path, cancel_mode=True)):
         agent = TutorAgent(cfg=replace(settings, skills_dir=skills))
     backend = build_backend(principal, skills_dir=skills, shell_timeout=90, role='tutor')
-    result = RunResult()
+    outcome: RunOutcome | None = None
 
     async def consume() -> None:
         """持续消费生产流，使两个长命令保持受主任务监管。"""
-        async for _ in agent.stream_run([HumanMessage(content='并行长任务')], result, principal=principal):
-            pass
+        nonlocal outcome
+        async for item in agent.stream_run([HumanMessage(content='并行长任务')], principal=principal):
+            if isinstance(item, RunOutcome):
+                outcome = item
 
     execution = asyncio.create_task(consume())
     try:
@@ -183,14 +189,12 @@ async def test_cancel_parallel_workers_stops_graph_waiting(tmp_path: Path) -> No
                     await execution
                 await asyncio.sleep(0.02)
         execution.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await execution
+        await execution
     finally:
         execution.cancel()
         await asyncio.gather(execution, return_exceptions=True)
     await asyncio.sleep(.4)
-    assert result.final_message is None
-    assert result.final_message is None
+    assert outcome is not None and outcome.status == "cancelled" and outcome.final_message is None
 
 
 async def test_worker_failure_returns_evidence_without_false_delivery(tmp_path: Path) -> None:
@@ -204,16 +208,21 @@ async def test_worker_failure_returns_evidence_without_false_delivery(tmp_path: 
             raise ToolException("测试依赖不可用")
         return "完成"
 
-    with patch("app.agent.tutor.build_chat_model", return_value=CollaborationModel(root=tmp_path)):
+    with patch("app.agent.roles.tutor.build_chat_model", return_value=CollaborationModel(root=tmp_path)):
         agent = TutorAgent(cfg=replace(settings, skills_dir=skills))
     agent.mcp_tools = [rendezvous]
     backend = build_backend(principal, skills_dir=skills, shell_timeout=3, role='tutor')
-    result = RunResult()
-    events = [event async for event in agent.stream_run([HumanMessage(content='并行执行')], result, principal=principal)]
-    assert result.final_message is not None and "阻塞" in result.final_message.content
-    assert result.context_messages is not None
+    outcome: RunOutcome | None = None
+    events: list[tuple[str, dict[str, Any]]] = []
+    async for item in agent.stream_run([HumanMessage(content='并行执行')], principal=principal):
+        if isinstance(item, RunOutcome):
+            outcome = item
+        elif isinstance(item, StreamEvent):
+            events.append((item.name, item.data))
+    assert outcome is not None and outcome.final_message is not None and "阻塞" in outcome.final_message.content
+    assert outcome.snapshot is not None
     assert any(isinstance(m, ToolMessage) and m.name == "task" and "阻塞" in str(m.content)
-               for m in result.context_messages)
+               for m in outcome.snapshot.messages)
     assert any(name == "progress" and data["name"] == "rendezvous"
                and data["state"] == "failed" and data["parent_call_id"] == "task-B"
                for name, data in events)

@@ -11,11 +11,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from langchain_core.tools import BaseTool
 from httpx import ASGITransport, AsyncClient
 from loguru import logger
 
-from app.config import LoggingSettings, settings
-from app.logger import error_reason, redact_log, setup_logger
+from app.core.config import LoggingSettings, settings
+from app.core.logger import error_reason, redact_log, setup_logger
 from app.main import create_app
 
 
@@ -124,8 +125,8 @@ def test_agent_layout_and_full_traceback(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """终端使用短标识，文件保留完整身份，两者均脱敏并保留异常链。"""
-    from app.agent.middleware.trace import _TraceEmitter
-    from app.agent.contracts import ChatPrincipal
+    from app.agent.harness.middleware.trace import _TraceEmitter
+    from app.agent.runtime.contracts import ChatPrincipal
 
     path = setup_logger(
         tmp_path, LoggingSettings(level="INFO", rotation="00:00", retention="7 days"), enqueue=False
@@ -177,8 +178,8 @@ async def test_concurrent_trace_logs_keep_session_identity(
     from langchain.agents.middleware.types import ToolCallRequest
     from langchain_core.messages import ToolMessage
 
-    from app.agent.middleware import trace as module
-    from app.agent.contracts import ChatPrincipal
+    from app.agent.harness.middleware import trace as module
+    from app.agent.runtime.contracts import ChatPrincipal
 
     path = setup_logger(
         tmp_path, LoggingSettings(level="INFO", rotation="00:00", retention="7 days"), enqueue=False
@@ -268,8 +269,8 @@ async def test_tool_console_layout_and_file_identity(
     from langchain.agents.middleware.types import ToolCallRequest
     from langchain_core.messages import ToolMessage
 
-    from app.agent.middleware import trace as module
-    from app.agent.contracts import ChatPrincipal
+    from app.agent.harness.middleware import trace as module
+    from app.agent.runtime.contracts import ChatPrincipal
 
     path = setup_logger(tmp_path, settings.logging, enqueue=False)
     frames: list[dict[str, Any]] = []
@@ -316,7 +317,7 @@ async def test_tool_console_layout_and_file_identity(
     file_text = path.read_text()
     assert "run_id=40745fb2-full" in file_text and f"call_id={call_id}" in file_text
     assert "parent_call_id=parent-full" in file_text and "user_id=user-full" in file_text
-    assert "app.agent.middleware.trace" in file_text
+    assert "app.agent.harness.middleware.trace" in file_text
     assert frames[0]["args"] == args and frames[-1]["elapsed_ms"] == 10
     assert frames[-1]["state"] == ("failed" if failed else "completed")
 
@@ -331,7 +332,7 @@ async def test_tool_console_layout_and_file_identity(
 )
 def test_tool_args_redaction_preserves_json(args: dict[str, Any]) -> None:
     """参数预览在多次日志脱敏后仍为有效 JSON，凭据不泄露也不累积括号。"""
-    from app.agent.middleware.trace import format_tool_args
+    from app.agent.harness.middleware.trace import format_tool_args
 
     text = format_tool_args(args)
     assert "private" not in text and "[redacted]" in text
@@ -341,7 +342,7 @@ def test_tool_args_redaction_preserves_json(args: dict[str, Any]) -> None:
 
 def test_tool_args_truncate_after_redaction() -> None:
     """长正文明确标注截断，后段凭据及内联图片不进入预览，源参数不变。"""
-    from app.agent.middleware.trace import format_tool_args
+    from app.agent.harness.middleware.trace import format_tool_args
 
     args = {"content": "正文" * 400 + " password=private", "image_url": "data:image/png;base64,cHJpdmF0ZQ=="}
     text = format_tool_args(args)
@@ -382,8 +383,8 @@ async def test_trace_keeps_long_failure_and_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """单次调用日志完整保留长错误尾部、调用 ID 和源码堆栈，进度文案仍有界。"""
-    from app.agent.middleware import trace as module
-    from app.agent.contracts import ChatPrincipal
+    from app.agent.harness.middleware import trace as module
+    from app.agent.runtime.contracts import ChatPrincipal
 
     path = setup_logger(tmp_path, settings.logging, enqueue=False)
     frames: list[dict[str, Any]] = []
@@ -476,7 +477,7 @@ def test_converted_tool_failure_keeps_original_exception(tmp_path: Path) -> None
     from langchain.agents.middleware.types import ToolCallRequest
     from langchain_core.tools import ToolException
 
-    from app.agent.middleware.tool_result import format_tool_error
+    from app.agent.runtime.errors import format_tool_error
 
     path = setup_logger(tmp_path, settings.logging, enqueue=False)
     request = ToolCallRequest(tool_call={"name": "review", "id": "review-call", "args": {}},
@@ -499,7 +500,7 @@ async def test_database_error_hides_bound_conversation_content(tmp_path: Path) -
     from sqlalchemy import text
     from sqlalchemy.exc import SQLAlchemyError
 
-    from app.db import _create_engine
+    from app.core.database import _create_engine
 
     path = setup_logger(tmp_path / "logs", settings.logging, enqueue=False)
     engine = _create_engine(f"sqlite+aiosqlite:///{tmp_path / 'logging.sqlite'}")
@@ -593,7 +594,7 @@ async def test_real_http_logs_once_and_keeps_stream_status(tmp_path: Path) -> No
 
 def test_wrapped_failure_has_one_stack_and_stable_error_id(tmp_path: Path) -> None:
     """同一异常传播时引用原始故障，独立异常仍保留自己的堆栈。"""
-    from app.logger import log_exception
+    from app.core.logger import log_exception
 
     path = setup_logger(tmp_path, settings.logging, enqueue=False)
     try:
@@ -616,7 +617,7 @@ def test_wrapped_failure_has_one_stack_and_stable_error_id(tmp_path: Path) -> No
 
 def test_filtered_warning_does_not_hide_final_failure(tmp_path: Path) -> None:
     """ERROR 级别配置下，未输出的重试警告不会让最终异常丢失堆栈。"""
-    from app.logger import log_exception
+    from app.core.logger import log_exception
 
     path = setup_logger(tmp_path, LoggingSettings(level="ERROR", rotation="00:00", retention="7 days"), enqueue=False)
     try:
@@ -630,6 +631,7 @@ def test_filtered_warning_does_not_hide_final_failure(tmp_path: Path) -> None:
 
 
 async def test_vision_usage_shares_call_id_with_lifecycle(
+    review: BaseTool,
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """视觉生命周期与原生 usage 回调使用同一物理调用编号，并关联父工具。"""
@@ -637,27 +639,25 @@ async def test_vision_usage_shares_call_id_with_lifecycle(
     from unittest.mock import Mock
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
     from langchain_core.messages import AIMessage
-    from app.agent.tools.vision import review
-    from app.agent.metrics import AuxiliaryModelTokens
-    from app.logger import CURRENT_CALL_ID
+    from app.core.logger import CURRENT_CALL_ID
 
-    path = setup_logger(tmp_path, settings.logging, enqueue=False)
+    path = setup_logger(tmp_path, settings.logging)
     vision_cfg = replace(settings.agent.vision, max_retries=0)
     monkeypatch.setattr("app.agent.tools.vision.settings", replace(
         settings, agent=replace(settings.agent, vision=vision_cfg),
     ))
     model = FakeMessagesListChatModel(
         responses=[AIMessage(content="private vision result", usage_metadata={"input_tokens": 4, "output_tokens": 2, "total_tokens": 6})],
-        callbacks=[AuxiliaryModelTokens("vision")],
     )
     monkeypatch.setattr("app.agent.tools.vision.get_vision_client", Mock(
         return_value=(model, asyncio.Semaphore(3)),
     ))
     token = CURRENT_CALL_ID.set("parent-tool")
     try:
-        await review.ainvoke({"image_url": "data:image/png;base64,cHJpdmF0ZQ==", "prompt": "private prompt"})
+        await review.ainvoke({"image_url": "https://example.test/image.png", "prompt": "private prompt"})
     finally:
         CURRENT_CALL_ID.reset(token)
+    await logger.complete()
     lines = [line for line in path.read_text().splitlines() if "agent=vision" in line]
     assert any("模型实际 usage" in line for line in lines)
     call_ids = {line.split("call_id=")[1].split(" · ")[0] for line in lines}
@@ -676,7 +676,7 @@ import runpy
 from unittest.mock import patch
 original = builtins.__import__
 def load(name, *args, **kwargs):
-    if name == "app.config":
+    if name == "app.core.config":
         raise RuntimeError("configuration failed api_key=private-bootstrap-token")
     return original(name, *args, **kwargs)
 with patch("builtins.__import__", load):

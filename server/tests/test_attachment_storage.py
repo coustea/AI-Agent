@@ -17,12 +17,12 @@ from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.repositories import chat as repo
-from app.attachments import storage as storage_mod
+from app.storage import files as storage_mod
 from app.services.inputs import build_user_message
-from app.attachments.storage import InvalidUploadError, get_attachment_path
-from app.services.chat import ChatService
+from app.storage.files import InvalidUploadError, get_attachment_path
+from app.services import attachments as attachments_service
 from app.models import Attachment
-from app.config import settings
+from app.core.config import settings
 from tests.conftest import make_test_client, run_to_end
 from tests.test_chat_api_sse import ScriptAgent, login
 
@@ -79,12 +79,12 @@ def test_attachment_types_share_supported_extensions() -> None:
 
 
 async def upload(
-    service: ChatService, session: AsyncSession, user: str, conv: str, **changes: Any
+    cfg: Any, session: AsyncSession, user: str, conv: str, **changes: Any
 ) -> Any:
     """提交一份默认合法附件，允许覆盖边界测试参数。"""
-    values = dict(user_id=user, conversation_id=conv, filename="原件.MD", data=DATA, sha256=SHA)
+    values = dict(user_id=user, conversation_id=conv, filename="原件.MD", data=DATA, sha256=SHA, cfg=cfg)
     values.update(changes)
-    return await service.upload_attachment(session, **values)
+    return await attachments_service.upload_attachment(session, **values)
 
 
 async def test_dedup_restore_and_parse_cache(
@@ -92,12 +92,10 @@ async def test_dedup_restore_and_parse_cache(
 ) -> None:
     """相同内容复用 ID、名称和解析缓存，丢失或损坏原件可原子恢复。"""
     ws, mem = temp_roots
-    agent = ScriptAgent()
-    agent.cfg = replace(settings, chat_workspace_dir=ws, memory_dir=temp_roots[1])
-    service = ChatService(agent=agent)
+    cfg = replace(settings, chat_workspace_dir=ws, memory_dir=mem)
     conv = await repo.create_conversation(db_session, "u", "附件")
     conv_id = conv.id
-    first = await upload(service, db_session, "u", conv_id)
+    first = await upload(cfg, db_session, "u", conv_id)
     att = await db_session.get(Attachment, first.id)
     original = get_attachment_path(att, ws / "u" / conv_id)
     assert original.relative_to(ws).as_posix() == f"u/{conv_id}/attachments/{first.id}.md"
@@ -106,9 +104,9 @@ async def test_dedup_restore_and_parse_cache(
     att.text_length = len("已解析缓存")
     db_session.add(att)
     await db_session.commit()
-    assert (await upload(service, db_session, "u", conv_id, filename="改名.md")).id == first.id
-    hit = await service.lookup_attachment(
-        db_session, user_id="u", conversation_id=conv_id, sha256=SHA, size=len(DATA)
+    assert (await upload(cfg, db_session, "u", conv_id, filename="改名.md")).id == first.id
+    hit = await attachments_service.lookup_attachment(
+        db_session, user_id="u", conversation_id=conv_id, sha256=SHA, size=len(DATA), cfg=cfg
     )
     assert hit.filename == "原件.MD" and hit.text_length == len("已解析缓存")
     for damage in (None, b"wrong bytes"):
@@ -117,12 +115,12 @@ async def test_dedup_restore_and_parse_cache(
         else:
             original.write_bytes(damage)
         assert (
-            await service.lookup_attachment(
-                db_session, user_id="u", conversation_id=conv_id, sha256=SHA, size=len(DATA)
+            await attachments_service.lookup_attachment(
+                db_session, user_id="u", conversation_id=conv_id, sha256=SHA, size=len(DATA), cfg=cfg
             )
             is None
         )
-        restored = await upload(service, db_session, "u", conv_id)
+        restored = await upload(cfg, db_session, "u", conv_id)
         assert restored.id == first.id and original.read_bytes() == DATA
         assert restored.text_length == len("已解析缓存")
     message = await build_user_message(
@@ -138,17 +136,15 @@ async def test_dedup_scope_and_ownership(
     db_session: AsyncSession, temp_roots: tuple[Path, Path]
 ) -> None:
     """相同字节不能跨用户、跨会话复用，查询前严格验证会话归属。"""
-    agent = ScriptAgent()
-    agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
-    service = ChatService(agent=agent)
+    cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
     ids = []
     for user in ("u", "u", "other"):
         conv = await repo.create_conversation(db_session, user)
-        ids.append((await upload(service, db_session, user, conv.id)).id)
+        ids.append((await upload(cfg, db_session, user, conv.id)).id)
     assert len(set(ids)) == 3
     with pytest.raises(repo.ConversationNotFoundError):
-        await service.lookup_attachment(
-            db_session, user_id="u", conversation_id=conv.id, sha256=SHA, size=len(DATA)
+        await attachments_service.lookup_attachment(
+            db_session, user_id="u", conversation_id=conv.id, sha256=SHA, size=len(DATA), cfg=cfg
         )
 
 
@@ -191,11 +187,9 @@ async def test_attachment_references_normalize_once_and_preserve_ownership(
             user_id = agent.principals[0].user_id
             other_conv = await repo.create_conversation(session, user_id)
             other_user_conv = await repo.create_conversation(session, "another-user")
-            agent = agent
-            agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
-            service = ChatService(agent=agent)
-            cross_session = await upload(service, session, user_id, other_conv.id)
-            cross_user = await upload(service, session, "another-user", other_user_conv.id)
+            cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
+            cross_session = await upload(cfg, session, user_id, other_conv.id)
+            cross_user = await upload(cfg, session, "another-user", other_user_conv.id)
             rows = await repo.find_attachments(
                 session, conv, [second, first, second, "missing"]
             )
@@ -214,12 +208,10 @@ async def test_invalid_upload_does_not_write(
     db_session: AsyncSession, temp_roots: tuple[Path, Path], changes: dict[str, Any]
 ) -> None:
     """摘要、格式或内容校验失败不创建附件原件或记录。"""
-    agent = ScriptAgent()
-    agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
-    service = ChatService(agent=agent)
+    cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
     conv = await repo.create_conversation(db_session, "u")
     with pytest.raises(InvalidUploadError):
-        await upload(service, db_session, "u", conv.id, **changes)
+        await upload(cfg, db_session, "u", conv.id, **changes)
     assert not list(temp_roots[0].rglob("attachments/*"))
     assert not (await db_session.exec(select(Attachment))).all()
 
@@ -244,9 +236,7 @@ async def test_doc_converter_timeout_preserves_original_and_warning(
     db_session: AsyncSession, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """上传期提取超时仍保存原件，提问时使用警告而不重新提取。"""
-    agent = ScriptAgent()
-    agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
-    service = ChatService(agent=agent)
+    cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
     conv = await repo.create_conversation(db_session, "u")
     data = bytes.fromhex("D0CF11E0A1B11AE1") + DATA
 
@@ -256,7 +246,7 @@ async def test_doc_converter_timeout_preserves_original_and_warning(
 
     monkeypatch.setattr(storage_mod.shutil, "which", lambda name: "/test/converter")
     monkeypatch.setattr(storage_mod.subprocess, "run", timeout)
-    response = await upload(service, db_session, "u", conv.id, filename="sample.doc",
+    response = await upload(cfg, db_session, "u", conv.id, filename="sample.doc",
                             data=data, sha256=hashlib.sha256(data).hexdigest())
     attachment = await db_session.get(Attachment, response.id)
     workspace = temp_roots[0] / "u" / conv.id
@@ -274,13 +264,11 @@ async def test_commit_failure_only_removes_candidate(
     db_session: AsyncSession, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """提交失败回滚新记录且清理候选原件，不影响已经存在的附件。"""
-    ws, _ = temp_roots
-    agent = ScriptAgent()
-    agent.cfg = replace(settings, chat_workspace_dir=ws, memory_dir=temp_roots[1])
-    service = ChatService(agent=agent)
+    ws, mem = temp_roots
+    cfg = replace(settings, chat_workspace_dir=ws, memory_dir=mem)
     conv = await repo.create_conversation(db_session, "u")
     conv_id = conv.id
-    first = await upload(service, db_session, "u", conv_id)
+    first = await upload(cfg, db_session, "u", conv_id)
     existing = get_attachment_path(await db_session.get(Attachment, first.id), ws / "u" / conv_id)
     commit = db_session.commit
     calls = 0
@@ -297,7 +285,7 @@ async def test_commit_failure_only_removes_candidate(
     new = b"other content"
     with pytest.raises(RuntimeError, match="commit failed"):
         await upload(
-            service, db_session, "u", conv_id, data=new, sha256=hashlib.sha256(new).hexdigest()
+            cfg, db_session, "u", conv_id, data=new, sha256=hashlib.sha256(new).hexdigest()
         )
     assert existing.read_bytes() == DATA
     assert {path.name for path in existing.parent.iterdir()} == {existing.name, existing.stem + ".extracted.md"}
@@ -309,9 +297,7 @@ async def test_concurrent_first_uploads_use_unique_constraint(
 ) -> None:
     """独立连接并发首传由真实唯一约束收敛，冲突候选文件被清理。"""
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'race.db'}")
-    agent = ScriptAgent()
-    agent.cfg = replace(settings, chat_workspace_dir=tmp_path / "chat", memory_dir=tmp_path / "memory")
-    service = ChatService(agent=agent)
+    cfg = replace(settings, chat_workspace_dir=tmp_path / "chat", memory_dir=tmp_path / "memory")
     async with engine.begin() as connection:
         await connection.run_sync(SQLModel.metadata.create_all)
     async with AsyncSession(engine, expire_on_commit=False) as session:
@@ -335,7 +321,7 @@ async def test_concurrent_first_uploads_use_unique_constraint(
     async def send() -> Any:
         """通过独立事务上传相同内容。"""
         async with AsyncSession(engine, expire_on_commit=False) as session:
-            return await upload(service, session, "u", conv_id)
+            return await upload(cfg, session, "u", conv_id)
 
     try:
         first, second = await asyncio.gather(send(), send())
@@ -438,7 +424,7 @@ async def test_cancelled_upload_waits_for_disk_then_cleans_candidate(
     """取消上传先等待实际磁盘写入，再回滚清理，防止后台线程留下孤儿文件。"""
     import threading
 
-    from app.attachments import storage
+    from app.storage import files as storage
 
     started, release = threading.Event(), threading.Event()
     write = storage.write_atomic
@@ -450,11 +436,9 @@ async def test_cancelled_upload_waits_for_disk_then_cleans_candidate(
         write(path, data)
 
     monkeypatch.setattr(storage, "write_atomic", slow_write)
-    agent = ScriptAgent()
-    agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
-    service = ChatService(agent=agent)
+    cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
     conv = await repo.create_conversation(db_session, "u")
-    task = asyncio.create_task(upload(service, db_session, "u", conv.id))
+    task = asyncio.create_task(upload(cfg, db_session, "u", conv.id))
     assert await asyncio.to_thread(started.wait, 2)
     task.cancel()
     await asyncio.sleep(0.01)
@@ -474,11 +458,9 @@ async def test_restore_replace_failure_preserves_original(
     """恢复原件的替换失败保留原记录、现存字节及解析缓存，并清理临时文件。"""
     import os
 
-    agent = ScriptAgent()
-    agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
-    service = ChatService(agent=agent)
+    cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
     conv = await repo.create_conversation(db_session, "u")
-    response = await upload(service, db_session, "u", conv.id)
+    response = await upload(cfg, db_session, "u", conv.id)
     att = await db_session.get(Attachment, response.id)
     original = get_attachment_path(att, temp_roots[0] / "u" / conv.id)
     original.write_bytes(b"damaged")
@@ -489,7 +471,7 @@ async def test_restore_replace_failure_preserves_original(
 
     monkeypatch.setattr(os, "replace", fail_replace)
     with pytest.raises(OSError, match="disk failure"):
-        await upload(service, db_session, "u", conv.id)
+        await upload(cfg, db_session, "u", conv.id)
     assert original.read_bytes() == b"damaged"
     assert not list(original.parent.glob(".upload-*"))
     assert len((await db_session.exec(select(Attachment))).all()) == 1
@@ -499,8 +481,8 @@ def test_doc_converter_keeps_exit_code_and_stderr(tmp_path: Path, monkeypatch: p
     """DOC 转换失败保留可定位的退出码和 stderr，不暴露文档正文。"""
     import subprocess
 
-    from app.attachments import storage
-    from app.logger import error_reason
+    from app.storage import files as storage
+    from app.core.logger import error_reason
 
     def run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         """模拟转换器失败，避免调用宿主转换工具。"""

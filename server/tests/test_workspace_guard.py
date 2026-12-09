@@ -9,16 +9,16 @@ import pytest
 from deepagents.backends import CompositeBackend, FilesystemBackend, LocalShellBackend
 from langchain_core.messages import AIMessage
 
-from app.agent.middleware.tool_guard import check_command
-from app.agent.contracts import ChatPrincipal
-from app.workspace import (
+from app.agent.harness.middleware.tool_guard import check_command
+from app.agent.runtime.contracts import ChatPrincipal
+from app.storage.workspace import (
     UnsafePathError,
     guess_mime,
     list_output_files,
     resolve_output_file,
     safe_join,
 )
-from app.agent.backend import build_backend
+from app.agent.runtime.backend import build_backend
 from tests.test_file_writing import call, filesystem, run_tools
 
 
@@ -177,15 +177,24 @@ async def test_shell_timeout_reports_native_limit(backend: CompositeBackend) -> 
     assert not list(backend.default.cwd.glob(".*/*.log"))
 
 
-async def test_native_shell_cancellation_does_not_promise_process_reaping(backend: CompositeBackend) -> None:
-    """取消原生线程等待不会终止命令，使用短命令验证并等待其自然结束。"""
-    task = asyncio.create_task(backend.aexecute("sleep .2; printf completed > cancel-marker.txt"))
-    await asyncio.sleep(0.05)
+async def test_shell_cancellation_terminates_process_group_without_delayed_write(
+    backend: CompositeBackend,
+) -> None:
+    """取消执行协程会终止整个前台进程组并等待回收，不会留下延迟写入。"""
+    started = backend.default.cwd / "cancel-started.txt"
+    marker = backend.default.cwd / "cancel-marker.txt"
+    task = asyncio.create_task(
+        backend.aexecute("printf started > cancel-started.txt; sleep .4; printf completed > cancel-marker.txt")
+    )
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while not started.exists() and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.02)
+    assert started.exists()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    await asyncio.sleep(0.3)
-    assert (backend.default.cwd / "cancel-marker.txt").read_text() == "completed"
+    await asyncio.sleep(0.6)
+    assert not marker.exists()
 
 
 @pytest.mark.parametrize("filename,kind", [("a.svg", "image/svg+xml"), ("a.excalidraw", "application/json"),

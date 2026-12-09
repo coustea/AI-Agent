@@ -26,7 +26,7 @@ async def test_application_closes_tasks_before_mcp(
 ) -> None:
     """正常退出或启动、运行、清理失败时，MCP 都会释放且排在任务清理之后。"""
     from app import main
-    from app.services.chat import ChatService
+    from app.services.runs import RunService
 
     events: list[str] = []
 
@@ -39,13 +39,13 @@ async def test_application_closes_tasks_before_mcp(
         finally:
             events.append("disconnect")
 
-    async def start(self: ChatService) -> None:
+    async def start(self: RunService) -> None:
         """模拟启动完成或失败。"""
         events.append("start")
         if failure == "start":
             raise RuntimeError("start failed")
 
-    async def close(self: ChatService) -> None:
+    async def close(self: RunService) -> None:
         """模拟任务清理完成或失败。"""
         events.append("close")
         if failure == "close":
@@ -53,8 +53,8 @@ async def test_application_closes_tasks_before_mcp(
 
     monkeypatch.setattr(main, "load_mcp_tools", connect)
     monkeypatch.setattr(main, "setup_logger", lambda *_args: tmp_path / "app.log")
-    monkeypatch.setattr(ChatService, "start", start)
-    monkeypatch.setattr(ChatService, "close", close)
+    monkeypatch.setattr(RunService, "start", start)
+    monkeypatch.setattr(RunService, "close", close)
     application = main.create_app(
         workspace_root=tmp_path / "work", memory_root=tmp_path / "memory", init_database=False,
     )
@@ -132,11 +132,10 @@ async def test_agents_load_skills_and_call_real_mcp(
 
     from langchain_core.messages import AIMessage, HumanMessage
 
-    from app.agent.tutor import TutorAgent
-    from app.agent.contracts import RunResult
-    from app.agent.contracts import ChatPrincipal
-    from app.agent.backend import build_backend
-    from app.config import settings
+    from app.agent.roles.tutor import TutorAgent
+    from app.agent.runtime.contracts import ChatPrincipal, RunOutcome, StreamEvent
+    from app.agent.runtime.backend import build_backend
+    from app.core.config import settings
     from tests.test_chat_middleware import BoundModel
 
     server = FastMCP("agent-capability-test")
@@ -178,14 +177,19 @@ async def test_agents_load_skills_and_call_real_mcp(
     cfg = replace(settings, skills_dir=skills, agent=replace(
         settings.agent, tutor_mcp_tools=("external_metric",) if agent_name == "tutor" else (),
     ))
-    with patch("app.agent.tutor.build_chat_model", return_value=model):
+    with patch("app.agent.roles.tutor.build_chat_model", return_value=model):
         agent = TutorAgent(cfg=cfg)
-    result = RunResult()
+    outcome: RunOutcome | None = None
+    events = []
     async with MCPAdapter(server) as adapter:
         agent.mcp_tools = await adapter.list_tools()
-        events = [event async for event in agent.stream_run([HumanMessage(content='获取外部指标')], result, principal=principal)]
+        async for item in agent.stream_run([HumanMessage(content='获取外部指标')], principal=principal):
+            if isinstance(item, RunOutcome):
+                outcome = item
+            elif isinstance(item, StreamEvent):
+                events.append((item.name, item.data))
     assert received == [42]
-    assert result.final_message.content == "数值已获取"
+    assert outcome is not None and outcome.final_message.content == "数值已获取"
     expected_parent = "delegate" if agent_name == "worker" else None
     assert any(
         name == "progress" and payload["name"] == "read_file"
@@ -273,7 +277,7 @@ async def test_antv_protocol_error_is_model_visible() -> None:
     from langchain.agents.middleware.types import ToolCallRequest
 
     from langchain.agents.middleware import ToolErrorMiddleware
-    from app.agent.middleware.tool_result import format_tool_error
+    from app.agent.runtime.errors import format_tool_error
 
     request = ToolCallRequest(tool_call={"id": "bad", "name": "generate_flow_diagram", "args": {}}, tool=None, state={}, runtime=None)
 
@@ -290,8 +294,8 @@ async def test_antv_protocol_error_is_model_visible() -> None:
 async def test_stdio_diagnostics_are_named_and_redacted(tmp_path: Path) -> None:
     """真实 stdio 子进程的诊断进入应用日志，保留服务名称并隐藏凭据。"""
     import sys
-    from app.config import settings
-    from app.logger import setup_logger
+    from app.core.config import settings
+    from app.core.logger import setup_logger
 
     script = tmp_path / "mcp_server.py"
     script.write_text('''import sys
