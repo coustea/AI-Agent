@@ -1,0 +1,242 @@
+# Mentorly 计算机专业本地知识库数据源清单（标准 CS 本科全栈包）
+# 新增或调整资料源只需修改此文件并重新运行：uv run python knowledge_base/sync.py
+
+sources:
+  - id: hello-algo
+    repo: krahets/hello-algo
+    branch: main
+    domain: 01_dsa
+    subject: 数据结构与算法
+    format: markdown
+    license: CC-BY-NC-SA-4.0
+    sparse_paths:
+      - docs
+    exclude_patterns:
+      - "**/chapter_preface/**"
+      - "**/chapter_appendix/**"
+      - "**/assets/**"
+      - "**/images/**"
+      - "**/index.md"
+      - "**/README.md"
+      - "**/*.en.md"
+
+  - id: cs-base-os
+    repo: xiaolincoder/CS-Base
+    branch: main
+    domain: 02_cs_core
+    subject: 操作系统
+    format: markdown
+    license: Community / NonCommercial
+    sparse_paths:
+      - os
+    exclude_patterns:
+      - "**/10_learn/**"
+      - "**/README.md"
+      - "**/*学习路线*"
+      - "**/*书单*"
+      - "**/*面经*"
+      - "**/*电子书*"
+
+  - id: cs-base-network
+    repo: xiaolincoder/CS-Base
+    branch: main
+    domain: 02_cs_core
+    subject: 计算机网络
+    format: markdown
+    license: Community / NonCommercial
+    sparse_paths:
+      - network
+    exclude_patterns:
+      - "**/5_learn/**"
+      - "**/README.md"
+      - "**/*学习路线*"
+      - "**/*书单*"
+      - "**/*面经*"
+      - "**/*电子书*"
+
+  - id: cs408-co
+    repo: Didnelpsun/CS408
+    branch: main
+    domain: 02_cs_core
+    subject: 计算机组成原理
+    format: markdown
+    license: Community / NonCommercial
+    sparse_paths:
+      - Computer-Organization
+    exclude_patterns:
+      - "**/README.md"
+      - "**/images/**"
+      - "**/img/**"
+
+  - id: cs-base-db
+    repo: xiaolincoder/CS-Base
+    branch: main
+    domain: 03_database_and_sysdesign
+    subject: 数据库系统
+    format: markdown
+    license: Community / NonCommercial
+    sparse_paths:
+      - mysql
+      - redis
+    exclude_patterns:
+      - "**/README.md"
+      - "**/*学习路线*"
+      - "**/*面经*"
+      - "**/*书单*"
+
+  - id: javaguide-arch
+    repo: Snailclimb/JavaGuide
+    branch: main
+    domain: 03_database_and_sysdesign
+    subject: 分布式与后端架构
+    format: markdown
+    license: Apache-2.0
+    sparse_paths:
+      - docs/database
+      - docs/distributed-system
+      - docs/high-performance
+      - docs/high-availability
+    exclude_patterns:
+      - "**/README.md"
+      - "**/.vuepress/**"
+      - "**/*interview*"
+      - "**/*面经*"
+      - "**/*星球*"
+      - "**/*pdf*"
+      - "**/*书单*"
+      - "**/*推荐*"
+
+  - id: system-design-primer
+    repo: donnemartin/system-design-primer
+    branch: master
+    domain: 03_database_and_sysdesign
+    subject: 系统设计
+    format: markdown
+    license: CC-BY-4.0
+    allow_readme: true
+    sparse_paths:
+      - README-zh-Hans.md
+      - solutions/system_design
+    exclude_patterns:
+      - "**/images/**"
+      - "**/resources/**"
+      - "**/solutions/system_design/README.md"
+      - "**/solutions/system_design/*/README.md"
+
+  - id: modern-cpp
+    repo: changkun/modern-cpp-tutorial
+    branch: master
+    domain: 04_languages_and_tools
+    subject: C++编程
+    format: markdown
+    license: MIT
+    sparse_paths:
+      - book/zh-cn
+    exclude_patterns:
+      - "**/00-preface.md"
+      - "**/appendix*.md"
+      - "**/toc.md"
+      - "**/README.md"
+
+  - id: python-100-days
+    repo: jackfrued/Python-100-Days
+    branch: master
+    domain: 04_languages_and_tools
+    subject: Python编程
+    format: markdown
+    license: Community / NonCommercial
+    sparse_paths:
+      - Day01-20
+      - Day21-30
+    exclude_patterns:
+      - "**/README.md"
+      - "**/res/**"
+      - "**/code/**"
+      - "**/images/**"
+
+  - id: linux-command
+    repo: jaywcjlove/linux-command
+    branch: master
+    domain: 04_languages_and_tools
+    subject: Linux工具
+    format: markdown
+    license: MIT
+    sparse_paths:
+      - command
+    exclude_patterns:
+      - "**/README.md"
+
+  - id: progit-zh
+    repo: progit/progit2-zh
+    branch: master
+    domain: 04_languages_and_tools
+    subject: Git版本控制
+    format: asciidoc
+    license: CC-BY-NC-SA-3.0
+    sparse_paths:
+      - book
+    exclude_patterns:
+      - "**/00-*"
+      - "**/preface*"
+      - "**/contributors*"
+      - "**/A-*/**"
+      - "**/B-*/**"
+      - "**/C-*/**"
+      - "**/images/**"
+
+  - id: pumpkin-book
+    repo: datawhalechina/pumpkin-book
+    branch: master
+    domain: 05_ai_and_ml
+    subject: 机器学习
+    format: markdown
+    license: CC-BY-NC-SA-4.0
+    sparse_paths:
+      - docs
+    exclude_patterns:
+      - "**/.vitepress/**"
+      - "**/images/**"
+      - "**/index.md"
+      - "**/README.md"
+      - "**/errata.md"
+      - "**/*preface*"
+      - "**/*序*"
+      - "**/*贡献*"
+      - "**/*致谢*"
+
+  - id: happy-llm
+    repo: datawhalechina/happy-llm
+    branch: main
+    domain: 05_ai_and_ml
+    subject: 大模型与NLP
+    format: markdown
+    license: CC-BY-NC-SA-4.0
+    sparse_paths:
+      - docs
+    exclude_patterns:
+      - "**/images/**"
+      - "**/README.md"
+      - "**/_sidebar.md"
+      - "**/前言.md"
+      - "**/学习与环境准备.md"
+      - "**/.nojekyll"
+      - "**/index.html"
+
+  - id: cs-self-learning
+    repo: PKUFlyingPig/cs-self-learning
+    branch: master
+    domain: 06_curriculum_and_roadmap
+    subject: CS课程体系
+    format: markdown
+    license: MIT
+    sparse_paths:
+      - docs
+    exclude_patterns:
+      - "**/*.en.md"
+      - "**/images/**"
+      - "**/index.md"
+      - "**/使用指南.md"
+      - "**/后记.md"
+      - "**/README.md"
+      - "**/好书推荐.md"
+      - "**/workflow.md"

@@ -25,3 +25,8 @@ workspace/
 !.agents/
 !.agents/skills/
 docs
+
+# Local CS knowledge base corpus & generated indexes
+knowledge_base/corpus/
+knowledge_base/index/
+knowledge_base/manifest.json
