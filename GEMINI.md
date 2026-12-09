@@ -1,19 +1,18 @@
-# AI Learning Platform (多智能体个性化学习资源平台)
+# Mentorly (多智能体个性化学习辅导平台)
 
-A comprehensive AI-powered learning platform leveraging Multi-Agent Systems (MAS) to provide personalized tutoring, learner profiling, path planning, and multimodal resource generation.
+An AI-powered learning platform leveraging DeepAgents / LangGraph multi-agent orchestration (Tutor, Worker, Explorer) to provide personalized tutoring, learner profiling, multimodal attachment memory, and workspace artifact generation.
 
 ## Project Overview
 
 ### Core Architecture
-- **MAS Design**: Orchestrates multiple specialized agents using **LangGraph** (for stateful conversations) and a DAG-based parallel execution model (for resource generation).
-- **Three-Layer Memory**: Integrates **Short-term History** (ChatSession), **Summarized Context** (Incremental Summary), and **Long-term Memory** (User Facts) for deep personalization.
-- **Learner Profiling**: Maintains an 8-dimensional user profile (Goal, Preference, Style, Proficiency, etc.) updated dynamically from interactions and events.
+- **Multi-Agent Design**: Orchestrates `TutorAgent` with `Worker` and `Explorer` subagents via **DeepAgents / LangGraph** (`server/app/agent/`), supporting Skills, MCP tools, web search, workspace file/shell execution, and vision review.
+- **Context & Multimodal Memory**: Persists ordered multimodal message blocks (`messages`), attachment send positions (`message_attachments`), structured attachment analyses (`attachment_analyses` / `attachment_analysis_items`), rolling context summaries, and per-user `/memory/AGENTS.md` long-term memory synced with `learner_profiles`.
 
 ### Tech Stack
-- **Frontend**: Vue 3 (Composition API), TypeScript, Vite 7, Element Plus, ECharts, Mermaid, Katex.
-- **Backend**: FastAPI (Python 3.13+), SQLModel (MySQL with `aiomysql`), LangChain, LangGraph.
-- **AI/LLM**: Support for OpenAI-compatible APIs (GPT-4o-mini), Zhipu GLM-4V (Vision), and Spark (Voice/Vision).
-- **Tools**: Tavily/SerpAPI/DuckDuckGo for web search, Tesseract OCR for vision analysis.
+- **Frontend**: React 19, TypeScript, Vite 7, Tailwind CSS, Vitest.
+- **Backend**: FastAPI (Python 3.13+), SQLModel (MySQL with `aiomysql`), LangChain, LangGraph, DeepAgents.
+- **AI/LLM**: OpenAI-compatible APIs (Spark, DeepSeek, llama.cpp, MiniMax, OpenAI) and standalone vision review models.
+- **Tools**: Tavily web search, MCP (`@antv/mcp-server-chart`), Kokoro local TTS, HyperFrames video rendering, workspace document/attachment tools.
 
 ---
 
@@ -21,61 +20,49 @@ A comprehensive AI-powered learning platform leveraging Multi-Agent Systems (MAS
 
 ### Prerequisites
 - Python 3.13+ and [uv](https://docs.astral.sh/uv/)
-- Node.js 18+ and npm
+- Node.js 22+ and npm
 - MySQL 8.0+
-- Tesseract OCR (with `chi_sim` and `eng` languages)
 
 ### Backend Setup (in `server/`)
-1. **Sync Dependencies**: `uv sync`
-2. **Configure**: Copy/edit `config.yaml` (Note: `config.yaml` is the authoritative source, not `.env`).
-3. **Run Server**: `uv run python -m app.main` (single process, no auto-reload; host/port from `config.yaml`, default port 9999)
-4. **Test**: `uv run pytest`
+1. **Sync Dependencies**: `uv sync --locked --inexact`
+2. **Configure**: Edit `server/config.yaml` (`config.yaml` is the authoritative source, not `.env`).
+3. **Run Server**: `uv run --no-sync python -m app.main` (single process, no auto-reload; default port 9999)
+4. **Test**: `uv run --no-sync pytest -q`
 
 ### Frontend Setup (at root)
-1. **Install**: `npm install`
-2. **Run Dev Server**: `npm run dev` (Port 5173, proxies `/api` to 9999)
-3. **Build**: `npm run build` (Includes `vue-tsc` type checking)
+1. **Install**: `npm ci`
+2. **Run Dev Server**: `npm run dev` (Port 5173, proxies `/api`, `/healthz`, `/readyz` to 9999)
+3. **Test & Build**: `npm test && npm run build`
 
 ---
 
 ## Development Conventions
 
-### Backend (app/ modular structure)
-- **Module Pattern**: Each feature (auth, chat, resource, profile) is a directory containing `api.py` (routes), `service.py` (logic), and `schemas.py` (DTOs).
-- **Unified Response**: Use `app.infra.response.HttpResponse` for all API results: `{code, message, data}`.
-- **Database**: 
-  - Use **SQLModel** in `app.infra.models.py`. 
-  - New tables must be added to `REGISTERED_MODELS` to be auto-created by `init_db()`.
-  - Prefer `AsyncSession` via `get_session` (DI) or `session_scope` (manual).
-- **Agent Workflows**:
-  - `TutorAgent`: Uses LangGraph `StateGraph` for multi-step reasoning, tool usage, and diagram generation.
-  - `ResourceAgents`: Inherit from `BaseResourceAgent` and register via `@register_agent`. Execute in parallel via `asyncio.gather`.
+### Backend (`server/app/` layered structure)
+- **Layered Modules**: `api/routes/` → `services/` → `repositories/chat.py` / `models.py`; shared infrastructure in `core/`; HTTP DTOs in `schemas/`; disk files and workspace utilities in `storage/`.
+- **Independent Agent Engine**: `server/app/agent/` (`runtime/`, `harness/`, `roles/`, `tools/`, `prompts/`) does not import `api`, `schemas`, `services`, `repositories`, `models`, or `core/database`.
+- **Unified Response**: Use `app.api.response.ok` / `fail` for all JSON responses: `{code, message, data}`.
+- **Database**:
+  - Single source of truth: `server/app/models.py` (auto-created by `init_db()` via `SQLModel.metadata.create_all`).
+  - Use `get_session` (`app/api/deps.py::DbSession`) for HTTP requests and `session_scope()` for background tasks.
 
-### Frontend (src/ structure)
-- **Vue 3 Style**: Use `<script setup lang="ts">` exclusively.
-- **Component Order**: Imports → defineProps/Emits → Composables → Refs/Reactive → Computed → Watchers → Lifecycle → Methods.
-- **CSS**: Use `<style scoped>` and follow the project's color variable system.
+### Frontend (`src/` structure)
+- React 19 functional components with hooks and TypeScript (`src/App.tsx`, `src/components/`, `src/hooks/`, `src/lib/`, `src/types/`).
 
 ---
 
 ## Key Files & Directories
 
 ### Backend Entry Points
-- `server/app/main.py`: App initialization and route mounting.
+- `server/app/main.py`: App initialization, lifespan, middleware, and router mounting.
+- `server/app/api/router.py` & `server/app/api/deps.py`: Route aggregation, health probes, and shared dependencies.
 - `server/config.yaml`: Centralized configuration.
-- `server/app/infra/models.py`: Authoritative database schema definitions.
-- `server/app/agent/tutor.py`: Core logic for the AI Tutor.
-- `server/app/resource/service.py`: Orchestration of multi-agent resource generation.
+- `server/app/models.py`: Authoritative database schema definitions.
+- `server/app/services/runs.py`: Explicit run lifecycle (`start_run()` / `execute_run()`).
+- `server/app/agent/roles/tutor.py`: Core Tutor agent assembly and streaming entrypoint.
 
 ### Frontend Entry Points
-- `src/main.ts`: Entry file, plugin registration (LearningTracker).
-- `src/router/index.ts`: Route definitions and auth guards.
-- `src/shared/layouts/MainLayout.vue`: Primary immersive UI shell.
-- `src/chat/views/Tutor.vue`: AI Tutor interaction interface.
-- `src/resource/views/ResourceGenerator.vue`: MAS resource generation UI.
-
----
-
-## Knowledge & Memory System
-- **Long-term Memory**: Facts extracted from conversations into `UserLongTermMemory`.
-- **Profiles**: Incremental updates to `UserProfile` 8-dimension data.
+- `src/main.tsx`: React application entry.
+- `src/App.tsx`: Primary workspace layout shell.
+- `src/hooks/useChat.ts`: Conversation, ordered multimodal draft, and SSE state management.
+- `src/components/chat/Composer.tsx`: Ordered multimodal composer.
