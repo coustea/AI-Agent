@@ -54,7 +54,6 @@ IMPLEMENTATION_PLAN.md
 server/.langgraph_api/
 server/data/
 server/doc/
-server/scripts/
 server/GEMINI.md
 server/mindmap.zip
 server/test_pdf_md.py
