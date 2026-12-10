@@ -12,20 +12,28 @@ import (
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
-// InitBootstrap 安装配置加载前使用的引导日志器，将启动早期错误输出到标准错误流。
-func InitBootstrap() {
+// NewBootstrap 创建配置加载前使用的引导日志器，将启动早期错误输出到标准错误流。
+func NewBootstrap() *zap.Logger {
 	// 正式配置尚未读取时先启用默认生产日志器，保证配置错误也有日志输出。
-	zap.ReplaceGlobals(zap.Must(zap.NewProduction()))
+	return zap.Must(zap.NewProduction())
 }
 
-// Init 根据统一配置创建正式日志器，并接管全局 Zap、Gin 和标准库日志输出。
+// Default 返回非空的日志器；调用方传入 nil 时回退为静默日志器，避免空指针异常。
+func Default(log *zap.Logger) *zap.Logger {
+	if log == nil {
+		return zap.NewNop()
+	}
+	return log
+}
+
+// New 根据统一配置创建正式日志器，并接管 Gin 和标准库日志输出。
 // 日志同时写入控制台和轮转文件，配置解析或日志适配失败时返回错误。
-func Init(cfg *config.Config) error {
-	logCfg := cfg.App.Logger
+func New(cfg *config.Config) (*zap.Logger, error) {
+	logCfg := cfg.Logger
 	// 将配置中的级别名称转为 Zap 级别，非法名称直接返回启动错误。
 	level, err := zapcore.ParseLevel(logCfg.Level)
 	if err != nil {
-		return fmt.Errorf("parse logger level %q: %w", logCfg.Level, err)
+		return nil, fmt.Errorf("parse logger level %q: %w", logCfg.Level, err)
 	}
 
 	// 按文件大小轮转，并依据备份数量、保留天数和压缩开关管理历史日志。
@@ -53,25 +61,24 @@ func Init(cfg *config.Config) error {
 	encoder := zapcore.NewConsoleEncoder(encoderCfg)
 	// 在日志核心统一过滤级别，控制台和文件只接收通过过滤的同一份日志。
 	core := zapcore.NewCore(encoder, output, level)
-	logger := zap.New(
+	log := zap.New(
 		core,
 		// 保留日志调用位置；panic 堆栈由 Recovery 显式记录。
 		zap.AddCaller(),
 	)
 
 	// 将 Gin 的错误输出适配为 Error 级别，使框架错误与应用日志使用同一出口。
-	errorLog, err := zap.NewStdLogAt(logger, zap.ErrorLevel)
+	errorLog, err := zap.NewStdLogAt(log, zap.ErrorLevel)
 	if err != nil {
-		return fmt.Errorf("configure gin error log: %w", err)
+		return nil, fmt.Errorf("configure gin error log: %w", err)
 	}
 	// 标准库 HTTP 服务等组件使用 log 包输出的错误也汇入当前日志器。
-	if _, err := zap.RedirectStdLogAt(logger, zap.ErrorLevel); err != nil {
-		return fmt.Errorf("redirect server error log: %w", err)
+	if _, err := zap.RedirectStdLogAt(log, zap.ErrorLevel); err != nil {
+		return nil, fmt.Errorf("redirect server error log: %w", err)
 	}
 
-	// 发布全局日志器，并分别接管 Gin 的普通输出和错误输出。
-	zap.ReplaceGlobals(logger)
-	gin.DefaultWriter = zap.NewStdLog(logger).Writer()
+	// 接管 Gin 的普通输出和错误输出，业务组件则通过显式注入使用返回的日志器。
+	gin.DefaultWriter = zap.NewStdLog(log).Writer()
 	gin.DefaultErrorWriter = errorLog.Writer()
-	return nil
+	return log, nil
 }

@@ -4,6 +4,10 @@ package router
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,24 +16,48 @@ import (
 	"time"
 
 	"github.com/coustea/ModelGate/internal/config"
-	"github.com/coustea/ModelGate/internal/relay"
+	"github.com/coustea/ModelGate/internal/handler"
+	"github.com/coustea/ModelGate/internal/middleware"
+	"github.com/coustea/ModelGate/internal/response"
+	"github.com/coustea/ModelGate/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
 
-// testRouter 使用指定上游和日志器构建测试路由，并在测试结束后恢复全局日志器。
-func testRouter(t *testing.T, baseURL string, logger *zap.Logger) *gin.Engine {
+const testAPIKey = "sk-router-test-key"
+
+// newTestEngine 为路由测试装配全局中间件和模块路由。
+func newTestEngine(t *testing.T, log *zap.Logger, handlers Handlers) *gin.Engine {
 	t.Helper()
-	// ReplaceGlobals 返回恢复函数，将其注册到测试清理阶段，隔离每个测试的全局日志器。
-	t.Cleanup(zap.ReplaceGlobals(logger))
-	r, err := relay.New(map[string]config.Provider{
+	engine := gin.New()
+	_ = engine.SetTrustedProxies(nil)
+	if handlers.Middleware == nil {
+		var apiKeys *service.APIKeyService
+		if handlers.APIKeyHandler != nil {
+			apiKeys = handlers.APIKeyHandler.APIKeyService
+		} else {
+			apiKeys = newTestAPIKeyService(t, &fakeAPIKeyRedisHook{}, log)
+		}
+		handlers.Middleware = middleware.New(log, apiKeys)
+	}
+	Register(engine, handlers)
+	return engine
+}
+
+// testRouter 使用指定上游和注入日志器构建测试路由，不依赖任何全局日志状态。
+func testRouter(t *testing.T, baseURL string, log *zap.Logger) *gin.Engine {
+	t.Helper()
+	relaySvc, err := service.NewRelayService(map[string]config.Provider{
 		"test": {BaseURL: baseURL, APIKey: "upstream-secret"},
-	})
+	}, log)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return New(r)
+	return newTestEngine(t, log, Handlers{
+		RelayHandler: handler.NewRelayHandler(relaySvc, log),
+	})
 }
 
 // TestRoutes 验证健康检查、供应商参数错误及已移除路由的状态码和响应体。
@@ -40,14 +68,17 @@ func TestRoutes(t *testing.T) {
 		name, method, path, provider, body string
 		status                             int
 	}{
-		{"health", "GET", "/health", "", `{"status":"ok"}`, 200},
+		{"health", "GET", "/health", "", `{"code":0,"message":"ok","data":{"status":"ok"}}`, 200},
 		{"missing provider", "POST", "/v1/chat/completions", "", `{"error":{"message":"X-Provider header is required","type":"invalid_request_error"}}`, 400},
 		{"unknown provider", "POST", "/v1/chat/completions", "unknown", `{"error":{"message":"provider not found","type":"invalid_request_error"}}`, 404},
-		{"old provider route removed", "POST", "/providers/test/v1/chat/completions", "test", "404 page not found", 404},
+		{"old provider route removed", "POST", "/providers/test/v1/chat/completions", "test", `{"code":404,"message":"route not found","data":null}`, 404},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.path, nil)
 			req.Header.Set("X-Provider", tc.provider)
+			if tc.path == "/v1/chat/completions" {
+				req.Header.Set("Authorization", "Bearer "+testAPIKey)
+			}
 			rec := httptest.NewRecorder()
 			engine.ServeHTTP(rec, req)
 			if rec.Code != tc.status || rec.Body.String() != tc.body {
@@ -69,7 +100,7 @@ func TestForwarding(t *testing.T) {
 					t.Error(err)
 				}
 				// 重复参数和转义字符用于验证改写目标路径时没有改变合法查询参数。
-				if r.Method != "POST" || r.URL.Path != "/api/v1/chat/completions" || r.URL.RawQuery != "tag=a&tag=b&value=x%2By" {
+				if r.Method != "POST" || r.URL.Path != "/handler/v1/chat/completions" || r.URL.RawQuery != "tag=a&tag=b&value=x%2By" {
 					t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL)
 				}
 				if string(body) != payload {
@@ -98,13 +129,14 @@ func TestForwarding(t *testing.T) {
 
 			// 内存日志观察器用于核对访问日志和请求日志，无需读取实际日志文件。
 			core, logs := observer.New(zap.DebugLevel)
-			engine := testRouter(t, upstream.URL+"/api/v1/", zap.New(core))
+			engine := testRouter(t, upstream.URL+"/handler/v1/", zap.New(core))
 			req := httptest.NewRequestWithContext(t.Context(), "POST", "/v1/chat/completions?tag=a&tag=b&value=x%2By", strings.NewReader(payload))
 			req.Header.Set("X-Provider", " test ")
 			// 主动注入客户端认证和代理头，让上游的头部隔离断言覆盖真实输入。
 			for _, name := range []string{"Authorization", "Cookie", "X-Api-Key", "Proxy-Authorization", "X-Forwarded-For"} {
 				req.Header.Set(name, "client-secret")
 			}
+			req.Header.Set("Authorization", "Bearer "+testAPIKey)
 			rec := httptest.NewRecorder()
 			engine.ServeHTTP(rec, req)
 			if rec.Code != status || rec.Body.String() != `{"result":"unchanged"}` || rec.Header().Get("X-Upstream") != "preserved" {
@@ -143,10 +175,15 @@ func TestUpstreamConnectionFailure(t *testing.T) {
 	engine := testRouter(t, upstream.URL, zap.New(core))
 	req := httptest.NewRequestWithContext(t.Context(), "POST", "/v1/chat/completions", strings.NewReader(`{}`))
 	req.Header.Set("X-Provider", "test")
+	req.Header.Set("Authorization", "Bearer "+testAPIKey)
 	rec := httptest.NewRecorder()
 	engine.ServeHTTP(rec, req)
-	if rec.Code != 502 || !strings.Contains(rec.Body.String(), `"type":"upstream_error"`) {
+	const want = `{"error":{"message":"upstream request failed","type":"upstream_error"}}`
+	if rec.Code != http.StatusBadGateway || rec.Body.String() != want {
 		t.Fatalf("unexpected gateway error: %d %s", rec.Code, rec.Body.String())
+	}
+	if contentType := rec.Header().Get("Content-Type"); contentType != "application/json; charset=utf-8" {
+		t.Fatalf("unexpected gateway error content type: %q", contentType)
 	}
 	// 连接失败既要返回 502，也要留下带供应商名称和请求 ID 的错误日志。
 	entries := logs.FilterMessage("upstream request failed").All()
@@ -186,6 +223,7 @@ func TestSSEFlushesBeforeUpstreamCompletes(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Header.Set("X-Provider", "test")
+	req.Header.Set("Authorization", "Bearer "+testAPIKey)
 	resp, err := gateway.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -237,6 +275,7 @@ func TestClientDisconnectCancelsUpstream(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Header.Set("X-Provider", "test")
+	req.Header.Set("Authorization", "Bearer "+testAPIKey)
 	resp, err := gateway.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -283,7 +322,7 @@ func TestRecovery(t *testing.T) {
 				if rec.Code != 200 || rec.Body.String() != "partial" {
 					t.Fatalf("recovery appended to a written response: %d %s", rec.Code, rec.Body.String())
 				}
-			} else if rec.Code != 500 || !strings.Contains(rec.Body.String(), `"type":"internal_error"`) {
+			} else if rec.Code != 500 || rec.Body.String() != `{"code":500,"message":"internal server error","data":null}` {
 				t.Fatalf("unexpected panic response: %d %s", rec.Code, rec.Body.String())
 			}
 			// 除响应内容外，还验证堆栈、请求 ID 和访问日志中的中断标记。
@@ -300,6 +339,20 @@ func TestRecovery(t *testing.T) {
 				t.Fatalf("unexpected panic access log: %v", access[0].ContextMap())
 			}
 		})
+	}
+}
+
+func TestRecoveryUsesRouteErrorFormat(t *testing.T) {
+	engine := testRouter(t, "http://127.0.0.1:1", zap.NewNop())
+	engine.GET("/panic", response.WithErrorFormat(response.OpenAIErrorBody), func(*gin.Context) {
+		panic("test panic")
+	})
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panic", nil))
+
+	const want = `{"error":{"message":"internal server error","type":"internal_error"}}`
+	if rec.Code != http.StatusInternalServerError || rec.Body.String() != want {
+		t.Fatalf("got %d %s, want 500 %s", rec.Code, rec.Body.String(), want)
 	}
 }
 
@@ -334,6 +387,7 @@ func TestSSEInterruptionAbortsResponse(t *testing.T) {
 				t.Fatal(err)
 			}
 			req.Header.Set("X-Provider", "test")
+			req.Header.Set("Authorization", "Bearer "+testAPIKey)
 			resp, err := client.Do(req)
 			if err != nil {
 				t.Fatal(err)
@@ -356,5 +410,336 @@ func TestSSEInterruptionAbortsResponse(t *testing.T) {
 				t.Fatal("proxy interruption was logged as an application panic")
 			}
 		})
+	}
+}
+
+type fakeAPIKeyRedisHook struct {
+	lastKey     string
+	lastValue   string
+	lastTTL     time.Duration
+	setErr      error
+	getErr      error
+	currentHash string
+	getCalls    int
+}
+
+func (h *fakeAPIKeyRedisHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *fakeAPIKeyRedisHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (h *fakeAPIKeyRedisHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		switch c := cmd.(type) {
+		case *redis.StringCmd:
+			if c.Name() == "get" {
+				h.getCalls++
+				if h.getErr != nil {
+					c.SetErr(h.getErr)
+					return h.getErr
+				}
+				if c.Args()[1] != "apikey:current" || h.currentHash == "" {
+					c.SetErr(redis.Nil)
+					return redis.Nil
+				}
+				c.SetVal(h.currentHash)
+				return nil
+			}
+		case *redis.StatusCmd:
+			if strings.EqualFold(c.Name(), "set") {
+				if h.setErr != nil {
+					c.SetErr(h.setErr)
+					return h.setErr
+				}
+				args := c.Args()
+				h.lastKey = args[1].(string)
+				h.lastValue = args[2].(string)
+				h.currentHash = h.lastValue
+				h.lastTTL = 0
+				if len(args) >= 5 {
+					switch strings.ToLower(args[3].(string)) {
+					case "ex":
+						h.lastTTL = time.Duration(args[4].(int64)) * time.Second
+					case "px":
+						h.lastTTL = time.Duration(args[4].(int64)) * time.Millisecond
+					}
+				}
+				c.SetVal("OK")
+				return nil
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func newTestAPIKeyService(t *testing.T, hook *fakeAPIKeyRedisHook, log *zap.Logger) *service.APIKeyService {
+	t.Helper()
+	sum := sha256.Sum256([]byte(testAPIKey))
+	hook.currentHash = base64.RawURLEncoding.EncodeToString(sum[:])
+	rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:0"})
+	rdb.AddHook(hook)
+	t.Cleanup(func() { _ = rdb.Close() })
+	svc, err := service.NewAPIKeyService(rdb, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc
+}
+
+// TestGenerateAPIKeyRoute 验证 POST /v1/api-keys 的正常签发、参数校验、错误映射及 request_id 传递。
+func TestGenerateAPIKeyRoute(t *testing.T) {
+	const secret = "gateway-secret"
+	type apiKeyResponse struct {
+		Code    *int           `json:"code"`
+		Message string         `json:"message"`
+		Data    map[string]any `json:"data"`
+	}
+
+	t.Run("default empty body", func(t *testing.T) {
+		hook := &fakeAPIKeyRedisHook{}
+		core, logs := observer.New(zap.DebugLevel)
+		log := zap.New(core)
+		apiKeySvc := newTestAPIKeyService(t, hook, log)
+		engine := newTestEngine(t, log, Handlers{
+			APIKeyHandler: handler.NewAPIKeyHandler(secret, apiKeySvc, log),
+		})
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/api-keys", nil)
+		req.Header.Set("Authorization", "Bearer "+testAPIKey)
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("got status %d %s, want 201", rec.Code, rec.Body.String())
+		}
+		var resp apiKeyResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Code == nil || *resp.Code != 0 || resp.Message != "ok" {
+			t.Fatalf("unexpected success response: %v", resp)
+		}
+		apiKey, _ := resp.Data["api_key"].(string)
+		if !strings.HasPrefix(apiKey, "sk-") || resp.Data["expires_in_seconds"] != float64(0) {
+			t.Fatalf("unexpected response: %v", resp)
+		}
+		if _, hasExpiresAt := resp.Data["expires_at"]; hasExpiresAt {
+			t.Fatalf("expires_at should be omitted when never expires: %v", resp)
+		}
+		if hook.lastKey != "apikey:current" || hook.lastValue == "" || strings.Contains(hook.lastValue, apiKey) || hook.lastTTL != 0 {
+			t.Fatalf("unexpected redis write: key=%q value=%q ttl=%v", hook.lastKey, hook.lastValue, hook.lastTTL)
+		}
+		id := rec.Header().Get("X-Request-ID")
+		genLogs := logs.FilterMessage("api key generated").All()
+		if id == "" || len(genLogs) != 1 || genLogs[0].ContextMap()["request_id"] != id {
+			t.Fatalf("request_id not propagated to service: header=%q logs=%v", id, genLogs)
+		}
+		if logs.FilterMessage("http request").Len() != 1 {
+			t.Fatalf("missing access log: %v", logs.All())
+		}
+	})
+
+	t.Run("custom expiration", func(t *testing.T) {
+		hook := &fakeAPIKeyRedisHook{}
+		apiKeySvc := newTestAPIKeyService(t, hook, zap.NewNop())
+		engine := newTestEngine(t, zap.NewNop(), Handlers{
+			APIKeyHandler: handler.NewAPIKeyHandler(secret, apiKeySvc, zap.NewNop()),
+		})
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/api-keys", strings.NewReader(`{"expires_in_seconds":3600}`))
+		req.Header.Set("Authorization", "Bearer "+testAPIKey)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("got status %d %s, want 201", rec.Code, rec.Body.String())
+		}
+		if hook.lastTTL != time.Hour {
+			t.Fatalf("got expiration %v, want 1h", hook.lastTTL)
+		}
+		var resp apiKeyResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Data["expires_at"] == nil {
+			t.Fatalf("expected expires_at in response: %v", resp)
+		}
+	})
+
+	t.Run("invalid request", func(t *testing.T) {
+		hook := &fakeAPIKeyRedisHook{}
+		apiKeySvc := newTestAPIKeyService(t, hook, zap.NewNop())
+		engine := newTestEngine(t, zap.NewNop(), Handlers{
+			APIKeyHandler: handler.NewAPIKeyHandler(secret, apiKeySvc, zap.NewNop()),
+		})
+
+		for _, tc := range []struct{ name, body, message string }{
+			{"malformed json", `{bad`, "invalid request body"},
+			{"negative expiration", `{"expires_in_seconds":-10}`, "expires_in_seconds must be a valid non-negative integer"},
+			{"overflowing expiration", `{"expires_in_seconds":9223372037}`, "expires_in_seconds must be a valid non-negative integer"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/api-keys", strings.NewReader(tc.body))
+				req.Header.Set("Authorization", "Bearer "+testAPIKey)
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				engine.ServeHTTP(rec, req)
+				want := `{"code":400,"message":"` + tc.message + `","data":null}`
+				if rec.Code != http.StatusBadRequest || rec.Body.String() != want {
+					t.Fatalf("got %d %s, want 400 %s", rec.Code, rec.Body.String(), want)
+				}
+			})
+		}
+	})
+
+	t.Run("service failure returns 500 with error log", func(t *testing.T) {
+		hook := &fakeAPIKeyRedisHook{setErr: errors.New("redis unavailable")}
+		core, logs := observer.New(zap.DebugLevel)
+		log := zap.New(core)
+		apiKeySvc := newTestAPIKeyService(t, hook, log)
+		engine := newTestEngine(t, log, Handlers{
+			APIKeyHandler: handler.NewAPIKeyHandler(secret, apiKeySvc, log),
+		})
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/api-keys", nil)
+		req.Header.Set("Authorization", "Bearer "+testAPIKey)
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError || rec.Body.String() != `{"code":500,"message":"failed to generate api key","data":null}` {
+			t.Fatalf("got %d %s, want 500 with the API key error message", rec.Code, rec.Body.String())
+		}
+		entries := logs.FilterMessage("generate api key failed").All()
+		if len(entries) != 1 || entries[0].ContextMap()["request_id"] != rec.Header().Get("X-Request-ID") {
+			t.Fatalf("missing correlated error log: %v", entries)
+		}
+	})
+}
+
+// TestRouteAuthentication 验证公开接口绕过认证，受保护接口在失败时终止处理。
+func TestRouteAuthentication(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, authorization string
+		missingKey                bool
+		getErr                    error
+		status, getCalls          int
+	}{
+		{name: "public without credentials", path: "/health", status: 200},
+		{name: "public ignores invalid credentials", path: "/health", authorization: "invalid", getErr: errors.New("redis unavailable"), status: 200},
+		{name: "chat requires credentials", path: "/v1/chat/completions", status: 401},
+		{name: "key generation requires credentials", path: "/v1/api-keys", status: 401},
+		{name: "missing token", path: "/v1/chat/completions", authorization: "Bearer", status: 401},
+		{name: "wrong scheme", path: "/v1/chat/completions", authorization: "Basic " + testAPIKey, status: 401},
+		{name: "extra token", path: "/v1/chat/completions", authorization: "Bearer " + testAPIKey + " extra", status: 401},
+		{name: "invalid key format", path: "/v1/chat/completions", authorization: "Bearer invalid", status: 401},
+		{name: "wrong key", path: "/v1/chat/completions", authorization: "Bearer sk-wrong", status: 401, getCalls: 1},
+		{name: "missing or expired key", path: "/v1/chat/completions", authorization: "Bearer " + testAPIKey, missingKey: true, status: 401, getCalls: 1},
+		{name: "redis failure", path: "/v1/chat/completions", authorization: "Bearer " + testAPIKey, getErr: errors.New("redis unavailable"), status: 500, getCalls: 1},
+		{name: "key generation rejects wrong key", path: "/v1/api-keys", authorization: "Bearer sk-wrong", status: 401, getCalls: 1},
+		{name: "valid key reaches chat handler", path: "/v1/chat/completions", authorization: "Bearer " + testAPIKey, status: 400, getCalls: 1},
+		{name: "case insensitive scheme", path: "/v1/chat/completions", authorization: "  bEaReR  " + testAPIKey + "  ", status: 400, getCalls: 1},
+		{name: "valid key allows generation", path: "/v1/api-keys", authorization: "Bearer " + testAPIKey, status: 201, getCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hook := &fakeAPIKeyRedisHook{getErr: tc.getErr}
+			apiKeys := newTestAPIKeyService(t, hook, zap.NewNop())
+			if tc.missingKey {
+				hook.currentHash = ""
+			}
+			relay, err := service.NewRelayService(nil, zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			engine := newTestEngine(t, zap.NewNop(), Handlers{
+				RelayHandler:  handler.NewRelayHandler(relay, zap.NewNop()),
+				APIKeyHandler: handler.NewAPIKeyHandler("test-secret", apiKeys, zap.NewNop()),
+				Middleware:    middleware.New(zap.NewNop(), apiKeys),
+			})
+			method := http.MethodPost
+			if tc.path == "/health" {
+				method = http.MethodGet
+			}
+			req := httptest.NewRequestWithContext(t.Context(), method, tc.path, nil)
+			req.Header.Set("Authorization", tc.authorization)
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			if rec.Code != tc.status {
+				t.Fatalf("got %d %s, want %d", rec.Code, rec.Body.String(), tc.status)
+			}
+			if hook.getCalls != tc.getCalls {
+				t.Fatalf("got %d Redis reads, want %d", hook.getCalls, tc.getCalls)
+			}
+			if tc.status != http.StatusCreated && hook.lastKey != "" {
+				t.Fatal("request unexpectedly generated a key")
+			}
+		})
+	}
+}
+
+// TestAPIKeyRotation 验证签发的新 Key 能通过认证，旧 Key 立即失效。
+func TestAPIKeyRotation(t *testing.T) {
+	hook := &fakeAPIKeyRedisHook{}
+	apiKeys := newTestAPIKeyService(t, hook, zap.NewNop())
+	relay, err := service.NewRelayService(nil, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := newTestEngine(t, zap.NewNop(), Handlers{
+		RelayHandler:  handler.NewRelayHandler(relay, zap.NewNop()),
+		APIKeyHandler: handler.NewAPIKeyHandler("test-secret", apiKeys, zap.NewNop()),
+		Middleware:    middleware.New(zap.NewNop(), apiKeys),
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/api-keys", nil)
+	req.Header.Set("Authorization", "Bearer "+testAPIKey)
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("generate failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var result struct {
+		Data struct {
+			APIKey string `json:"api_key"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		key    string
+		status int
+	}{
+		{testAPIKey, http.StatusUnauthorized},
+		{result.Data.APIKey, http.StatusBadRequest},
+	} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", nil)
+		req.Header.Set("Authorization", "Bearer "+tc.key)
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		if rec.Code != tc.status {
+			t.Fatalf("got %d %s, want %d", rec.Code, rec.Body.String(), tc.status)
+		}
+	}
+}
+
+func TestAuthMiddlewareStoresAPIKey(t *testing.T) {
+	apiKeys := newTestAPIKeyService(t, &fakeAPIKeyRedisHook{}, zap.NewNop())
+	mw := middleware.New(zap.NewNop(), apiKeys)
+	engine := gin.New()
+	called := false
+	engine.GET("/", mw.AuthMiddleware, func(c *gin.Context) {
+		called = true
+		if c.GetString("api_key") != testAPIKey {
+			t.Error("authenticated API Key missing from context")
+		}
+		c.Status(http.StatusNoContent)
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+	req.Header.Set("Authorization", "Bearer "+testAPIKey)
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+	if !called || rec.Code != http.StatusNoContent {
+		t.Fatalf("authenticated handler not reached: %d", rec.Code)
 	}
 }

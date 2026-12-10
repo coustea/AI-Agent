@@ -1,32 +1,39 @@
-// Package router 注册网关中间件、健康检查及统一的对话转发入口。
+// Package router 将网关各模块的处理器注册到 Gin 引擎。
 package router
 
 import (
 	"net/http"
 
-	"github.com/gin-gonic/gin"
-
+	"github.com/coustea/ModelGate/internal/handler"
 	"github.com/coustea/ModelGate/internal/middleware"
-	"github.com/coustea/ModelGate/internal/relay"
+	"github.com/coustea/ModelGate/internal/response"
+	"github.com/gin-gonic/gin"
 )
 
-// New 创建 Gin 引擎，配置代理信任策略，并按执行顺序注册日志和恢复中间件。
-// 返回的引擎提供健康检查及由 Relay 处理的对话接口。
-func New(r *relay.Relay) *gin.Engine {
-	// 从空引擎开始注册自己的日志和恢复中间件，避免与 Gin 默认中间件重复执行。
-	engine := gin.New()
-	// 不信任客户端提交的代理 IP 请求头，ClientIP 直接取当前网络连接的对端地址。
-	_ = engine.SetTrustedProxies(nil)
-	// 访问日志包住 Recovery，才能记录 panic 恢复后的最终状态码。
-	engine.Use(middleware.HTTPLog, middleware.Recovery)
+// Handlers 通过匿名字段组合业务处理器和中间件，Middleware 必须提供。
+type Handlers struct {
+	*handler.RelayHandler
+	*handler.APIKeyHandler
+	*middleware.Middleware
+}
 
-	// 健康检查只确认网关可处理请求，不在每次探测时访问 Redis 或供应商。
-	engine.GET("/health", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+// Register 按访问日志、异常恢复的顺序注册全局中间件，再挂载公开与认证路由。
+func Register(engine *gin.Engine, handlers Handlers) {
+	// 访问日志包住 Recovery，才能记录恢复后的最终状态和流中断标记。
+	engine.Use(handlers.HTTPLog, handlers.Recovery)
+	engine.NoRoute(func(c *gin.Context) {
+		response.Error(c, http.StatusNotFound, "route not found")
 	})
 
-	// 所有供应商共用一个入口，由 Relay 依据 X-Provider 选择转发目标。
-	engine.POST("/v1/chat/completions", r.ChatCompletions)
+	// 公开路由不挂载认证，健康检查无需访问 Redis 或上游。
+	engine.GET("/health", handler.Health)
 
-	return engine
+	// 需要认证的接口统一注册到此组，后续新增接口自动继承认证。
+	protected := engine.Group("/v1", handlers.AuthMiddleware)
+	if handlers.RelayHandler != nil {
+		protected.POST("/chat/completions", response.WithErrorFormat(response.OpenAIErrorBody), handlers.ChatCompletions)
+	}
+	if handlers.APIKeyHandler != nil {
+		protected.POST("/api-keys", handlers.Generate)
+	}
 }

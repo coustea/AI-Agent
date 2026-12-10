@@ -9,16 +9,20 @@ import (
 	"time"
 
 	"github.com/coustea/ModelGate/internal/config"
+	"github.com/coustea/ModelGate/internal/logger"
 	"github.com/redis/go-redis/v9"
+	"go.uber.org/zap"
 )
 
 // NewRedisClient 根据统一配置创建 Redis 客户端，并执行带截止时间的连通性检查。
-// 检查失败时关闭客户端并返回错误，成功后由调用方负责关闭客户端。
-func NewRedisClient(cfg *config.Config) (*redis.Client, error) {
-	redisCfg := cfg.Database.Redis
+// 检查失败时关闭客户端并返回错误，成功后记录连接信息并由调用方负责关闭客户端。
+func NewRedisClient(cfg *config.Config, baseLog *zap.Logger) (*redis.Client, error) {
+	log := logger.Default(baseLog)
+	redisCfg := cfg.Redis
+	addr := net.JoinHostPort(redisCfg.Host, strconv.Itoa(redisCfg.Port))
 	// 创建可复用的 Redis 客户端和连接池，实际连通性由后面的 PING 验证。
 	rdb := redis.NewClient(&redis.Options{
-		Addr:     net.JoinHostPort(redisCfg.Host, strconv.Itoa(redisCfg.Port)),
+		Addr:     addr,
 		DB:       redisCfg.DB,
 		PoolSize: redisCfg.PoolSize,
 		// 让命令的网络读写遵循传入 Context 的截止时间。
@@ -34,5 +38,12 @@ func NewRedisClient(cfg *config.Config) (*redis.Client, error) {
 		_ = rdb.Close()
 		return nil, fmt.Errorf("ping redis: %w", err)
 	}
+
+	log.Info(
+		"redis client initialized",
+		zap.String("addr", addr),
+		zap.Int("db", redisCfg.DB),
+		zap.Int("pool_size", redisCfg.PoolSize),
+	)
 	return rdb, nil
 }

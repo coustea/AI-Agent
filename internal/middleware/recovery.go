@@ -6,13 +6,14 @@ import (
 	"net/http"
 
 	"github.com/coustea/ModelGate/internal/logger"
+	"github.com/coustea/ModelGate/internal/response"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 )
 
 // Recovery 捕获同步请求链路中的普通 panic，记录堆栈并在响应尚未写出时返回 500。
 // 响应已经写出时停止后续处理；http.ErrAbortHandler 则继续抛给 HTTP 服务处理。
-func Recovery(c *gin.Context) {
+func (m *Middleware) Recovery(c *gin.Context) {
 	// 在执行后续处理器前注册恢复逻辑，使同步请求链路中的 panic 能在这里捕获。
 	defer func() {
 		rec := recover()
@@ -27,8 +28,9 @@ func Recovery(c *gin.Context) {
 		}
 
 		// 普通 panic 记录请求关联信息和当前堆栈，方便定位实际触发位置。
-		logger.FromContext(c.Request.Context()).Error(
+		m.log.Error(
 			"panic recovered",
+			logger.RequestIDField(c.Request.Context()),
 			zap.Any("panic", rec),
 			zap.Stack("stack"),
 			zap.String("method", c.Request.Method),
@@ -44,15 +46,8 @@ func Recovery(c *gin.Context) {
 		}
 
 		// 尚未写出响应时返回统一的 500 JSON，并停止后续处理器，避免暴露内部 panic 内容。
-		c.AbortWithStatusJSON(
-			http.StatusInternalServerError,
-			gin.H{
-				"error": gin.H{
-					"message": "internal server error",
-					"type":    "internal_error",
-				},
-			},
-		)
+		c.Abort()
+		response.Error(c, http.StatusInternalServerError, "internal server error")
 	}()
 
 	c.Next()

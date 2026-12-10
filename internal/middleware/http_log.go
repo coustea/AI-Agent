@@ -1,4 +1,5 @@
-// Package middleware 提供请求日志和 panic 恢复中间件，统一记录请求标识、执行结果与异常信息。
+// http_log.go 为每个请求生成唯一 ID 并通过注入日志器记录访问日志。
+
 package middleware
 
 import (
@@ -11,22 +12,21 @@ import (
 	"go.uber.org/zap"
 )
 
-const responseInterruptedKey = "response_interrupted"
-
-// HTTPLog 为请求生成 ID 并注入日志器，在请求结束或 panic 栈展开时记录访问日志。
+// HTTPLog 为请求生成 ID 并写入 Context，在请求结束或 panic 栈展开时记录访问日志。
 // 应注册在 Recovery 之前，以记录恢复后的响应状态及中断标记。
-func HTTPLog(c *gin.Context) {
+func (m *Middleware) HTTPLog(c *gin.Context) {
 	start := time.Now()
 	// 网关独立生成请求 ID 并返回给客户端，方便根据一次调用查找整条日志链路。
 	id := rand.Text()
 	c.Header("X-Request-ID", id)
-	// 保留原请求的取消信号和截止时间，同时附加带有请求 ID 的日志器。
+	// 保留原请求的取消信号和截止时间，同时写入请求 ID 供下游组件日志关联。
 	c.Request = c.Request.WithContext(logger.WithRequestID(c.Request.Context(), id))
+	requestLog := m.log.With(zap.String("request_id", id))
 
 	// defer 在正常返回和 panic 向外传播时都会执行，SSE 中途断开也能留下访问日志。
 	defer func() {
 		// 等下游处理结束后再读取状态和耗时；流式请求的耗时包含整个转发过程。
-		logger.FromContext(c.Request.Context()).Info(
+		requestLog.Info(
 			"http request",
 			zap.String("method", c.Request.Method),
 			zap.String("path", c.Request.URL.Path),

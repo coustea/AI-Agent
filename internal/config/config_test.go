@@ -1,0 +1,73 @@
+// config_test.go 验证仓库默认 config.yaml 可通过严格解码与字段校验。
+
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestLoadRepoConfig(t *testing.T) {
+	cfg, err := Load(filepath.Join("..", "..", "config.yaml"))
+	if err != nil {
+		t.Fatalf("Load(config.yaml) failed: %v", err)
+	}
+	if cfg.APIKey.Secret == "" {
+		t.Fatal("expected non-empty api_key.secret")
+	}
+}
+
+// TestLoadNestedConfig 验证字段提升后仍使用原有 YAML 分组、完整解码并严格拒绝拼写错误。
+func TestLoadNestedConfig(t *testing.T) {
+	const input = `app:
+  server:
+    host: " 127.0.0.1 "
+    port: 19090
+  log:
+    level: debug
+    path: ./logs/test.log
+    max_size: 12
+    max_backups: 3
+    max_age: 7
+    compress: true
+  api_key:
+    secret: " test-secret "
+database:
+  redis:
+    host: " localhost "
+    port: 16379
+    db: 2
+    pool_size: 9
+`
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(input), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Config{
+		AppConfig: AppConfig{
+			Server: ServerConfig{Host: "127.0.0.1", Port: 19090},
+			Logger: LoggerConfig{Level: "debug", Path: "./logs/test.log", MaxSize: 12, MaxBackups: 3, MaxAge: 7, Compress: true},
+			APIKey: APIKeyConfig{Secret: "test-secret"},
+		},
+		DatabaseConfig: DatabaseConfig{
+			Redis: RedisConfig{Host: "localhost", Port: 16379, DB: 2, PoolSize: 9},
+		},
+	}
+	if *cfg != want {
+		t.Fatal("nested configuration values or normalization changed")
+	}
+
+	invalid := strings.Replace(input, "pool_size:", "pool_szie:", 1)
+	if err := os.WriteFile(path, []byte(invalid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "pool_szie") {
+		t.Fatalf("unknown nested configuration field must be rejected, got %v", err)
+	}
+}

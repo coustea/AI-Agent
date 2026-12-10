@@ -12,7 +12,9 @@ type ServerConfig struct {
 	Host string `mapstructure:"host"`
 	Port int    `mapstructure:"port"`
 }
-
+type APIKeyConfig struct {
+	Secret string `mapstructure:"secret"`
+}
 type LoggerConfig struct {
 	Level      string `mapstructure:"level"`
 	Path       string `mapstructure:"path"`
@@ -32,15 +34,17 @@ type RedisConfig struct {
 type AppConfig struct {
 	Server ServerConfig `mapstructure:"server"`
 	Logger LoggerConfig `mapstructure:"log"`
+	APIKey APIKeyConfig `mapstructure:"api_key"`
 }
 
 type DatabaseConfig struct {
 	Redis RedisConfig `mapstructure:"redis"`
 }
 
+// Config 通过组合直接提供各模块配置，标签保留配置文件中的 app/database 分组。
 type Config struct {
-	App      AppConfig      `mapstructure:"app"`
-	Database DatabaseConfig `mapstructure:"database"`
+	AppConfig      `mapstructure:"app"`
+	DatabaseConfig `mapstructure:"database"`
 }
 
 // Load 从指定文件读取配置，严格解码并校验服务器、日志和 Redis 配置。
@@ -61,7 +65,7 @@ func Load(path string) (*Config, error) {
 	}
 
 	// 直接修改配置中的服务器字段，确保调用方拿到的是去除首尾空白后的地址。
-	server := &cfg.App.Server
+	server := &cfg.Server
 	server.Host = strings.TrimSpace(server.Host)
 
 	if server.Host == "" {
@@ -73,8 +77,14 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("server port must be between 1 and 65535")
 	}
 
+	apiKeyCfg := &cfg.APIKey
+	apiKeyCfg.Secret = strings.TrimSpace(apiKeyCfg.Secret)
+	if apiKeyCfg.Secret == "" {
+		return nil, fmt.Errorf("api key secret is required")
+	}
+
 	// 这里检查日志配置的必填值；日志级别名称是否合法由日志初始化时解析。
-	logCfg := &cfg.App.Logger
+	logCfg := &cfg.Logger
 	if logCfg.Level == "" {
 		return nil, fmt.Errorf("logger level is required")
 	}
@@ -93,7 +103,7 @@ func Load(path string) (*Config, error) {
 	}
 
 	// 在创建连接池之前验证 Redis 地址和取值范围，让配置错误尽早暴露。
-	redisCfg := &cfg.Database.Redis
+	redisCfg := &cfg.Redis
 	redisCfg.Host = strings.TrimSpace(redisCfg.Host)
 	if redisCfg.Host == "" {
 		return nil, fmt.Errorf("redis host is required")
