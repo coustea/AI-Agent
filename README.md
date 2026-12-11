@@ -11,9 +11,13 @@
 
 Mentorly 是一个面向高校与自主深度学习场景的全栈 AI 学习辅导平台。前端基于 **React 19 + TypeScript + Vite 7 + Tailwind CSS**，后端基于 **FastAPI + SQLModel + MySQL** 异步服务架构，内置基于 **DeepAgents / LangGraph** 编排的 `Tutor`、`Worker`、`Explorer` 多智能体引擎。
 
-- **仓库地址**：<https://github.com/17519109773/software>
-- **SSH 地址**：`git@github.com:17519109773/software.git`
-- **默认分支**：`develop`
+- **仓库地址**：<https://github.com/coustea/AI-Agent>
+- **SSH 地址**：`git@github.com:coustea/AI-Agent.git`
+- **默认分支**：`mentorly`
+- **维护者**：[@coustea](https://github.com/coustea)
+
+> [!NOTE]
+> Mentorly 最初是团队协作项目，团队仓库为 [17519109773/software](https://github.com/17519109773/software)。目前多智能体 Agent 引擎由 [@coustea](https://github.com/coustea) 独立开发，后续开发与发布都在本仓库进行。
 
 ---
 
@@ -168,11 +172,11 @@ flowchart TB
 ### 2. 克隆仓库
 
 ```bash
-git clone https://github.com/17519109773/software.git
-cd software
+git clone https://github.com/coustea/AI-Agent.git
+cd AI-Agent
 ```
 
-> 仓库默认分支为 `develop`。
+> 仓库默认分支为 `mentorly`。
 
 ### 3. 安装依赖与外部工具链
 
