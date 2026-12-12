@@ -13,7 +13,8 @@ type ServerConfig struct {
 	Port int    `mapstructure:"port"`
 }
 type APIKeyConfig struct {
-	Secret string `mapstructure:"secret"`
+	Secret   string `mapstructure:"secret"`
+	AdminKey string `mapstructure:"admin_key"`
 }
 type LoggerConfig struct {
 	Level      string `mapstructure:"level"`
@@ -81,6 +82,10 @@ func Load(path string) (*Config, error) {
 	apiKeyCfg.Secret = strings.TrimSpace(apiKeyCfg.Secret)
 	if apiKeyCfg.Secret == "" {
 		return nil, fmt.Errorf("api key secret is required")
+	}
+	apiKeyCfg.AdminKey = strings.TrimSpace(apiKeyCfg.AdminKey)
+	if len(strings.Fields(apiKeyCfg.AdminKey)) != 1 {
+		return nil, fmt.Errorf("api key admin_key must be a non-empty token without whitespace")
 	}
 
 	// 这里检查日志配置的必填值；日志级别名称是否合法由日志初始化时解析。

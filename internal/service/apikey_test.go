@@ -1,4 +1,4 @@
-// apikey_test.go 验证 API Key 的生成、哈希存储、解析校验以及日志脱敏和 request_id 关联。
+// apikey_test.go 验证 API Key 的生成、共享存储、解析校验以及日志脱敏和 request_id 关联。
 
 package service
 
@@ -130,9 +130,9 @@ func TestAPIKeyServiceGenerateAndParse(t *testing.T) {
 	if len(hook.data) != 1 {
 		t.Fatalf("expected 1 key stored in redis, got %d", len(hook.data))
 	}
-	storedHash, ok := hook.data[apiKeyRedisKey]
-	if !ok || storedHash == "" || strings.Contains(storedHash, apiKey) || strings.Contains(storedHash, secret) {
-		t.Fatalf("redis must store hashed api key under %q, got %q", apiKeyRedisKey, storedHash)
+	storedKey, ok := hook.data[apiKeyRedisKey]
+	if !ok || storedKey != apiKey {
+		t.Fatalf("redis must store retrievable api key under %q, got %q", apiKeyRedisKey, storedKey)
 	}
 	// 验证生成日志包含 service 与 request_id，且不泄露明文密钥。
 	entries := logs.FilterMessage("api key generated").All()
@@ -242,17 +242,41 @@ func TestAPIKeyServiceErrors(t *testing.T) {
 	}
 }
 
-// TestAPIKeyStoredHashCompatibility 验证统一哈希逻辑后仍能认证按原格式存储的 Key。
-func TestAPIKeyStoredHashCompatibility(t *testing.T) {
-	hook := &fakeRedisHook{data: map[string]string{
-		"apikey:current": "j1F5VpLwzsARi2jHx_iJVAtyDQSa_5-EPum5kuz8Shg",
-	}}
-	svc, err := NewAPIKeyService(newTestRedisClient(t, hook), zap.NewNop())
-	if err != nil {
-		t.Fatal(err)
-	}
-	valid, err := svc.ParseAPIKey(t.Context(), "sk-storage-contract")
-	if err != nil || !valid {
-		t.Fatalf("stored SHA-256/Base64URL key must remain valid: (%v, %v)", valid, err)
+// TestGetAPIKey 验证领取只读取数据，并区分缺失、过期、旧哈希和 Redis 故障。
+func TestGetAPIKey(t *testing.T) {
+	for _, tc := range []struct {
+		name, stored    string
+		getErr, wantErr error
+	}{
+		{name: "existing", stored: "sk-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+		{name: "missing or expired", wantErr: ErrAPIKeyUnavailable},
+		{name: "legacy hash requires rotation", stored: "j1F5VpLwzsARi2jHx_iJVAtyDQSa_5-EPum5kuz8Shg", wantErr: ErrAPIKeyUnavailable},
+		{name: "legacy hash with key prefix", stored: "sk-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", wantErr: ErrAPIKeyUnavailable},
+		{name: "empty token", stored: "sk-", wantErr: ErrAPIKeyUnavailable},
+		{name: "redis failure", getErr: context.Canceled, wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hook := &fakeRedisHook{data: map[string]string{}, getErr: tc.getErr, lastTTL: time.Hour}
+			if tc.stored != "" {
+				hook.data[apiKeyRedisKey] = tc.stored
+			}
+			svc, err := NewAPIKeyService(newTestRedisClient(t, hook), zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			key, err := svc.GetAPIKey(t.Context())
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("GetAPIKey error: %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr == nil && key != tc.stored {
+				t.Fatal("returned key differs from stored key")
+			}
+			if tc.wantErr != nil && key != "" {
+				t.Fatal("failed fetch returned a key")
+			}
+			if hook.lastTTL != time.Hour || hook.data[apiKeyRedisKey] != tc.stored {
+				t.Fatal("fetch modified storage or expiration")
+			}
+		})
 	}
 }

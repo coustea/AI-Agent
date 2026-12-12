@@ -1,4 +1,4 @@
-// apikey.go 处理 API Key 生成 HTTP 请求，负责解析有效期参数、调用服务并统一映射响应。
+// apikey.go 处理管理员签发与公共领取共享 API Key 的 HTTP 请求。
 
 package handler
 
@@ -29,7 +29,7 @@ type generateAPIKeyResponse struct {
 	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
 }
 
-// APIKeyHandler 处理网关 API Key 的签发请求。
+// APIKeyHandler 处理网关 API Key 的签发和领取请求。
 type APIKeyHandler struct {
 	*service.APIKeyService
 	secret string
@@ -47,6 +47,7 @@ func NewAPIKeyHandler(secret string, apiKeys *service.APIKeyService, baseLog *za
 
 // Generate 签发新的网关 API Key。支持空请求体（永不过期）或 JSON 传入 expires_in_seconds。
 func (a *APIKeyHandler) Generate(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	ctx := c.Request.Context()
 	reqID := logger.RequestIDField(ctx)
 
@@ -97,4 +98,21 @@ func (a *APIKeyHandler) Generate(c *gin.Context) {
 	}
 
 	response.Success(c, http.StatusCreated, resp)
+}
+
+// Get 公开返回已有的共享 Key；缺失或过期时等待管理员签发。
+func (a *APIKeyHandler) Get(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	key, err := a.GetAPIKey(c.Request.Context())
+	if errors.Is(err, service.ErrAPIKeyUnavailable) {
+		response.Error(c, http.StatusServiceUnavailable, "api key is not available; administrator must generate one")
+		return
+	}
+	if err != nil {
+		response.Error(c, http.StatusInternalServerError, "failed to get api key")
+		return
+	}
+	response.Success(c, http.StatusOK, struct {
+		APIKey string `json:"api_key"`
+	}{APIKey: key})
 }

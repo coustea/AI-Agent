@@ -27,13 +27,15 @@ func Register(engine *gin.Engine, handlers Handlers) {
 
 	// 公开路由不挂载认证，健康检查无需访问 Redis 或上游。
 	engine.GET("/health", handler.Health)
+	if handlers.APIKeyHandler != nil {
+		engine.GET("/public/api-key", handlers.Get)
+		admin := engine.Group("/admin", handlers.AdminAuthMiddleware)
+		admin.POST("/api-keys", handlers.Generate)
+	}
 
 	// 需要认证的接口统一注册到此组，后续新增接口自动继承认证。
 	protected := engine.Group("/v1", handlers.AuthMiddleware)
 	if handlers.RelayHandler != nil {
 		protected.POST("/chat/completions", response.WithErrorFormat(response.OpenAIErrorBody), handlers.ChatCompletions)
-	}
-	if handlers.APIKeyHandler != nil {
-		protected.POST("/api-keys", handlers.Generate)
 	}
 }

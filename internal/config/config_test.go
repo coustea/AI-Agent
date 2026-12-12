@@ -14,8 +14,8 @@ func TestLoadRepoConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load(config.yaml) failed: %v", err)
 	}
-	if cfg.APIKey.Secret == "" {
-		t.Fatal("expected non-empty api_key.secret")
+	if cfg.APIKey.Secret == "" || cfg.APIKey.AdminKey == "" {
+		t.Fatal("expected non-empty api_key.secret and api_key.admin_key")
 	}
 }
 
@@ -34,6 +34,7 @@ func TestLoadNestedConfig(t *testing.T) {
     compress: true
   api_key:
     secret: " test-secret "
+    admin_key: " test-admin-key "
 database:
   redis:
     host: " localhost "
@@ -53,7 +54,7 @@ database:
 		AppConfig: AppConfig{
 			Server: ServerConfig{Host: "127.0.0.1", Port: 19090},
 			Logger: LoggerConfig{Level: "debug", Path: "./logs/test.log", MaxSize: 12, MaxBackups: 3, MaxAge: 7, Compress: true},
-			APIKey: APIKeyConfig{Secret: "test-secret"},
+			APIKey: APIKeyConfig{Secret: "test-secret", AdminKey: "test-admin-key"},
 		},
 		DatabaseConfig: DatabaseConfig{
 			Redis: RedisConfig{Host: "localhost", Port: 16379, DB: 2, PoolSize: 9},
@@ -61,6 +62,16 @@ database:
 	}
 	if *cfg != want {
 		t.Fatal("nested configuration values or normalization changed")
+	}
+
+	for _, key := range []string{"", "   ", "admin key"} {
+		invalid := strings.Replace(input, " test-admin-key ", key, 1)
+		if err := os.WriteFile(path, []byte(invalid), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "admin_key") {
+			t.Fatalf("invalid administrator token must be rejected, got %v", err)
+		}
 	}
 
 	invalid := strings.Replace(input, "pool_size:", "pool_szie:", 1)

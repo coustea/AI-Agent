@@ -4,8 +4,6 @@ package router
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -26,7 +24,12 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 )
 
-const testAPIKey = "sk-router-test-key"
+const testAPIKey = "sk-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+const testAdminKey = "router-admin-key"
+
+var testConfig = &config.Config{AppConfig: config.AppConfig{
+	APIKey: config.APIKeyConfig{AdminKey: testAdminKey},
+}}
 
 // newTestEngine 为路由测试装配全局中间件和模块路由。
 func newTestEngine(t *testing.T, log *zap.Logger, handlers Handlers) *gin.Engine {
@@ -40,7 +43,7 @@ func newTestEngine(t *testing.T, log *zap.Logger, handlers Handlers) *gin.Engine
 		} else {
 			apiKeys = newTestAPIKeyService(t, &fakeAPIKeyRedisHook{}, log)
 		}
-		handlers.Middleware = middleware.New(log, apiKeys)
+		handlers.Middleware = middleware.New(testConfig, log, apiKeys)
 	}
 	Register(engine, handlers)
 	return engine
@@ -414,13 +417,14 @@ func TestSSEInterruptionAbortsResponse(t *testing.T) {
 }
 
 type fakeAPIKeyRedisHook struct {
-	lastKey     string
-	lastValue   string
-	lastTTL     time.Duration
-	setErr      error
-	getErr      error
-	currentHash string
-	getCalls    int
+	lastKey    string
+	lastValue  string
+	lastTTL    time.Duration
+	setErr     error
+	getErr     error
+	currentKey string
+	getCalls   int
+	setCalls   int
 }
 
 func (h *fakeAPIKeyRedisHook) DialHook(next redis.DialHook) redis.DialHook { return next }
@@ -439,15 +443,16 @@ func (h *fakeAPIKeyRedisHook) ProcessHook(next redis.ProcessHook) redis.ProcessH
 					c.SetErr(h.getErr)
 					return h.getErr
 				}
-				if c.Args()[1] != "apikey:current" || h.currentHash == "" {
+				if c.Args()[1] != "apikey:current" || h.currentKey == "" {
 					c.SetErr(redis.Nil)
 					return redis.Nil
 				}
-				c.SetVal(h.currentHash)
+				c.SetVal(h.currentKey)
 				return nil
 			}
 		case *redis.StatusCmd:
 			if strings.EqualFold(c.Name(), "set") {
+				h.setCalls++
 				if h.setErr != nil {
 					c.SetErr(h.setErr)
 					return h.setErr
@@ -455,7 +460,7 @@ func (h *fakeAPIKeyRedisHook) ProcessHook(next redis.ProcessHook) redis.ProcessH
 				args := c.Args()
 				h.lastKey = args[1].(string)
 				h.lastValue = args[2].(string)
-				h.currentHash = h.lastValue
+				h.currentKey = h.lastValue
 				h.lastTTL = 0
 				if len(args) >= 5 {
 					switch strings.ToLower(args[3].(string)) {
@@ -475,8 +480,7 @@ func (h *fakeAPIKeyRedisHook) ProcessHook(next redis.ProcessHook) redis.ProcessH
 
 func newTestAPIKeyService(t *testing.T, hook *fakeAPIKeyRedisHook, log *zap.Logger) *service.APIKeyService {
 	t.Helper()
-	sum := sha256.Sum256([]byte(testAPIKey))
-	hook.currentHash = base64.RawURLEncoding.EncodeToString(sum[:])
+	hook.currentKey = testAPIKey
 	rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:0"})
 	rdb.AddHook(hook)
 	t.Cleanup(func() { _ = rdb.Close() })
@@ -487,7 +491,7 @@ func newTestAPIKeyService(t *testing.T, hook *fakeAPIKeyRedisHook, log *zap.Logg
 	return svc
 }
 
-// TestGenerateAPIKeyRoute 验证 POST /v1/api-keys 的正常签发、参数校验、错误映射及 request_id 传递。
+// TestGenerateAPIKeyRoute 验证 POST /admin/api-keys 的正常签发、参数校验、错误映射及 request_id 传递。
 func TestGenerateAPIKeyRoute(t *testing.T) {
 	const secret = "gateway-secret"
 	type apiKeyResponse struct {
@@ -505,8 +509,8 @@ func TestGenerateAPIKeyRoute(t *testing.T) {
 			APIKeyHandler: handler.NewAPIKeyHandler(secret, apiKeySvc, log),
 		})
 
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/api-keys", nil)
-		req.Header.Set("Authorization", "Bearer "+testAPIKey)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/admin/api-keys", nil)
+		req.Header.Set("Authorization", "Bearer "+testAdminKey)
 		rec := httptest.NewRecorder()
 		engine.ServeHTTP(rec, req)
 
@@ -527,7 +531,7 @@ func TestGenerateAPIKeyRoute(t *testing.T) {
 		if _, hasExpiresAt := resp.Data["expires_at"]; hasExpiresAt {
 			t.Fatalf("expires_at should be omitted when never expires: %v", resp)
 		}
-		if hook.lastKey != "apikey:current" || hook.lastValue == "" || strings.Contains(hook.lastValue, apiKey) || hook.lastTTL != 0 {
+		if hook.lastKey != "apikey:current" || hook.lastValue != apiKey || hook.lastTTL != 0 {
 			t.Fatalf("unexpected redis write: key=%q value=%q ttl=%v", hook.lastKey, hook.lastValue, hook.lastTTL)
 		}
 		id := rec.Header().Get("X-Request-ID")
@@ -547,8 +551,8 @@ func TestGenerateAPIKeyRoute(t *testing.T) {
 			APIKeyHandler: handler.NewAPIKeyHandler(secret, apiKeySvc, zap.NewNop()),
 		})
 
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/api-keys", strings.NewReader(`{"expires_in_seconds":3600}`))
-		req.Header.Set("Authorization", "Bearer "+testAPIKey)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/admin/api-keys", strings.NewReader(`{"expires_in_seconds":3600}`))
+		req.Header.Set("Authorization", "Bearer "+testAdminKey)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		engine.ServeHTTP(rec, req)
@@ -581,8 +585,8 @@ func TestGenerateAPIKeyRoute(t *testing.T) {
 			{"overflowing expiration", `{"expires_in_seconds":9223372037}`, "expires_in_seconds must be a valid non-negative integer"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/api-keys", strings.NewReader(tc.body))
-				req.Header.Set("Authorization", "Bearer "+testAPIKey)
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/admin/api-keys", strings.NewReader(tc.body))
+				req.Header.Set("Authorization", "Bearer "+testAdminKey)
 				req.Header.Set("Content-Type", "application/json")
 				rec := httptest.NewRecorder()
 				engine.ServeHTTP(rec, req)
@@ -603,8 +607,8 @@ func TestGenerateAPIKeyRoute(t *testing.T) {
 			APIKeyHandler: handler.NewAPIKeyHandler(secret, apiKeySvc, log),
 		})
 
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/api-keys", nil)
-		req.Header.Set("Authorization", "Bearer "+testAPIKey)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/admin/api-keys", nil)
+		req.Header.Set("Authorization", "Bearer "+testAdminKey)
 		rec := httptest.NewRecorder()
 		engine.ServeHTTP(rec, req)
 
@@ -629,7 +633,7 @@ func TestRouteAuthentication(t *testing.T) {
 		{name: "public without credentials", path: "/health", status: 200},
 		{name: "public ignores invalid credentials", path: "/health", authorization: "invalid", getErr: errors.New("redis unavailable"), status: 200},
 		{name: "chat requires credentials", path: "/v1/chat/completions", status: 401},
-		{name: "key generation requires credentials", path: "/v1/api-keys", status: 401},
+		{name: "key generation requires credentials", path: "/admin/api-keys", status: 401},
 		{name: "missing token", path: "/v1/chat/completions", authorization: "Bearer", status: 401},
 		{name: "wrong scheme", path: "/v1/chat/completions", authorization: "Basic " + testAPIKey, status: 401},
 		{name: "extra token", path: "/v1/chat/completions", authorization: "Bearer " + testAPIKey + " extra", status: 401},
@@ -637,16 +641,25 @@ func TestRouteAuthentication(t *testing.T) {
 		{name: "wrong key", path: "/v1/chat/completions", authorization: "Bearer sk-wrong", status: 401, getCalls: 1},
 		{name: "missing or expired key", path: "/v1/chat/completions", authorization: "Bearer " + testAPIKey, missingKey: true, status: 401, getCalls: 1},
 		{name: "redis failure", path: "/v1/chat/completions", authorization: "Bearer " + testAPIKey, getErr: errors.New("redis unavailable"), status: 500, getCalls: 1},
-		{name: "key generation rejects wrong key", path: "/v1/api-keys", authorization: "Bearer sk-wrong", status: 401, getCalls: 1},
+		{name: "key generation rejects wrong key", path: "/admin/api-keys", authorization: "Bearer sk-wrong", status: 401},
 		{name: "valid key reaches chat handler", path: "/v1/chat/completions", authorization: "Bearer " + testAPIKey, status: 400, getCalls: 1},
 		{name: "case insensitive scheme", path: "/v1/chat/completions", authorization: "  bEaReR  " + testAPIKey + "  ", status: 400, getCalls: 1},
-		{name: "valid key allows generation", path: "/v1/api-keys", authorization: "Bearer " + testAPIKey, status: 201, getCalls: 1},
+		{name: "shared key cannot generate", path: "/admin/api-keys", authorization: "Bearer " + testAPIKey, status: 401},
+		{name: "admin can initialize missing key", path: "/admin/api-keys", authorization: "Bearer " + testAdminKey, missingKey: true, status: 201},
+		{name: "admin allows generation without auth Redis read", path: "/admin/api-keys", authorization: "Bearer " + testAdminKey, getErr: errors.New("redis read unavailable"), status: 201},
+		{name: "admin key cannot call chat", path: "/v1/chat/completions", authorization: "Bearer " + testAdminKey, status: 401},
+		{name: "old generation route removed", path: "/v1/api-keys", authorization: "Bearer " + testAPIKey, status: 404},
+		{name: "admin rejects malformed header", path: "/admin/api-keys", authorization: "Basic " + testAdminKey, status: 401},
+		{name: "public fetch without credentials", path: "/public/api-key", status: 200, getCalls: 1},
+		{name: "public fetch ignores credentials", path: "/public/api-key", authorization: "invalid", status: 200, getCalls: 1},
+		{name: "public missing or expired key", path: "/public/api-key", missingKey: true, status: 503, getCalls: 1},
+		{name: "public Redis error", path: "/public/api-key", getErr: errors.New("redis unavailable"), status: 500, getCalls: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hook := &fakeAPIKeyRedisHook{getErr: tc.getErr}
 			apiKeys := newTestAPIKeyService(t, hook, zap.NewNop())
 			if tc.missingKey {
-				hook.currentHash = ""
+				hook.currentKey = ""
 			}
 			relay, err := service.NewRelayService(nil, zap.NewNop())
 			if err != nil {
@@ -655,10 +668,10 @@ func TestRouteAuthentication(t *testing.T) {
 			engine := newTestEngine(t, zap.NewNop(), Handlers{
 				RelayHandler:  handler.NewRelayHandler(relay, zap.NewNop()),
 				APIKeyHandler: handler.NewAPIKeyHandler("test-secret", apiKeys, zap.NewNop()),
-				Middleware:    middleware.New(zap.NewNop(), apiKeys),
+				Middleware:    middleware.New(testConfig, zap.NewNop(), apiKeys),
 			})
 			method := http.MethodPost
-			if tc.path == "/health" {
+			if tc.path == "/health" || tc.path == "/public/api-key" {
 				method = http.MethodGet
 			}
 			req := httptest.NewRequestWithContext(t.Context(), method, tc.path, nil)
@@ -689,10 +702,10 @@ func TestAPIKeyRotation(t *testing.T) {
 	engine := newTestEngine(t, zap.NewNop(), Handlers{
 		RelayHandler:  handler.NewRelayHandler(relay, zap.NewNop()),
 		APIKeyHandler: handler.NewAPIKeyHandler("test-secret", apiKeys, zap.NewNop()),
-		Middleware:    middleware.New(zap.NewNop(), apiKeys),
+		Middleware:    middleware.New(testConfig, zap.NewNop(), apiKeys),
 	})
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/api-keys", nil)
-	req.Header.Set("Authorization", "Bearer "+testAPIKey)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/admin/api-keys", nil)
+	req.Header.Set("Authorization", "Bearer "+testAdminKey)
 	rec := httptest.NewRecorder()
 	engine.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
@@ -725,7 +738,7 @@ func TestAPIKeyRotation(t *testing.T) {
 
 func TestAuthMiddlewareStoresAPIKey(t *testing.T) {
 	apiKeys := newTestAPIKeyService(t, &fakeAPIKeyRedisHook{}, zap.NewNop())
-	mw := middleware.New(zap.NewNop(), apiKeys)
+	mw := middleware.New(testConfig, zap.NewNop(), apiKeys)
 	engine := gin.New()
 	called := false
 	engine.GET("/", mw.AuthMiddleware, func(c *gin.Context) {
@@ -741,5 +754,86 @@ func TestAuthMiddlewareStoresAPIKey(t *testing.T) {
 	engine.ServeHTTP(rec, req)
 	if !called || rec.Code != http.StatusNoContent {
 		t.Fatalf("authenticated handler not reached: %d", rec.Code)
+	}
+}
+
+// TestPublicAPIKeyLifecycle 验证初始化、重复领取、轮换和过期后的公共行为。
+func TestPublicAPIKeyLifecycle(t *testing.T) {
+	hook := &fakeAPIKeyRedisHook{}
+	core, logs := observer.New(zap.DebugLevel)
+	log := zap.New(core)
+	svc := newTestAPIKeyService(t, hook, log)
+	hook.currentKey = ""
+	engine := newTestEngine(t, log, Handlers{
+		APIKeyHandler: handler.NewAPIKeyHandler("test-generation-secret", svc, log),
+	})
+	fetch := func(status int, want string) {
+		t.Helper()
+		beforeWrites, beforeTTL := hook.setCalls, hook.lastTTL
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/public/api-key", nil)
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		if rec.Code != status || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("unexpected fetch response: %d %v %s", rec.Code, rec.Header(), rec.Body.String())
+		}
+		var body struct {
+			Data *struct {
+				APIKey string `json:"api_key"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if want != "" && (body.Data == nil || body.Data.APIKey != want) {
+			t.Fatal("fetch returned different key")
+		}
+		if want == "" && body.Data != nil {
+			t.Fatal("unavailable key leaked data")
+		}
+		if hook.setCalls != beforeWrites || hook.lastTTL != beforeTTL {
+			t.Fatal("fetch modified key or TTL")
+		}
+		if strings.Contains(rec.Body.String(), testAdminKey) || strings.Contains(rec.Body.String(), "test-generation-secret") {
+			t.Fatal("fetch leaked server credentials")
+		}
+	}
+	generate := func() string {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/admin/api-keys", strings.NewReader(`{"expires_in_seconds":3600}`))
+		req.Header.Set("Authorization", "Bearer "+testAdminKey)
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("generate failed: %d %s", rec.Code, rec.Body.String())
+		}
+		if hook.lastTTL != time.Hour {
+			t.Fatalf("wrong TTL: %v", hook.lastTTL)
+		}
+		return hook.currentKey
+	}
+	fetch(http.StatusServiceUnavailable, "")
+	first := generate()
+	fetch(http.StatusOK, first)
+	fetch(http.StatusOK, first)
+	second := generate()
+	if first == second {
+		t.Fatal("rotation reused old key")
+	}
+	fetch(http.StatusOK, second)
+	// 模拟 Redis TTL 到期后的 GET 未命中，与首次初始化使用同一处理分支。
+	hook.currentKey = ""
+	fetch(http.StatusServiceUnavailable, "")
+	if hook.setCalls != 2 {
+		t.Fatalf("expected only two administrator writes, got %d", hook.setCalls)
+	}
+	for _, entry := range logs.All() {
+		for _, field := range entry.ContextMap() {
+			value, _ := field.(string)
+			for _, secret := range []string{first, second, testAdminKey, "test-generation-secret"} {
+				if strings.Contains(value, secret) {
+					t.Fatal("credential leaked in log")
+				}
+			}
+		}
 	}
 }

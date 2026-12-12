@@ -4,6 +4,8 @@ app:
     port: 9090
 
   api_key:
+    # 独立管理员凭据，仅用于签发和轮换，不返回给公共调用方。部署前替换。
+    admin_key: "change-admin-key-before-use"
     secret: "change-me-before-use"
   log:
     level: debug

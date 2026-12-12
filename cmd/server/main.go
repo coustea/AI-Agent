@@ -68,7 +68,7 @@ func main() {
 	_ = engine.SetTrustedProxies(nil)
 
 	// 路由统一装配全局中间件与认证分组，共享同一个 API Key 服务。
-	mw := middleware.New(log, apiKeyService)
+	mw := middleware.New(cfg, log, apiKeyService)
 	router.Register(engine, router.Handlers{
 		RelayHandler:  handler.NewRelayHandler(relayService, log),
 		APIKeyHandler: handler.NewAPIKeyHandler(cfg.APIKey.Secret, apiKeyService, log),
