@@ -75,6 +75,24 @@ class ActiveRunBrief(BaseModel):
     created_at: datetime
 
 
+class RunResp(BaseModel):
+    """对外暴露的 Agent 运行状态响应，隐藏内部锁键等数据库字段。"""
+
+    id: str
+    conversation_id: str
+    user_message_id: int | None = None
+    assistant_message_id: int | None = None
+    status: str
+    action: str
+    enable_thinking: bool = False
+    error: str = ""
+    usage: dict[str, Any] | None = None
+    elapsed_ms: int = 0
+    thinking_ms: int = 0
+    created_at: datetime
+    finished_at: datetime | None = None
+
+
 class ConversationResp(BaseModel):
     """会话列表项及创建成功响应。"""
 

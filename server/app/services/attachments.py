@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from loguru import logger
@@ -41,6 +42,8 @@ from app.storage.files import (
     write_original,
 )
 from app.storage.workspace import guess_mime, safe_join
+
+AttachmentNotFoundError = repo.AttachmentNotFoundError
 
 
 def attachment_response(attachment: Attachment) -> AttachmentResp:
@@ -240,7 +243,7 @@ async def query_conversation_attachments(
     if total_sends == 0:
         return AttachmentQueryResult(total_sends=0, total_files=0, matched_count=0, items=())
 
-    filters: list[object] = [
+    filters: list[Any] = [
         MessageAttachment.conversation_id == conversation_id,
         col(MessageAttachment.message_id) <= max_user_message_id,
     ]

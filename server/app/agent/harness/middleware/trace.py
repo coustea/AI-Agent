@@ -23,7 +23,7 @@ from langchain_core.messages import (
     ToolMessage,
     convert_to_messages,
 )
-from langgraph.config import get_config, get_stream_writer
+from langgraph.config import get_config
 from langgraph.errors import GraphBubbleUp
 from langgraph.runtime import Runtime
 from langgraph.types import Command
@@ -32,10 +32,14 @@ from loguru import logger
 from app.agent.harness.context.messages import (
     compact_tool_args,
     extract_message_text,
-    extract_reasoning_text,
     redact_data_url,
 )
-from app.agent.harness.metrics import FINAL_INPUT_ESTIMATE, emit_context_metrics, emit_usage_metrics
+from app.agent.harness.metrics import (
+    FINAL_INPUT_ESTIMATE,
+    emit_context_metrics,
+    emit_usage_metrics,
+    publish_event,
+)
 from app.agent.runtime.contracts import ChatPrincipal
 from app.core.logger import CURRENT_CALL_ID, error_reason, log_exception, redact_log
 
@@ -146,8 +150,10 @@ class _TraceEmitter:
     ) -> AsyncIterator[dict[str, Any]]:
         """为一次模型或工具调用计时并发送开始与终态事件。"""
         start = time.perf_counter()
-        writer = get_stream_writer()
-        metadata = get_config().get("metadata", {})
+        try:
+            metadata = get_config().get("metadata", {})
+        except (KeyError, RuntimeError):
+            metadata = {}
         parent_call_id = metadata.get("lc_subagent_tool_call_id")
         attempt = None
         if phase == "model":
@@ -172,7 +178,7 @@ class _TraceEmitter:
         outcome: dict[str, Any] = {"state": "completed", "detail": "", "attempt": attempt}
         failure: Exception | None = None
         self.log("开始", detail, phase=phase, name=name, call_id=call_id, parent_call_id=parent_call_id)
-        writer({**event, "state": "running", "elapsed_ms": 0, **({"args": args} if args is not None else {})})
+        publish_event({**event, "state": "running", "elapsed_ms": 0, **({"args": args} if args is not None else {})})
 
         token = CURRENT_CALL_ID.set(call_id)
         try:
@@ -200,7 +206,7 @@ class _TraceEmitter:
                 phase=phase, name=name, call_id=call_id,
                 parent_call_id=parent_call_id, exception=failure,
             )
-            writer({**event, "state": state, "elapsed_ms": elapsed, "result": outcome.get("result", "")})
+            publish_event({**event, "state": state, "elapsed_ms": elapsed, "result": outcome.get("result", "")})
 
 
 
@@ -232,7 +238,7 @@ class ToolTraceMiddleware(AgentMiddleware):
             phase="tool",
             name=call["name"],
             call_id=call["id"],
-            detail="args=" + format_tool_args(args),
+            detail="args=" + compact(args, 300),
             args=args,
         ) as outcome:
             result = await handler(request)
@@ -323,13 +329,5 @@ class ModelTraceMiddleware(AgentMiddleware):
             for message in messages:
                 emit_usage_metrics(self.agent_name, message.usage_metadata, call_id=call_id)
                 summaries.append(model_result(message))
-            if self.agent_name == "tutor" and messages:
-                # 完整回复只在图内对齐流式分片，前端由 stream_graph 发出所需文本。
-                message = messages[-1]
-                get_stream_writer()({
-                    "type": "model_response", "call_id": call_id,
-                    "text": extract_message_text(message.content),
-                    "reasoning": extract_reasoning_text(message),
-                })
             outcome["detail"] = " · ".join(summaries)
             return response

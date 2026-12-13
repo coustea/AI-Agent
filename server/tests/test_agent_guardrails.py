@@ -510,7 +510,7 @@ async def test_model_response_blocks_unread_single_and_mixed_multi_attachment_cl
 ) -> None:
     """未实读单附件与混入未读附件的多附件联合分析 100% 拒绝归档，且内部标注被剥离。"""
     emitted: list[dict[str, Any]] = []
-    monkeypatch.setattr("app.agent.harness.metrics._publish", emitted.append)
+    monkeypatch.setattr("app.agent.harness.metrics.publish_event", emitted.append)
 
     valid_ids = {"att-doc-1", "att-doc-2", "att-img-1"}
 
@@ -588,7 +588,7 @@ async def test_real_access_channels_unlock_attachment_analysis_archive(
 ) -> None:
     """经 read_file / grep / search_document / review / 图片编码实读附件后，可正常剥离标签并归档事件。"""
     emitted: list[dict[str, Any]] = []
-    monkeypatch.setattr("app.agent.harness.metrics._publish", emitted.append)
+    monkeypatch.setattr("app.agent.harness.metrics.publish_event", emitted.append)
 
     backend = _make_backend(tmp_path)
     att_dir = backend.default.cwd / "attachments"

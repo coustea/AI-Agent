@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import case, delete, func, or_
@@ -23,6 +24,17 @@ from app.models import (
 
 ROLE_USER = "user"
 ROLE_ASSISTANT = "assistant"
+
+
+def extract_attachment_ids(content: Sequence[dict[str, Any]]) -> list[str]:
+    """按首次出现顺序提取消息内容块中的附件 ID。"""
+    return list(dict.fromkeys(
+        block["attachment_id"]
+        for block in content
+        if isinstance(block, dict)
+        and block.get("type") in {"image", "file"}
+        and isinstance(block.get("attachment_id"), str)
+    ))
 
 
 class ConversationNotFoundError(Exception):

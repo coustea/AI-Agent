@@ -37,7 +37,7 @@ RetryCount = Annotated[int, Field(strict=True, ge=0)]
 Seconds = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
 Ratio = Annotated[float, Field(strict=True, gt=0, lt=1)]
 Temperature = Annotated[float, Field(strict=True, ge=0, le=2, allow_inf_nan=False)]
-ModelProvider = Literal["spark", "deepseek", "llamacpp", "minimax", "openai"]
+ModelProvider = Literal["nvidia", "deepseek", "llamacpp", "minimax", "openai"]
 
 
 def validate_model_base_url(value: str) -> str:
@@ -63,7 +63,7 @@ class AgentSection:
 class ModelSettings(AgentSection):
     """主对话与辅助调用共用的模型连接和生成参数。"""
 
-    # 模型供应商：Spark、DeepSeek、llama.cpp 或 NVIDIA 上的 MiniMax。
+    # 模型供应商：NVIDIA、DeepSeek、llama.cpp、MiniMax 或标准 OpenAI 兼容端点。
     provider: ModelProvider = "llamacpp"
     # OpenAI 兼容 API 基础地址，不含 /chat/completions，不允许前端覆盖。
     base_url: ModelBaseUrl = ""

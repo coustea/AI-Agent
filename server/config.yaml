@@ -26,19 +26,16 @@ jwt:
 
 # ------------------------------ Agent Harness -------------------------------
 agent:
-  # 主对话模型。供应商支持 spark、deepseek、llamacpp、minimax、openai。
+  # 主对话模型。供应商支持 nvidia、deepseek、llamacpp、minimax、openai。
   # 除 enable_thinking 外，前端不能覆盖以下任何模型参数。
   llm:
-    provider: "spark"
-    base_url: "https://maas-api.cn-huabei-1.xf-yun.com/v2"
-    api_key: "ak-b9b6c6935fcc4f06b6a8472af909f383"
-    model: "spark-x2.6"
-#    provider: "openai"
-#    base_url: "https://integrate.api.nvidia.com/v1"
-#    api_key: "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"
-#    model: "stepfun-ai/step-5-preview"
+    provider: "nvidia"
+    base_url: "https://integrate.api.nvidia.com/v1"
+    api_key: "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"
+    model: "nvidia/nemotron-3-ultra-550b-a55b"
+    image_inputs: false
     temperature: 1.0
-    reasoning_effort: "high"
+    top_p: 0.95
     max_output_tokens: 131072
     timeout: 300.0              # HTTP 各阶段及相邻流式分片等待上限（秒），不是整次生成总时限。
 

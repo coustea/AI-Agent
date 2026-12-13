@@ -20,6 +20,8 @@ from app.agent.runtime.contracts import ContextSnapshot
 from app.core.logger import redact_log
 
 REASONING_FIELDS = ("reasoning_content", "reasoning")
+ANALYSIS_OPEN_TAG = "<attachment_analyses>"
+ANALYSIS_CLOSE_TAG = "</attachment_analyses>"
 _REASONING_BLOCK_TYPES = frozenset({"thinking", "reasoning", "reasoning_content"})
 _HIDDEN_BLOCK_TYPES = _REASONING_BLOCK_TYPES | {"redacted_thinking"}
 _HIDDEN_FIELDS = frozenset((*REASONING_FIELDS, "protocol_reasoning"))

@@ -180,7 +180,7 @@ def local_config(server: SimpleNamespace, mode: str, *, timeout: float) -> AppSe
 
 
 @pytest.mark.parametrize("thinking", [False, True])
-@pytest.mark.parametrize("provider", ["deepseek", "spark", "minimax"])
+@pytest.mark.parametrize("provider", ["deepseek", "nvidia", "minimax"])
 @pytest.mark.parametrize("api_path", ["/v1", "/v2/"])
 async def test_model_wire_parameters(
     model_server: SimpleNamespace, thinking: bool, provider: str, api_path: str,
@@ -201,10 +201,11 @@ async def test_model_wire_parameters(
     client = configure_model_thinking(base, cfg, enable_thinking=thinking)
     assert client is not base
     assert client.client is base.client and client.async_client is base.async_client
-    disabled = (
-        {"chat_template_kwargs": {"thinking_mode": "disabled"}}
-        if provider == "minimax" else {"thinking": {"type": "disabled"}}
-    )
+    disabled = {
+        "minimax": {"chat_template_kwargs": {"thinking_mode": "disabled"}},
+        "nvidia": {"chat_template_kwargs": {"enable_thinking": False}},
+        "deepseek": {"thinking": {"type": "disabled"}},
+    }[provider]
     assert base.extra_body == disabled
     await client.bind(max_tokens=137).ainvoke("测试")
     payload = model_server.requests[-1]
@@ -212,6 +213,9 @@ async def test_model_wire_parameters(
         expected = {"thinking_mode": "enabled", "reasoning_effort": "high"} if thinking else {"thinking_mode": "disabled"}
         assert payload["chat_template_kwargs"] == expected
         assert "thinking" not in payload and payload["top_p"] == 0.95
+    elif provider == "nvidia":
+        assert payload["chat_template_kwargs"] == {"enable_thinking": thinking}
+        assert "thinking" not in payload
     else:
         assert payload["thinking"] == ({"type": "enabled"} if thinking else {"type": "disabled"})
     assert payload.get("max_completion_tokens", payload.get("max_tokens")) == 137

@@ -12,13 +12,17 @@ from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
-from app.agent.harness.context.images import image_block, mark_current_attachment_accessed
+from app.agent.harness.context.images import (
+    image_block,
+    mark_current_attachment_accessed,
+    resolve_attachment_cached,
+)
 from app.agent.harness.context.messages import extract_message_text
 from app.agent.harness.context.tokens import replace_message
 from app.agent.runtime.backend import WORKSPACE_PERMISSIONS, resolve_target
 from app.agent.runtime.contracts import AttachmentResolver
 
-_ATTACHMENT_PATH_RE = re.compile(r"attachments/[A-Za-z0-9._-]+")
+_ATTACHMENT_PATH_RE = re.compile(r"""attachments/[^\s"'`<>|;)]+""")
 _NO_LINES_PREFIX = NO_LINES_REQUESTED_WARNING.split("{", 1)[0]
 
 
@@ -74,7 +78,7 @@ class WorkspaceFilesystemMiddleware(FilesystemMiddleware):
         except (OSError, ValueError, RuntimeError):
             # 原生文件工具负责报告非法路径。
             return None
-        output = self.backend.default.cwd / "output"
+        output = resolve_target("/output", self.backend)
         if target.is_relative_to(output) and target.parent != output:
             return ToolMessage(
                 content="写入被拒绝：/output/ 仅用于顶层最终交付文件，请将工程和素材写入 /.temp/。",
@@ -137,19 +141,23 @@ class WorkspaceFilesystemMiddleware(FilesystemMiddleware):
                     and not stripped_lines[0].startswith(_NO_LINES_PREFIX)
                 )
                 if not has_image and has_readable_text and isinstance(target_path, str):
-                    if (matched := await self.resolve_attachment(target_path)) is not None:
+                    if (matched := await resolve_attachment_cached(target_path, self.resolve_attachment)) is not None:
                         mark_current_attachment_accessed(self.role, matched)
             elif call["name"] == "grep":
                 target_path = call["args"].get("path")
                 if text_out and not text_out.startswith("No matches found") and isinstance(target_path, str):
-                    if (matched := await self.resolve_attachment(target_path)) is not None:
+                    if (matched := await resolve_attachment_cached(target_path, self.resolve_attachment)) is not None:
                         mark_current_attachment_accessed(self.role, matched)
             elif call["name"] == "execute":
                 exit_code = result.artifact.get("exit_code") if isinstance(result.artifact, dict) else None
                 command = call["args"].get("command")
                 # 例如通过脚本解析/渲染扫描件 PDF 原件并成功退出后，允许基于新证据归档该附件结论。
                 if exit_code == 0 and isinstance(command, str):
-                    for rel_path in dict.fromkeys(_ATTACHMENT_PATH_RE.findall(command)):
-                        if (matched := await self.resolve_attachment(rel_path)) is not None:
+                    candidates = (
+                        raw.rstrip(".,:;!?")
+                        for raw in _ATTACHMENT_PATH_RE.findall(command)
+                    )
+                    for rel_path in dict.fromkeys(candidates):
+                        if (matched := await resolve_attachment_cached(rel_path, self.resolve_attachment)) is not None:
                             mark_current_attachment_accessed(self.role, matched)
         return result

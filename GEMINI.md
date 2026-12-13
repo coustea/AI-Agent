@@ -11,7 +11,7 @@ An AI-powered learning platform leveraging DeepAgents / LangGraph multi-agent or
 ### Tech Stack
 - **Frontend**: React 19, TypeScript, Vite 7, Tailwind CSS, Vitest.
 - **Backend**: FastAPI (Python 3.13+), SQLModel (MySQL with `aiomysql`), LangChain, LangGraph, DeepAgents.
-- **AI/LLM**: OpenAI-compatible APIs (Spark, DeepSeek, llama.cpp, MiniMax, OpenAI) and standalone vision review models.
+- **AI/LLM**: OpenAI-compatible APIs (NVIDIA, DeepSeek, llama.cpp, MiniMax, OpenAI) and standalone vision review models.
 - **Tools**: Tavily web search, MCP (`@antv/mcp-server-chart`), Kokoro local TTS, HyperFrames video rendering, workspace document/attachment tools.
 
 ---

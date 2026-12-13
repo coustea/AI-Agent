@@ -60,8 +60,8 @@ def build_explorer_agent(
             exit_behavior="error",
         ),
         ToolTraceMiddleware("explorer", principal=run_ctx.principal),
-        ToolMediaMiddleware(run_ctx.principal.workspace_dir),
         ToolErrorMiddleware(on_error=format_tool_error),
+        ToolMediaMiddleware(run_ctx.principal.workspace_dir),
         WorkspaceFilesystemMiddleware(
             backend=backend,
             role="explorer",

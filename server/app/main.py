@@ -35,6 +35,7 @@ try:
         RunService,
     )
     from app.storage.files import InvalidUploadError
+    from app.storage.workspace import UnsafePathError
 except Exception as exc:
     log_exception(exc, "应用装配失败；原因：{}", error_reason(exc))
     logger.complete()
@@ -47,6 +48,7 @@ _CHAT_ERRORS = {
     EmptyQuestionError: 400,
     RegenerateUnavailableError: 400,
     InvalidUploadError: 400,
+    UnsafePathError: 400,
     chat_repo.ConversationNotFoundError: 404,
     chat_repo.AttachmentNotFoundError: 400,
 }
@@ -110,7 +112,6 @@ def create_app() -> FastAPI:
             await logger.complete()
 
     application = FastAPI(title=cfg.app_name, lifespan=_lifespan)
-    application.state.memory_root = mem_root
     application.state.run_service = run_service
     application.add_middleware(JWTAuthMiddleware)
     application.add_middleware(

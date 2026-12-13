@@ -38,7 +38,7 @@ def build_worker_agent(
     model: BaseChatModel,
     run_ctx: AgentRunContext,
 ) -> SubAgent:
-    """使用本轮共享上下文创建局部模块执行智能体。"""
+    """使用本轮共享上下文创建工作包执行智能体。"""
     cfg = run_ctx.cfg
     execution = cfg.agent.execution
     context = cfg.agent.context
@@ -80,8 +80,8 @@ def build_worker_agent(
             exit_behavior="error",
         ),
         ToolTraceMiddleware("worker", principal=run_ctx.principal),
-        ToolMediaMiddleware(run_ctx.principal.workspace_dir),
         ToolErrorMiddleware(on_error=format_tool_error),
+        ToolMediaMiddleware(run_ctx.principal.workspace_dir),
         WorkspaceFilesystemMiddleware(
             backend=worker_backend,
             role="worker",

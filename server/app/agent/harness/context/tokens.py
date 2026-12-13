@@ -23,6 +23,7 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 
 _TOOL_SCHEMA_TOKENS: dict[int, tuple[ref[BaseTool], int]] = {}
 TEXT_TOKEN_CACHE = "_text_token_estimate"
+IMAGE_CAPTION_FLAG = "image_caption"
 
 
 def estimate_tool_tokens(tool: BaseTool | dict[str, Any]) -> int:
@@ -91,23 +92,36 @@ def estimate_context(
     return breakdown
 
 
+def _text_sig(text: str, *, is_attachment: bool = False) -> list[Any]:
+    """提取单段文本的 O(1) 结构指纹（长度、首尾切片及附件标记），绝不扫描全文。"""
+    return [len(text), text[:16], text[-16:], is_attachment]
+
+
+def _is_attachment_text_block(block: dict[str, Any]) -> bool:
+    """判断文本块是否属于需计入 attachments 子项的附件正文（排除临时图片身份说明）。"""
+    extras = block.get("extras")
+    return isinstance(extras, dict) and bool(extras.get("attachment_id")) and not bool(extras.get(IMAGE_CAPTION_FLAG))
+
+
 def _content_sig(content: Any) -> list[Any]:
     """提取参与文本估值的正文 O(1) 结构指纹；忽略图片等零成本媒体块，绝不扫描正文或 Base64。"""
     if isinstance(content, str):
-        return [len(content)]
+        return [_text_sig(content)]
     if isinstance(content, list):
         sig: list[Any] = []
         for block in content:
             if isinstance(block, str):
-                sig.append(len(block))
+                sig.append(_text_sig(block))
             elif isinstance(block, dict):
                 kind = str(block.get("type", ""))
                 if kind in {"image", "image_url", "file", "audio", "video"}:
                     continue
                 if kind == "text":
-                    sig.append(len(str(block.get("text", ""))))
+                    sig.append(_text_sig(str(block.get("text") or ""), is_attachment=_is_attachment_text_block(block)))
                 else:
-                    sig.append([kind, len(block)])
+                    sig.append([kind, len(block), _is_attachment_text_block(block)])
+            else:
+                sig.append(_text_sig(str(block)))
         return sig
     return []
 
@@ -151,18 +165,20 @@ def estimate_message_tokens(message: BaseMessage) -> tuple[int, int]:
         for block in blocks:
             if isinstance(block, str):
                 text = block
+            elif not isinstance(block, dict):
+                text = str(block)
             elif block.get("type") in {"image", "image_url"}:
                 media += estimate_image_tokens(block)
                 continue
             elif block.get("type") in {"file", "audio", "video"}:
                 continue
             elif block.get("type") == "text":
-                text = block["text"]
+                text = str(block.get("text") or "")
             else:
                 text = json.dumps({k: v for k, v in block.items() if k != "extras"}, ensure_ascii=False)
             cost = estimate_text_tokens(text)
             content_tokens.append(cost)
-            if isinstance(block, dict) and (block.get("extras") or {}).get("attachment_id"):
+            if isinstance(block, dict) and _is_attachment_text_block(block):
                 attachments += cost
         cached = {
             **cached,

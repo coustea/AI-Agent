@@ -126,8 +126,8 @@ def build_tutor_agent(
             exit_behavior="error",
         ),
         ToolTraceMiddleware("tutor", principal=run_ctx.principal),
-        ToolMediaMiddleware(run_ctx.principal.workspace_dir),
         ToolErrorMiddleware(on_error=format_tool_error),
+        ToolMediaMiddleware(run_ctx.principal.workspace_dir),
         WorkspaceFilesystemMiddleware(
             backend=backend,
             role="tutor",
@@ -158,6 +158,7 @@ def build_tutor_agent(
             agent_name="tutor",
             source_id=cfg.agent.llm.source_id,
             resolve_attachment=run_ctx.resolve_attachment,
+            emit_response=True,
         ),
         ModelRefusalMiddleware(),
         ShellGuardMiddleware(),
@@ -176,14 +177,10 @@ def build_tutor_agent(
             SubAgentMiddleware(
                 backend=backend,
                 subagents=[explorer, worker],
-                task_description=(
-                    "启动子智能体，自主完成研究、分析、实现、生成或验证工作包。"
-                    "多个独立工作包可在同一响应中并行调用。"
-                    "description 中提供目标、必要背景与输入、预期结果及输出规模、约束和验收条件；"
-                    "涉及文件或技能时补充写入范围和技能路径。"
-                    "子智能体仅收到委派内容，完成后返回结果供 Tutor 整合。"
-                    "可用角色：\n{available_agents}"
-                ),
+                task_description=load_prompt(
+                    "middleware/subagent",
+                    variables=("available_agents",),
+                ).body,
                 private_state_keys=private_state_keys,
             ),
             *middleware,
@@ -262,6 +259,7 @@ class TutorAgent:
                 principal=principal,
                 cfg=cfg,
                 checkpoint_interval=checkpoint_interval,
+                root_agent=graph.name or "tutor",
             )) as outputs:
                 async for output in outputs:
                     yield output
@@ -271,6 +269,5 @@ class TutorAgent:
                 # 在返回给 RunService 释放会话占用前，确保本轮全部前台命令进程组已终止并回收。
                 await process_tracker.terminate_all()
             finally:
-                turn_state.encoded.clear()
-                turn_state.accessed_by_scope.clear()
+                turn_state.clear()
                 TURN_ATTACHMENT_STATE.reset(state_token)

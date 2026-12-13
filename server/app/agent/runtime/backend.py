@@ -31,8 +31,34 @@ WORKSPACE_PERMISSIONS = [
 def resolve_target(path: str, backend: CompositeBackend) -> Path:
     """通过当前角色的挂载表，将虚拟文件名解析到授权目录。"""
     routed, key = backend._get_backend_and_key(validate_path(path))
-    assert isinstance(routed, FilesystemBackend)
+    if not isinstance(routed, FilesystemBackend):
+        raise ValueError(f"路径未挂载到文件系统后端: {path}")
     return routed._resolve_path(key)
+
+
+async def _read_bounded_stream(
+    stream: asyncio.StreamReader | None,
+    limit: int,
+) -> tuple[bytes, bool]:
+    """增量读取子进程管道，超过上限后仅排空不缓存在内存中，防止大输出导致 OOM。"""
+    if stream is None:
+        return b"", False
+    chunks: list[bytes] = []
+    buffered = 0
+    truncated = False
+    while chunk := await stream.read(16384):
+        if buffered < limit:
+            remaining = limit - buffered
+            if len(chunk) > remaining:
+                chunks.append(chunk[:remaining])
+                buffered += remaining
+                truncated = True
+            else:
+                chunks.append(chunk)
+                buffered += len(chunk)
+        else:
+            truncated = True
+    return b"".join(chunks), truncated
 
 
 async def _drain_pipe(stream: asyncio.StreamReader | None) -> None:
@@ -213,8 +239,12 @@ class AsyncLocalShellBackend(LocalShellBackend):
             if self._process_tracker is not None:
                 self._process_tracker.register(proc)
             try:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    proc.communicate(),
+                (stdout_bytes, stdout_truncated), (stderr_bytes, stderr_truncated), _ = await asyncio.wait_for(
+                    asyncio.gather(
+                        _read_bounded_stream(proc.stdout, self._max_output_bytes),
+                        _read_bounded_stream(proc.stderr, self._max_output_bytes),
+                        proc.wait(),
+                    ),
                     timeout=effective_timeout,
                 )
             except TimeoutError:
@@ -239,12 +269,13 @@ class AsyncLocalShellBackend(LocalShellBackend):
                     output_parts.extend(f"[stderr] {line}" for line in stderr_text.split("\n"))
 
             output = "\n".join(output_parts) if output_parts else "<no output>"
-            truncated = False
+            truncated = stdout_truncated or stderr_truncated
             output_bytes = output.encode("utf-8")
             if len(output_bytes) > self._max_output_bytes:
                 output = output_bytes[: self._max_output_bytes].decode("utf-8", errors="ignore")
-                output += f"\n\n... Output truncated at {self._max_output_bytes} bytes."
                 truncated = True
+            if truncated:
+                output += f"\n\n... Output truncated at {self._max_output_bytes} bytes."
 
             returncode = proc.returncode or 0
             if returncode != 0:

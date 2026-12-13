@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import binascii
 import mimetypes
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -11,6 +12,7 @@ from uuid import uuid4
 
 from langchain.agents.middleware.types import AgentMiddleware, ToolCallRequest
 from langchain_core.messages import BaseMessage, ToolMessage, convert_to_messages
+from langchain_core.tools import ToolException
 from langgraph.types import Command
 
 from app.agent.harness.context.images import CONTENT_REFERENCE, image_block
@@ -32,9 +34,15 @@ async def store_tool_media[MessageT: BaseMessage](
             kind = block.get("type")
             if kind == "image_url":
                 kind = "image"
-                source = block["image_url"]["url"]
+                raw_url = block.get("image_url")
+                if isinstance(raw_url, dict):
+                    source = str(raw_url.get("url") or "")
+                elif isinstance(raw_url, str):
+                    source = raw_url
+                else:
+                    raise ToolException("工具返回的 image_url 媒体块缺少有效地址")
             elif kind in {"image", "file"}:
-                source = block.get("url", "")
+                source = str(block.get("url") or "")
             else:
                 blocks.append(block)
                 continue
@@ -46,19 +54,29 @@ async def store_tool_media[MessageT: BaseMessage](
                 # 原件引用已可直接保存；只有供应商文件 ID 的块由模型适配层处理。
                 blocks.append(block)
                 continue
-            mime = block.get("mime_type") or "application/octet-stream"
+            mime = str(block.get("mime_type") or "application/octet-stream").split(";", 1)[0].strip()
+            mime = mime or "application/octet-stream"
             if source.startswith("data:"):
+                if "," not in source:
+                    raise ToolException("工具内联媒体缺少数据分隔符")
                 header, encoded = source.split(",", 1)
                 if not header.endswith(";base64"):
-                    raise ValueError("工具内联媒体必须采用 base64 编码")
-                mime = header[5:-7]
+                    raise ToolException("工具内联媒体必须采用 base64 编码")
+                parsed_mime = header[5:-7].split(";", 1)[0].strip()
+                mime = parsed_mime or "application/octet-stream"
             if encoded is None:
                 stored = url = source
             else:
+                if not isinstance(encoded, str):
+                    raise ToolException("工具内联媒体 base64 字段必须为字符串")
+                try:
+                    raw_bytes = base64.b64decode(encoded)
+                except (ValueError, binascii.Error) as exc:
+                    raise ToolException("工具内联媒体 base64 解码失败") from exc
                 extension = mimetypes.guess_extension(mime) or ".bin"
                 stored = f".temp/tool-media/{uuid4().hex}{extension}"
                 await asyncio.to_thread(
-                    write_atomic, safe_join(workspace_dir, stored), base64.b64decode(encoded),
+                    write_atomic, safe_join(workspace_dir, stored), raw_bytes,
                 )
                 url = "/" + stored
             ref = {"stored": stored, "filename": Path(stored).name,
