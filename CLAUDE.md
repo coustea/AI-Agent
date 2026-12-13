@@ -46,11 +46,10 @@ uv run --no-sync pytest -x             # stop on first failure
 
 ### System-level dependencies (install before starting the service)
 
-Agent-generated artifacts (PPT, DOCX, XLSX, PDF, video, audio, TTS) call system commands directly. Install per OS from `script/` (macOS Homebrew / Debian apt) before launching:
+Agent-generated artifacts (PPT, DOCX, XLSX, PDF, video, audio, TTS) call system commands directly. Install per OS from `script/` (macOS Homebrew / Ubuntu apt) before launching:
 
 ```bash
-bash script/install_system_deps.sh        # macOS (Homebrew)
-sudo bash script/install_system_deps.sh   # Debian / Ubuntu
+bash script/install_system_deps.sh        # macOS / Ubuntu (do not run with sudo; it elevates per package)
 ```
 
 Key commands: `ffmpeg`, `ffprobe`, `soffice` (LibreOffice), `pdftoppm`, `pdftotext`, `qpdf`, `pandoc`, `zip`, `curl`. macOS `soffice` is not on default `PATH` — add `/Applications/LibreOffice.app/Contents/MacOS` to `PATH`.

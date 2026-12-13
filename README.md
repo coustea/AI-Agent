@@ -147,7 +147,7 @@ flowchart TB
 │   ├── docker-compose.yml      # MySQL 8.4 本地开发容器编排
 │   └── pyproject.toml          # 后端 Python 依赖与 Pytest 配置
 ├── script/
-│   └── install_system_deps.sh  # macOS / Debian / Ubuntu / Fedora 外部依赖一键安装脚本
+│   └── install_system_deps.sh  # macOS / Ubuntu 外部依赖一键安装脚本
 ├── vite.config.ts              # Vite 开发代理（/api、/healthz、/readyz -> :9999）与构建配置
 ├── package.json                # 前端依赖与脚本
 └── AGENTS.md                   # 项目架构约束与开发规范
@@ -159,7 +159,7 @@ flowchart TB
 
 ### 1. 环境准备
 
-部署前请确认本机已具备以下基础环境（支持 macOS 及 Ubuntu / Debian / Fedora）：
+部署前请确认本机已具备以下基础环境（支持 macOS 及 Ubuntu 22.04+）：
 
 | 依赖 | 版本要求 | 说明 |
 | :--- | :--- | :--- |

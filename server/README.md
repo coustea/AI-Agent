@@ -85,7 +85,7 @@ Agent 的任务是生成产物，而不是安装环境。技能脚本在缺少�
 
 ## 2. 一键安装脚本
 
-在仓库根目录运行统一安装脚本，支持 macOS、Debian/Ubuntu、Fedora：
+在仓库根目录运行统一安装脚本，支持 macOS（Homebrew）与 Ubuntu 22.04+（APT）：
 
 ```bash
 bash script/install_system_deps.sh
@@ -101,7 +101,7 @@ bash script/install_system_deps.sh
 
 下表只列 Agent 直接调用的系统命令；运行时由 `uv` / `npm` 管理的包见后文。
 
-| 能力 | 系统命令 | macOS（Homebrew） | Debian / Ubuntu |
+| 能力 | 系统命令 | macOS（Homebrew） | Ubuntu |
 |------|----------|-------------------|-----------------|
 | 音视频转码与校验 | `ffmpeg`、`ffprobe` | `brew install ffmpeg` | `apt install ffmpeg` |
 | Office 转 PDF / 公式重算 | `soffice` | `brew install --cask libreoffice` | `apt install libreoffice` |
