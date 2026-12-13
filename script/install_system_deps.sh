@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mentorly 外部依赖：macOS / Ubuntu / Debian / Fedora，Bash 3.2+。
+# Mentorly 外部依赖：macOS（Homebrew）/ Ubuntu 22.04+（APT），Bash 3.2+。
 # 直接运行；已有可用依赖跳过，不修改网络配置。
 set -euo pipefail
 
@@ -53,7 +53,8 @@ use_brew() {
 }
 install_brew() {
   has_cmd curl || return 1
-  # 官方安装器可能需要管理员权限与 Xcode Command Line Tools。
+  # 官方安装器需要管理员权限与 Xcode Command Line Tools；非交互模式不会提示密码，先缓存 sudo 凭据。
+  sudo -v || return 1
   local installer
   installer="$(mktemp)" || return 1
   if ! curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh -o "$installer"; then rm -f "$installer"; return 1; fi
@@ -73,9 +74,10 @@ setup_platform() {
       has_cmd brew || return 1
       PM=brew ;;
     Linux)
-      if has_cmd apt-get; then PM=apt
-      elif has_cmd dnf; then PM=dnf
-      else echo '仅支持 APT 或 DNF 系列 Linux。' >&2; return 1; fi ;;
+      has_cmd apt-get || { echo '仅支持 Ubuntu（APT）。' >&2; return 1; }
+      # 容器内 root 可直接运行；sudo 运行会把 uv/Node/venv 装到 root 名下。
+      [[ -z "${SUDO_USER:-}" ]] || { echo 'Ubuntu 请勿使用 sudo 运行整个脚本。' >&2; return 1; }
+      PM=apt ;;
     *) echo "不支持的系统：$OS" >&2; return 1 ;;
   esac
 }
@@ -89,7 +91,6 @@ install_package() {
         APT_UPDATED=1
       fi
       as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@" ;;
-    dnf) as_root dnf install -y "$@" ;;
   esac
 }
 
@@ -97,7 +98,6 @@ package_ready() {
   case "$PM" in
     brew) brew list --versions "$1" | grep -q . ;;
     apt) [[ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)" == 'install ok installed' ]] ;;
-    dnf) rpm -q "$1" ;;
   esac
 }
 
@@ -111,15 +111,6 @@ commands_ready() {
 install_tool() { install_package "$1"; }
 tool() { ensure "$1" commands_ready install_tool "$@"; }
 library() { ensure "$1" package_ready install_package "$1"; }
-
-linux_cjk_ready() {
-  package_ready google-noto-sans-cjk-fonts ||
-    package_ready google-noto-sans-cjk-vf-fonts ||
-    package_ready google-noto-sans-cjk-ttc-fonts
-}
-install_fedora_cjk() {
-  install_package google-noto-sans-cjk-fonts || install_package google-noto-sans-cjk-vf-fonts || install_package google-noto-sans-cjk-ttc-fonts
-}
 
 cairo_library_ready() {
   local prefix
@@ -171,20 +162,9 @@ system_deps() {
       tool pkg-config pkg-config; tool fontconfig fc-cache
       tool tesseract-ocr tesseract
       library tesseract-ocr-chi-sim; library tesseract-ocr-eng
+      ocr_ready || fail 'OCR 中英文语言包不可用'
       tool imagemagick convert; tool antiword antiword ;;
-    dnf)
-      library ca-certificates; tool xz xz
-      tool ffmpeg-free ffmpeg ffprobe
-      tool poppler-utils pdftoppm pdftotext
-      tool libreoffice soffice
-      ensure 'Noto CJK 字体' linux_cjk_ready install_fedora_cjk
-      library cairo; library libffi-devel; library libsndfile
-      tool pkgconf-pkg-config pkg-config; tool fontconfig fc-cache
-      tool tesseract tesseract
-      library tesseract-langpack-chi_sim; library tesseract-langpack-eng
-      tool ImageMagick convert; tool antiword antiword ;;
   esac
-  if ! ocr_ready; then fail 'OCR 中英文语言包不可用'; fi
 }
 
 install_uv() {
@@ -290,11 +270,9 @@ PY
 }
 install_chromium() {
   [[ -x "$PYTHON" ]] || return 1
-  if [[ "$OS" == Linux && "$PM" == apt ]]; then
+  if [[ "$PM" == apt ]]; then
     # Playwright 官方系统依赖安装；仅在 Chromium 启动失败时执行。
     DEBIAN_FRONTEND=noninteractive "$PYTHON" -m playwright install-deps chromium || return 1
-  elif [[ "$OS" == Linux && "$PM" == dnf ]]; then
-    install_package nss nspr atk at-spi2-core cups-libs libdrm libX11 libXcomposite libXdamage libXext libXfixes libXrandr libxcb mesa-libgbm pango alsa-lib gtk3 libxkbcommon || return 1
   fi
   "$PYTHON" -m playwright install chromium
 }
