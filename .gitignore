@@ -4,6 +4,9 @@
 /main
 *.exe
 
+# 本地供应商配置（含上游密钥）
+/provider.json
+
 # 日志
 *.log
 /logs/

@@ -65,10 +65,16 @@ cd model-gate
 
 ### 2. 准备配置
 
-仓库包含 `config.yaml` 与 `provider.json`，启动前至少修改以下内容：
+仓库包含 `config.yaml` 与 `provider.example.json`。先复制示例生成含密钥的本地配置：
+
+```bash
+cp provider.example.json provider.json
+```
+
+启动前至少修改以下内容：
 
 - `config.yaml`：替换 `app.api_key.admin_key` 和 `app.api_key.secret`。
-- `provider.json`：替换供应商 `base_url` 和 `api_key`，或参考 [provider.example.json](provider.example.json) 重新创建。
+- `provider.json`：填入供应商 `base_url` 和 `api_key`；该文件已被 `.gitignore` 忽略，不会提交。
 
 网关从**当前工作目录**读取这两个文件，因此请在项目根目录启动，或确保运行目录中存在它们。
 
@@ -198,7 +204,7 @@ curl -sS -N http://127.0.0.1:9090/v1/chat/completions \
 
 ### provider.json
 
-`provider.json` 是一个以供应商名称为键的 JSON 对象：
+`provider.json` 不纳入版本控制，运行前从 [provider.example.json](provider.example.json) 复制并填写真实密钥。它是一个以供应商名称为键的 JSON 对象：
 
 ```json
 {
@@ -532,8 +538,7 @@ export GIN_MODE=release
 .
 ├── cmd/server/main.go          启动入口：配置、日志、Redis、服务与路由装配
 ├── config.yaml                 网关运行配置
-├── provider.json               供应商地址与上游密钥
-├── provider.example.json       供应商配置示例
+├── provider.example.json       供应商配置示例（复制为 provider.json 后填写）
 ├── internal/
 │   ├── config/                 配置加载、严格解码与校验
 │   ├── database/               Redis 客户端与启动连通性检查
@@ -547,6 +552,8 @@ export GIN_MODE=release
 ├── go.mod
 └── go.sum
 ```
+
+`provider.json` 含上游密钥，已加入 `.gitignore`，仅保留在本地运行目录。
 
 ## 开发与测试
 
