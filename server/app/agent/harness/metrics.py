@@ -9,8 +9,8 @@ from loguru import logger
 FINAL_INPUT_ESTIMATE: ContextVar[tuple[dict[str, int], dict[str, int]] | None] = ContextVar("final_input_estimate", default=None)
 
 
-def _publish(event: dict[str, Any]) -> None:
-    """图内发送指标；单独调用工具时仅保留同一条模型日志。"""
+def publish_event(event: dict[str, Any]) -> None:
+    """在 LangGraph 流环境内发送自定义事件；独立执行或单测无流时静默忽略。"""
     try:
         writer = get_stream_writer()
     except (KeyError, RuntimeError):
@@ -49,7 +49,7 @@ def emit_context_metrics(
     if details:
         # 附件文本是子项，已包含在所属消息分类中，不重复计入总量。
         payload["context_subsets"] = details
-    _publish(payload)
+    publish_event(payload)
 
 
 def emit_usage_metrics(
@@ -67,7 +67,7 @@ def emit_usage_metrics(
         usage.get("input_tokens"),
         usage.get("output_tokens"),
     )
-    _publish({
+    publish_event({
         "type": "usage",
         "agent": agent_name,
         "call_id": call_id,
@@ -90,7 +90,7 @@ def emit_attachment_analysis(
     ids = tuple(dict.fromkeys(aid for aid in attachment_ids if isinstance(aid, str) and aid))
     if not ids:
         return
-    _publish({
+    publish_event({
         "type": "attachment_analysis",
         "attachment_ids": list(ids),
         "source": source,
@@ -99,4 +99,14 @@ def emit_attachment_analysis(
         "prompt": prompt,
         "result_text": result_text,
         "tool_call_id": tool_call_id,
+    })
+
+
+def emit_model_response(*, call_id: str, text: str, reasoning: str) -> None:
+    """上报完整校验与标注剥离后的模型回答及思考文本，用于流式分片最终对账。"""
+    publish_event({
+        "type": "model_response",
+        "call_id": call_id,
+        "text": text,
+        "reasoning": reasoning,
     })

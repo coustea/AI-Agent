@@ -287,7 +287,12 @@ async def test_immediate_cancel_and_shutdown_release_queued_run(
         conv = await repo.create_conversation(session, "u")
         await session.commit()
         run = await service.start_run(session, user_id="u", conversation_id=conv.id, payload=SendRunReq(action="send", content=[{"type": "text", "text": "测试"}]))
-        assert (await service.cancel_run("u", run.id)).active_key is None
+        cancelled = await service.cancel_run("u", run.id)
+        assert cancelled.status == "cancelled"
+        assert not hasattr(cancelled, "active_key")
+        async with AsyncSession(test_engine) as saved_session:
+            row = await saved_session.get(AgentRun, run.id)
+            assert row is not None and row.active_key is None
         from app.models import Message
         async with AsyncSession(test_engine) as saved_session:
             questions = (await saved_session.exec(select(Message).where(Message.conversation_id == conv.id, Message.role == "user"))).all()
@@ -799,7 +804,10 @@ async def test_shell_parent_exits_early_orphan_child_reaped_and_other_session_un
 
         stopped = await client.post(f"/api/v1/runs/{run_a['id']}/cancel", headers=headers)
         assert stopped.json()["data"]["status"] == "cancelled"
-        assert stopped.json()["data"]["active_key"] is None
+        assert "active_key" not in stopped.json()["data"]
+        async with AsyncSession(test_engine) as saved_session:
+            row_a = await saved_session.get(AgentRun, run_a["id"])
+            assert row_a is not None and row_a.active_key is None
         with pytest.raises(ProcessLookupError):
             os.kill(child_pid_cancel, 0)
 
@@ -880,7 +888,10 @@ async def test_cancel_during_event_or_checkpoint_write_preserves_valid_text_and_
             assert any(e.name == "message" and e.data.get("text") == "已送达客户端的正文" for e in ev_rows)
         cancelled = await client.post(f"/api/v1/runs/{run['id']}/cancel", headers=headers)
         assert cancelled.json()["data"]["status"] == "cancelled"
-        assert cancelled.json()["data"]["active_key"] is None
+        assert "active_key" not in cancelled.json()["data"]
+        async with AsyncSession(test_engine) as saved_session:
+            row_run = await saved_session.get(AgentRun, run["id"])
+            assert row_run is not None and row_run.active_key is None
         msgs = (await client.get(f"/api/v1/conversations/{conv}/messages", headers=headers)).json()["data"]
         assert msgs[-1]["role"] == "assistant"
         assert msgs[-1]["status"] == "cancelled"
@@ -935,7 +946,10 @@ async def test_cancel_during_event_or_checkpoint_write_preserves_valid_text_and_
         await asyncio.wait_for(cp_paused.wait(), timeout=5.0)
         cancelled = await client.post(f"/api/v1/runs/{run['id']}/cancel", headers=headers)
         assert cancelled.json()["data"]["status"] == "cancelled"
-        assert cancelled.json()["data"]["active_key"] is None
+        assert "active_key" not in cancelled.json()["data"]
+        async with AsyncSession(test_engine) as saved_session:
+            row_run = await saved_session.get(AgentRun, run["id"])
+            assert row_run is not None and row_run.active_key is None
         msgs = (await client.get(f"/api/v1/conversations/{conv}/messages", headers=headers)).json()["data"]
         assert msgs[-1]["content"] == [{"type": "text", "text": "检查点前有效正文"}]
         async with AsyncSession(test_engine, expire_on_commit=False) as session:
@@ -996,7 +1010,10 @@ async def test_cancel_during_event_or_checkpoint_write_preserves_valid_text_and_
         await asyncio.wait_for(reset_paused.wait(), timeout=5.0)
         cancelled = await client.post(f"/api/v1/runs/{run['id']}/cancel", headers=headers)
         assert cancelled.json()["data"]["status"] == "cancelled"
-        assert cancelled.json()["data"]["active_key"] is None
+        assert "active_key" not in cancelled.json()["data"]
+        async with AsyncSession(test_engine) as saved_session:
+            row_run = await saved_session.get(AgentRun, run["id"])
+            assert row_run is not None and row_run.active_key is None
         msgs = (await client.get(f"/api/v1/conversations/{conv}/messages", headers=headers)).json()["data"]
         assert msgs[-1]["content"] == [{"type": "text", "text": "新分片有效正文"}]
         assert "旧分片脏文本" not in msgs[-1]["content"][0]["text"]

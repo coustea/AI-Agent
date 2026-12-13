@@ -12,7 +12,12 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.database import utcnow
 from app.models import LearnerProfile
-from app.schemas.profile import LearnerProfileResp, LearnerProfileUpdateReq
+from app.schemas.profile import (
+    LearnerProfileResp,
+    LearnerProfileUpdateReq,
+    LearningStyle,
+    ProficiencyLevel,
+)
 from app.storage.workspace import path_lock, safe_join, write_atomic
 
 _MEMORY_START = "<!-- AGENT_MEMORY_START -->"
@@ -97,18 +102,34 @@ def extract_memory_notes(content: str) -> str | None:
     return None
 
 
+def _normalize_level(value: str) -> ProficiencyLevel:
+    """将数据库存储的熟练度归一化为合法枚举字面量。"""
+    if value == "beginner":
+        return "beginner"
+    if value == "advanced":
+        return "advanced"
+    return "intermediate"
+
+
+def _normalize_style(value: str) -> LearningStyle:
+    """将数据库存储的教学风格归一化为合法枚举字面量。"""
+    if value == "code_first":
+        return "code_first"
+    if value == "theory_first":
+        return "theory_first"
+    if value == "socratic":
+        return "socratic"
+    return "example_driven"
+
+
 def _to_resp(profile: LearnerProfile) -> LearnerProfileResp:
     """将 LearnerProfile 记录转换为响应 DTO。"""
-    level = (
-        profile.proficiency_level if profile.proficiency_level in _LEVEL_LABELS else "intermediate"
-    )
-    style = profile.learning_style if profile.learning_style in _STYLE_LABELS else "example_driven"
     return LearnerProfileResp(
         user_id=profile.user_id,
         background=profile.background,
         learning_goal=profile.learning_goal,
-        proficiency_level=level,  # type: ignore[arg-type]
-        learning_style=style,  # type: ignore[arg-type]
+        proficiency_level=_normalize_level(profile.proficiency_level),
+        learning_style=_normalize_style(profile.learning_style),
         preferred_languages=list(profile.preferred_languages or []),
         weak_points=list(profile.weak_points or []),
         memory_notes=profile.memory_notes,

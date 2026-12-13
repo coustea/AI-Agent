@@ -19,6 +19,7 @@ from app.agent.harness.context.images import (
     encode_image,
     image_source,
     mark_current_attachment_accessed,
+    resolve_attachment_cached,
 )
 from app.agent.harness.context.messages import extract_message_text
 from app.agent.harness.context.tokens import estimate_context
@@ -60,12 +61,12 @@ async def _match_sent_attachment(
     if resolve_attachment is None or payload.startswith(("http://", "https://")):
         return None
     path = resolve_target(payload, backend)
-    workspace_dir = backend.default.cwd.resolve()
+    workspace_dir = resolve_target("/", backend).resolve()
     if path.is_relative_to(workspace_dir):
         relative = path.relative_to(workspace_dir).as_posix()
-        if (matched := await resolve_attachment(relative)) is not None:
+        if (matched := await resolve_attachment_cached(relative, resolve_attachment)) is not None:
             return matched
-    return await resolve_attachment(payload.lstrip("/"))
+    return await resolve_attachment_cached(payload.lstrip("/"), resolve_attachment)
 
 
 def build_review_tool(

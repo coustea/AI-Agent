@@ -954,8 +954,8 @@ async def test_production_stack_uses_official_context_order(
         expected = [
             "ModelCallLimitMiddleware",
             "ToolTraceMiddleware",
-            "ToolMediaMiddleware",
             "ToolErrorMiddleware",
+            "ToolMediaMiddleware",
             "WorkspaceFilesystemMiddleware",
             "UnsupportedContentMiddleware",
             "ToolHistoryMiddleware",

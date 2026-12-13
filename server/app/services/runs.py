@@ -41,7 +41,7 @@ from app.core.database import session_scope, utcnow
 from app.core.logger import error_reason, log_exception
 from app.models import AgentRun, Attachment, Message, RunEvent
 from app.repositories import chat as repo
-from app.schemas.chat import RegenerateRunReq, SendRunReq
+from app.schemas.chat import RegenerateRunReq, RunResp, SendRunReq
 from app.services import attachments as attachments_service
 from app.services import profile as profile_service
 from app.services.inputs import build_user_message
@@ -120,13 +120,9 @@ def _run_status_payload(run: AgentRun, *, title: str | None = None) -> dict[str,
     return payload
 
 
-def _extract_attachment_ids(content: list[dict[str, Any]]) -> list[str]:
-    """按首次出现顺序提取消息块中的附件 ID。"""
-    return list(dict.fromkeys(
-        block["attachment_id"]
-        for block in content
-        if isinstance(block, dict) and block.get("type") in {"image", "file"}
-    ))
+def to_run_resp(run: AgentRun) -> RunResp:
+    """将 AgentRun ORM 实体转换为隐藏内部锁字段的对外响应 DTO。"""
+    return RunResp.model_validate(run, from_attributes=True)
 
 
 def _push_user_queue(queue: asyncio.Queue[dict[str, Any]], payload: dict[str, Any]) -> None:
@@ -200,7 +196,7 @@ class RunService:
         user_id: str,
         conversation_id: str,
         payload: SendRunReq | RegenerateRunReq,
-    ) -> AgentRun:
+    ) -> RunResp:
         """校验用户与会话归属、保存本轮提问、登记运行记录并仅传 run_id 启动后台任务。"""
         if self._closing or not self._agent.enabled:
             raise AgentUnavailableError("对话能力未启用")
@@ -219,7 +215,7 @@ class RunService:
         else:
             content = [block.model_dump() for block in payload.content]
 
-        attachment_ids = _extract_attachment_ids(content)
+        attachment_ids = repo.extract_attachment_ids(content)
         question = extract_message_text(content)
         if not question.strip() and not attachment_ids:
             raise EmptyQuestionError("问题内容或附件至少提供一项")
@@ -295,7 +291,7 @@ class RunService:
 
         task.add_done_callback(release)
         self._publish_user_event(user_id, _run_status_payload(run, title=conversation.title))
-        return run
+        return to_run_resp(run)
 
     async def execute_run(self, run_id: str) -> None:
         """加载运行、构建输入、调用 Tutor、消费事件与检查点并原子收尾。"""
@@ -332,10 +328,13 @@ class RunService:
                 loaded.regenerate,
             )
 
-            if sys.platform == "darwin":
-                idle_sleep_guard = await asyncio.create_subprocess_exec(
-                    "/usr/bin/caffeinate", "-i", "-w", str(os.getpid()),
-                )
+            if sys.platform == "darwin" and Path("/usr/bin/caffeinate").is_file():
+                try:
+                    idle_sleep_guard = await asyncio.create_subprocess_exec(
+                        "/usr/bin/caffeinate", "-i", "-w", str(os.getpid()),
+                    )
+                except OSError as exc:
+                    run_log.warning("无法启动 caffeinate 防休眠进程，将继续运行：{}", exc)
             last_flush = await self._record_event(
                 pending,
                 run_id,
@@ -379,7 +378,17 @@ class RunService:
                 prepare_ms, len(messages), len(loaded.current_attachments),
             )
 
-            async def find_attachments(**kwargs: Any) -> AttachmentQueryResult:
+            async def find_attachments(
+                *,
+                query: str = "",
+                kind: str = "all",
+                attachment_id: str = "",
+                position: int | None = None,
+                message_position: int | None = None,
+                include_analyses: bool = False,
+                limit: int = 10,
+                analyses_limit: int = 5,
+            ) -> AttachmentQueryResult:
                 """在独立短事务中按会话与当前提问边界查询历史已发送附件。"""
                 async with session_scope() as session:
                     return await attachments_service.query_conversation_attachments(
@@ -387,7 +396,14 @@ class RunService:
                         user_id=loaded.user_id,
                         conversation_id=loaded.conversation_id,
                         max_user_message_id=loaded.user_message_id,
-                        **kwargs,
+                        query=query,
+                        kind=kind,
+                        attachment_id=attachment_id,
+                        position=position,
+                        message_position=message_position,
+                        include_analyses=include_analyses,
+                        limit=limit,
+                        analyses_limit=analyses_limit,
                     )
 
             # 仅用当前轮附件预热内存缓存；历史附件按需走单次索引点查，纯文本轮次零预加载。
@@ -561,7 +577,7 @@ class RunService:
             if user_message is None:
                 raise ValueError("运行关联的用户提问不存在")
 
-            attachment_ids = _extract_attachment_ids(user_message.content)
+            attachment_ids = repo.extract_attachment_ids(user_message.content)
             current_attachments = {
                 attachment.id: attachment
                 for attachment in await repo.find_attachments(session, run.conversation_id, attachment_ids)
@@ -810,7 +826,7 @@ class RunService:
             ])
 
         try:
-            current_stat = loaded.memory_path.stat()
+            current_stat = await asyncio.to_thread(loaded.memory_path.stat)
             if (current_stat.st_ino, current_stat.st_mtime_ns, current_stat.st_size) != (
                 loaded.memory_before.st_ino,
                 loaded.memory_before.st_mtime_ns,
@@ -833,26 +849,33 @@ class RunService:
             outcome.total_tokens, outcome.cached_tokens, len(outcome.analyses),
         )
 
-    async def get_run(self, user_id: str, run_id: str) -> AgentRun:
+    async def get_run(self, user_id: str, run_id: str) -> RunResp:
         """只允许读取当前用户未删除会话的运行。"""
         async with session_scope() as session:
             run = await session.get(AgentRun, run_id)
             if run is None or run.user_id != user_id:
                 raise repo.ConversationNotFoundError("运行不存在")
             await repo.assert_conversation_access(session, run.conversation_id, user_id)
-            return run
+            return to_run_resp(run)
 
-    async def cancel_run(self, user_id: str, run_id: str) -> AgentRun:
+    async def cancel_run(self, user_id: str, run_id: str) -> RunResp:
         """验证归属并等待取消清理（含前台命令回收），已经结束的运行直接返回原有终态。"""
-        run = await self.get_run(user_id, run_id)
-        if run.active_key is None:
-            return run
+        async with session_scope() as session:
+            run = await session.get(AgentRun, run_id)
+            if run is None or run.user_id != user_id:
+                raise repo.ConversationNotFoundError("运行不存在")
+            await repo.assert_conversation_access(session, run.conversation_id, user_id)
+            if run.active_key is None:
+                return to_run_resp(run)
         task = self._tasks.get(run_id)
         if task is not None:
             if not task.done() and not task.cancelling():
                 task.cancel()
             await asyncio.shield(asyncio.gather(task, return_exceptions=True))
-        return await self.finish_run(run_id, STATUS_CANCELLED, "任务已停止")
+        finished = await self.finish_run(run_id, STATUS_CANCELLED, "任务已停止")
+        if finished is None:
+            raise repo.ConversationNotFoundError("运行不存在")
+        return to_run_resp(finished)
 
     async def finish_run(
         self,
@@ -879,11 +902,11 @@ class RunService:
         return run
 
     async def events(
-        self, run: AgentRun, after: int,
+        self, run: RunResp | AgentRun, after: int,
     ) -> AsyncGenerator[tuple[int, str, dict[str, Any]], None]:
         """为已验证归属的运行补发游标之后的事件，事件提交后即时唤醒且不影响后台任务。"""
         run_id = run.id
-        current_run: AgentRun | None = run
+        current_run: AgentRun | None = None
         try:
             while True:
                 # 在查库前锁定本轮唤醒信号，避免查询与等待之间漏掉并发写入通知。

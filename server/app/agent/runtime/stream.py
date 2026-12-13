@@ -13,6 +13,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, Tool
 from langgraph.graph.state import CompiledStateGraph
 
 from app.agent.harness.context.messages import (
+    ANALYSIS_OPEN_TAG,
     build_snapshot,
     extract_message_text,
     extract_reasoning_text,
@@ -24,6 +25,8 @@ from app.agent.runtime.contracts import (
     STATUS_COMPLETED,
     STATUS_FAILED,
     AgentOutput,
+    AnalysisScope,
+    AnalysisSource,
     AttachmentAnalysisDraft,
     ChatPrincipal,
     ContextSnapshot,
@@ -35,10 +38,8 @@ from app.agent.runtime.contracts import (
 from app.agent.runtime.errors import format_run_error
 from app.core.config import AppSettings
 
-_ANALYSIS_OPEN_TAG = "<attachment_analyses>"
 
-
-def cached_tokens(usage: dict[str, object]) -> int:
+def cached_tokens(usage: dict[str, Any]) -> int:
     """读取供应商返回的提示缓存命中量。"""
     details = usage.get("input_token_details")
     if not isinstance(details, dict):
@@ -60,14 +61,15 @@ def _merge_analysis(
     if not isinstance(raw_ids, list):
         return
     ids = tuple(dict.fromkeys(aid for aid in raw_ids if isinstance(aid, str) and aid))
-    source = payload.get("source")
+    raw_source = payload.get("source")
+    if not ids or raw_source not in {"review", "model"}:
+        return
+    source: AnalysisSource = "review" if raw_source == "review" else "model"
     agent = str(payload.get("agent") or "tutor")
-    scope = "multi" if len(ids) > 1 else "single"
+    scope: AnalysisScope = "multi" if len(ids) > 1 else "single"
     prompt = str(payload.get("prompt") or "")
     result_text = payload.get("result_text")
     tool_call_id = payload.get("tool_call_id")
-    if not ids or source not in {"review", "model"}:
-        return
     draft = AttachmentAnalysisDraft(
         attachment_ids=ids,
         source=source,
@@ -90,9 +92,9 @@ def _merge_analysis(
 
 def _split_trailing_tag_prefix(text: str) -> tuple[str, str]:
     """拆分末尾可能是结构化分析起始标签的前缀，其余正文立即流式发出。"""
-    max_prefix = min(len(text), len(_ANALYSIS_OPEN_TAG) - 1)
+    max_prefix = min(len(text), len(ANALYSIS_OPEN_TAG) - 1)
     for length in range(max_prefix, 0, -1):
-        if text.endswith(_ANALYSIS_OPEN_TAG[:length]):
+        if text.endswith(ANALYSIS_OPEN_TAG[:length]):
             return text[:-length], text[-length:]
     return text, ""
 
@@ -124,12 +126,13 @@ def join_message_segments(segments: list[tuple[str | None, str]]) -> str:
 
 
 async def stream_graph(
-    graph: CompiledStateGraph,
+    graph: CompiledStateGraph[Any, Any],
     messages: list[BaseMessage],
     *,
     principal: ChatPrincipal,
     cfg: AppSettings,
     checkpoint_interval: float | None = 0.0,
+    root_agent: str = "tutor",
 ) -> AsyncIterator[AgentOutput]:
     """消费图流并返回唯一输出序列：StreamEvent、RunCheckpoint 与单次 RunOutcome。
 
@@ -286,7 +289,7 @@ async def stream_graph(
                         flush_thinking()
                         combined = pending_tag + text
                         pending_tag = ""
-                        tag_pos = combined.find(_ANALYSIS_OPEN_TAG)
+                        tag_pos = combined.find(ANALYSIS_OPEN_TAG)
                         if tag_pos >= 0:
                             emit_part = combined[:tag_pos]
                             suppressing_tag = True
@@ -337,7 +340,7 @@ async def stream_graph(
                         else:
                             active_tools.discard(call_id)
 
-                    if not namespace and payload.get("agent") == "tutor" and phase == "model":
+                    if not namespace and payload.get("agent") == root_agent and phase == "model":
                         if state == "running" and payload.get("elapsed_ms") == 0:
                             call_text = ""
                             pending_tag = ""
@@ -370,7 +373,7 @@ async def stream_graph(
                     totals = model_usage.setdefault(agent, {})
                     totals["calls"] = totals.get("calls", 0) + 1
                     model_calls += 1
-                    if not namespace and agent == "tutor":
+                    if not namespace and agent == root_agent:
                         request_tokens = payload["context_tokens"]
                         request_breakdown = payload["context_breakdown"]
                         yield StreamEvent("context", {**payload, "context_window": context_window})

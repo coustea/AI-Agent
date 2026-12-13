@@ -39,6 +39,7 @@ from app.agent.harness.context.messages import compact_tool_args, extract_messag
 from app.agent.harness.context.tokens import (
     count_context_tokens,
     estimate_context,
+    estimate_text_tokens,
     reconcile_message,
     replace_message,
 )
@@ -205,11 +206,11 @@ class BudgetedSummary(SummarizationMiddleware):
     async def _acall_with_budget(
         self,
         request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse | ExtendedModelResponse]],
         *,
         error: Exception | None = None,
         rejected: ModelRequest | None = None,
-    ) -> tuple[ModelResponse, list[BaseMessage]]:
+    ) -> tuple[ModelResponse | ExtendedModelResponse, list[BaseMessage]]:
         """超预算时依次卸载尾部工具结果、缩减本轮文档片段，仍超限时明确抛出溢出错误。"""
         original = rejected if rejected is not None else request
         replacements: list[BaseMessage] = []
@@ -248,7 +249,7 @@ class BudgetedSummary(SummarizationMiddleware):
     async def awrap_model_call(
         self,
         request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse | ExtendedModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
         """执行带预算摘要：即使首轮长工具链压缩，也完整保留当前提问图文顺序与工具配对。"""
         effective = self._get_effective_messages(request)
@@ -346,10 +347,20 @@ class BudgetedSummary(SummarizationMiddleware):
             *([preserved_user] if preserved_user is not None else []),
             *preserved_messages,
         ]
+        modified_request = request.override(messages=modified_messages)
+        modified_tokens = self._count_tokens(
+            modified_messages, request.system_message, request.tools,
+        )
+        # 摘要已显著缩减且回到预算内时先直接请求，不无条件丢弃当前轮文档正文；若仍溢出再由异常分支降级。
+        retry_error = (
+            None
+            if modified_tokens < total_tokens and modified_tokens <= self.budget
+            else overflow_error
+        )
         response, new_state_tail = await self._acall_with_budget(
-            request.override(messages=modified_messages),
+            modified_request,
             handler,
-            error=overflow_error,
+            error=retry_error,
             rejected=request.override(messages=truncated_messages),
         )
         update: dict[str, Any] = {
@@ -382,6 +393,30 @@ def _render_messages_for_summary(messages: Sequence[BaseMessage]) -> str:
         body = "\n".join(part for part in parts if part) or "（空消息）"
         lines.append(f"{role}: {body}")
     return "\n\n".join(lines)
+
+
+def _fit_summary_text(text: str, max_tokens: int) -> str:
+    """将过长的待摘要正文裁剪至目标预算内，保留开头背景与末尾最新进展。"""
+    if max_tokens <= 0 or estimate_text_tokens(text) <= max_tokens:
+        return text
+    marker = "\n\n[...中间内容因超出摘要输入预算已省略...]\n\n"
+    marker_tokens = estimate_text_tokens(marker)
+    available_tokens = max(64, max_tokens - marker_tokens)
+    current = text
+    for _ in range(4):
+        current_tokens = estimate_text_tokens(current)
+        if current_tokens <= available_tokens:
+            return current
+        keep_chars = max(128, int(len(current) * (available_tokens / current_tokens) * 0.92))
+        head_chars = int(keep_chars * 0.4)
+        tail_chars = max(64, keep_chars - head_chars)
+        candidate = f"{current[:head_chars].rstrip()}{marker}{current[-tail_chars:].lstrip()}"
+        if estimate_text_tokens(candidate) <= max_tokens:
+            return candidate
+        current = candidate
+    hard_chars = max(128, int(max_tokens * 0.6))
+    half = hard_chars // 2
+    return f"{text[:half].rstrip()}{marker}{text[-half:].lstrip()}"
 
 
 def build_summary_middleware(
@@ -441,9 +476,12 @@ def build_summary_middleware(
         exponential_jitter_params={"initial": 5.0, "max": 60.0},
     )
 
+    summary_prompt_overhead = estimate_text_tokens(summary_prompt.format(messages=""))
+    summary_input_budget = max(512, budget - summary_prompt_overhead - 256)
+
     async def summarize_messages(messages: Sequence[BaseMessage]) -> str:
-        """一次生成摘要提示，物理重试复用同一份文本。"""
-        rendered = _render_messages_for_summary(messages)
+        """一次生成摘要提示并约束在输入预算内，物理重试复用同一份文本。"""
+        rendered = _fit_summary_text(_render_messages_for_summary(messages), summary_input_budget)
         prompt = HumanMessage(content=summary_prompt.format(messages=rendered))
         return await summary_runner.ainvoke(prompt)
 
@@ -453,7 +491,7 @@ def build_summary_middleware(
     )
     async def summarize(
         request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse | ExtendedModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
         """按请求计算保留量，隔离并发摘要。"""
         fixed_tokens = count_context_tokens(

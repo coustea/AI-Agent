@@ -110,10 +110,7 @@ async def list_messages(
     await repo.assert_conversation_access(session, conversation_id, user_id)
     rows = await repo.list_messages(session, conversation_id, limit=limit)
     attachment_ids = [
-        block["attachment_id"]
-        for row in rows
-        for block in row.content
-        if isinstance(block, dict) and block.get("type") in {"image", "file"}
+        aid for row in rows for aid in repo.extract_attachment_ids(row.content)
     ]
     attachments = await repo.find_attachments(session, conversation_id, attachment_ids)
     by_id = {attachment.id: attachment_response(attachment) for attachment in attachments}

@@ -15,7 +15,7 @@ from deepagents.backends import CompositeBackend
 from langchain_core.messages import BaseMessage
 from langgraph.config import get_config
 
-from app.agent.harness.context.tokens import replace_message
+from app.agent.harness.context.tokens import IMAGE_CAPTION_FLAG, replace_message
 from app.agent.runtime.backend import resolve_target
 from app.agent.runtime.contracts import AttachmentResolver
 from app.core.config import settings
@@ -26,15 +26,21 @@ CONTENT_EXCERPT = "excerpt"
 CONTENT_REFERENCE = "reference"
 CONTENT_UNAVAILABLE = "unavailable"
 CONTENT_READABLE_STATES = frozenset({CONTENT_FULL, CONTENT_EXCERPT})
-IMAGE_CAPTION_FLAG = "image_caption"
 
 
 @dataclass
 class TurnAttachmentState:
-    """单轮图片编码缓存及按智能体作用域隔离的已读附件集合，任务结束释放。"""
+    """单轮图片编码缓存、附件解析缓存及按智能体作用域隔离的已读附件集合，任务结束释放。"""
 
     encoded: dict[tuple[str, int, int, str], tuple[str, str]] = field(default_factory=dict)
     accessed_by_scope: dict[str, set[str]] = field(default_factory=dict)
+    resolved: dict[tuple[int, str], str | None] = field(default_factory=dict)
+
+    def clear(self) -> None:
+        """释放单轮运行产生的全部临时缓存。"""
+        self.encoded.clear()
+        self.accessed_by_scope.clear()
+        self.resolved.clear()
 
     def mark_accessed(self, scope_key: str, attachment_id: str) -> None:
         """记录指定智能体作用域在本轮实际读取过的附件 ID。"""
@@ -44,6 +50,26 @@ class TurnAttachmentState:
     def accessed_for(self, scope_key: str) -> frozenset[str]:
         """返回指定智能体作用域本轮实际读取过的附件 ID 集合。"""
         return frozenset(self.accessed_by_scope.get(scope_key, ()))
+
+
+async def resolve_attachment_cached(
+    ref_or_id: str,
+    resolve_attachment: AttachmentResolver | None,
+    state: TurnAttachmentState | None = None,
+) -> str | None:
+    """在单轮状态内缓存附件解析结果，避免同一轮次重复异步查库。"""
+    key = ref_or_id.strip().lstrip("/")
+    if not key or resolve_attachment is None:
+        return None
+    active_state = state if state is not None else TURN_ATTACHMENT_STATE.get()
+    if active_state is None:
+        return await resolve_attachment(key)
+    cache_key = (id(resolve_attachment), key)
+    if cache_key in active_state.resolved:
+        return active_state.resolved[cache_key]
+    matched = await resolve_attachment(key)
+    active_state.resolved[cache_key] = matched
+    return matched
 
 
 TURN_ATTACHMENT_STATE: ContextVar[TurnAttachmentState | None] = ContextVar(
@@ -96,19 +122,6 @@ def attachment_reference(ref: dict[str, Any]) -> str:
     if ref.get("content_state") == CONTENT_EXCERPT:
         parts.append("此前消息仅展示按当时问题检索的局部片段，追问其他章节请调用 search_document 或读取全文")
     return "；".join(parts) + "。"
-
-
-def has_image_captions(message: BaseMessage) -> bool:
-    """判断消息是否携带仅用于单次模型请求的图片身份说明块。"""
-    if not isinstance(message.content, list):
-        return False
-    return any(
-        isinstance(block, dict)
-        and block.get("type") == "text"
-        and isinstance(block.get("extras"), dict)
-        and bool(block["extras"].get(IMAGE_CAPTION_FLAG))
-        for block in message.content
-    )
 
 
 def reference_images(content: str | list[str | dict[str, Any]]) -> str | list[str | dict[str, Any]]:
@@ -207,6 +220,7 @@ def encode_image(
 async def _resolve_image_attachment_id(
     ref: dict[str, Any],
     resolve_attachment: AttachmentResolver | None,
+    state: TurnAttachmentState | None = None,
 ) -> str | None:
     """解析本地图片块对应的已发送附件 ID；外部网络图片或未发送文件返回 None。"""
     stored = str(ref.get("stored") or "")
@@ -214,10 +228,12 @@ async def _resolve_image_attachment_id(
         return None
     raw_aid = ref.get("attachment_id")
     if isinstance(raw_aid, str) and raw_aid:
-        return await resolve_attachment(raw_aid) if resolve_attachment else raw_aid
-    if resolve_attachment is not None:
-        return await resolve_attachment(stored)
-    return None
+        return (
+            await resolve_attachment_cached(raw_aid, resolve_attachment, state)
+            if resolve_attachment is not None
+            else raw_aid
+        )
+    return await resolve_attachment_cached(stored, resolve_attachment, state)
 
 
 def _is_caption_for(block: Any, attachment_id: str) -> bool:
@@ -237,6 +253,7 @@ async def materialize_model_text(
     resolve_attachment: AttachmentResolver | None = None,
 ) -> list[BaseMessage]:
     """在预算判断与最终估值前定稿所有实际发送的文本（含图片身份说明），不读取图片字节。"""
+    state = TURN_ATTACHMENT_STATE.get()
     prepared = messages
     for index, message in enumerate(messages):
         if isinstance(message.content, str):
@@ -248,18 +265,24 @@ async def materialize_model_text(
                     new_blocks.append(block)
                 continue
             ref = block.get("extras")
-            attachment_id = (
-                await _resolve_image_attachment_id(ref, resolve_attachment)
-                if isinstance(ref, dict)
-                else None
-            )
-            if not attachment_id:
+            if not isinstance(ref, dict):
                 if new_blocks is not None:
                     new_blocks.append(block)
                 continue
             prev_block = new_blocks[-1] if new_blocks is not None else (
                 message.content[position - 1] if position > 0 else None
             )
+            existing_aid = ref.get("attachment_id")
+            if isinstance(existing_aid, str) and existing_aid and _is_caption_for(prev_block, existing_aid):
+                # 已完成定稿且前序身份说明匹配，零异步开销直接跳过。
+                if new_blocks is not None:
+                    new_blocks.append(block)
+                continue
+            attachment_id = await _resolve_image_attachment_id(ref, resolve_attachment, state)
+            if not attachment_id:
+                if new_blocks is not None:
+                    new_blocks.append(block)
+                continue
             already_captioned = _is_caption_for(prev_block, attachment_id)
             if already_captioned and ref.get("attachment_id") == attachment_id:
                 if new_blocks is not None:
@@ -290,10 +313,11 @@ async def encode_model_messages(
     *,
     agent_name: str = "tutor",
     resolve_attachment: AttachmentResolver | None = None,
+    materialize: bool = True,
 ) -> list[BaseMessage]:
     """仅在最终请求副本中编码选中图片、登记实际已读附件并剥离内部元数据，不再追加文本。"""
-    # 若调用方绕过中间件直接调用，先幂等定稿图片身份说明；已定稿消息零额外开销。
-    messages = await materialize_model_text(messages, resolve_attachment=resolve_attachment)
+    if materialize:
+        messages = await materialize_model_text(messages, resolve_attachment=resolve_attachment)
     state = TURN_ATTACHMENT_STATE.get()
     scope_key = current_agent_scope(agent_name)
     prepared = messages
@@ -322,7 +346,7 @@ async def encode_model_messages(
                         cache=state,
                     )
                     encoded = {"type": "image", "base64": payload, "mime_type": mime}
-                    attachment_id = await _resolve_image_attachment_id(ref, resolve_attachment)
+                    attachment_id = await _resolve_image_attachment_id(ref, resolve_attachment, state)
                     if state is not None and attachment_id:
                         state.mark_accessed(scope_key, attachment_id)
                 if new_blocks is None:
@@ -341,7 +365,9 @@ async def encode_model_messages(
                     raw_aid = ref.get("attachment_id")
                     if isinstance(raw_aid, str) and raw_aid:
                         verified = (
-                            await resolve_attachment(raw_aid) if resolve_attachment else raw_aid
+                            await resolve_attachment_cached(raw_aid, resolve_attachment, state)
+                            if resolve_attachment is not None
+                            else raw_aid
                         )
                         if verified:
                             state.mark_accessed(scope_key, verified)

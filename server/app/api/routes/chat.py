@@ -10,7 +10,6 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 
 from app.api.deps import CurrentUser, DbSession, EventRunDep, RunServiceDep
 from app.api.response import fail, ok
-from app.repositories import chat as repo
 from app.schemas.chat import (
     AttachmentLookupReq,
     CreateConversationReq,
@@ -19,7 +18,6 @@ from app.schemas.chat import (
 )
 from app.services import attachments as attachments_service
 from app.services import chat as chat_service
-from app.storage.workspace import UnsafePathError
 
 router = APIRouter()
 
@@ -209,7 +207,7 @@ async def download_attachment(
             attachment_id=attachment_id,
             cfg=runs.cfg,
         )
-    except repo.AttachmentNotFoundError:
+    except attachments_service.AttachmentNotFoundError:
         return fail(404, "附件不存在")
     except FileNotFoundError:
         return fail(404, "附件文件已丢失")
@@ -256,8 +254,6 @@ async def output_content(
             file_path=file_path,
             cfg=runs.cfg,
         )
-    except UnsafePathError:
-        return fail(400, "产物路径不合法")
     except FileNotFoundError:
         return fail(404, "产物不存在或文件已丢失")
     return FileResponse(

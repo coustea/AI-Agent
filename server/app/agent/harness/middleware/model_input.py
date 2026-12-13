@@ -19,7 +19,6 @@ from langchain.agents.middleware.types import (
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langgraph.runtime import Runtime
-from langgraph.types import Command
 from loguru import logger
 
 from app.agent.harness.context.images import (
@@ -28,23 +27,34 @@ from app.agent.harness.context.images import (
     attachment_reference,
     current_agent_scope,
     encode_model_messages,
-    has_image_captions,
     materialize_model_text,
+    resolve_attachment_cached,
 )
-from app.agent.harness.context.messages import extract_message_text, project_reasoning, strip_reasoning
+from app.agent.harness.context.messages import (
+    ANALYSIS_CLOSE_TAG,
+    ANALYSIS_OPEN_TAG,
+    extract_message_text,
+    extract_reasoning_text,
+    project_reasoning,
+    strip_reasoning,
+)
 from app.agent.harness.context.tokens import (
     estimate_context,
     estimate_message_tokens,
     reconcile_message,
     replace_message,
 )
-from app.agent.harness.metrics import FINAL_INPUT_ESTIMATE, emit_attachment_analysis
+from app.agent.harness.metrics import (
+    FINAL_INPUT_ESTIMATE,
+    emit_attachment_analysis,
+    emit_model_response,
+)
 from app.agent.runtime.contracts import AttachmentResolver
 from app.agent.runtime.model import validate_model_response
 from app.core.logger import CURRENT_CALL_ID
 
 _ANALYSIS_FOOTER_RE = re.compile(
-    r"\n?<attachment_analyses>([\s\S]*?)</attachment_analyses>\s*$"
+    rf"\n?{re.escape(ANALYSIS_OPEN_TAG)}([\s\S]*?){re.escape(ANALYSIS_CLOSE_TAG)}\s*$"
 )
 
 
@@ -132,32 +142,11 @@ class ModelInputMiddleware(AgentMiddleware):
 
     async def awrap_model_call(
         self, request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse | ExtendedModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
-        """先定稿所有实际发送文本再估算上下文，随后仅在请求副本中编码图片。"""
-        semantic = request.messages
-        stored = request.state.get("messages", [])
-        replacements: list[BaseMessage] = []
-        # 框架通常只浅拷贝列表；元素未变时无需建立 ID 索引。
-        if semantic is not stored and (len(semantic) != len(stored) or any(
-            msg is not old for msg, old in zip(semantic, stored)
-        )):
-            originals = {message.id: message for message in stored if message.id}
-            for index, message in enumerate(request.messages):
-                original = originals.get(message.id)
-                if original is None or message is original:
-                    continue
-                updated = reconcile_message(message, original)
-                # 仅回写持久历史编辑（如工具清理），不将单次请求的图片身份块写回图状态。
-                if not has_image_captions(updated):
-                    replacements.append(updated)
-                if updated is not message:
-                    if semantic is request.messages:
-                        semantic = list(semantic)
-                    semantic[index] = updated
-        # 若调用方未装配 ContextInputMiddleware，此处幂等定稿图片身份说明后再估值。
+        """先定稿实际发送文本再做单次估值，随后仅在请求副本中编码图片，不修改图状态。"""
         semantic = await materialize_model_text(
-            semantic,
+            request.messages,
             resolve_attachment=self.resolve_attachment,
         )
         details: dict[str, int] = {}
@@ -169,14 +158,12 @@ class ModelInputMiddleware(AgentMiddleware):
             self.backend,
             agent_name=self.name_label,
             resolve_attachment=self.resolve_attachment,
+            materialize=False,
         )
         token = FINAL_INPUT_ESTIMATE.set((breakdown, details))
         try:
             prepared = request if messages is request.messages else request.override(messages=messages)
-            response = await handler(prepared)
-            if not replacements:
-                return response
-            return ExtendedModelResponse(model_response=response, command=Command(update={"messages": replacements}))
+            return await handler(prepared)
         finally:
             FINAL_INPUT_ESTIMATE.reset(token)
 
@@ -266,11 +253,13 @@ class ModelResponseMiddleware(AgentMiddleware):
         source_id: str,
         agent_name: str = "tutor",
         resolve_attachment: AttachmentResolver | None = None,
+        emit_response: bool = False,
     ) -> None:
-        """保存同轮工具思考来源、角色名及会话附件校验器。"""
+        """保存同轮工具思考来源、角色名、附件校验器及是否上报最终对账事件。"""
         self.source_id = source_id
         self.agent_name = agent_name
         self.resolve_attachment = resolve_attachment
+        self.emit_response = emit_response
 
     async def _emit_structured_analyses(
         self,
@@ -299,7 +288,10 @@ class ModelResponseMiddleware(AgentMiddleware):
                 if aid not in accessed:
                     all_verified = False
                     break
-                if self.resolve_attachment is not None and await self.resolve_attachment(aid) != aid:
+                if (
+                    self.resolve_attachment is not None
+                    and await resolve_attachment_cached(aid, self.resolve_attachment, state) != aid
+                ):
                     all_verified = False
                     break
             if not all_verified:
@@ -332,16 +324,22 @@ class ModelResponseMiddleware(AgentMiddleware):
         self, request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
-        """只为通过协议校验的完整回复剥离内部标注、回传结构化分析并建立可复用计数。"""
+        """校验响应、在剥离思考前提取对账文本、回传结构化分析并建立可复用计数。"""
         response = await handler(request)
+        last_ai: AIMessage | None = None
+        last_reasoning = ""
         for index, message in enumerate(response.result):
             if isinstance(message, AIMessage):
                 try:
                     validate_model_response(message)
                 except Exception as exc:
-                    exc.usage_metadata = message.usage_metadata
+                    try:
+                        exc.usage_metadata = message.usage_metadata
+                    except (AttributeError, TypeError):
+                        pass
                     raise
-                # 只保留同源工具续写需要的推理，随后按实际入库内容计数。
+                # 在清理最终回复的思考字段前提取文本，保证非流式对账事件能拿到完整思考内容。
+                reasoning_text = extract_reasoning_text(message)
                 if not message.tool_calls or message.response_metadata.get("model_source") != self.source_id:
                     message = strip_reasoning(message)
                 if not message.tool_calls:
@@ -352,5 +350,13 @@ class ModelResponseMiddleware(AgentMiddleware):
                         if clean_text and parsed_items:
                             await self._emit_structured_analyses(parsed_items, clean_text)
                 response.result[index] = message
+                last_ai = message
+                last_reasoning = reasoning_text
             estimate_message_tokens(message)
+        if self.emit_response and last_ai is not None and (call_id := CURRENT_CALL_ID.get()):
+            emit_model_response(
+                call_id=call_id,
+                text=extract_message_text(last_ai.content),
+                reasoning=last_reasoning,
+            )
         return response

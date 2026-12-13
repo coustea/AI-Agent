@@ -60,7 +60,11 @@ def check_command(command: str) -> str | None:
             redirect = ">" in value
         else:
             if redirect:
-                target = shlex.split(value)[0]
+                try:
+                    tokens = shlex.split(value)
+                except ValueError:
+                    tokens = [value.strip("'\"")]
+                target = tokens[0] if tokens else ""
                 if target.startswith("/dev/") and target != "/dev/null":
                     return "操作被拒绝：拒绝直接写入设备文件"
             redirect = False
@@ -114,13 +118,17 @@ class FileMutationMiddleware(AgentMiddleware):
             )
 
         async with path_lock(resolved):
-            # 原生文件操作在线程中执行，取消时也要等提交结束再释放锁。
+            # 原生文件操作在线程中执行，屏蔽嵌套取消直至提交结束再释放锁。
+            cancelled = False
             task = asyncio.create_task(handler(request))
-            try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await task
-                raise
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    cancelled = True
+            if cancelled:
+                raise asyncio.CancelledError
+            return task.result()
 
     def _same_target(self, path: str, target: Path) -> bool:
         """比较原生后端解析结果，非法参数留给工具自身返回错误。"""

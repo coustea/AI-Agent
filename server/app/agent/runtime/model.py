@@ -69,6 +69,16 @@ def validate_model_response(message: AIMessage) -> None:
                 raise ModelProtocolError(str(exc)) from exc
 
 
+def _attach_usage(exc: Exception, usage: dict[str, Any] | None) -> None:
+    """安全附加已收到的用量统计到异常对象，避免 __slots__ 异常掩盖原错。"""
+    if usage is None:
+        return
+    try:
+        exc.usage_metadata = usage
+    except (AttributeError, TypeError):
+        pass
+
+
 class ReasoningChatOpenAI(ChatOpenAI):
     """保留同一轮工具续写所需的原始思考字段的 OpenAI 兼容客户端。"""
 
@@ -142,11 +152,9 @@ class ReasoningChatOpenAI(ChatOpenAI):
             # SDK 异常已由 ChatOpenAI 分类；仅补足框架分片计时器的标准库超时。
             if isinstance(exc, TimeoutError):
                 error = ModelTimeoutError(str(exc))
-                if usage is not None:
-                    error.usage_metadata = usage
+                _attach_usage(error, usage)
                 raise error from exc
-            if usage is not None:
-                exc.usage_metadata = usage
+            _attach_usage(exc, usage)
             raise
 
     def _convert_chunk_to_generation_chunk(
@@ -167,7 +175,7 @@ class ReasoningChatOpenAI(ChatOpenAI):
             for key in REASONING_FIELDS:
                 if delta.get(key) is not None:
                     gen.message.additional_kwargs[key] = delta[key]
-            if choices[0].get("finish_reason"):
+            if self.model_source:
                 gen.message.response_metadata["model_source"] = self.model_source
         return gen
 
@@ -212,7 +220,10 @@ def thinking_parameters(
 ) -> dict[str, Any]:
     """生成供应商的思考开关参数。"""
     provider = config.provider
-    if provider in {"spark", "deepseek"}:
+    if provider == "nvidia":
+        return {"chat_template_kwargs": {"enable_thinking": enable_thinking}}
+
+    if provider == "deepseek":
         return {
             "thinking": {
                 "type": "enabled" if enable_thinking else "disabled",
@@ -256,7 +267,7 @@ def configure_model_thinking(
 
 
 def build_chat_model(cfg: AppSettings) -> ReasoningChatOpenAI | None:
-    """获取共享客户端；只使用模型配置作为缓存键。"""
+    """提取模型配置并委托 `_build_model` 获取按模型配置缓存的共享客户端。"""
     return _build_model(cfg.agent.llm)
 
 
