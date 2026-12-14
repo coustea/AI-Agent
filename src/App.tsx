@@ -8,6 +8,7 @@ import { Composer } from "@/components/chat/Composer";
 import { EmptyState } from "@/components/chat/EmptyState";
 import { MessageList } from "@/components/chat/MessageList";
 import { ConversationSidebar } from "@/components/layout/ConversationSidebar";
+import { KnowledgeBaseSheet } from "@/components/knowledge/KnowledgeBaseSheet";
 import { LearnerProfileSheet } from "@/components/profile/LearnerProfileSheet";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { ArtifactPreviewDialog } from "@/components/workspace/ArtifactPreviewDialog";
@@ -38,6 +39,7 @@ function WorkspaceApp() {
     fromWorkspace: boolean;
   } | null>(null);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [knowledgeOpen, setKnowledgeOpen] = useState(false);
 
   useEffect(() => {
     const mq = window.matchMedia("(min-width: 1280px)");
@@ -116,6 +118,10 @@ function WorkspaceApp() {
       onOpenProfile={() => {
         setMobileSidebarOpen(false);
         setProfileOpen(true);
+      }}
+      onOpenKnowledge={() => {
+        setMobileSidebarOpen(false);
+        setKnowledgeOpen(true);
       }}
       onLogout={logout}
       onCollapseDesktop={mobile ? undefined : () => setDesktopSidebarOpen(false)}
@@ -242,6 +248,7 @@ function WorkspaceApp() {
         onClose={() => setPreviewState(null)}
       />
       <LearnerProfileSheet open={profileOpen} onOpenChange={setProfileOpen} />
+      <KnowledgeBaseSheet open={knowledgeOpen} onOpenChange={setKnowledgeOpen} />
     </div>
   );
 }

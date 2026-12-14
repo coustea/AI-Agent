@@ -25,13 +25,15 @@ from app.agent.harness.middleware.model_input import (
 from app.agent.harness.middleware.summary import build_summary_middleware
 from app.agent.harness.middleware.tool_guard import FileMutationMiddleware, ShellGuardMiddleware
 from app.agent.harness.middleware.trace import ModelTraceMiddleware, ToolTraceMiddleware
-from app.agent.prompts.loader import build_execution_paths, join_blocks, load_prompt
+from app.agent.prompts.loader import build_workspace_prompt, join_blocks, load_prompt
 from app.agent.runtime.backend import build_backend
 from app.agent.runtime.contracts import AgentRunContext
 from app.agent.runtime.errors import format_tool_error
 from app.agent.runtime.model import RETRY_ERRORS
 from app.agent.tools.attachments import build_find_attachments_tool, build_search_document_tool
+from app.agent.tools.mcp import DEFAULT_MCP_CONFIG
 from app.agent.tools.vision import build_review_tool
+from app.core.config import CONFIG_FILE
 
 
 def build_worker_agent(
@@ -47,7 +49,7 @@ def build_worker_agent(
 
     worker_backend = build_backend(
         run_ctx.principal, skills_dir=cfg.skills_dir,
-        shell_timeout=cfg.agent.execution.shell_timeout, role="worker",
+        shell_timeout=execution.shell_timeout, role="worker",
         process_tracker=run_ctx.process_tracker,
     )
 
@@ -114,7 +116,16 @@ def build_worker_agent(
             resolve_attachment=run_ctx.resolve_attachment,
         ),
         ModelRefusalMiddleware(),
-        ShellGuardMiddleware(),
+        # 黑名单护栏：仅拦截高危系统命令、工作区外 rm、服务端凭据配置与跨用户目录，其余指令放行。
+        ShellGuardMiddleware(
+            workspace_dir=run_ctx.principal.workspace_dir,
+            protected_files=(CONFIG_FILE, DEFAULT_MCP_CONFIG),
+            isolated_roots=(
+                (cfg.chat_workspace_dir, run_ctx.principal.user_id),
+                (cfg.memory_dir, run_ctx.principal.user_id),
+                (cfg.personal_kb_dir, run_ctx.principal.user_id),
+            ),
+        ),
         FileMutationMiddleware(backend=worker_backend),
     ]
 
@@ -124,8 +135,7 @@ def build_worker_agent(
         "model": model,
         "system_prompt": join_blocks(
             prompt.body,
-            load_prompt("workspace").body,
-            build_execution_paths(run_ctx.principal, cfg),
+            build_workspace_prompt(run_ctx.principal, cfg, role="worker"),
         ),
         "tools": tools,
         "middleware": middleware,

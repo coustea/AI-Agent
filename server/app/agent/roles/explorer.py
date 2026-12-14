@@ -23,13 +23,13 @@ from app.agent.harness.middleware.model_input import (
 )
 from app.agent.harness.middleware.summary import build_summary_middleware
 from app.agent.harness.middleware.trace import ModelTraceMiddleware, ToolTraceMiddleware
-from app.agent.prompts.loader import build_execution_paths, join_blocks, load_prompt
+from app.agent.prompts.loader import build_workspace_prompt, join_blocks, load_prompt
 from app.agent.runtime.backend import build_backend
 from app.agent.runtime.contracts import AgentRunContext
 from app.agent.runtime.errors import format_tool_error
 from app.agent.runtime.model import RETRY_ERRORS
 from app.agent.tools.attachments import build_find_attachments_tool, build_search_document_tool
-from app.agent.tools.search import web_search
+from app.agent.tools.search import build_search_knowledge_tool, web_search
 
 
 def build_explorer_agent(
@@ -45,9 +45,11 @@ def build_explorer_agent(
 
     backend = build_backend(
         run_ctx.principal, skills_dir=cfg.skills_dir,
-        shell_timeout=cfg.agent.execution.shell_timeout, role="explorer",
+        shell_timeout=execution.shell_timeout, role="explorer",
     )
-    tools: list[BaseTool] = [web_search] if cfg.search.api_key else []
+    tools: list[BaseTool] = [build_search_knowledge_tool(run_ctx.search_personal_knowledge)]
+    if cfg.search.api_key:
+        tools.append(web_search)
     if run_ctx.find_attachments is not None:
         tools.append(build_find_attachments_tool(run_ctx.find_attachments))
         tools.append(build_search_document_tool(
@@ -100,7 +102,10 @@ def build_explorer_agent(
         "name": prompt.name,
         "description": prompt.description,
         "model": model,
-        "system_prompt": join_blocks(prompt.body, build_execution_paths(run_ctx.principal, cfg)),
+        "system_prompt": join_blocks(
+            prompt.body,
+            build_workspace_prompt(run_ctx.principal, cfg, role="explorer"),
+        ),
         "tools": tools,
         "middleware": middleware,
     }

@@ -59,8 +59,8 @@ function toClientMessages(rows: Message[]): ChatMessageItem[] {
       blocks: blocksFromApiMessage(m),
       cachedTokens: m.usage?.cached_tokens ?? undefined,
       modelCalls: m.usage?.model_calls ?? undefined,
-      errorMessage: m.error || undefined,
-      retryable: m.role === "assistant" && m.status === "failed" ? true : undefined,
+      errorMessage: m.status === "cancelled" ? undefined : m.error || undefined,
+      retryable: m.role === "assistant" && (m.status === "failed" || m.status === "interrupted"),
     };
   });
 }
@@ -575,7 +575,7 @@ export function useChat() {
             },
             onEnd(data) {
               flushChunks();
-              if (data.status === "cancelled") receivedDone = true;
+              if (data.status === "cancelled" || data.message_id != null) receivedDone = true;
             },
             onDone(data) {
               flushChunks();

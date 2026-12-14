@@ -331,25 +331,23 @@ async def test_tool_console_layout_and_file_identity(
     ],
 )
 def test_tool_args_redaction_preserves_json(args: dict[str, Any]) -> None:
-    """参数预览在多次日志脱敏后仍为有效 JSON，凭据不泄露也不累积括号。"""
-    from app.agent.harness.middleware.trace import format_tool_args
+    """工具参数经 compact_tool_args 与日志脱敏处理后不泄露凭据且仍为合法 JSON。"""
+    from app.agent.harness.context.messages import compact_tool_args
 
-    text = format_tool_args(args)
+    text = json.dumps(compact_tool_args(args, text_limit=300), ensure_ascii=False)
     assert "private" not in text and "[redacted]" in text
     assert redact_log(text) == text
     assert isinstance(json.loads(text), dict)
 
 
 def test_tool_args_truncate_after_redaction() -> None:
-    """长正文明确标注截断，后段凭据及内联图片不进入预览，源参数不变。"""
-    from app.agent.harness.middleware.trace import format_tool_args
+    """长正文经 compact 截断且脱敏后不泄露凭据与内联图片，源参数不变。"""
+    from app.agent.harness.middleware.trace import compact
 
     args = {"content": "正文" * 400 + " password=private", "image_url": "data:image/png;base64,cHJpdmF0ZQ=="}
-    text = format_tool_args(args)
-    assert "省略" in text and "private" not in text and "cHJpdmF0ZQ" not in text
+    text = compact(redact_log(json.dumps(args, ensure_ascii=False)), 300)
+    assert "…" in text and "private" not in text and "cHJpdmF0ZQ" not in text
     assert args["content"].endswith("password=private")
-    large = format_tool_args({"values": ["x" * 300] * 30})
-    assert large.endswith("…（参数已截断）") and len(large) < 2050
 
 
 def test_provider_error_keeps_response_metadata() -> None:

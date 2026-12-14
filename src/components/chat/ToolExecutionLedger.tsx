@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  BookOpen,
   Bot,
   Check,
   CheckCircle2,
@@ -46,6 +47,7 @@ const TOOL_META: Record<string, ToolMeta> = {
   grep: { shortName: "Grep", verb: "检索内容", icon: Search },
   write_todos: { shortName: "Todos", verb: "更新计划", icon: ListTodo },
   web_search: { shortName: "WebSearch", verb: "联网搜索", icon: Globe },
+  search_knowledge: { shortName: "知识库", verb: "检索本地知识库", icon: BookOpen },
   review: { shortName: "Review", verb: "图像审阅", icon: Eye },
   task: { shortName: "SubAgent", verb: "委派子代理", icon: Bot },
 };
@@ -91,7 +93,7 @@ function extractTargetSummary(name: string, rawArgs?: Record<string, unknown>): 
   }
   if (name === "ls") return pickStringField(obj, "path");
   if (name === "grep" || name === "glob") return pickStringField(obj, "pattern");
-  if (name === "web_search") return pickStringField(obj, "query");
+  if (name === "web_search" || name === "search_knowledge") return pickStringField(obj, "query");
   if (name === "review") return pickStringField(obj, "prompt", "image_url");
   if (name === "write_todos" && Array.isArray(obj.todos)) return `${obj.todos.length} 项任务`;
   if (name === "task") {
@@ -178,7 +180,7 @@ function ToolRailRow({
           title={target}
           className={cn(
             "min-w-0 flex-1 truncate text-[12.5px] text-muted-foreground",
-            step.name !== "web_search" && step.name !== "write_todos" && step.name !== "review" && "font-mono",
+            !["web_search", "search_knowledge", "write_todos", "review"].includes(step.name) && "font-mono",
           )}
         >
           {target}
@@ -269,7 +271,31 @@ function ToolRailRow({
         </ul>
       )}
 
-      {expanded && detailText && (
+      {expanded && step.sources?.length ? (
+        <ul className="my-1.5 space-y-1.5 text-xs leading-relaxed">
+          {step.sources.map((source, idx) => (
+            <li key={`${source.url || source.title}-${source.heading}-${idx}`} className="break-words">
+              {source.url ? (
+                <a
+                  href={source.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-foreground underline decoration-border underline-offset-2 hover:decoration-current"
+                >
+                  {source.title}
+                  {source.heading !== source.title && ` · ${source.heading}`}
+                </a>
+              ) : (
+                <span className="font-medium text-foreground">
+                  {source.title}
+                  {source.heading && source.heading !== source.title && ` · ${source.heading}`}
+                </span>
+              )}
+              <span className="ml-2 text-muted-foreground">{source.license}</span>
+            </li>
+          ))}
+        </ul>
+      ) : expanded && detailText && (
         <div
           className={cn(
             "relative mt-1.5 mb-1 overflow-hidden rounded-xl border bg-card",

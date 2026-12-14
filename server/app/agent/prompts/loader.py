@@ -10,6 +10,7 @@ from functools import lru_cache
 from html import escape
 from pathlib import Path
 from string import Formatter
+from typing import Literal
 
 import yaml
 
@@ -113,35 +114,36 @@ def load_prompt(name: str, *, variables: tuple[str, ...] = ()) -> Prompt:
     return Prompt(metadata["name"].strip(), metadata["description"].strip(), body.strip(), description)
 
 
-def build_execution_paths(
-    principal: ChatPrincipal, cfg: AppSettings, *, include_memory: bool = False,
+def build_workspace_prompt(
+    principal: ChatPrincipal, cfg: AppSettings, *, role: Literal["tutor", "worker", "explorer"],
 ) -> str:
-    """区分文件工具虚拟路径与 Shell 真实路径，长期记忆仅提供给 Tutor。
-
-    Args:
-        principal: 已认证身份和目录。
-        cfg: 运行配置，用于定位系统技能目录。
-        include_memory: 仅为 Tutor 提供长期记忆位置。
-
-    Returns:
-        属性已转义的 `execution_paths` XML 块。
-    """
-    return build_xml_block(
+    """按角色提供工作区规范与路径；Explorer 只读，Tutor 与 Worker 默认附加本地执行环境信息。"""
+    shell = role != "explorer"
+    host: dict[str, object] = {}
+    if shell:
+        workspace = principal.workspace_dir.resolve()
+        host = {
+            "shell_workspace": workspace,
+            "shell_attachments": workspace / "attachments",
+            "shell_temp": workspace / ".temp",
+            "shell_output": workspace / "output",
+            "shell_skills": cfg.skills_dir.resolve(),
+            "project": SERVER_DIR,
+            "os": platform.system(),
+            "arch": platform.machine(),
+            "cpu_cores": os.cpu_count() or 0,
+        }
+    paths = build_xml_block(
         "execution_paths",
         files_workspace="/",
         files_attachments="/attachments/",
         files_temp="/.temp/",
         files_output="/output/",
         files_skills="/skills/",
-        files_memory="/memory/AGENTS.md" if include_memory else None,
-        shell_workspace=principal.workspace_dir.resolve(),
-        shell_attachments=(principal.workspace_dir / "attachments").resolve(),
-        shell_temp=(principal.workspace_dir / ".temp").resolve(),
-        shell_output=(principal.workspace_dir / "output").resolve(),
-        shell_skills=cfg.skills_dir.resolve(),
-        project=SERVER_DIR,
+        files_memory="/memory/AGENTS.md" if role == "tutor" else None,
         today=date.today().isoformat(),
-        os=platform.system(),
-        arch=platform.machine(),
-        cpu_cores=os.cpu_count() or 0,
+        **host,
     )
+    if role == "explorer":
+        return paths
+    return join_blocks(load_prompt("workspace").body, load_prompt("local_shell").body, paths)

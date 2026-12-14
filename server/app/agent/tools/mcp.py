@@ -1,4 +1,6 @@
-"""从 MCP 配置文件动态加载 LangChain 工具，并展开启动环境注入的凭据。"""
+"""从 MCP 配置文件动态加载 LangChain 工具，支持环境变量展开与断线自动重连。"""
+
+from __future__ import annotations
 
 import asyncio
 import codecs
@@ -11,18 +13,35 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from fastmcp.mcp_config import MCPConfig
 from fastmcp.client.group import ClientGroup
 from fastmcp.client.transports import StdioTransport
+from fastmcp.mcp_config import MCPConfig
 from langchain.mcp import MCPAdapter
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, StructuredTool
 from loguru import logger
 
 from app.core.config import SERVER_DIR
 from app.core.logger import error_reason, log_exception
 
-
 DEFAULT_MCP_CONFIG = SERVER_DIR / "config" / "mcp.json"
+
+_RECOVERABLE_ERROR_HINTS = (
+    "closed",
+    "broken pipe",
+    "eof",
+    "connection reset",
+    "not connected",
+    "server disconnected",
+    "process exited",
+)
+
+
+def _is_transport_error(exc: BaseException) -> bool:
+    """判断异常是否属于可重连恢复的 MCP 传输/子进程断开故障。"""
+    if isinstance(exc, (BrokenPipeError, ConnectionError, EOFError)):
+        return True
+    reason = error_reason(exc).lower()
+    return any(hint in reason for hint in _RECOVERABLE_ERROR_HINTS)
 
 
 @asynccontextmanager
@@ -31,7 +50,8 @@ async def _capture_stderr(name: str, transport: StdioTransport) -> AsyncIterator
     read_fd, write_fd = os.pipe()
     reader = asyncio.StreamReader()
     pipe, _ = await asyncio.get_running_loop().connect_read_pipe(
-        partial(asyncio.StreamReaderProtocol, reader), os.fdopen(read_fd, "rb"),
+        partial(asyncio.StreamReaderProtocol, reader),
+        os.fdopen(read_fd, "rb"),
     )
     writer = os.fdopen(write_fd, "w")
     transport.log_file = writer
@@ -47,17 +67,22 @@ async def _capture_stderr(name: str, transport: StdioTransport) -> AsyncIterator
                 if len(buffer) > 8192:
                     buffer, omitted = "", True
                 if part.endswith(("\n", "\r")):
-                    logger.bind(mcp_server=name).info("MCP 子进程诊断 {}", "[超长单行已省略]" if omitted else buffer.rstrip())
+                    logger.bind(mcp_server=name).info(
+                        "MCP 子进程诊断 {}",
+                        "[超长单行已省略]" if omitted else buffer.rstrip(),
+                    )
                     buffer, omitted = "", False
         if buffer or omitted:
-            logger.bind(mcp_server=name).info("MCP 子进程诊断 {}", "[超长单行已省略]" if omitted else buffer)
+            logger.bind(mcp_server=name).info(
+                "MCP 子进程诊断 {}",
+                "[超长单行已省略]" if omitted else buffer,
+            )
 
     pump = asyncio.create_task(drain(), name=f"mcp-stderr:{name}")
     try:
         yield
     finally:
         writer.close()
-        # 客户端先关闭，再让管道处理已到达的尾部；读取端关闭后不会阻塞退出。
         await asyncio.sleep(0)
         pipe.close()
         await pump
@@ -70,46 +95,150 @@ def _expand_env(value: Any) -> Any:
     if isinstance(value, list):
         return [_expand_env(item) for item in value]
     if isinstance(value, str):
-        return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda match: os.environ[match.group(1)], value)
+        return re.sub(
+            r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}",
+            lambda match: os.environ[match.group(1)],
+            value,
+        )
     return value
+
+
+def _load_mcp_config(path: Path) -> dict[str, Any] | None:
+    """读取并校验 MCP 配置文件，未启用或服务列表为空时返回 None。"""
+    if path == DEFAULT_MCP_CONFIG and not path.exists():
+        logger.info("MCP 未启用：配置文件不存在 path={}", path)
+        return None
+    config = _expand_env(json.loads(path.read_text(encoding="utf-8")))
+    if not isinstance(config, dict) or not isinstance(config.get("mcpServers"), dict):
+        raise ValueError("MCP 配置必须包含 mcpServers 对象")
+    if not config["mcpServers"]:
+        logger.info("MCP 未启用：服务列表为空 path={}", path)
+        return None
+    return config
+
+
+class MCPManager:
+    """管理 MCP 连接生命周期、代理工具包装以及传输断开后的单次自动重连。"""
+
+    def __init__(self, path: Path = DEFAULT_MCP_CONFIG) -> None:
+        """保存 MCP 配置文件路径并初始化连接状态与并发防抖代次。"""
+        self.path = path
+        self._config: dict[str, Any] | None = None
+        self._stack: AsyncExitStack | None = None
+        self._raw_tools: dict[str, BaseTool] = {}
+        self._lock = asyncio.Lock()
+        # 连接代次用于并发故障去重：同代多个工具同时断管时，仅首个进入锁的协程触发重连。
+        self._generation = 0
+
+    async def __aenter__(self) -> list[BaseTool]:
+        """读取配置、建立初始 MCP 连接并返回带断线自愈能力的代理工具列表。"""
+        self._config = _load_mcp_config(self.path)
+        if self._config is None:
+            return []
+        await self._connect()
+        return [self._wrap_tool(tool) for tool in self._raw_tools.values()]
+
+    async def __aexit__(self, *_: object) -> None:
+        """优雅关闭当前持有的 MCP 客户端与诊断管道。"""
+        async with self._lock:
+            await self._close_locked()
+
+    async def _close_locked(self) -> None:
+        """在持锁状态下关闭当前连接栈。"""
+        stack = self._stack
+        self._stack = None
+        self._raw_tools = {}
+        if stack is not None:
+            servers = list((self._config or {}).get("mcpServers", {}))
+            await stack.aclose()
+            logger.info("MCP 连接已关闭 servers={}", servers)
+
+    async def _connect(self) -> None:
+        """按配置建立 MCP 连接、接管 stdio 诊断输出并发现可用工具。"""
+        assert self._config is not None
+        servers = list(self._config["mcpServers"])
+        logger.info("MCP 开始连接 path={} servers={}", self.path, servers)
+        group = ClientGroup.from_config(MCPConfig.model_validate(self._config))
+        stack = AsyncExitStack()
+        try:
+            for name, client in group.clients.items():
+                if isinstance(client.transport, StdioTransport):
+                    await stack.enter_async_context(_capture_stderr(name, client.transport))
+                stack.push_async_callback(client.close)
+            adapter = await stack.enter_async_context(MCPAdapter(group))
+            tools = await adapter.list_tools()
+        except Exception as exc:
+            await stack.aclose()
+            log_exception(
+                exc,
+                "MCP 工具发现失败 servers={}；原因：{}",
+                servers,
+                error_reason(exc),
+            )
+            raise
+        self._stack = stack
+        self._raw_tools = {tool.name: tool for tool in tools}
+        self._generation += 1
+        logger.info("MCP 工具发现完成 count={} tools={}", len(tools), list(self._raw_tools))
+
+    async def reconnect(self, *, failed_generation: int) -> None:
+        """在传输断开后重建 MCP 连接，同代并发故障只触发一次重连。"""
+        async with self._lock:
+            # 代次已变化说明其他并发协程已完成重连，直接跳过避免重复重启子进程。
+            if self._generation != failed_generation or self._config is None:
+                return
+            logger.warning("检测到 MCP 连接异常，开始自动重连 path={}", self.path)
+            await self._close_locked()
+            await self._connect()
+
+    async def invoke_tool(self, tool_name: str, kwargs: dict[str, Any]) -> Any:
+        """调用底层 MCP 工具；遇传输中断时自动重连并重试一次。"""
+        for attempt in range(2):
+            generation = self._generation
+            target = self._raw_tools.get(tool_name)
+            if target is None:
+                raise RuntimeError(f"MCP 工具当前不可用：{tool_name}")
+            try:
+                # 优先直接调用底层 coroutine：外层代理 StructuredTool 已校验参数，避免二次校验并原样透传 content_and_artifact 返回值。
+                coroutine = getattr(target, "coroutine", None)
+                if coroutine is not None:
+                    return await coroutine(**kwargs)
+                return await target.ainvoke(kwargs)
+            except Exception as exc:
+                # 仅在首次调用遇到可恢复传输断开时触发单次重连重试，其余业务异常直接上抛。
+                if attempt == 0 and _is_transport_error(exc):
+                    logger.warning(
+                        "MCP 工具 {} 调用中断，尝试自动重连重试；原因：{}",
+                        tool_name,
+                        error_reason(exc),
+                    )
+                    await self.reconnect(failed_generation=generation)
+                    continue
+                raise
+
+    def _wrap_tool(self, tool: BaseTool) -> BaseTool:
+        """包装单个 MCP 工具以透传 Schema 并支持无感断线重连。"""
+        tool_name = tool.name
+        response_format = getattr(tool, "response_format", "content")
+
+        async def _call(**kwargs: Any) -> Any:
+            """转发工具参数至 MCPManager 执行并在断线时自愈重试。"""
+            return await self.invoke_tool(tool_name, kwargs)
+
+        return StructuredTool(
+            name=tool.name,
+            description=tool.description,
+            args_schema=tool.args_schema,
+            response_format=response_format,
+            metadata=getattr(tool, "metadata", None),
+            coroutine=_call,
+        )
 
 
 @asynccontextmanager
 async def load_mcp_tools(
     path: Path = DEFAULT_MCP_CONFIG,
 ) -> AsyncIterator[list[BaseTool]]:
-    """读取配置、发现工具，并在上下文内维持 MCP 连接。"""
-    if path == DEFAULT_MCP_CONFIG and not path.exists():
-        logger.info("MCP 未启用：配置文件不存在 path={}", path)
-        yield []
-        return
-    config = _expand_env(json.loads(path.read_text(encoding="utf-8")))
-
-    if not isinstance(config, dict) or not isinstance(config.get("mcpServers"), dict):
-        raise ValueError("MCP 配置必须包含 mcpServers 对象")
-
-    # 空配置表示不启用 MCP 工具
-    if not config["mcpServers"]:
-        logger.info("MCP 未启用：服务列表为空 path={}", path)
-        yield []
-        return
-
-    # 自动连接服务、发现工具并转换为 LangChain 工具
-    logger.info("MCP 开始连接 path={} servers={}", path, list(config["mcpServers"]))
-    group = ClientGroup.from_config(MCPConfig.model_validate(config))
-    async with AsyncExitStack() as stack:
-        for name, client in group.clients.items():
-            if isinstance(client.transport, StdioTransport):
-                await stack.enter_async_context(_capture_stderr(name, client.transport))
-            stack.push_async_callback(client.close)
-        adapter = await stack.enter_async_context(MCPAdapter(group))
-        try:
-            tools = await adapter.list_tools()
-        except Exception as exc:
-            log_exception(
-                exc, "MCP 工具发现失败 servers={}；原因：{}", list(config["mcpServers"]), error_reason(exc),
-            )
-            raise
-        logger.info("MCP 工具发现完成 count={} tools={}", len(tools), [item.name for item in tools])
+    """读取配置、发现工具，并在上下文内维持具备自愈能力的 MCP 连接。"""
+    async with MCPManager(path) as tools:
         yield tools
-    logger.info("MCP 连接已关闭 servers={}", list(config["mcpServers"]))

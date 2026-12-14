@@ -57,6 +57,7 @@ class ScriptAgent:
         enable_thinking: bool = False,
         find_attachments: Any = None,
         resolve_attachment: Any = None,
+        search_personal_knowledge: Any = None,
         checkpoint_interval: float | None = 0.0,
     ) -> AsyncIterator[AgentOutput]:
         """生成真实工具轨迹和完整回答，失败前保留已执行文件副作用。"""
@@ -255,6 +256,7 @@ async def test_video_and_document_live_outputs_and_download(test_engine: Any, te
             enable_thinking: bool = False,
             find_attachments: Any = None,
             resolve_attachment: Any = None,
+            search_personal_knowledge: Any = None,
             checkpoint_interval: float | None = 0.0,
         ) -> AsyncIterator[AgentOutput]:
             """生成实际可解析文件，经过同一个显式发布工具后再完成回答。"""
@@ -361,6 +363,10 @@ async def test_save_failure_reports_error_without_done(
             ).text
         )
         assert events[-1][0] == "error" and all(name != "done" for name, _ in events)
+        history = (await client.get(f"/api/v1/conversations/{conv}/messages", headers=headers)).json()["data"]
+        assert len(history) == 2 and history[-1]["status"] == "failed"
+        assert history[-1]["content"] == [{"type": "text", "text": "完整回答"}]
+        assert history[-1]["error"] == events[-1][1]["message"]
 
 
 async def test_disconnected_observer_does_not_cancel_and_explicit_stop_saves(
@@ -418,6 +424,7 @@ async def test_profile_sync_failure_does_not_reclassify_committed_answer(
             enable_thinking: bool = False,
             find_attachments: Any = None,
             resolve_attachment: Any = None,
+            search_personal_knowledge: Any = None,
             checkpoint_interval: float | None = 0.0,
         ) -> AsyncIterator[AgentOutput]:
             """更新文件后执行原有脚本响应。"""

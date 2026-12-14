@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from deepagents.backends import CompositeBackend, FilesystemBackend, LocalShellBackend
@@ -18,7 +20,9 @@ from app.storage.workspace import (
     resolve_output_file,
     safe_join,
 )
+from app.agent.prompts.loader import build_workspace_prompt
 from app.agent.runtime.backend import build_backend
+from app.core.config import SERVER_DIR, settings
 from tests.test_file_writing import call, filesystem, run_tools
 
 
@@ -84,19 +88,29 @@ async def test_virtual_paths_share_shell_files_and_search_results(backend: Compo
 
 
 @pytest.mark.parametrize("role", ["tutor", "worker", "explorer"])
-def test_role_backend_and_memory_boundaries(tmp_path: Path, role: str) -> None:
-    """各角色独立装配，Explorer 无命令工具，真实私有记忆仅 Tutor 挂载。"""
+def test_role_backend_and_memory_boundaries(
+    tmp_path: Path, role: Literal["tutor", "worker", "explorer"],
+) -> None:
+    """验证各角色的文件后端、命令工具和提示词边界：Explorer 只读，Tutor/Worker 默认可执行命令。"""
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=tmp_path / "skills", shell_timeout=2, role=role)
+    cfg = replace(settings, skills_dir=tmp_path / "skills")
+    backend = build_backend(
+        principal, skills_dir=cfg.skills_dir, shell_timeout=2, role=role,
+    )
     middleware = filesystem(backend, role)
+    prompt = build_workspace_prompt(principal, cfg, role=role)
     assert ("/memory/" in backend.routes) == (role == "tutor")
     assert isinstance(backend.default, FilesystemBackend)
-    if role == "explorer":
-        assert not isinstance(backend.default, LocalShellBackend)
-        assert {t.name for t in middleware.tools} == {"ls", "read_file", "glob", "grep"}
-    else:
+    assert 'files_temp="/.temp/"' in prompt
+    expected = {"ls", "read_file", "glob", "grep"}
+    if role != "explorer":
+        expected.update({"write_file", "edit_file", "delete", "execute"})
         assert isinstance(backend.default, LocalShellBackend)
-        assert "execute" in {t.name for t in middleware.tools}
+        assert f'shell_workspace="{principal.workspace_dir.resolve()}"' in prompt
+    else:
+        assert not isinstance(backend.default, LocalShellBackend)
+        assert not any(secret in prompt for secret in ("shell_", "execute", str(tmp_path), str(SERVER_DIR)))
+    assert {t.name for t in middleware.tools} == expected
 
 
 @pytest.mark.parametrize("operation", ["read_file", "write_file", "edit_file", "delete"])

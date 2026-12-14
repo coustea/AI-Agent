@@ -277,6 +277,21 @@ describe("persistent run transport", () => {
     }
   });
 
+  it.each(["interrupted", "failed"])("accepts a saved %s answer on reconnect without fabricating done", async (status) => {
+    const { streamRun } = await import("@/lib/sse");
+    const onDone = vi.fn();
+    const onEnd = vi.fn();
+    const data = { cursor: 7, message_id: 23, status, message: "请检查工作区" };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(`event: end\ndata: ${JSON.stringify(data)}\n\n`)));
+    try {
+      await streamRun("r1", { onDone, onEnd });
+      expect(onDone).not.toHaveBeenCalled();
+      expect(onEnd).toHaveBeenCalledWith(data);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("rejects failed regeneration without claiming that a replacement answer was saved", async () => {
     const { streamRun } = await import("@/lib/sse");
     const onDone = vi.fn();

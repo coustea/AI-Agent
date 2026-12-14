@@ -247,6 +247,9 @@ const MessageRow = memo(function MessageRow({
     !hasRunningTool &&
     lastBlock?.type !== "text";
   const copyText = extractCopyText(blocks, msg.content);
+  const canRetry = isLastMessage && hasPrevUser && !globalStreaming;
+  const showRetry = canRetry && msg.errorMessage && msg.retryable;
+  const showRegenerate = canRetry && !showRetry && (copyText || msg.status === "cancelled");
 
   const usageTooltipParts = [
     "供应商已返回的累计消耗，包含主代理、子代理和摘要；缺失 usage 的调用未计入",
@@ -339,7 +342,7 @@ const MessageRow = memo(function MessageRow({
               text={`${msg.errorMessage}${msg.run_id ? `\n运行编号：${msg.run_id}` : ""}`}
               label="复制错误信息"
             />
-            {isLastMessage && msg.retryable && hasPrevUser && !globalStreaming && (
+            {showRetry && (
               <Button
                 type="button"
                 size="sm"
@@ -354,7 +357,7 @@ const MessageRow = memo(function MessageRow({
           </div>
         )}
 
-        {!isStreamingMsg && copyText && (
+        {!isStreamingMsg && (copyText || showRegenerate) && (
           <div
             className={
               isLastMessage
@@ -362,8 +365,8 @@ const MessageRow = memo(function MessageRow({
                 : "hover-reveal flex items-center gap-1 pt-0.5"
             }
           >
-            <CopyButton text={copyText} label="复制回答" />
-            {isLastMessage && hasPrevUser && !globalStreaming && (
+            {copyText && <CopyButton text={copyText} label="复制回答" />}
+            {showRegenerate && (
               <button
                 type="button"
                 onClick={() => onRetry(msg.clientId)}

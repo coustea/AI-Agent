@@ -33,11 +33,20 @@ class AuthError(Exception):
     """认证失败业务异常。"""
 
 
-def _jwt_secret() -> str:
-    """读取 JWT 签名密钥，未配置时立即失败。"""
-    if not settings.jwt_secret:
-        raise RuntimeError("jwt.secret_key is required in server/config.yaml")
-    return settings.jwt_secret
+_WEAK_SECRET_PREFIXES = ("REPLACE_WITH_", "CHANGE_ME", "YOUR_")
+
+
+def validate_jwt_secret(secret: str | None = None) -> str:
+    """校验并返回有效的 JWT 签名密钥（非空、非占位符且不少于 32 字节）。"""
+    value = (settings.jwt_secret if secret is None else secret).strip()
+    if not value:
+        raise RuntimeError("jwt.secret_key 未配置，请在 server/config.yaml 或 MENTORLY_JWT_SECRET 中设置")
+    if len(value.encode("utf-8")) < 32:
+        raise RuntimeError("jwt.secret_key 长度不足 32 字节，请使用随机强密钥")
+    upper = value.upper()
+    if any(upper.startswith(prefix) for prefix in _WEAK_SECRET_PREFIXES):
+        raise RuntimeError("jwt.secret_key 仍为占位符，请替换为随机强密钥")
+    return value
 
 
 def hash_password(password: str) -> str:
@@ -67,13 +76,13 @@ def create_token(user: User) -> str:
         "iat": int(now.timestamp()),
         "exp": int(expire.timestamp()),
     }
-    return jwt.encode(payload, _jwt_secret(), algorithm=settings.jwt_algorithm)
+    return jwt.encode(payload, validate_jwt_secret(), algorithm=settings.jwt_algorithm)
 
 
 def decode_token(token: str) -> AuthIdentity:
     """解码并验证 JWT Token，返回用户身份快照。"""
-    # 密钥缺失属于服务端配置故障（RuntimeError），不应被吞掉伪装成 401。
-    secret = _jwt_secret()
+    # 密钥缺失或过弱属于服务端配置故障（RuntimeError），不应被吞掉伪装成 401。
+    secret = validate_jwt_secret()
     try:
         payload = jwt.decode(token, secret, algorithms=[settings.jwt_algorithm])
         user_id = str(payload.get("sub") or "").strip()

@@ -1,5 +1,6 @@
 import { useMemo, useState, type FormEvent } from "react";
 import {
+  BookOpen,
   Brain,
   Check,
   Loader2,
@@ -64,6 +65,7 @@ interface ConversationSidebarProps {
   onDelete: (id: string) => Promise<void>;
   onThemeChange: (next: ThemePreference) => void;
   onOpenProfile: () => void;
+  onOpenKnowledge: () => void;
   onLogout: () => void;
   onCollapseDesktop?: () => void;
   onCloseMobile?: () => void;
@@ -119,6 +121,7 @@ export function ConversationSidebar({
   onDelete,
   onThemeChange,
   onOpenProfile,
+  onOpenKnowledge,
   onLogout,
   onCollapseDesktop,
   onCloseMobile,
@@ -215,6 +218,15 @@ export function ConversationSidebar({
         >
           <SquarePen className="size-4 shrink-0 text-accent" aria-hidden="true" />
           <span>新建对话</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenKnowledge}
+          className="flex h-8 w-full items-center gap-2 rounded-xl px-2.5 text-[12.5px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+        >
+          <BookOpen className="size-3.5 shrink-0 text-accent" aria-hidden="true" />
+          <span>个人知识库</span>
         </button>
 
         {conversations.length > 0 && (
@@ -363,6 +375,10 @@ export function ConversationSidebar({
             <DropdownMenuItem onSelect={onOpenProfile}>
               <Brain className="mr-2 size-3.5" aria-hidden="true" />
               学习画像与记忆
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={onOpenKnowledge}>
+              <BookOpen className="mr-2 size-3.5" aria-hidden="true" />
+              个人知识库
             </DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuLabel>外观主题</DropdownMenuLabel>

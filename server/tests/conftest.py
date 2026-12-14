@@ -101,6 +101,7 @@ def make_test_client(
         getattr(agent, "cfg", settings),
         chat_workspace_dir=workspace_root,
         memory_dir=memory_root,
+        personal_kb_dir=workspace_root.parent / "knowledge",
     )
     with patch("app.main.settings", agent.cfg), patch("app.main.TutorAgent", return_value=agent):
         application = create_app()

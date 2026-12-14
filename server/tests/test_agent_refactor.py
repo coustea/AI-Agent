@@ -206,7 +206,12 @@ async def test_scripted_agent_delivers_real_code_docx_pptx_and_sixty_second_vide
     skills = tmp_path / "skills"
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=60, role='tutor')
+    execution = replace(settings.agent.execution, shell_timeout=60)
+    cfg = replace(settings, skills_dir=skills, agent=replace(settings.agent, execution=execution))
+    backend = build_backend(
+        principal, skills_dir=skills, shell_timeout=execution.shell_timeout,
+        role="tutor",
+    )
     script = '''from docx import Document
 from pptx import Presentation
 from pathlib import Path
@@ -227,14 +232,13 @@ subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
     "-pix_fmt", "yuv420p", "-y", str(out / "animation.mp4")], check=True)
 '''
     script = script.replace('["ffmpeg",', "[" + repr(shutil.which("ffmpeg")) + ",")
-    code = principal.workspace_dir / "generate.py"
     responses = [
         AIMessage(content="", tool_calls=[{"id": "write", "name": "write_file", "args": {"file_path": "/generate.py", "content": script}}]),
         AIMessage(content="", tool_calls=[{"id": "run", "name": "execute", "args": {"command": shlex.quote(sys.executable) + " generate.py"}}]),
         AIMessage(content="代码、文档、幻灯片和视频已生成"),
     ]
     with patch("app.agent.roles.tutor.build_chat_model", return_value=BoundModel(responses=responses)):
-        agent = TutorAgent(cfg=replace(settings, skills_dir=skills))
+        agent = TutorAgent(cfg=cfg)
     outcome: RunOutcome | None = None
     async for item in agent.stream_run([HumanMessage(content='生成测试产物')], principal=principal):
         if isinstance(item, RunOutcome):
@@ -274,6 +278,7 @@ async def test_failed_run_persists_known_usage_in_sse_and_message_history(
             enable_thinking: bool = False,
             find_attachments: Any = None,
             resolve_attachment: Any = None,
+            search_personal_knowledge: Any = None,
             checkpoint_interval: float | None = 0.0,
         ) -> AsyncIterator[AgentOutput]:
             """保留真实 Service 持久化，只隔离模型外呼。"""
@@ -387,6 +392,7 @@ async def test_service_saves_completed_checkpoint_before_next_model_finishes(
             enable_thinking: bool = False,
             find_attachments: Any = None,
             resolve_attachment: Any = None,
+            search_personal_knowledge: Any = None,
             checkpoint_interval: float | None = 0.0,
         ) -> AsyncIterator[AgentOutput]:
             """发布新模型边界后暂停，让测试读取尚未完成运行的检查点。"""

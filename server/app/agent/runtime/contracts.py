@@ -11,6 +11,7 @@ from langchain_core.messages import BaseMessage
 from langchain_core.tools import BaseTool
 
 from app.core.config import AppSettings
+from app.storage.knowledge import PersonalKnowledgeHit
 
 if TYPE_CHECKING:
     from app.agent.runtime.backend import ProcessTracker
@@ -105,6 +106,19 @@ class AttachmentFinder(Protocol):
 AttachmentResolver = Callable[[str], Awaitable[str | None]]
 
 
+class PersonalKnowledgeFinder(Protocol):
+    """由 Service 绑定当前用户的个人知识库只读检索契约。"""
+
+    def __call__(
+        self,
+        *,
+        query: str,
+        collection_id: str = "",
+        limit: int = 4,
+    ) -> Awaitable[list[PersonalKnowledgeHit]]:
+        """在当前用户个人知识库中执行混合检索。"""
+
+
 @dataclass(frozen=True)
 class AttachmentAnalysisDraft:
     """由工具或智能体在本轮产出的待持久化附件分析分组。"""
@@ -188,4 +202,5 @@ class AgentRunContext:
     mcp_tools: tuple[BaseTool, ...] = ()
     find_attachments: AttachmentFinder | None = None
     resolve_attachment: AttachmentResolver | None = None
+    search_personal_knowledge: PersonalKnowledgeFinder | None = None
     process_tracker: ProcessTracker | None = None

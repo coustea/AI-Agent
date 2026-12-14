@@ -140,6 +140,9 @@ describe("messageBlocks chronological timeline reducer", () => {
     expect(blocksFromApiMessage(msg)).toMatchObject([
       { type: "tools", steps: [{ callId: "t1", status: "cancelled" }] },
     ]);
+    expect(blocksFromApiMessage({ ...msg, status: "interrupted" })).toMatchObject([
+      { type: "tools", steps: [{ callId: "t1", status: "failed" }] },
+    ]);
     expect(blocksFromApiMessage({ ...msg, events: [] })).toEqual([
       { type: "text", text: "[本轮生成已停止]" },
     ]);

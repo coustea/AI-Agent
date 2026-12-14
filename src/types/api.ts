@@ -83,13 +83,7 @@ export interface Attachment extends AttachmentBrief {
 
 type RunStatus = "running" | "completed" | "failed" | "cancelled";
 
-export type TerminalOrActiveRunStatus =
-  | "queued"
-  | "running"
-  | "completed"
-  | "failed"
-  | "cancelled"
-  | "interrupted";
+export type TerminalOrActiveRunStatus = RunStatus | "queued" | "interrupted";
 
 export interface AgentRun {
   id: string;
@@ -138,7 +132,7 @@ export interface Message {
   id: number;
   role: "user" | "assistant" | string;
   content: MessageContentBlock[];
-  status: RunStatus;
+  status: RunStatus | "interrupted";
   tokens?: number;
   usage?: UsageEventData["cumulative_usage"];
   events: MessageTimelineEvent[];
@@ -180,6 +174,56 @@ export interface ErrorEventData {
   retryable?: boolean;
 }
 
+export interface KnowledgeSource {
+  title: string;
+  heading: string;
+  url: string;
+  license: string;
+  source_type?: "public" | "personal";
+  collection_name?: string;
+}
+
+export interface KnowledgeCollection {
+  id: string;
+  name: string;
+  description: string;
+  doc_count: number;
+  total_bytes: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KnowledgeOverview {
+  collections: KnowledgeCollection[];
+  total_docs: number;
+  total_bytes: number;
+  max_docs: number;
+  max_bytes: number;
+}
+
+export interface KnowledgeDocument {
+  id: string;
+  collection_id: string;
+  filename: string;
+  ext: string;
+  size: number;
+  chunk_count: number;
+  status: "indexing" | "ready" | "failed" | string;
+  error: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KnowledgeSearchHit {
+  collection_id: string;
+  collection_name: string;
+  document_id: string;
+  filename: string;
+  heading: string;
+  body: string;
+  score: number;
+}
+
 export interface ProgressEventData {
   type: "progress";
   agent: string;
@@ -190,6 +234,7 @@ export interface ProgressEventData {
   attempt?: number;
   args?: Record<string, unknown>;
   result?: string;
+  sources?: KnowledgeSource[];
   name: string;
   state: "running" | "completed" | "failed" | "cancelled";
   elapsed_ms: number;
@@ -239,6 +284,7 @@ export interface ToolStep {
   name: string;
   args?: Record<string, unknown>;
   result?: string;
+  sources?: KnowledgeSource[];
   startedAt?: number;
   elapsedMs?: number;
   agent: string;
@@ -262,7 +308,7 @@ export interface ChatMessageItem extends Omit<Message, "content" | "events" | "s
   content: string;
   contentBlocks?: MessageContentBlock[];
   attachments?: AttachmentBrief[];
-  status: RunStatus | "streaming";
+  status: Message["status"] | "streaming";
   clientId: string;
   blocks?: MessageBlock[];
   errorMessage?: string;

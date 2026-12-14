@@ -63,6 +63,7 @@ class ImageAgent:
         enable_thinking: bool = False,
         find_attachments: Any = None,
         resolve_attachment: Any = None,
+        search_personal_knowledge: Any = None,
         checkpoint_interval: float | None = 0.0,
     ) -> AsyncIterator[AgentOutput]:
         """保存输入快照并按顺序发工具及正文事件。"""

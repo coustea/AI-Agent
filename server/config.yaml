@@ -20,9 +20,21 @@ database:
 
 # ------------------------------ JWT ------------------------------------------
 jwt:
-  secret_key: "REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES"  # JWT 签名密钥，必须使用随机强密钥。
+  secret_key: "mentorly-local-dev-secret-9f4e2a8c7b1d6034a5e8f2c1b7d49012"  # 生产环境请通过 MENTORLY_JWT_SECRET 覆写。
   algorithm: "HS256"             # JWT 签名算法。
   expire_days: 7                 # 登录令牌有效期（天）。
+
+# ------------------------------ 安全与配额 -----------------------------------
+security:
+  cors_origins:
+    - "http://localhost:5173"
+    - "http://127.0.0.1:5173"
+  rate_limit_rpm: 120
+  auth_rate_limit_rpm: 20
+  max_concurrent_runs_per_user: 3
+  daily_token_limit_per_user: 2000000
+  max_kb_bytes_per_user: 209715200
+  max_kb_docs_per_user: 200
 
 # ------------------------------ Agent Harness -------------------------------
 agent:
@@ -54,7 +66,7 @@ agent:
     max_model_calls: 200           # 每个 Agent 单轮运行允许发起的模型调用次数上限。
     max_concurrency: 3             # 单轮图执行中允许同时运行的工具/子任务上限。
     model_retries: 3               # 模型额外重试次数；最多尝试 4 次，按约 5/10/20 秒退避。
-    shell_timeout: 7200            # 单次 Bash 命令默认超时，也是 execute 工具可指定的上限（秒）。
+    shell_timeout: 7200            # 单次 Shell 命令默认超时，也是 execute 工具可指定的上限（秒）。
 
   # 独立视觉审核模型；不参与主对话模型思考开关。
   vision:
@@ -92,3 +104,9 @@ attachments:
   max_bytes: 10485760              # 单个附件最大字节数（10 MiB）。
   max_extract_chars: 24000         # 文档预提取文本最大字符数。
   max_per_message: 5               # 单条消息最多关联的附件数量。
+
+# ------------------------------ 运维清理 -------------------------------------
+maintenance:
+  run_event_retention_days: 30
+  deleted_conversation_retention_days: 30
+  cleanup_interval_hours: 6

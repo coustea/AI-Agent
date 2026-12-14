@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
@@ -21,9 +23,44 @@ _RAW: dict[str, Any] = (
 )
 
 
-def get_cfg(path: str, default: Any = None) -> Any:
-    """按点号路径读取配置值，缺失时返回默认值。"""
-    current: Any = _RAW
+def _set_nested(root: dict[str, Any], path: str, value: Any) -> None:
+    """按点号路径写入嵌套字典，缺少中间节点时自动创建。"""
+    current = root
+    keys = path.split(".")
+    for key in keys[:-1]:
+        node = current.get(key)
+        if not isinstance(node, dict):
+            node = {}
+            current[key] = node
+        current = node
+    current[keys[-1]] = value
+
+
+def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
+    """用 MENTORLY_* 环境变量覆写敏感配置项，避免生产部署将密钥硬编码进文件。"""
+    merged = copy.deepcopy(raw)
+    mapping = {
+        "MENTORLY_DB_URL": "database.url",
+        "MENTORLY_JWT_SECRET": "jwt.secret_key",
+        "MENTORLY_LLM_API_KEY": "agent.llm.api_key",
+        "MENTORLY_VISION_API_KEY": "agent.vision.api_key",
+        "MENTORLY_EMBEDDING_API_KEY": "agent.embedding.api_key",
+        "MENTORLY_SEARCH_API_KEY": "search.api_key",
+    }
+    for env_key, cfg_path in mapping.items():
+        if (val := os.environ.get(env_key)) is not None and val.strip():
+            _set_nested(merged, cfg_path, val.strip())
+    # 逗号分隔的允许跨域源白名单，非空时覆写 security.cors_origins。
+    if (origins := os.environ.get("MENTORLY_CORS_ORIGINS")) is not None and origins.strip():
+        parsed = [item.strip() for item in origins.split(",") if item.strip()]
+        if parsed:
+            _set_nested(merged, "security.cors_origins", parsed)
+    return merged
+
+
+def _get_from(root: dict[str, Any], path: str, default: Any = None) -> Any:
+    """按点号路径从指定配置字典读取值，缺失时返回默认值。"""
+    current: Any = root
     for key in path.split("."):
         if isinstance(current, dict) and key in current:
             current = current[key]
@@ -138,18 +175,49 @@ class VisionSettings(AgentSection):
 
 
 @dataclass(frozen=True)
+class EmbeddingSettings(AgentSection):
+    """可选 OpenAI 兼容向量模型配置；留空时知识库自动降级为纯 FTS5 词法检索。"""
+
+    # 向量服务 OpenAI 兼容基础地址，不含 /embeddings 后缀。
+    base_url: ModelBaseUrl = ""
+    # 向量服务凭据，仅保存在后端。
+    api_key: str = field(default="", repr=False)
+    # 向量模型 ID；与 base_url、api_key 同时填写时启用语义召回。
+    model: str = ""
+    # 可选输出维度；留空时使用模型默认维度。
+    dimensions: PositiveInt | None = None
+    # 单次向量化 HTTP 请求超时（秒）。
+    timeout: Seconds = 60.0
+    # 单批向量化的最大片段数量。
+    batch_size: PositiveInt = 32
+
+    @property
+    def enabled(self) -> bool:
+        """判断是否已启用向量检索能力。"""
+        return bool(self.base_url and self.api_key and self.model)
+
+    @model_validator(mode="after")
+    def validate_connection(self) -> Self:
+        """向量模型连接信息必须全部填写或全部留空。"""
+        connection = (self.base_url, self.api_key, self.model)
+        if any(connection) and not all(connection):
+            raise ValueError("向量模型必须完整配置 base_url、api_key 和 model")
+        return self
+
+
+@dataclass(frozen=True)
 class ExecutionSettings(AgentSection):
     """Agent 执行边界：调用次数、并发、超时与统一模型重试策略。"""
 
-    # Tutor 主智能体在单轮任务中允许发起的模型调用次数上限。
+    # 主 Agent 单轮运行允许发起的模型调用次数上限。
     max_model_calls: PositiveInt = 200
-    # Explorer / Worker 子智能体在单次委派中允许的模型调用次数上限。
+    # 子 Agent（Explorer/Worker）单次委派允许发起的模型调用次数上限。
     subagent_max_model_calls: PositiveInt = 40
-    # 单轮图执行允许同时运行的工具/子任务数量上限。
+    # 单轮图执行中允许同时运行的工具/子任务并发上限。
     max_concurrency: PositiveInt = 6
-    # 模型遇到可恢复异常时的额外重试次数，首次等待 5 秒并指数退避。
+    # 模型临时网络/限流失败后的额外重试次数。
     model_retries: RetryCount = 3
-    # 单次 Shell 命令的默认超时时间及工具可指定超时的上限（秒）。
+    # 单次本地 Shell 命令的默认超时及 execute 可指定上限（秒）。
     shell_timeout: PositiveInt = 7200
 
 
@@ -186,12 +254,12 @@ class ContextSettings(AgentSection):
 
 @dataclass(frozen=True)
 class AgentSettings(AgentSection):
-    """Agent Harness 的统一模型、执行、上下文与视觉审核配置。"""
+    """Agent Harness 的统一模型、执行、上下文、视觉与向量检索配置。"""
 
-    # 允许 Tutor 直接调用的 MCP 工具白名单；留空表示 MCP 工具仅授予 Worker。
     tutor_mcp_tools: tuple[str, ...] = ()
     llm: ModelSettings = field(default_factory=ModelSettings)
     vision: VisionSettings = field(default_factory=VisionSettings)
+    embedding: EmbeddingSettings = field(default_factory=EmbeddingSettings)
     execution: ExecutionSettings = field(default_factory=ExecutionSettings)
     context: ContextSettings = field(default_factory=ContextSettings)
 
@@ -238,6 +306,51 @@ class LoggingSettings:
     retention: str  # 日志保留周期。
 
 
+_DEFAULT_CORS_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173")
+
+
+@dataclass(frozen=True)
+class SecuritySettings(AgentSection):
+    """多用户接入安全、限流与用户级资源配额配置。"""
+
+    # 允许跨域访问的浏览器源白名单；留空时自动回退到本地开发源。
+    cors_origins: tuple[str, ...] = _DEFAULT_CORS_ORIGINS
+    # 业务接口单用户（未登录按 IP）每分钟最大请求数。
+    rate_limit_rpm: PositiveInt = 120
+    # 认证接口（登录/注册）单 IP 每分钟最大请求数。
+    auth_rate_limit_rpm: PositiveInt = 20
+    # 单用户同时处于运行中的对话任务上限。
+    max_concurrent_runs_per_user: PositiveInt = 3
+    # 单用户自然日（UTC）累计 Token 消耗上限。
+    daily_token_limit_per_user: Annotated[int, Field(strict=True, ge=1000)] = 2_000_000
+    # 单用户个人知识库累计文件字节上限（默认 200 MB）。
+    max_kb_bytes_per_user: Annotated[int, Field(strict=True, ge=1024 * 1024)] = 200 * 1024 * 1024
+    # 单用户个人知识库最多入库文档篇数。
+    max_kb_docs_per_user: PositiveInt = 200
+
+    @model_validator(mode="after")
+    def normalize_origins(self) -> Self:
+        """过滤空白源地址，若配置为空列表则回退到默认本地开发源。"""
+        cleaned = tuple(item.strip() for item in self.cors_origins if item.strip())
+        if not cleaned:
+            object.__setattr__(self, "cors_origins", _DEFAULT_CORS_ORIGINS)
+        elif cleaned != self.cors_origins:
+            object.__setattr__(self, "cors_origins", cleaned)
+        return self
+
+
+@dataclass(frozen=True)
+class MaintenanceSettings(AgentSection):
+    """后台过期事件与已软删除会话资源的定期清理策略。"""
+
+    # 已终结运行的 SSE 事件流保留天数。
+    run_event_retention_days: PositiveInt = 30
+    # 已软删除会话及其磁盘工作区物理回收前的保留天数。
+    deleted_conversation_retention_days: PositiveInt = 30
+    # 后台清理协程的周期触发间隔（小时）。
+    cleanup_interval_hours: PositiveInt = 6
+
+
 @dataclass(frozen=True)
 class AppSettings:
     """应用全量只读配置快照。"""
@@ -256,6 +369,7 @@ class AppSettings:
     workspace_dir: Path
     chat_workspace_dir: Path
     memory_dir: Path
+    personal_kb_dir: Path
     skills_dir: Path
     logs_dir: Path
     knowledge_base_dir: Path
@@ -263,65 +377,80 @@ class AppSettings:
     agent: AgentSettings
     search: SearchSettings
     chat: ChatSettings
+    security: SecuritySettings = field(default_factory=SecuritySettings)
+    maintenance: MaintenanceSettings = field(default_factory=MaintenanceSettings)
 
 
-def load_settings() -> AppSettings:
-    """从 config.yaml 构建强类型、不可变配置对象。"""
+def _validate_section[T](section_type: type[T], prefix: str, raw: Any) -> T:
+    """使用 Pydantic TypeAdapter 校验声明式配置段，并将字段路径格式化为易读错误。"""
     try:
-        agent = TypeAdapter(AgentSettings).validate_python(get_cfg("agent", {}))
+        return TypeAdapter(section_type).validate_python(raw or {})
     except ValidationError as exc:
         errors = [
-            "agent." + ".".join(map(str, error["loc"])) + ": " + error["msg"]
+            f"{prefix}." + ".".join(map(str, error["loc"])) + ": " + error["msg"]
             for error in exc.errors(include_input=False)
         ]
         raise ValueError("；".join(errors)) from None
 
-    workspace_root = (SERVER_DIR / str(get_cfg("paths.workspace", "workspace"))).resolve()
-    skills_dir = (SERVER_DIR / str(get_cfg("paths.skills", ".agents/skills"))).resolve()
-    logs_dir = (SERVER_DIR / str(get_cfg("paths.logs", "logs"))).resolve()
+
+def load_settings(raw: dict[str, Any] | None = None) -> AppSettings:
+    """从 config.yaml 与环境变量构建强类型、不可变配置对象。"""
+    source = _apply_env_overrides(_RAW if raw is None else raw)
+    agent = _validate_section(AgentSettings, "agent", _get_from(source, "agent", {}))
+    security = _validate_section(SecuritySettings, "security", _get_from(source, "security", {}))
+    maintenance = _validate_section(
+        MaintenanceSettings, "maintenance", _get_from(source, "maintenance", {}),
+    )
+
+    workspace_root = (SERVER_DIR / str(_get_from(source, "paths.workspace", "workspace"))).resolve()
+    skills_dir = (SERVER_DIR / str(_get_from(source, "paths.skills", ".agents/skills"))).resolve()
+    logs_dir = (SERVER_DIR / str(_get_from(source, "paths.logs", "logs"))).resolve()
     knowledge_base_dir = (
-        SERVER_DIR / str(get_cfg("paths.knowledge_base", "knowledge_base"))
+        SERVER_DIR / str(_get_from(source, "paths.knowledge_base", "knowledge_base"))
     ).resolve()
 
     return AppSettings(
-        app_name=str(get_cfg("app.name", "Mentorly")),
-        host=str(get_cfg("app.host", "127.0.0.1")),
-        port=int(get_cfg("app.port", 9999)),
-        db_url=str(get_cfg("database.url", "")),
-        db_echo=bool(get_cfg("database.echo", False)),
-        db_pool_size=int(get_cfg("database.pool_size", 20)),
-        db_max_overflow=int(get_cfg("database.max_overflow", 30)),
-        db_pool_recycle=int(get_cfg("database.pool_recycle", 1800)),
-        jwt_secret=str(get_cfg("jwt.secret_key", "")),
-        jwt_algorithm=str(get_cfg("jwt.algorithm", "HS256")),
-        jwt_expire_days=int(get_cfg("jwt.expire_days", 7)),
+        app_name=str(_get_from(source, "app.name", "Mentorly")),
+        host=str(_get_from(source, "app.host", "127.0.0.1")),
+        port=int(_get_from(source, "app.port", 9999)),
+        db_url=str(_get_from(source, "database.url", "")),
+        db_echo=bool(_get_from(source, "database.echo", False)),
+        db_pool_size=int(_get_from(source, "database.pool_size", 20)),
+        db_max_overflow=int(_get_from(source, "database.max_overflow", 30)),
+        db_pool_recycle=int(_get_from(source, "database.pool_recycle", 1800)),
+        jwt_secret=str(_get_from(source, "jwt.secret_key", "")),
+        jwt_algorithm=str(_get_from(source, "jwt.algorithm", "HS256")),
+        jwt_expire_days=int(_get_from(source, "jwt.expire_days", 7)),
         workspace_dir=workspace_root,
         chat_workspace_dir=workspace_root / "chat",
         memory_dir=workspace_root / "memory",
+        personal_kb_dir=workspace_root / "knowledge",
         skills_dir=skills_dir,
         logs_dir=logs_dir,
         knowledge_base_dir=knowledge_base_dir,
         logging=LoggingSettings(
-            level=str(get_cfg("logging.level", "INFO")).strip().upper() or "INFO",
-            rotation=str(get_cfg("logging.rotation", "00:00")).strip() or "00:00",
-            retention=str(get_cfg("logging.retention", "7 days")).strip() or "7 days",
+            level=str(_get_from(source, "logging.level", "INFO")).strip().upper() or "INFO",
+            rotation=str(_get_from(source, "logging.rotation", "00:00")).strip() or "00:00",
+            retention=str(_get_from(source, "logging.retention", "7 days")).strip() or "7 days",
         ),
         agent=agent,
         search=SearchSettings(
-            api_key=str(get_cfg("search.api_key", "")).strip(),
-            max_results=max(1, min(10, int(get_cfg("search.max_results", 5)))),
+            api_key=str(_get_from(source, "search.api_key", "")).strip(),
+            max_results=max(1, min(10, int(_get_from(source, "search.max_results", 5)))),
         ),
         chat=ChatSettings(
             max_attachment_bytes=max(
-                1024, int(get_cfg("attachments.max_bytes", 10 * 1024 * 1024))
+                1024, int(_get_from(source, "attachments.max_bytes", 10 * 1024 * 1024))
             ),
             max_extract_chars=max(
-                1000, int(get_cfg("attachments.max_extract_chars", 24000))
+                1000, int(_get_from(source, "attachments.max_extract_chars", 24000))
             ),
             max_attachments_per_message=max(
-                1, int(get_cfg("attachments.max_per_message", 5))
+                1, int(_get_from(source, "attachments.max_per_message", 5))
             ),
         ),
+        security=security,
+        maintenance=maintenance,
     )
 
 
