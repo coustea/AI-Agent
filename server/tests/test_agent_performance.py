@@ -231,7 +231,7 @@ def test_prompts_require_batched_operations_and_no_repeated_work() -> None:
     workspace = load_prompt("workspace").body
     assert "调用效率" in tutor and "同一次模型响应" in tutor
     assert "不要连续重试完全相同的调用" in tutor
-    assert "只补做缺失部分" in tutor
+    assert "复用已有文件和验证结果" in tutor
     assert "调用效率" in worker and "重复回读" in worker
     assert "并行发出" in explorer
     # 不可逆操作确认、完成与停止、技能确认边界不得因压缩提示词而丢失。
@@ -248,9 +248,8 @@ def test_prompts_require_batched_operations_and_no_repeated_work() -> None:
 
 def test_workspace_prompt_batches_deterministic_steps() -> None:
     """工作区规范要求把有确定顺序的检查与执行合并为一次调用。"""
-    workspace = load_prompt("workspace").body
-    assert "合并执行" in workspace
-    assert "只补做缺失部分" in load_prompt("agents/tutor").body
+    assert "合并执行" in load_prompt("local_shell").body
+    assert "只补做未完成部分" in load_prompt("workspace").body
 
 
 def test_vision_settings_are_configurable() -> None:

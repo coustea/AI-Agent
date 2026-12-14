@@ -35,7 +35,7 @@ from app.agent.harness.middleware.model_input import (
 from app.agent.harness.middleware.summary import build_summary_middleware
 from app.agent.harness.middleware.tool_guard import FileMutationMiddleware, ShellGuardMiddleware
 from app.agent.harness.middleware.trace import ModelTraceMiddleware, ToolTraceMiddleware
-from app.agent.prompts.loader import build_execution_paths, join_blocks, load_prompt
+from app.agent.prompts.loader import build_workspace_prompt, join_blocks, load_prompt
 from app.agent.roles.explorer import build_explorer_agent
 from app.agent.roles.worker import build_worker_agent
 from app.agent.runtime.backend import ProcessTracker, build_backend
@@ -45,6 +45,7 @@ from app.agent.runtime.contracts import (
     AttachmentFinder,
     AttachmentResolver,
     ChatPrincipal,
+    PersonalKnowledgeFinder,
 )
 from app.agent.runtime.errors import format_tool_error
 from app.agent.runtime.model import RETRY_ERRORS, build_chat_model, configure_model_thinking
@@ -53,9 +54,10 @@ from app.agent.tools.attachments import (
     build_find_attachments_tool,
     build_search_document_tool,
 )
-from app.agent.tools.search import web_search
+from app.agent.tools.mcp import DEFAULT_MCP_CONFIG
+from app.agent.tools.search import build_search_knowledge_tool, web_search
 from app.agent.tools.vision import build_review_tool
-from app.core.config import AppSettings, settings
+from app.core.config import CONFIG_FILE, AppSettings, settings
 
 
 def build_tutor_agent(
@@ -69,17 +71,10 @@ def build_tutor_agent(
     budget = cfg.agent.input_budget
     backend = build_backend(
         run_ctx.principal, skills_dir=cfg.skills_dir,
-        shell_timeout=cfg.agent.execution.shell_timeout, role="tutor",
+        shell_timeout=execution.shell_timeout, role="tutor",
         process_tracker=run_ctx.process_tracker,
     )
     mcp_tools = run_ctx.mcp_tools
-
-    # 子智能体与主智能体共享环境目录；只有 Tutor 额外获得长期记忆路径。
-    tutor_paths = build_execution_paths(
-        run_ctx.principal,
-        cfg,
-        include_memory=True,
-    )
 
     prompt = load_prompt("agents/tutor")
     todo_prompt = load_prompt("middleware/todo")
@@ -87,7 +82,7 @@ def build_tutor_agent(
         raise ValueError("Todo 提示词缺少 tool_description")
 
     # MCP 默认只授予 Worker；若配置显式声明白名单则允许 Tutor 直接调用。
-    tools: list[BaseTool] = []
+    tools: list[BaseTool] = [build_search_knowledge_tool(run_ctx.search_personal_knowledge)]
     if cfg.search.api_key:
         tools.append(web_search)
     if cfg.agent.vision.model:
@@ -161,7 +156,16 @@ def build_tutor_agent(
             emit_response=True,
         ),
         ModelRefusalMiddleware(),
-        ShellGuardMiddleware(),
+        # 黑名单护栏：仅拦截高危系统命令、工作区外 rm、服务端凭据配置与跨用户目录，其余指令放行。
+        ShellGuardMiddleware(
+            workspace_dir=run_ctx.principal.workspace_dir,
+            protected_files=(CONFIG_FILE, DEFAULT_MCP_CONFIG),
+            isolated_roots=(
+                (cfg.chat_workspace_dir, run_ctx.principal.user_id),
+                (cfg.memory_dir, run_ctx.principal.user_id),
+                (cfg.personal_kb_dir, run_ctx.principal.user_id),
+            ),
+        ),
         FileMutationMiddleware(backend=backend),
     ]
 
@@ -189,8 +193,7 @@ def build_tutor_agent(
         system_prompt=join_blocks(
             prompt.body,
             load_prompt("middleware/memory").body,
-            load_prompt("workspace").body,
-            tutor_paths,
+            build_workspace_prompt(run_ctx.principal, cfg, role="tutor"),
         ),
         context_schema=ChatPrincipal,
     )
@@ -224,6 +227,7 @@ class TutorAgent:
         enable_thinking: bool = False,
         find_attachments: AttachmentFinder | None = None,
         resolve_attachment: AttachmentResolver | None = None,
+        search_personal_knowledge: PersonalKnowledgeFinder | None = None,
         checkpoint_interval: float | None = 0.0,
     ) -> AsyncIterator[AgentOutput]:
         """创建当前会话的独立 Graph，并通过单一输出流返回事件、检查点与终态。"""
@@ -248,6 +252,7 @@ class TutorAgent:
                 mcp_tools=tuple(self.mcp_tools),
                 find_attachments=find_attachments,
                 resolve_attachment=resolve_attachment,
+                search_personal_knowledge=search_personal_knowledge,
                 process_tracker=process_tracker,
             )
             graph = build_tutor_agent(model, run_ctx)

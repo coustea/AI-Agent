@@ -11,9 +11,15 @@ import type {
   UserRunStatusEvent,
 } from "@/types/api";
 
+interface EndEventData {
+  status?: string;
+  message?: string;
+  message_id?: number | null;
+}
+
 export interface StreamHandlers {
   onOpen?: (runId: string) => void;
-  onEnd?: (data: { status?: string; message?: string }) => void;
+  onEnd?: (data: EndEventData) => void;
   onProgress?: (data: ProgressEventData) => void;
   onThinking?: (data: ThinkingEventData) => void;
   onMessage?: (data: MessageEventData) => void;
@@ -171,11 +177,11 @@ export async function streamRun(
       await consumeSseResponse(
         `/api/v1/runs/${encodeURIComponent(runId)}/events?after=${cursor}`,
         (frame) => {
-          const data = JSON.parse(frame.data) as { cursor: number; status?: string; message?: string };
+          const data = JSON.parse(frame.data) as EndEventData & { cursor: number };
           if (frame.event === "end") {
             ended = true;
             handlers.onEnd?.(data);
-            if (!saved && data.status !== "cancelled") {
+            if (!saved && data.message_id == null && data.status !== "cancelled") {
               throw new Error(data.message || "运行已结束，未获得已保存的回答");
             }
             return;

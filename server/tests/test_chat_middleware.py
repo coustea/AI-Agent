@@ -102,7 +102,7 @@ def test_search_tool_registration_obeys_configuration(
     cfg = replace(settings, search=replace(settings.search, api_key="test-only" if enabled else ""))
     monkeypatch.setattr("app.agent.roles.tutor.settings", cfg)
     monkeypatch.setattr("app.agent.tools.search.settings", cfg)
-    local_cfg = replace(settings, skills_dir=tmp_path / "skills")
+    local_cfg = replace(cfg, skills_dir=tmp_path / "skills")
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     graph = build_tutor_agent(BoundModel(messages=iter([])), AgentRunContext(principal, local_cfg))
     tools = graph.nodes["tools"].bound.tools_by_name
@@ -593,7 +593,6 @@ async def test_trace_lifecycle_wait_cleanup_and_single_terminal(
     from app.agent.harness.middleware import trace as module
 
     events = []
-    monkeypatch.setattr(module, "get_stream_writer", lambda: events.append)
     monkeypatch.setattr(metrics_mod, "get_stream_writer", lambda: events.append)
     meta = {"metadata": {"langgraph_step": 3, "lc_subagent_tool_call_id": "task1"}}
     monkeypatch.setattr(module, "get_config", lambda: meta)
@@ -876,8 +875,8 @@ async def test_production_agent_reuses_host_toolchain(
         commands, progress, start_logs, terminal_logs
     ):
         assert name == agent_name and json.loads(start_detail.removeprefix("args="))["command"] == cmd
-        assert trace_module.duration(data["elapsed_ms"]).replace(" ", "") in action
-        assert detail == f"结果：{data['result']}"
+        assert trace_module.duration(data["elapsed_ms"]) in action
+        assert detail == data["result"]
     assert (principal.workspace_dir / "output/verified.txt").read_text() == "dependency-ready\n"
     assert outcome is not None and outcome.final_message.content == "已复用系统工具并完成验证"
     assert not (principal.workspace_dir / ".home").exists()
@@ -922,14 +921,14 @@ async def test_production_stack_uses_official_context_order(
         tutor_agent = module.TutorAgent(cfg=cfg)
     run_ctx = AgentRunContext(principal=principal, cfg=cfg)
     module.build_tutor_agent(model, replace(run_ctx, mcp_tools=tuple([fake_mcp])))
-    expected_search = {"web_search"} if settings.search.api_key else set()
+    expected_search = {"search_knowledge", "web_search"} if settings.search.api_key else {"search_knowledge"}
     assert tools_by_name["tutor"] == {*expected_search, "review"}
     assert tools_by_name["explorer"] == expected_search
     assert tools_by_name["worker"] == {"review", "fake_mcp"}
     delegation = next(m for m in stacks["tutor"] if m.name == "SubAgentMiddleware")
     task_tool = next(t for t in delegation.tools if t.name == "task")
-    assert "一个边界明确的局部模块" in task_tool.description
-    assert "不承接用户完整任务或全部功能" in task_tool.description
+    assert "工作包" in task_tool.description
+    assert "explorer" in task_tool.description and "worker" in task_tool.description
     assert fake_mcp.description not in task_tool.description
     assert all("MEMORY-ONLY-ON-DEMAND" not in prompt for prompt in prompts.values())
     assert "# 产物交付与停止条件" in prompts["tutor"] and "# 产物交付与停止条件" in prompts["worker"]
@@ -1140,11 +1139,12 @@ async def test_trace_shell_failure_keeps_original_head_and_tail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, result_kind: str,
 ) -> None:
     """非零退出码、原始输出首尾同时进入日志和 progress.result。"""
+    from app.agent.harness import metrics as metrics_mod
     from app.agent.harness.middleware import trace as module
 
     frames: list[dict[str, Any]] = []
     logs: list[str] = []
-    monkeypatch.setattr(module, "get_stream_writer", lambda: frames.append)
+    monkeypatch.setattr(metrics_mod, "get_stream_writer", lambda: frames.append)
     monkeypatch.setattr(module, "get_config", lambda: {"metadata": {}})
     skills = tmp_path / "skills"
     skills.mkdir()
@@ -1194,15 +1194,15 @@ async def test_trace_shell_failure_keeps_original_head_and_tail(
     summary = frames[-1]["result"]
     assert frames[-1]["state"] == "failed"
     assert "exit_code=7" in summary and "START" in summary and "MODULE_NOT_FOUND" in summary
-    assert str(tmp_path) in summary and "password=secret" in summary
+    assert str(tmp_path)[:24] in summary and "password=secret" not in summary
     assert "exit_code=7" in logs[-1]
     assert "START" in logs[-1] and "MODULE_NOT_FOUND" in logs[-1]
     assert "password=secret" not in logs[-1]
 
 
 def test_trace_compact_and_bounded() -> None:
-    """单行摘要折叠换行、标注截断长度，Todo 与 Token 字段保持完整。"""
-    from app.agent.harness.middleware.trace import compact, compact_tail, format_todos, model_result
+    """单行摘要折叠换行、标注截断长度，模型结果汇总字段保持完整。"""
+    from app.agent.harness.middleware.trace import compact, compact_tail, model_result
 
     assert compact("第一行\n第二行") == "第一行 第二行"
     summary = compact("x" * 3000, 300)
@@ -1210,12 +1210,6 @@ def test_trace_compact_and_bounded() -> None:
     tail = compact_tail("y" * 5000, 300)
     assert len(tail) <= 300 and tail.count(" … ") == 1
     assert tail.startswith("y" * 140) and tail.endswith("y" * 140)
-    todos = [
-        {"status": "pending", "content": "待办"},
-        {"status": "in_progress", "content": "执行"},
-        {"status": "completed", "content": "完成"},
-    ]
-    assert format_todos(todos).splitlines() == ["[待执行] 待办", "[进行中] 执行", "[已完成] 完成"]
     assert model_result(AIMessage(content="回答")) == "finish=未提供"
 
 
@@ -1250,7 +1244,6 @@ async def test_trace_error_keeps_model_context_and_protocol_ids(
 
     frames: list[dict[str, Any]] = []
     logs: list[str] = []
-    monkeypatch.setattr(module, "get_stream_writer", lambda: frames.append)
     monkeypatch.setattr(metrics_mod, "get_stream_writer", lambda: frames.append)
     monkeypatch.setattr(module, "get_config", lambda: {"metadata": {}})
     monkeypatch.setattr(metrics_mod, "get_config", lambda: {"metadata": {}})
@@ -1286,12 +1279,13 @@ async def test_tool_terminal_log_matches_progress(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: str, name: str
 ) -> None:
     """开始日志展示脱敏实际参数，成功终态精简且不改变进度或执行数据。"""
+    from app.agent.harness import metrics as metrics_mod
     from app.agent.harness.middleware import trace as module
 
     frames: list[dict[str, Any]] = []
     logs: list[tuple[str, str, dict[str, Any]]] = []
     clock = [100.0]
-    monkeypatch.setattr(module, "get_stream_writer", lambda: frames.append)
+    monkeypatch.setattr(metrics_mod, "get_stream_writer", lambda: frames.append)
     monkeypatch.setattr(
         module, "get_config", lambda: {"metadata": {"lc_subagent_tool_call_id": "parent"}}
     )
@@ -1367,7 +1361,8 @@ async def test_tool_terminal_log_matches_progress(
         assert start["args"]["nested"] == {"api-key": "[redacted]", "path": skills_path}
         assert logged_args["nested"]["api-key"] == "[redacted]"
         assert logged_args["content"].startswith('第一行 {"中文": 1}\n')
-        assert "characters" not in start_detail and "bytes" not in start_detail
+        assert ("characters" in start["args"]) == (name == "write_file")
+        assert ("bytes" in start["args"]) == (name == "write_file")
     assert "call-hidden" not in start_detail and "call-hidden" not in detail
     assert end["call_id"] == "call-hidden" and end["parent_call_id"] == "parent"
     assert (returned if isinstance(returned, ToolMessage) else dict(returned.update)["messages"][0]).artifact == message.artifact
@@ -1379,11 +1374,12 @@ async def test_shell_no_output_has_explicit_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str
 ) -> None:
     """无命令输出仍有精简成功终态，进度回执明确说明无输出。"""
+    from app.agent.harness import metrics as metrics_mod
     from app.agent.harness.middleware import trace as module
 
     frames: list[dict[str, Any]] = []
     logs: list[str] = []
-    monkeypatch.setattr(module, "get_stream_writer", lambda: frames.append)
+    monkeypatch.setattr(metrics_mod, "get_stream_writer", lambda: frames.append)
     monkeypatch.setattr(module, "get_config", lambda: {"metadata": {}})
     trace = module.ToolTraceMiddleware(
         "tutor",
@@ -1421,11 +1417,12 @@ async def test_actual_bash_trace_has_one_complete_terminal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
     """假安装的成功、权限要求、下载失败、超时和取消均有唯一真实原因及结束日志。"""
+    from app.agent.harness import metrics as metrics_mod
     from app.agent.harness.middleware import trace as module
 
     frames: list[dict[str, Any]] = []
     logs: list[str] = []
-    monkeypatch.setattr(module, "get_stream_writer", lambda: frames.append)
+    monkeypatch.setattr(metrics_mod, "get_stream_writer", lambda: frames.append)
     monkeypatch.setattr(module, "get_config", lambda: {"metadata": {}})
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     skills = tmp_path / "skills"
@@ -1494,18 +1491,17 @@ async def test_actual_bash_trace_has_one_complete_terminal(
         "download_failed": "failed",
     }.get(outcome, outcome)
     assert json.loads(logs[0].split("args=", 1)[1])["command"] == command
-    assert module.duration(end["elapsed_ms"]).replace(" ", "") in logs[-1]
+    assert module.duration(end["elapsed_ms"]) in logs[-1]
     if outcome == "cancelled":
-        assert "取消信号" in logs[-1]
+        assert "已取消" in logs[-1] and "前台命令已终止" in logs[-1]
     elif end["state"] == "failed":
-        assert "exit_code=" in logs[-1]
         assert "exit_code=" in logs[-1] or "TimeoutError" in logs[-1]
     else:
-        assert "完成，耗时" in logs[-1] and "结果：" in logs[-1] and "output_chars=" not in logs[-1]
+        assert "完成 " in logs[-1] and "开始" in logs[-1] and "output_chars=" not in logs[-1]
     if outcome == "timeout":
         assert "timed out" in end["result"] and "exit_code=124" in end["result"]
     elif outcome == "cancelled":
-        assert "取消信号" in end["result"]
+        assert "前台命令已终止" in end["result"]
         await asyncio.sleep(1.3)
     elif outcome == "failed":
         assert "exit_code=7" in end["result"] and "真实错误" in end["result"]
@@ -1942,87 +1938,6 @@ async def test_read_file_pagination_footer_reports_lines_bytes_and_next_offset(
     truncated = await invoke_read("r3", "large.txt", offset=0, limit=500)
     assert "truncated" in truncated.content and len(truncated.content) < len(large_body)
     assert "line-1:" in truncated.content
-
-
-async def test_model_trace_captures_first_output_without_child_task(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """ModelTraceMiddleware 直接通过 ContextVar 挂载首包回调，不新建子 Task 且不泄漏配置。"""
-    from langchain_core.language_models.chat_models import BaseChatModel
-    from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
-    from langchain_core.runnables.config import (
-        get_async_callback_manager_for_config,
-        var_child_runnable_config,
-    )
-
-    from app.agent.harness import metrics as metrics_module
-    from app.agent.harness.middleware import trace as trace_module
-    from app.agent.harness.middleware.trace import FirstOutputCallback, ModelTraceMiddleware
-
-    model_logs: list[str] = []
-
-    class StreamingProbeModel(BaseChatModel):
-        """触发异步流分片回调的测试模型。"""
-
-        @property
-        def _llm_type(self) -> str:
-            """返回测试模型类型名。"""
-            return "streaming-probe"
-
-        def _generate(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
-            """提供同步兜底生成以满足抽象基类契约。"""
-            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="ok"))])
-
-        async def _astream(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> Any:
-            """发送带短延迟的流式分片以触发首包计时。"""
-            await asyncio.sleep(0.01)
-            chunk = ChatGenerationChunk(message=AIMessageChunk(content="hello"))
-            if run_manager is not None:
-                await run_manager.on_llm_new_token("hello", chunk=chunk)
-            yield chunk
-
-        def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
-            """原样返回自身以支持 create_agent 绑定工具。"""
-            return self
-
-    def capture_log(_self: Any, _action: str, detail: str = "", **kwargs: Any) -> None:
-        """收集模型阶段完成日志内容，核对首包耗时。"""
-        if kwargs.get("phase") == "model" and "首包=" in detail:
-            model_logs.append(detail)
-
-    monkeypatch.setattr(trace_module._TraceEmitter, "log", capture_log)
-    principal = ChatPrincipal("u", "c", tmp_path / "ws", tmp_path / "mem")
-    mw = ModelTraceMiddleware("tutor", principal=principal)
-    graph = create_agent(model=StreamingProbeModel(), tools=[], middleware=[mw])
-    async for _ in graph.astream({"messages": [HumanMessage(content="hi")]}, stream_mode=["messages", "values"]):
-        pass
-
-    assert len(model_logs) == 1 and "首包=未提供" not in model_logs[0]
-
-    # 直接验证 awrap_model_call 在同一 Task 内执行 handler，且完成后重置 ContextVar。
-    outer_task = asyncio.current_task()
-    handler_tasks: list[asyncio.Task[Any] | None] = []
-    monkeypatch.setattr(trace_module, "get_stream_writer", lambda: (lambda _event: None))
-    monkeypatch.setattr(metrics_mod, "get_stream_writer", lambda: (lambda _event: None))
-    token = var_child_runnable_config.set({"metadata": {}})
-    try:
-        async def probe_handler(_req: ModelRequest) -> ModelResponse:
-            """记录内层 handler 执行所在 Task。"""
-            handler_tasks.append(asyncio.current_task())
-            return ModelResponse(result=[AIMessage(content="ok")])
-
-        await mw.awrap_model_call(
-            ModelRequest(model=BoundModel(messages=iter([])), messages=[], state={}, runtime=None),
-            probe_handler,
-        )
-        cfg = var_child_runnable_config.get()
-        assert cfg is not None
-        handlers = get_async_callback_manager_for_config(cfg).handlers
-        assert not any(isinstance(h, FirstOutputCallback) for h in handlers)
-    finally:
-        var_child_runnable_config.reset(token)
-
-    assert handler_tasks == [outer_task]
 
 
 async def test_tool_history_edit_clears_batch_to_protect_kv_cache() -> None:

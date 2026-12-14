@@ -22,11 +22,15 @@ try:
     from app.agent.roles.tutor import TutorAgent
     from app.agent.tools.mcp import load_mcp_tools
     from app.api.middleware.jwt import JWTAuthMiddleware
+    from app.api.middleware.rate_limit import RateLimitMiddleware
     from app.api.response import fail
     from app.api.router import api_router
     from app.core.database import close_db, init_db
-    from app.core.security import AuthError
+    from app.core.security import AuthError, validate_jwt_secret
     from app.repositories import chat as chat_repo
+    from app.services.knowledge import KnowledgeNotFoundError
+    from app.services.maintenance import maintenance_loop
+    from app.services.quota import QuotaExceededError
     from app.services.runs import (
         AgentUnavailableError,
         ConversationBusyError,
@@ -45,10 +49,12 @@ except Exception as exc:
 _CHAT_ERRORS = {
     AgentUnavailableError: 503,
     ConversationBusyError: 409,
+    QuotaExceededError: 429,
     EmptyQuestionError: 400,
     RegenerateUnavailableError: 400,
     InvalidUploadError: 400,
     UnsafePathError: 400,
+    KnowledgeNotFoundError: 404,
     chat_repo.ConversationNotFoundError: 404,
     chat_repo.AttachmentNotFoundError: 400,
 }
@@ -83,20 +89,24 @@ def create_app() -> FastAPI:
     tutor = TutorAgent(cfg=cfg)
     ws_root = cfg.chat_workspace_dir
     mem_root = cfg.memory_dir
+    kb_root = cfg.personal_kb_dir
     run_service = RunService(agent=tutor)
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        """管理数据库、MCP 工具与后台运行服务的启动与优雅关闭。"""
+        """管理密钥校验、数据库、MCP 工具、后台运行与维护任务的启动与优雅关闭。"""
         try:
+            validate_jwt_secret(cfg.jwt_secret)
             async with AsyncExitStack() as stack:
                 stack.push_async_callback(close_db)
                 ws_root.mkdir(parents=True, exist_ok=True)
                 mem_root.mkdir(parents=True, exist_ok=True)
+                kb_root.mkdir(parents=True, exist_ok=True)
                 await init_db()
                 tutor.mcp_tools = await stack.enter_async_context(load_mcp_tools())
                 stack.push_async_callback(run_service.close)
                 await run_service.start()
+                await stack.enter_async_context(maintenance_loop(cfg))
                 logger.info(
                     "服务启动 app={} model={} mcp_tools={}",
                     cfg.app_name,
@@ -113,14 +123,15 @@ def create_app() -> FastAPI:
 
     application = FastAPI(title=cfg.app_name, lifespan=_lifespan)
     application.state.run_service = run_service
+    application.add_middleware(RateLimitMiddleware, security=cfg.security)
     application.add_middleware(JWTAuthMiddleware)
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=list(cfg.security.cors_origins),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-Request-ID"],
+        expose_headers=["X-Request-ID", "Retry-After"],
     )
     application.add_exception_handler(AuthError, _auth_error_handler)
     application.add_exception_handler(RequestValidationError, _validation_error_handler)

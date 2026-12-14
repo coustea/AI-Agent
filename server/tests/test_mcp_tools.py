@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
-
 import json
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 from fastmcp import FastMCP
 from langchain.mcp import MCPAdapter
 from langchain_core.messages import ToolMessage
+from loguru import logger
 from mcp.shared.exceptions import MCPError
 import pytest
 
@@ -52,12 +53,13 @@ async def test_application_closes_tasks_before_mcp(
             raise RuntimeError("close failed")
 
     monkeypatch.setattr(main, "load_mcp_tools", connect)
-    monkeypatch.setattr(main, "setup_logger", lambda *_args: tmp_path / "app.log")
+    cfg = replace(main.settings, chat_workspace_dir=tmp_path / "work", memory_dir=tmp_path / "memory")
+    monkeypatch.setattr(main, "settings", cfg)
+    monkeypatch.setattr(main, "init_db", AsyncMock())
+    monkeypatch.setattr(main, "close_db", AsyncMock())
     monkeypatch.setattr(RunService, "start", start)
     monkeypatch.setattr(RunService, "close", close)
-    application = main.create_app(
-        workspace_root=tmp_path / "work", memory_root=tmp_path / "memory", init_database=False,
-    )
+    application = main.create_app()
 
     async def run() -> None:
         """运行应用生命周期，并按测试参数模拟运行期异常。"""
@@ -73,8 +75,11 @@ async def test_application_closes_tasks_before_mcp(
             await run()
     expected = ["connect", "start"]
     if failure != "start":
-        expected.extend(["running", "close"])
-    assert events == [*expected, "disconnect"]
+        expected.append("running")
+    # 启动前已经注册关闭回调，启动中途失败也必须先回收任务再断开 MCP。
+    assert events == [*expected, "close", "disconnect"]
+    main.init_db.assert_awaited_once()
+    main.close_db.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -310,10 +315,14 @@ server.run(transport="stdio", show_banner=False)
 ''')
     config = tmp_path / "mcp.json"
     config.write_text(json.dumps({"mcpServers": {"audit-child": {"command": sys.executable, "args": [str(script)]}}}))
-    path = setup_logger(tmp_path / "logs", settings.logging, enqueue=False)
-    async with mcp.load_mcp_tools(config) as tools:
-        response = await tools[0].ainvoke({"type": "tool_call", "id": "ping", "name": tools[0].name, "args": {}})
-        assert response.status == "success" and "pong" in str(response.content)
+    path = setup_logger(tmp_path / "logs", settings.logging)
+    try:
+        async with mcp.load_mcp_tools(config) as tools:
+            response = await tools[0].ainvoke({"type": "tool_call", "id": "ping", "name": tools[0].name, "args": {}})
+            assert response.status == "success" and "pong" in str(response.content)
+    finally:
+        await logger.complete()
+        setup_logger(settings.logs_dir, settings.logging)
     text = path.read_text()
     assert "audit child diagnostic" in text and "mcp_server=audit-child" in text
     assert "private-mcp-token" not in text and "[redacted]" in text

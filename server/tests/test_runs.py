@@ -28,11 +28,11 @@ from app.agent.runtime.contracts import (
     RunOutcome,
     StreamEvent,
 )
-from app.schemas.chat import SendRunReq
+from app.schemas.chat import RegenerateRunReq, SendRunReq
 from app.services.runs import AgentUnavailableError, RunService, buffer_event
 from app.agent.runtime.backend import build_backend
 from app.core.config import settings
-from app.models import AgentRun, RunEvent
+from app.models import AgentRun, Message, RunEvent
 from tests.conftest import make_test_client, run_to_end
 from tests.test_chat_api_sse import ScriptAgent, login, parse_sse
 
@@ -57,6 +57,7 @@ class CommandAgent:
         enable_thinking: bool = False,
         find_attachments: Any = None,
         resolve_attachment: Any = None,
+        search_personal_knowledge: Any = None,
         checkpoint_interval: float | None = 0.0,
     ) -> AsyncIterator[AgentOutput]:
         """先执行命令，再模拟一次最终决策，等待期间不增加计数。"""
@@ -228,6 +229,74 @@ async def test_restart_marks_unfinished_and_does_not_reexecute(
     assert agent.calls == 0
 
 
+async def test_restart_preserves_partial_answer_until_manual_retry(
+    db_session: AsyncSession, temp_roots: tuple[Path, Path],
+) -> None:
+    """恢复中断回答仅回放有效正文，保留检查点，手动重试使用本轮之前的输入。"""
+    from app.repositories import chat as repo
+    from app.services.chat import list_messages
+
+    agent = ScriptAgent()
+    agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
+    service = RunService(agent=agent)
+    conv = await repo.create_conversation(db_session, "u")
+    question = await repo.save_user_turn(
+        db_session, conv, content=[{"type": "text", "text": "写一份复习提纲"}],
+    )
+    conv.context_messages = [{"type": "human", "data": {"content": "已完成工具检查点"}}]
+    run = AgentRun(
+        user_id="u", conversation_id=conv.id, user_message_id=question.id,
+        active_key=conv.id, status="running",
+    )
+    db_session.add(run)
+    db_session.add_all([
+        RunEvent(run_id=run.id, name="message", data={"call_id": "m", "text": "旧回答"}),
+        RunEvent(run_id=run.id, name="message", data={"call_id": "m", "reset": True, "text": "新"}),
+        RunEvent(run_id=run.id, name="thinking", data={"text": "内部推理"}),
+        RunEvent(run_id=run.id, name="message", data={"call_id": "m", "text": "片段"}),
+    ])
+    await db_session.commit()
+    await service.start()
+    await service.start()
+    await db_session.refresh(conv)
+    await db_session.refresh(run)
+    history = await list_messages(db_session, conv.id, "u")
+    assert len(history) == 2 and not agent.inputs
+    answer = history[-1]
+    assert answer.status == run.status == "interrupted"
+    assert answer.id == run.assistant_message_id and answer.run_id == run.id
+    assert answer.content == [{"type": "text", "text": "新片段"}]
+    assert "未自动重放" in answer.error
+    assert conv.context_messages[-1]["data"]["content"] == "已完成工具检查点"
+    assert conv.input_context == []
+    replay = [(name, data) async for _, name, data in service.events(run, 0)]
+    assert replay[-1] == ("end", {"status": "interrupted", "message": run.error, "message_id": answer.id})
+    assert all(name != "done" for name, _ in replay)
+
+    # 重生成也发生中断时，不替换已有回答。
+    retry = AgentRun(
+        user_id="u", conversation_id=conv.id, user_message_id=question.id,
+        active_key=conv.id, action="regenerate", status="running",
+    )
+    db_session.add(retry)
+    await db_session.commit()
+    await service.start()
+    assert await list_messages(db_session, conv.id, "u") == history
+    assert not agent.inputs
+
+    accepted = await service.start_run(
+        db_session, user_id="u", conversation_id=conv.id, payload=RegenerateRunReq(action="regenerate"),
+    )
+    events = [name async for _, name, _ in service.events(accepted, 0)]
+    assert events[-2:] == ["done", "end"]
+    assert len(agent.inputs) == 1 and len(agent.inputs[0]) == 1
+    assert "写一份复习提纲" in str(agent.inputs[0][0].content)
+    history = await list_messages(db_session, conv.id, "u")
+    assert len(history) == 2 and history[-1].status == "completed"
+    assert history[-1].run_id == accepted.id
+    await service.close()
+
+
 async def test_terminal_run_cannot_be_overwritten(
     test_engine: Any, temp_roots: tuple[Path, Path],
 ) -> None:
@@ -293,8 +362,8 @@ async def test_immediate_cancel_and_shutdown_release_queued_run(
         async with AsyncSession(test_engine) as saved_session:
             row = await saved_session.get(AgentRun, run.id)
             assert row is not None and row.active_key is None
-        from app.models import Message
-        async with AsyncSession(test_engine) as saved_session:
+            answer = await saved_session.get(Message, row.assistant_message_id)
+            assert answer is not None and answer.status == "cancelled"
             questions = (await saved_session.exec(select(Message).where(Message.conversation_id == conv.id, Message.role == "user"))).all()
             assert len(questions) == 1 and questions[0].content == [{"type": "text", "text": "测试"}]
         run = await service.start_run(session, user_id="u", conversation_id=conv.id, payload=SendRunReq(action="send", content=[{"type": "text", "text": "再次"}]))
@@ -553,6 +622,10 @@ async def test_init_context_failure_and_init_cancel_release_session_and_end_sse(
             failed_run = await session.get(AgentRun, failed_run_id)
             assert failed_run is not None
             assert failed_run.status == "failed" and failed_run.active_key is None
+        history = (await client.get(f"/api/v1/conversations/{conv}/messages", headers=headers)).json()["data"]
+        assert history[-1]["run_id"] == failed_run_id
+        assert history[-1]["status"] == "failed" and history[-1]["error"]
+        assert history[-1]["content"] == []
 
         # 2) 同会话立即发送下一条消息，不能出现 ConversationBusyError，且正常完成。
         second = await run_to_end(
@@ -677,6 +750,8 @@ async def test_shell_process_group_stops_on_cancel_timeout_and_close(
             closed_run = await session.get(AgentRun, run["id"])
             assert closed_run is not None
             assert closed_run.status == "interrupted" and closed_run.active_key is None
+            answer = await session.get(Message, closed_run.assistant_message_id)
+            assert answer is not None and answer.status == "interrupted"
     await asyncio.sleep(1.2)
     assert not list(close_root.rglob("close_done.flag"))
 
@@ -752,6 +827,7 @@ async def test_shell_parent_exits_early_orphan_child_reaped_and_other_session_un
             enable_thinking: bool = False,
             find_attachments: Any = None,
             resolve_attachment: Any = None,
+            search_personal_knowledge: Any = None,
             checkpoint_interval: float | None = 0.0,
         ) -> AsyncIterator[AgentOutput]:
             """走真实 TutorAgent 与 ProcessTracker 执行 Shell 命令。"""
@@ -843,6 +919,7 @@ async def test_cancel_during_event_or_checkpoint_write_preserves_valid_text_and_
             enable_thinking: bool = False,
             find_attachments: Any = None,
             resolve_attachment: Any = None,
+            search_personal_knowledge: Any = None,
             checkpoint_interval: float | None = 0.0,
         ) -> AsyncIterator[AgentOutput]:
             """发出首段正文后继续发进度事件。"""
@@ -911,6 +988,7 @@ async def test_cancel_during_event_or_checkpoint_write_preserves_valid_text_and_
             enable_thinking: bool = False,
             find_attachments: Any = None,
             resolve_attachment: Any = None,
+            search_personal_knowledge: Any = None,
             checkpoint_interval: float | None = 0.0,
         ) -> AsyncIterator[AgentOutput]:
             """发出正文后交付有效工具检查点。"""
@@ -972,6 +1050,7 @@ async def test_cancel_during_event_or_checkpoint_write_preserves_valid_text_and_
             enable_thinking: bool = False,
             find_attachments: Any = None,
             resolve_attachment: Any = None,
+            search_personal_knowledge: Any = None,
             checkpoint_interval: float | None = 0.0,
         ) -> AsyncIterator[AgentOutput]:
             """依次发出旧分片、reset、新分片和触发挂起的进度事件。"""

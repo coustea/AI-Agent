@@ -7,7 +7,7 @@ from typing import Literal
 
 from deepagents.backends import CompositeBackend
 from deepagents.backends.utils import EMPTY_CONTENT_WARNING
-from deepagents.middleware.filesystem import FilesystemMiddleware, NO_LINES_REQUESTED_WARNING
+from deepagents.middleware.filesystem import FilesystemMiddleware, NO_LINES_REQUESTED_WARNING, supports_execution
 from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
@@ -56,13 +56,15 @@ class WorkspaceFilesystemMiddleware(FilesystemMiddleware):
         """装配原生文件工具、归档功能和角色权限。"""
         self.role = role
         self.resolve_attachment = resolve_attachment
+        tools = ["ls", "read_file", "glob", "grep"]
+        if role != "explorer":
+            tools.extend(["write_file", "edit_file", "delete"])
+            if supports_execution(backend):
+                tools.append("execute")
         super().__init__(
             backend=backend,
             permissions=WORKSPACE_PERMISSIONS,
-            tools=["ls", "read_file", "glob", "grep"] if role == "explorer" else [
-                "ls", "read_file", "glob", "grep",
-                "write_file", "edit_file", "delete", "execute"
-            ],
+            tools=tools,
             max_execute_timeout=max_execute_timeout,
             tool_token_limit_before_evict=tool_token_limit_before_evict,
         )

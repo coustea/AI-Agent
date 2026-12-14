@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
 import signal
 import sys
 import time
+from collections.abc import Awaitable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from deepagents.backends import CompositeBackend, FilesystemBackend, LocalShellBackend
 from deepagents.backends.utils import validate_path
@@ -17,6 +19,35 @@ from deepagents.backends.protocol import ExecuteResponse
 from deepagents.middleware.filesystem import FilesystemPermission
 
 from app.agent.runtime.contracts import ChatPrincipal
+
+_T = TypeVar("_T")
+
+# 子进程环境变量敏感名黑名单：剔除业务与供应商密钥，完整保留运行环境与工具链路径。
+_SENSITIVE_ENV_RE = re.compile(
+    r"^(?:MENTORLY_.*|.*(?:API_KEY|SECRET|PASSWORD|PASSWD|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN)|DATABASE_URL|DB_URL)$",
+    re.IGNORECASE,
+)
+
+
+def sanitize_shell_env(source: dict[str, str] | None = None) -> dict[str, str]:
+    """复制环境变量并按黑名单移除敏感密钥，保留全部系统与工具链运行变量。"""
+    env = os.environ if source is None else source
+    return {key: value for key, value in env.items() if not _SENSITIVE_ENV_RE.match(key)}
+
+
+async def await_uninterruptible(awaitable: Awaitable[_T]) -> _T:
+    """屏蔽嵌套取消直至清理或提交完成，若期间收到取消则在收尾后补抛。"""
+    cancelled = False
+    task = asyncio.ensure_future(awaitable)
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+    return task.result()
+
 
 # 由 Agent 装配时传给官方 FilesystemMiddleware。
 WORKSPACE_PERMISSIONS = [
@@ -63,11 +94,8 @@ async def _read_bounded_stream(
 
 async def _drain_pipe(stream: asyncio.StreamReader | None) -> None:
     """排空子进程管道至 EOF，确认共享描述符的进程组后代已关闭输出。"""
-    if stream is None:
-        return
     with contextlib.suppress(Exception):
-        while await stream.read(4096):
-            pass
+        await _read_bounded_stream(stream, 0)
 
 
 def _signal_process_group(pgid: int, sig: int) -> bool:
@@ -142,19 +170,6 @@ async def terminate_process_group(
     await _wait_group_exit(proc, pgid, 2.0)
 
 
-async def shield_terminate_process_group(proc: asyncio.subprocess.Process) -> None:
-    """屏蔽嵌套取消信号，确保前台进程组彻底终止并回收后才交还控制权；期间若被取消则补抛。"""
-    cancelled = False
-    task = asyncio.create_task(terminate_process_group(proc))
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            cancelled = True
-    if cancelled:
-        raise asyncio.CancelledError
-
-
 class ProcessTracker:
     """维护单轮运行创建的活跃进程组集合，仅在整个进程组确认退出后才解除所有权。"""
 
@@ -178,20 +193,12 @@ class ProcessTracker:
         procs = list(self._active)
         if not procs:
             return
-        cancelled = False
         tasks = [asyncio.create_task(terminate_process_group(proc)) for proc in procs]
-        gather = asyncio.gather(*tasks, return_exceptions=True)
         try:
-            while not gather.done():
-                try:
-                    await asyncio.shield(gather)
-                except asyncio.CancelledError:
-                    cancelled = True
+            await await_uninterruptible(asyncio.gather(*tasks, return_exceptions=True))
         finally:
             for proc in procs:
                 self._active.discard(proc)
-        if cancelled:
-            raise asyncio.CancelledError
 
 
 class AsyncLocalShellBackend(LocalShellBackend):
@@ -248,7 +255,7 @@ class AsyncLocalShellBackend(LocalShellBackend):
                     timeout=effective_timeout,
                 )
             except TimeoutError:
-                await shield_terminate_process_group(proc)
+                await await_uninterruptible(terminate_process_group(proc))
                 msg = (
                     f"Error: Command timed out after {effective_timeout} seconds (custom timeout). "
                     "The command may be stuck or require more time."
@@ -284,11 +291,11 @@ class AsyncLocalShellBackend(LocalShellBackend):
         except asyncio.CancelledError:
             if proc is not None:
                 with contextlib.suppress(asyncio.CancelledError):
-                    await shield_terminate_process_group(proc)
+                    await await_uninterruptible(terminate_process_group(proc))
             raise
         except Exception as exc:
             if proc is not None:
-                await shield_terminate_process_group(proc)
+                await await_uninterruptible(terminate_process_group(proc))
             return ExecuteResponse(
                 output=f"Error executing command ({type(exc).__name__}): {exc}",
                 exit_code=1,
@@ -308,7 +315,7 @@ def build_backend(
     role: Literal["tutor", "worker", "explorer"],
     process_tracker: ProcessTracker | None = None,
 ) -> CompositeBackend:
-    """装配角色所需的原生后端；Shell 仅限可信开发环境并绑定本轮进程跟踪器。"""
+    """装配角色所需的原生后端；Explorer 只读，Tutor/Worker 默认启用脱敏环境本地 Shell。"""
     workspace = principal.workspace_dir
     for name in ("attachments", "output", ".temp"):
         (workspace / name).mkdir(parents=True, exist_ok=True)
@@ -327,7 +334,8 @@ def build_backend(
         else AsyncLocalShellBackend(
             root_dir=workspace,
             timeout=shell_timeout,
-            inherit_env=True,
+            inherit_env=False,
+            env=sanitize_shell_env(),
             process_tracker=process_tracker,
         )
     )

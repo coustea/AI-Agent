@@ -1,6 +1,6 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { ContextUsageBadge } from "@/components/chat/ContextUsageBadge";
 import { Composer } from "@/components/chat/Composer";
@@ -20,6 +20,7 @@ import {
   buildOptimisticUserContent,
   createEmptyDraftBlocks,
   insertAttachmentIntoDraft,
+  blocksFromApiMessage,
   moveDraftBlock,
   removeDraftBlock,
   updateDraftTextBlock,
@@ -27,6 +28,23 @@ import {
 import type { Attachment, ChatMessageItem, ComposerDraftBlock, ToolStep } from "@/types/api";
 
 describe("display components SSR rendering", () => {
+  it.each(["cancelled", "interrupted", "failed"] as const)("offers one explicit retry for an empty %s response", (status) => {
+    const messages: ChatMessageItem[] = [
+      { id: 1, clientId: "u", role: "user", status: "completed", created_at: "", content: "问题" },
+      {
+        id: 2, clientId: "a", role: "assistant", status, created_at: "", content: "",
+        errorMessage: status === "cancelled" ? undefined : "运行未完成",
+        retryable: status !== "cancelled",
+      },
+    ];
+    const html = renderToStaticMarkup(createElement(MessageList, {
+      messages, loading: false, streaming: false, onRetry: vi.fn(), onPreviewAttachment: vi.fn(),
+    }));
+    expect(html).toContain(status === "cancelled" ? "重新生成" : "重试");
+    expect(html).not.toContain(status === "cancelled" ? "重试" : "重新生成");
+    expect(html).not.toContain("复制回答");
+  });
+
   it.each(["image", "text"])("allows a %s attachment without a text question", (kind) => {
     const attachment: Attachment = {
       id: "a1", filename: kind === "image" ? "image.png" : "notes.md", kind,
@@ -125,6 +143,32 @@ describe("display components SSR rendering", () => {
     expect(idxImgA).toBeGreaterThan(idxTextA);
     expect(idxTextB).toBeGreaterThan(idxImgA);
     expect(idxImgB).toBeGreaterThan(idxTextB);
+  });
+
+  it("restores the actual knowledge sources even if the answer omits links", () => {
+    const event = {
+      type: "progress", agent: "tutor", phase: "tool", name: "search_knowledge",
+      call_id: "k1", elapsed_ms: 0,
+    } as const;
+    const url = "https://github.com/owner/repo/blob/abc/search.md";
+    const blocks = blocksFromApiMessage({
+      id: 55, role: "assistant", status: "completed", created_at: "2026-12-14T00:00:00Z",
+      content: [{ type: "text", text: "需要有序输入。" }],
+      events: [
+        { name: "progress", data: { ...event, state: "running", args: { query: "查找前提" } } },
+        { name: "progress", data: {
+          ...event, state: "completed", result: "检索到 1 篇资料",
+          sources: [{ title: "二分查找", heading: "使用条件", url, license: "MIT" }],
+        } },
+      ],
+    });
+    const tools = blocks.find((block) => block.type === "tools");
+    const html = renderToStaticMarkup(createElement(ToolExecutionLedger, { steps: tools!.steps }));
+    expect(html).toContain("检索本地知识库");
+    expect(html).toContain("查找前提");
+    expect(html).toContain("二分查找 · 使用条件");
+    expect(html).toContain(`href="${url}"`);
+    expect(html).toContain("MIT");
   });
 
   it("nests subagent tool steps under parentCallId with agent badges and extended tool verbs", () => {

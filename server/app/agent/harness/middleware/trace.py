@@ -7,6 +7,7 @@ import json
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 from uuid import uuid4
 
@@ -71,12 +72,6 @@ def compact_tail(text: str, limit: int = 300) -> str:
     return combined if len(combined) <= limit else combined[:limit]
 
 
-def format_tool_args(args: dict[str, Any]) -> str:
-    """将工具参数整理为脱敏日志摘要。"""
-    return compact(redact_log(json.dumps(args, ensure_ascii=False, default=str)), 300)
-
-
-
 def model_result(message: AIMessage) -> str:
     """汇总单行的结束原因与工具调用，不输出正文。"""
     parts = [f"finish={message.response_metadata.get('finish_reason', '未提供')}"]
@@ -92,10 +87,11 @@ def model_result(message: AIMessage) -> str:
 
 
 def duration(elapsed_ms: int) -> str:
-    """将共享的实际毫秒数按前端规则显示为毫秒或一位小数的秒。"""
+    """将共享的实际毫秒数按前端 IEEE-754 toFixed(1) 规则显示为毫秒或一位小数的秒。"""
     if elapsed_ms < 1000:
         return f"{elapsed_ms} ms"
-    return f"{elapsed_ms / 1000:.1f} s"
+    rounded = Decimal(elapsed_ms / 1000).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+    return f"{rounded} s"
 
 
 class _TraceEmitter:
@@ -206,6 +202,8 @@ class _TraceEmitter:
                 phase=phase, name=name, call_id=call_id,
                 parent_call_id=parent_call_id, exception=failure,
             )
+            if outcome.get("sources"):
+                event["sources"] = outcome["sources"]
             publish_event({**event, "state": state, "elapsed_ms": elapsed, "result": outcome.get("result", "")})
 
 
@@ -259,6 +257,10 @@ class ToolTraceMiddleware(AgentMiddleware):
                 if call["name"] == "execute" and text == "<no output>":
                     text = "无输出"
                 failed = message.status == "error"
+                if call["name"] == "search_knowledge" and message.artifact and not failed:
+                    outcome["sources"] = message.artifact
+                    outcome["result"] = f"检索到 {len(message.artifact)} 篇资料"
+                    continue
                 exit_code = None
                 if call["name"] == "execute" and isinstance(message.artifact, dict):
                     exit_code = message.artifact.get("exit_code")

@@ -420,6 +420,7 @@ export function updateTool(
       status: data.state,
       elapsedMs: data.elapsed_ms,
       ...(data.result !== undefined ? { result: data.result } : {}),
+      ...(data.sources && { sources: data.sources }),
     };
     return base.map((item, idx) => (idx === i ? { type: "tools", steps } : item));
   }
@@ -430,6 +431,7 @@ export function updateTool(
     name: data.name,
     args: data.args,
     result: data.result,
+    sources: data.sources,
     startedAt: data.state === "running" ? now : undefined,
     status: data.state,
     elapsedMs: data.elapsed_ms,
@@ -449,7 +451,8 @@ export function finalizeBlocks(
   opts?: { thinkingMs?: number; fallbackText?: string; status?: string },
 ): MessageBlock[] {
   const toolStatus: ToolStep["status"] =
-    opts?.status === "cancelled" ? "cancelled" : opts?.status === "failed" ? "failed" : "completed";
+    opts?.status === "cancelled" ? "cancelled"
+      : opts?.status === "failed" || opts?.status === "interrupted" ? "failed" : "completed";
   const closed = closeOpenThinking(blocks, now).map((block) => {
     if (block.type !== "tools") return block;
     const hasRunning = block.steps.some((s) => s.status === "running");

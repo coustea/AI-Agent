@@ -2,6 +2,10 @@ import type {
   ApiEnvelope,
   Attachment,
   Conversation,
+  KnowledgeCollection,
+  KnowledgeDocument,
+  KnowledgeOverview,
+  KnowledgeSearchHit,
   LearnerProfile,
   LearnerProfileUpdatePayload,
   LoginResp,
@@ -112,6 +116,13 @@ async function requestJson<T>(
   return env.data as T;
 }
 
+/** 在浏览器支持 Web Crypto 时计算文件 SHA-256 十六进制摘要，供上传去重与完整性校验共用。 */
+async function computeFileSha256(file: File): Promise<string | null> {
+  if (!globalThis.crypto?.subtle) return null;
+  const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 export const api = {
   register(payload: { username: string; email: string; password: string }) {
     return requestJson<LoginResp>(
@@ -176,11 +187,10 @@ export const api = {
   },
 
   async uploadAttachment(conversationId: string, file: File): Promise<Attachment> {
-    if (!globalThis.crypto?.subtle) {
+    const sha256 = await computeFileSha256(file);
+    if (!sha256) {
       throw new Error("浏览器无法计算文件摘要，请通过 HTTPS 或 localhost 访问");
     }
-    const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
-    const sha256 = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
     const found = await requestJson<{ attachment: Attachment | null }>("/api/v1/attachments/lookup", {
       method: "POST",
       body: JSON.stringify({ conversation_id: conversationId, sha256, size: file.size }),
@@ -211,5 +221,55 @@ export const api = {
 
   cancelRun(runId: string) {
     return requestJson<AgentRun>(`/api/v1/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
+  },
+
+  listKnowledgeBases(signal?: AbortSignal) {
+    return requestJson<KnowledgeOverview>("/api/v1/knowledge-bases", { signal });
+  },
+
+  createKnowledgeBase(payload: { name: string; description?: string }) {
+    return requestJson<KnowledgeCollection>("/api/v1/knowledge-bases", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteKnowledgeBase(collectionId: string) {
+    return requestJson<{ ok: boolean }>(
+      `/api/v1/knowledge-bases/${encodeURIComponent(collectionId)}`,
+      { method: "DELETE" },
+    );
+  },
+
+  listKnowledgeDocuments(collectionId: string, signal?: AbortSignal) {
+    return requestJson<KnowledgeDocument[]>(
+      `/api/v1/knowledge-bases/${encodeURIComponent(collectionId)}/documents`,
+      { signal },
+    );
+  },
+
+  async uploadKnowledgeDocument(collectionId: string, file: File): Promise<KnowledgeDocument> {
+    const sha256 = await computeFileSha256(file);
+    const form = new FormData();
+    form.append("file", file);
+    if (sha256) form.append("sha256", sha256);
+    return requestJson<KnowledgeDocument>(
+      `/api/v1/knowledge-bases/${encodeURIComponent(collectionId)}/documents`,
+      { method: "POST", body: form },
+    );
+  },
+
+  deleteKnowledgeDocument(collectionId: string, documentId: string) {
+    return requestJson<{ ok: boolean }>(
+      `/api/v1/knowledge-bases/${encodeURIComponent(collectionId)}/documents/${encodeURIComponent(documentId)}`,
+      { method: "DELETE" },
+    );
+  },
+
+  searchKnowledgeBases(payload: { query: string; collection_id?: string; limit?: number }) {
+    return requestJson<KnowledgeSearchHit[]>("/api/v1/knowledge-bases/search", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   },
 };

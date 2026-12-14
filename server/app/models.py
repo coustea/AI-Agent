@@ -358,3 +358,111 @@ class AttachmentAnalysisItem(SQLModel, table=True):
         ),
     )
     position: int = Field(default=1, sa_column=Column(Integer, nullable=False, default=1))
+
+
+class KnowledgeCollection(SQLModel, table=True):
+    """用户个人知识库集合（按课程/专题组织，跨会话持久化复用）。"""
+
+    __tablename__ = "knowledge_collections"
+    __table_args__ = (
+        Index("idx_kb_collections_user", "user_id", "updated_at"),
+    )
+
+    id: str = Field(
+        default_factory=lambda: str(uuid.uuid4()),
+        sa_column=Column(String(36), primary_key=True),
+    )
+    user_id: str = Field(
+        sa_column=Column(
+            String(36),
+            ForeignKey("users.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+    )
+    name: str = Field(sa_column=Column(String(120), nullable=False))
+    description: str = Field(default="", sa_column=Column(String(500), nullable=False, default=""))
+    doc_count: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
+    total_bytes: int = Field(default=0, sa_column=Column(BigInteger, nullable=False, default=0))
+    created_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(UtcDateTime(), nullable=False),
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(UtcDateTime(), nullable=False),
+    )
+
+
+class KnowledgeDocument(SQLModel, table=True):
+    """个人知识库中的已入库文档元数据与混合索引状态。"""
+
+    __tablename__ = "knowledge_documents"
+    __table_args__ = (
+        UniqueConstraint("collection_id", "sha256", name="uq_kb_doc_content"),
+        Index("idx_kb_docs_user_col", "user_id", "collection_id", "created_at"),
+    )
+
+    id: str = Field(
+        default_factory=lambda: str(uuid.uuid4()),
+        sa_column=Column(String(36), primary_key=True),
+    )
+    collection_id: str = Field(
+        sa_column=Column(
+            String(36),
+            ForeignKey("knowledge_collections.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+    )
+    user_id: str = Field(
+        sa_column=Column(
+            String(36),
+            ForeignKey("users.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+    )
+    filename: str = Field(sa_column=Column(String(255), nullable=False))
+    ext: str = Field(sa_column=Column(String(16), nullable=False))
+    size: int = Field(default=0, sa_column=Column(BigInteger, nullable=False, default=0))
+    sha256: str = Field(sa_column=Column(String(64), nullable=False))
+    stored_path: str = Field(sa_column=Column(String(255), nullable=False))
+    extracted_path: str = Field(default="", sa_column=Column(String(255), nullable=False, default=""))
+    chunk_count: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
+    status: str = Field(default="indexing", sa_column=Column(String(16), nullable=False, default="indexing"))
+    error: str = Field(default="", sa_column=Column(Text, nullable=False, default=""))
+    created_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(UtcDateTime(), nullable=False),
+    )
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(UtcDateTime(), nullable=False),
+    )
+
+
+class UserDailyUsage(SQLModel, table=True):
+    """按用户与 UTC 日期聚合的 Token 与运行次数配额账本。"""
+
+    __tablename__ = "user_daily_usage"
+    __table_args__ = (
+        UniqueConstraint("user_id", "usage_date", name="uq_user_daily_usage"),
+    )
+
+    id: int | None = Field(
+        default=None,
+        sa_column=Column(_PK_BIGINT, primary_key=True, autoincrement=True),
+    )
+    user_id: str = Field(
+        sa_column=Column(
+            String(36),
+            ForeignKey("users.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+    )
+    usage_date: str = Field(sa_column=Column(String(10), nullable=False))
+    run_count: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
+    total_tokens: int = Field(default=0, sa_column=Column(BigInteger, nullable=False, default=0))
+    cached_tokens: int = Field(default=0, sa_column=Column(BigInteger, nullable=False, default=0))
+    updated_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(UtcDateTime(), nullable=False),
+    )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import platform
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -51,7 +52,7 @@ def test_xml_block_and_compose_blocks() -> None:
 
 def test_static_prompt_loading_and_tutor_environment() -> None:
     """校验角色元数据、精简指令与明确报错，不接受旧路径或旧 XML 模板。"""
-    for name in ("agents/tutor", "agents/explorer", "agents/worker", "workspace",
+    for name in ("agents/tutor", "agents/explorer", "agents/worker", "workspace", "local_shell",
                  "middleware/summary", "middleware/todo", "middleware/skills",
                  "middleware/memory"):
         prompt = load_prompt(name)
@@ -69,8 +70,9 @@ def test_static_prompt_loading_and_tutor_environment() -> None:
     assert "局部模块" not in worker.description
     workspace = load_prompt("workspace").body
     assert "`write_file` 写入完整内容" in workspace and "1000" not in workspace
-    assert ".venv/bin/python" in workspace and "不提供操作系统级沙箱隔离" in workspace
-    assert "继承宿主机系统环境变量" in workspace and "不在代码中注入" in workspace and "变量不会跨调用保留" in workspace
+    shell = load_prompt("local_shell").body
+    assert ".venv/bin/python" in shell and "已剥离敏感密钥环境变量" in shell and "工作区外" in shell
+    assert "继承宿主机运行环境变量" in shell and "不在代码中注入" in shell and "变量不会跨调用保留" in shell
     assert "/.temp/" in workspace and "仅放顶层最终成品文件" in workspace
     assert "1000" not in load_prompt("middleware/skills").body
     assert "续" in tutor and "已有产物" in tutor
@@ -149,7 +151,8 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(
         return _CapturingModel(messages=iter([AIMessage(content="ok")]))
 
     monkeypatch.setattr("app.agent.roles.tutor.build_chat_model", build_model)
-    agent = TutorAgent()
+    cfg = config_mod.settings
+    agent = TutorAgent(cfg=cfg)
     principal = ChatPrincipal("u1", "c1", ws, mem)
     build_backend(principal, skills_dir=agent.cfg.skills_dir, shell_timeout=2, role="tutor")
     async for _ in agent.stream_run([HumanMessage(content="解释一下 goroutine")], principal=principal):
@@ -192,6 +195,13 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(
     assert "# 视频制作固定技术栈" not in sys_text
     assert load_prompt("agents/tutor").body in sys_text
     assert any(t.name == "task" for t in captured["tools"])
+
+
+def test_unknown_execution_field_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AgentSection 拒绝未声明配置字段，包括已移除的 allow_local_shell。"""
+    monkeypatch.setattr(config_mod, "_RAW", {"agent": {"execution": {"allow_local_shell": True}}})
+    with pytest.raises(ValueError, match="allow_local_shell"):
+        config_mod.load_settings()
 
 
 def test_config_requires_explicit_context_window(monkeypatch: pytest.MonkeyPatch) -> None:

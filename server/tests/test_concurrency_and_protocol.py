@@ -114,7 +114,6 @@ async def test_tutor_issues_multiple_tasks_and_workers_overlap(tmp_path: Path) -
     with patch("app.agent.roles.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
         agent = TutorAgent(cfg=cfg)
     agent.mcp_tools = [rendezvous]
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
     outcome: RunOutcome | None = None
     events: list[tuple[str, dict[str, Any]]] = []
     async for item in agent.stream_run([HumanMessage(content='并行完成两个模块')], principal=principal):
@@ -138,6 +137,11 @@ async def test_tutor_issues_multiple_tasks_and_workers_overlap(tmp_path: Path) -
     # 主代理只调用一次模型来发出三个 task，而不是串行三次。
     tutor_inputs = [m for m in agent.model.captured if "Mentorly 学习助手" in str(m[0].content)]
     assert len(tutor_inputs) == 2
+    # 主代理与三名并发 Worker 均注入工作区虚拟路径与本地执行路径。
+    for messages in agent.model.captured:
+        system = str(messages[0].content)
+        assert 'files_workspace="/"' in system
+        assert "shell_workspace=" in system
 
 
 async def test_cancelling_the_run_cancels_every_subtask(tmp_path: Path) -> None:
@@ -286,9 +290,11 @@ async def test_one_worker_failure_does_not_cancel_the_other(tmp_path: Path) -> N
     assert failed and failed[0]["parent_call_id"] == "task-B"
 
 
-async def test_build_tutor_agent_registers_tools_explicitly(tmp_path: Path) -> None:
-    """Tutor 图内可见的工具来自显式注册与框架中间件，不存在隐式通用工具链路。"""
+def test_build_tutor_agent_registers_tools_explicitly(tmp_path: Path) -> None:
+    """主图和 Worker 默认显式注册全部文件、委派与本地命令工具。"""
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from app.agent.harness.middleware.filesystem import WorkspaceFilesystemMiddleware
+    from app.agent.roles.worker import build_worker_agent
 
     class Model(FakeMessagesListChatModel):
         """允许绑定工具的离线模型。"""
@@ -298,19 +304,19 @@ async def test_build_tutor_agent_registers_tools_explicitly(tmp_path: Path) -> N
             return self
 
     principal, skills = prepare(tmp_path)
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     model = Model(responses=[AIMessage(content="完成")])
     cfg = replace(settings, skills_dir=skills)
-    with patch("app.agent.roles.tutor.build_chat_model", return_value=model):
-        agent = TutorAgent(cfg=cfg)
     run_ctx = AgentRunContext(principal=principal, cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
     names = {tool.name for tool in graph.nodes["tools"].bound.tools_by_name.values()}
-    # 项目内置工具：联网检索与视觉审核按配置显式注册。
-    assert {"web_search", "review"} <= names
+    # 项目内置工具：知识库、联网检索与视觉审核按配置显式注册。
+    assert {"search_knowledge", "web_search", "review"} <= names
     # 框架中间件提供的工具，不能重复注册。
-    assert {"task", "write_todos", "ls", "read_file", "write_file", "edit_file",
-            "glob", "grep", "execute"} <= names
+    assert {"task", "write_todos", "ls", "read_file", "write_file", "edit_file", "glob", "grep", "execute"} <= names
+    worker = build_worker_agent(model, run_ctx)
+    filesystem = next(item for item in worker["middleware"] if isinstance(item, WorkspaceFilesystemMiddleware))
+    worker_names = {tool.name for tool in filesystem.tools}
+    assert {"read_file", "write_file", "edit_file", "execute"} <= worker_names
 
 
 @pytest.mark.parametrize(
