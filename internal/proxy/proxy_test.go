@@ -54,7 +54,9 @@ func TestProxyErrorHandlerLogging(t *testing.T) {
 	upstream.Close()
 
 	core, logs := observer.New(zap.DebugLevel)
-	p, err := New("demo", config.Provider{BaseURL: upstream.URL}, zap.New(core))
+	proxies, err := NewHandlers(map[string]config.Provider{
+		"demo": {BaseURL: upstream.URL},
+	}, zap.New(core))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +64,7 @@ func TestProxyErrorHandlerLogging(t *testing.T) {
 	ctx := logger.WithRequestID(t.Context(), "req-proxy-test")
 	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
 	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, req)
+	proxies["demo"].ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("got status %d, want 502", rec.Code)

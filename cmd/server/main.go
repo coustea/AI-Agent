@@ -4,15 +4,15 @@ package main
 import (
 	"net"
 	"strconv"
+	"time"
 
 	"github.com/coustea/ModelGate/internal/config"
 	"github.com/coustea/ModelGate/internal/database"
-	"github.com/coustea/ModelGate/internal/handler"
 	"github.com/coustea/ModelGate/internal/logger"
 	"github.com/coustea/ModelGate/internal/middleware"
+	"github.com/coustea/ModelGate/internal/proxy"
 	"github.com/coustea/ModelGate/internal/router"
 	"github.com/coustea/ModelGate/internal/service"
-	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 )
 
@@ -46,7 +46,7 @@ func main() {
 	// main 正常返回时关闭连接池；Fatal 会直接退出进程，不执行 defer。
 	defer func() { _ = rdb.Close() }()
 
-	apiKeyService, err := service.NewAPIKeyService(rdb, log)
+	keys, err := service.NewAPIKeyService(rdb, cfg.APIKey.Secret, log)
 	if err != nil {
 		log.Fatal("initialize api key service failed", zap.Error(err))
 	}
@@ -58,22 +58,14 @@ func main() {
 	}
 
 	// 逐个校验供应商 URL，任一代理构建失败都终止启动，防止带着错误配置运行。
-	relayService, err := service.NewRelayService(providers, log)
+	proxies, err := proxy.NewHandlers(providers, log)
 	if err != nil {
 		log.Fatal("initialize relay failed", zap.Error(err))
 	}
 
-	engine := gin.New()
-	// 禁用代理信任，客户端 IP 以连接的对端地址为准。
-	_ = engine.SetTrustedProxies(nil)
-
-	// 路由统一装配全局中间件与认证分组，共享同一个 API Key 服务。
-	mw := middleware.New(cfg, log, apiKeyService)
-	router.Register(engine, router.Handlers{
-		RelayHandler:  handler.NewRelayHandler(relayService, log),
-		APIKeyHandler: handler.NewAPIKeyHandler(cfg.APIKey.Secret, apiKeyService, log),
-		Middleware:    mw,
-	})
+	// 认证和限流复用连接池，连接同一 Redis 数据库的网关实例共用额度。
+	rateLimit := middleware.RateLimit(rdb, cfg.APIKey.RequestsPerMinute, time.Minute, log)
+	engine := router.New(keys, cfg.APIKey.AdminKey, rateLimit, proxies, log)
 
 	server := cfg.Server
 	// 使用标准库组合监听地址，兼容需要方括号包围的 IPv6 主机地址。

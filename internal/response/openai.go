@@ -8,6 +8,8 @@ import "net/http"
 func OpenAIErrorBody(status int, message string) any {
 	kind := "internal_error"
 	switch {
+	case status == http.StatusTooManyRequests:
+		kind = "rate_limit_error"
 	case status >= 400 && status < 500:
 		kind = "invalid_request_error"
 	case status == http.StatusBadGateway:

@@ -54,7 +54,7 @@ database:
 		AppConfig: AppConfig{
 			Server: ServerConfig{Host: "127.0.0.1", Port: 19090},
 			Logger: LoggerConfig{Level: "debug", Path: "./logs/test.log", MaxSize: 12, MaxBackups: 3, MaxAge: 7, Compress: true},
-			APIKey: APIKeyConfig{Secret: "test-secret", AdminKey: "test-admin-key"},
+			APIKey: APIKeyConfig{Secret: "test-secret", AdminKey: "test-admin-key", RequestsPerMinute: 60},
 		},
 		DatabaseConfig: DatabaseConfig{
 			Redis: RedisConfig{Host: "localhost", Port: 16379, DB: 2, PoolSize: 9},
@@ -62,6 +62,21 @@ database:
 	}
 	if *cfg != want {
 		t.Fatal("nested configuration values or normalization changed")
+	}
+
+	for _, value := range []string{"12", "0", "-1"} {
+		withLimit := strings.Replace(input, "  api_key:", "  api_key:\n    requests_per_minute: "+value, 1)
+		if err := os.WriteFile(path, []byte(withLimit), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if value == "12" {
+			if err != nil || cfg.APIKey.RequestsPerMinute != 12 {
+				t.Fatalf("requests_per_minute override failed: %v", err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), "requests_per_minute") {
+			t.Fatalf("invalid requests_per_minute %s, got %v", value, err)
+		}
 	}
 
 	for _, key := range []string{"", "   ", "admin key"} {

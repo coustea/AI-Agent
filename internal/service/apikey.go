@@ -24,7 +24,7 @@ const (
 )
 
 var (
-	// ErrAPIKeySecretRequired 表示生成 API Key 时缺少非空密钥材料。
+	// ErrAPIKeySecretRequired 表示初始化时缺少签发密钥材料。
 	ErrAPIKeySecretRequired = errors.New("api key secret is required")
 	// ErrInvalidExpiration 表示传入的过期时间为负数。
 	ErrInvalidExpiration = errors.New("invalid expiration")
@@ -32,52 +32,49 @@ var (
 	ErrAPIKeyUnavailable = errors.New("api key is not available")
 )
 
-// APIKeyService 组合 Redis 客户端与日志器，负责 API Key 的生成和解析校验。
+// APIKeyService 管理网关共享 Key，签发材料只在初始化时传入。
 type APIKeyService struct {
-	rdb *redis.Client
-	log *zap.Logger
+	rdb    *redis.Client
+	secret string
+	log    *zap.Logger
 }
 
-// NewAPIKeyService 创建 API Key 服务；缺少 Redis 客户端时在启动期返回错误。
-func NewAPIKeyService(rdb *redis.Client, baseLog *zap.Logger) (*APIKeyService, error) {
+// NewAPIKeyService 在启动时检查 Redis 客户端和签发材料。
+func NewAPIKeyService(rdb *redis.Client, secret string, baseLog *zap.Logger) (*APIKeyService, error) {
 	if rdb == nil {
 		return nil, errors.New("redis client is required")
 	}
+	if secret == "" {
+		return nil, ErrAPIKeySecretRequired
+	}
 	return &APIKeyService{
-		rdb: rdb,
-		log: logger.Default(baseLog).With(zap.String("service", "api_key")),
+		rdb:    rdb,
+		secret: secret,
+		log:    logger.Default(baseLog).With(zap.String("service", "api_key")),
 	}, nil
 }
 
-// GenerateAPIKey 基于业务密钥与随机熵生成明文 API Key，并替换当前生效的 Key。
-func (a *APIKeyService) GenerateAPIKey(ctx context.Context, key string, expiration time.Duration) (string, error) {
+// Generate 使用签发材料和随机字节生成新 Key，替换当前共享 Key。
+func (a *APIKeyService) Generate(ctx context.Context, expiration time.Duration) (string, error) {
 	reqID := logger.RequestIDField(ctx)
-
-	if key == "" {
-		a.log.Warn("generate api key rejected: empty secret", reqID)
-		return "", ErrAPIKeySecretRequired
-	}
 	if expiration < 0 {
 		a.log.Warn("generate api key rejected: invalid expiration", reqID, zap.Duration("expiration", expiration))
 		return "", ErrInvalidExpiration
 	}
 
-	// 1. 生成随机字节
+	// 每次签发都加入新的随机字节，同一份签发材料也能轮换 Key。
 	data := make([]byte, 32)
 	if _, err := rand.Read(data); err != nil {
 		a.log.Error("generate api key random bytes failed", reqID, zap.Error(err))
 		return "", fmt.Errorf("generate random bytes: %w", err)
 	}
 
-	// 2. 混合传入的 key 和随机字节
 	hash := sha256.New()
-	hash.Write([]byte(key))
+	hash.Write([]byte(a.secret))
 	hash.Write(data)
-
-	// 3. 生成明文 API Key
 	apiKey := apiKeyPrefix + base64.RawURLEncoding.EncodeToString(hash.Sum(nil))
 
-	// 保存原文供公共领取接口读取；原子覆盖旧 Key，并设置本次有效期。
+	// 一次 SET 覆盖旧 Key 和有效期，避免先删除再写入造成认证空窗。
 	if err := a.rdb.Set(ctx, apiKeyRedisKey, apiKey, expiration).Err(); err != nil {
 		a.log.Error("save api key to redis failed", reqID, zap.Duration("expiration", expiration), zap.Error(err))
 		return "", fmt.Errorf("save api key: %w", err)
@@ -85,20 +82,18 @@ func (a *APIKeyService) GenerateAPIKey(ctx context.Context, key string, expirati
 
 	a.log.Info("api key generated", reqID, zap.Duration("expiration", expiration))
 
-	// 返回明文 Key，日志中不输出凭据。
 	return apiKey, nil
 }
 
-// GetAPIKey 只读取当前共享 Key，不签发、不轮换，也不刷新有效期。
-func (a *APIKeyService) GetAPIKey(ctx context.Context) (string, error) {
+// Current 只读取当前共享 Key，不刷新有效期。
+func (a *APIKeyService) Current(ctx context.Context) (string, error) {
 	reqID := logger.RequestIDField(ctx)
 	key, err := a.rdb.Get(ctx, apiKeyRedisKey).Result()
+	if errors.Is(err, redis.Nil) {
+		a.log.Debug("api key not found or expired", reqID)
+		return "", ErrAPIKeyUnavailable
+	}
 	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			a.log.Debug("api key not found or expired", reqID)
-			return "", ErrAPIKeyUnavailable
-		}
-		// Redis 自身异常：记录错误并返回 err
 		a.log.Error("query api key from redis failed", reqID, zap.Error(err))
 		return "", fmt.Errorf("query api key: %w", err)
 	}
@@ -109,12 +104,12 @@ func (a *APIKeyService) GetAPIKey(ctx context.Context) (string, error) {
 	return key, nil
 }
 
-// ParseAPIKey 使用同一份当前 Key 校验请求，轮换后旧 Key 立即失效。
-func (a *APIKeyService) ParseAPIKey(ctx context.Context, key string) (bool, error) {
+// Validate 校验请求凭据，缺失或过期算认证失败，Redis 故障单独返回。
+func (a *APIKeyService) Validate(ctx context.Context, key string) (bool, error) {
 	if !strings.HasPrefix(key, apiKeyPrefix) {
 		return false, nil
 	}
-	current, err := a.GetAPIKey(ctx)
+	current, err := a.Current(ctx)
 	if errors.Is(err, ErrAPIKeyUnavailable) {
 		return false, nil
 	}
@@ -122,20 +117,4 @@ func (a *APIKeyService) ParseAPIKey(ctx context.Context, key string) (bool, erro
 		return false, err
 	}
 	return subtle.ConstantTimeCompare([]byte(current), []byte(key)) == 1, nil
-}
-
-// Delete 删除当前系统保存的 API Key，返回是否实际删除了旧 Key。
-func (a *APIKeyService) Delete(ctx context.Context) (bool, error) {
-	reqID := logger.RequestIDField(ctx)
-
-	deleted, err := a.rdb.Del(ctx, apiKeyRedisKey).Result()
-	if err != nil {
-		a.log.Error("delete api key from redis failed", reqID, zap.Error(err))
-		return false, fmt.Errorf("delete api key: %w", err)
-	}
-	if deleted > 0 {
-		a.log.Info("old api key deleted", reqID)
-		return true, nil
-	}
-	return false, nil
 }

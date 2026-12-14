@@ -13,8 +13,9 @@ type ServerConfig struct {
 	Port int    `mapstructure:"port"`
 }
 type APIKeyConfig struct {
-	Secret   string `mapstructure:"secret"`
-	AdminKey string `mapstructure:"admin_key"`
+	Secret            string `mapstructure:"secret"`
+	AdminKey          string `mapstructure:"admin_key"`
+	RequestsPerMinute int    `mapstructure:"requests_per_minute"`
 }
 type LoggerConfig struct {
 	Level      string `mapstructure:"level"`
@@ -54,6 +55,7 @@ func Load(path string) (*Config, error) {
 	// 每次加载使用独立实例，避免其他配置加载过程污染当前配置状态。
 	v := viper.New()
 	v.SetConfigFile(path)
+	v.SetDefault("app.api_key.requests_per_minute", 60)
 
 	if err := v.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
@@ -86,6 +88,9 @@ func Load(path string) (*Config, error) {
 	apiKeyCfg.AdminKey = strings.TrimSpace(apiKeyCfg.AdminKey)
 	if len(strings.Fields(apiKeyCfg.AdminKey)) != 1 {
 		return nil, fmt.Errorf("api key admin_key must be a non-empty token without whitespace")
+	}
+	if apiKeyCfg.RequestsPerMinute <= 0 {
+		return nil, fmt.Errorf("api key requests_per_minute must be greater than zero")
 	}
 
 	// 这里检查日志配置的必填值；日志级别名称是否合法由日志初始化时解析。

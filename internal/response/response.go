@@ -25,23 +25,17 @@ func Success(c *gin.Context, status int, data any) {
 
 // Error 返回错误消息，普通接口的 data 为 null。
 func Error(c *gin.Context, status int, message string) {
-	if value, ok := c.Get(errorFormatKey{}); ok {
-		format := value.(ErrorFormatter)
-		c.JSON(status, format(status, message))
+	if _, ok := c.Get(openAIErrorKey{}); ok {
+		c.JSON(status, OpenAIErrorBody(status, message))
 		return
 	}
 	c.JSON(status, Body{Code: status, Message: message})
 }
 
-type errorFormatKey struct{}
+type openAIErrorKey struct{}
 
-// ErrorFormatter 根据 HTTP 状态码和消息构造协议要求的错误体。
-type ErrorFormatter func(status int, message string) any
-
-// WithErrorFormat 为遵循外部协议的路由指定错误格式，异常恢复也沿用该格式。
-func WithErrorFormat(format ErrorFormatter) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		c.Set(errorFormatKey{}, format)
-		c.Next()
-	}
+// UseOpenAIErrors 让对话处理器和异常恢复共用 OpenAI 格式的错误体。
+func UseOpenAIErrors(c *gin.Context) {
+	c.Set(openAIErrorKey{}, true)
+	c.Next()
 }

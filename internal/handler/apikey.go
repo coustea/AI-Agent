@@ -31,18 +31,13 @@ type generateAPIKeyResponse struct {
 
 // APIKeyHandler 处理网关 API Key 的签发和领取请求。
 type APIKeyHandler struct {
-	*service.APIKeyService
-	secret string
-	log    *zap.Logger
+	keys *service.APIKeyService
+	log  *zap.Logger
 }
 
-// NewAPIKeyHandler 创建 API Key 处理器。
-func NewAPIKeyHandler(secret string, apiKeys *service.APIKeyService, baseLog *zap.Logger) *APIKeyHandler {
-	return &APIKeyHandler{
-		APIKeyService: apiKeys,
-		secret:        secret,
-		log:           logger.Default(baseLog),
-	}
+// NewAPIKeyHandler 让签发和领取共用同一份密钥服务。
+func NewAPIKeyHandler(keys *service.APIKeyService, log *zap.Logger) *APIKeyHandler {
+	return &APIKeyHandler{keys: keys, log: log}
 }
 
 // Generate 签发新的网关 API Key。支持空请求体（永不过期）或 JSON 传入 expires_in_seconds。
@@ -76,7 +71,7 @@ func (a *APIKeyHandler) Generate(c *gin.Context) {
 	}
 
 	expiration := time.Duration(req.ExpiresInSeconds) * time.Second
-	apiKey, err := a.GenerateAPIKey(ctx, a.secret, expiration)
+	apiKey, err := a.keys.Generate(ctx, expiration)
 	if err != nil {
 		a.log.Error(
 			"generate api key failed",
@@ -103,7 +98,7 @@ func (a *APIKeyHandler) Generate(c *gin.Context) {
 // Get 公开返回已有的共享 Key；缺失或过期时等待管理员签发。
 func (a *APIKeyHandler) Get(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
-	key, err := a.GetAPIKey(c.Request.Context())
+	key, err := a.keys.Current(c.Request.Context())
 	if errors.Is(err, service.ErrAPIKeyUnavailable) {
 		response.Error(c, http.StatusServiceUnavailable, "api key is not available; administrator must generate one")
 		return

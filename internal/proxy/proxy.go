@@ -23,17 +23,30 @@ type upstream struct {
 	log    *zap.Logger
 }
 
-// New 为指定供应商构建支持普通 JSON 和 SSE 响应的标准库反向代理。
-// 代理统一改写上游路径与请求头；客户端取消直接结束，其他上游请求错误返回 502。
-func New(name string, cfg config.Provider, baseLog *zap.Logger) (http.Handler, error) {
+// NewHandlers 在启动时校验全部供应商并构建代理表，请求只能选择已配置的目标。
+func NewHandlers(providers map[string]config.Provider, baseLog *zap.Logger) (map[string]http.Handler, error) {
+	log := logger.Default(baseLog)
+	handlers := make(map[string]http.Handler, len(providers))
+	for name, cfg := range providers {
+		providerLog := log.With(zap.String("provider", name))
+		p, err := newProxy(cfg, providerLog)
+		if err != nil {
+			return nil, fmt.Errorf("provider %s: %w", name, err)
+		}
+		handlers[name] = p
+		providerLog.Info("provider proxy initialized", zap.String("base_url", cfg.BaseURL))
+	}
+	return handlers, nil
+}
+
+// newProxy 为单个供应商构建支持普通 JSON 和 SSE 的反向代理。
+func newProxy(cfg config.Provider, log *zap.Logger) (http.Handler, error) {
 	// 启动时拼好完整对话接口地址，避免每次请求重复解析供应商配置。
 	target, err := chatCompletionsURL(cfg.BaseURL)
 	if err != nil {
 		return nil, err
 	}
 
-	// 每个供应商代理持有固定附带 provider 字段的子日志器，避免每条日志重复传入。
-	log := logger.Default(baseLog).With(zap.String("provider", name))
 	// 代理内部的响应复制错误使用标准库日志接口，此出口沿用带 provider 字段的注入日志器。
 	proxyLog, err := zap.NewStdLogAt(log, zap.ErrorLevel)
 	if err != nil {
@@ -78,10 +91,18 @@ func (p *upstream) rewrite(r *httputil.ProxyRequest) {
 	}
 }
 
-// modifyResponse 移除上游请求 ID，并为 SSE 响应添加关闭下游代理缓冲的提示。
+// modifyResponse 保留网关的请求 ID 和跨域策略，并为 SSE 响应关闭下游代理缓冲。
 func modifyResponse(resp *http.Response) error {
 	// 请求 ID 由网关生成，避免上游响应头引入另一个 ID。
 	resp.Header.Del("X-Request-ID")
+
+	// 反向代理会追加上游响应头，重复的 Allow-Origin 会导致浏览器拒绝响应。
+	for name := range resp.Header {
+		if strings.HasPrefix(name, "Access-Control-") {
+			delete(resp.Header, name)
+		}
+	}
+
 	// 兼容 Content-Type 中的大小写及 charset 参数，仅对 SSE 响应添加关闭缓冲提示。
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.HasPrefix(contentType, "text/event-stream") {
