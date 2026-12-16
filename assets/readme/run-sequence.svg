@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="736" viewBox="0 0 1200 736" role="img" aria-labelledby="title desc">
+  <title id="title">一次正常完成的对话</title>
+  <desc id="desc">运行服务提交数据库事务后安排后台任务。浏览器独立订阅事件，最终回复持久化后接收终态。</desc>
+  <defs>
+    <style>
+      text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", Arial, sans-serif; fill: #102344; font-size: 22px; text-anchor: middle }
+      .heading { font-weight: 650; font-size: 25px }
+      .small { font-size: 19px; fill: #405677 }
+      .note { font-weight: 600; font-size: 19px; fill: #126559 }
+      .arrow { fill: none; stroke: #275fc5; stroke-width: 2.6; marker-end: url(#tip) }
+    </style>
+    <marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path fill="#275fc5" d="M0 0 7 3.5 0 7Z"/></marker>
+  </defs>
+  <rect width="1200" height="736" fill="#fff" rx="20"/>
+  <rect x="26" y="332" width="1148" height="198" rx="16" fill="#f1fbf9" stroke="#8bcabd"/>
+  <text class="note" x="114" y="363">循环推送</text>
+  <rect x="29" y="24" width="242" height="84" rx="14" fill="#e7f1ff"/>
+  <text class="heading" x="150" y="60">浏览器</text>
+  <text class="small" x="150" y="88">React</text>
+  <path d="M150 108V708" stroke="#9baec5" stroke-width="2" stroke-dasharray="6 6"/>
+  <rect x="334" y="24" width="242" height="84" rx="14" fill="#d7f7ed"/>
+  <text class="heading" x="455" y="60">运行服务</text>
+  <text class="small" x="455" y="88">RunService</text>
+  <path d="M455 108V708" stroke="#9baec5" stroke-width="2" stroke-dasharray="6 6"/>
+  <rect x="639" y="24" width="242" height="84" rx="14" fill="#e7f1ff"/>
+  <text class="heading" x="760" y="60">业务数据库</text>
+  <text class="small" x="760" y="88">MySQL</text>
+  <path d="M760 108V708" stroke="#9baec5" stroke-width="2" stroke-dasharray="6 6"/>
+  <rect x="929" y="24" width="242" height="84" rx="14" fill="#e7f1ff"/>
+  <text class="heading" x="1050" y="60">运行事件流</text>
+  <text class="small" x="1050" y="88">Redis Streams</text>
+  <path d="M1050 108V708" stroke="#9baec5" stroke-width="2" stroke-dasharray="6 6"/>
+  <text x="302.5" y="147">提交本轮提问</text>
+  <path class="arrow" d="M150 157H455"/>
+  <text x="607.5" y="196">保存消息和运行记录</text>
+  <path class="arrow" d="M455 206H760"/>
+  <text x="302.5" y="245">返回运行 ID</text>
+  <path class="arrow" d="M455 255H150" stroke-dasharray="9 6"/>
+  <text x="302.5" y="294">订阅事件 · after=0</text>
+  <path class="arrow" d="M150 304H455"/>
+  <text x="752.5" y="373">写入带序号的模型与工具事件</text>
+  <path class="arrow" d="M455 383H1050"/>
+  <text x="752.5" y="434">按游标读取增量事件</text>
+  <path class="arrow" d="M1050 444H455" stroke-dasharray="9 6"/>
+  <text x="302.5" y="494">SSE 推送事件与游标</text>
+  <path class="arrow" d="M455 504H150" stroke-dasharray="9 6"/>
+  <text x="607.5" y="568">保存回复、上下文与时间线</text>
+  <path class="arrow" d="M455 578H760"/>
+  <text x="752.5" y="627">写入 done、end 并设置过期时间</text>
+  <path class="arrow" d="M455 637H1050"/>
+  <text x="302.5" y="686">推送终态并关闭流</text>
+  <path class="arrow" d="M455 696H150" stroke-dasharray="9 6"/>
+</svg>
