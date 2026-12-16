@@ -122,6 +122,26 @@ def _resolve_terminal_state(closing: bool, outcome: RunOutcome) -> tuple[str, st
     return status, outcome.error
 
 
+async def _claim_run(run_id: str) -> tuple[AgentRun, Conversation, Message, dict[str, Attachment]] | None:
+    """在短事务中领取活动运行，并读取本轮提问、上下文和附件。"""
+    async with session_scope() as session:
+        run = await session.get(AgentRun, run_id, with_for_update=True)
+        if run is None or run.active_key is None or run.user_message_id is None:
+            return None
+        run.status = "running"
+        session.add(run)
+
+        conversation = await repo.get_conversation(session, run.conversation_id, run.user_id)
+        user_message = await session.get(Message, run.user_message_id)
+        if user_message is None:
+            raise ValueError("运行关联的用户提问不存在")
+
+        attachment_ids = repo.extract_attachment_ids(user_message.content)
+        attachments = await repo.find_attachments(session, run.conversation_id, attachment_ids)
+        current_attachments = {attachment.id: attachment for attachment in attachments}
+        return run, conversation, user_message, current_attachments
+
+
 def _fallback_snapshot(
     latest_checkpoint: RunCheckpoint | None, loaded: _LoadedRun | None,
 ) -> Any:
@@ -181,7 +201,7 @@ class RunService:
 
         # 行锁串行化“检查占用 + 保存提问”，active_key 唯一约束兜底数据库层竞争。
         conversation = await repo.get_conversation(session, conversation_id, user_id, lock=True)
-        if await repo.get_active_run(session, conversation_id) is not None:
+        if await repo.has_active_run(session, conversation_id):
             raise ConversationBusyError("会话正在运行，请等待本轮结束")
 
         action = payload.action
@@ -254,7 +274,7 @@ class RunService:
             await session.commit()
         except IntegrityError as exc:
             await session.rollback()
-            if await repo.get_active_run(session, conversation_id) is None:
+            if not await repo.has_active_run(session, conversation_id):
                 raise
             raise ConversationBusyError("会话正在运行，请等待本轮结束") from exc
 
@@ -588,64 +608,38 @@ class RunService:
         return [*history, current_message], None
 
     async def _load_run_context(self, run_id: str) -> _LoadedRun | None:
-        """在短事务中切换为 running 并仅加载本轮提问、当前附件与画像路径（不扫描历史附件）。"""
-        async with session_scope() as session:
-            run = await session.get(AgentRun, run_id, with_for_update=True)
-            if run is None or run.active_key is None or run.user_message_id is None:
-                return None
-            run.status = "running"
-            session.add(run)
-
-            conversation = await repo.get_conversation(session, run.conversation_id, run.user_id)
-            user_message = await session.get(Message, run.user_message_id)
-            if user_message is None:
-                raise ValueError("运行关联的用户提问不存在")
-
-            attachment_ids = repo.extract_attachment_ids(user_message.content)
-            current_attachments = {
-                attachment.id: attachment
-                for attachment in await repo.find_attachments(session, run.conversation_id, attachment_ids)
-            } if attachment_ids else {}
-            user_id = run.user_id
-            conversation_id = run.conversation_id
-            user_message_id = user_message.id
-            user_content = list(user_message.content)
-            action = run.action
-            enable_thinking = run.enable_thinking
-            input_context = list(conversation.input_context or [])
-            resumable_context = (
-                list(conversation.context_messages)
-                if (
-                    action == "resume"
-                    and conversation.checkpoint_user_message_id == user_message_id
-                    and conversation.context_messages
-                )
-                else None
-            )
-            status_payload = run_stream.run_status_payload(run)
-
+        """领取运行，准备画像文件与授权工作区，并构建执行快照。"""
+        # 取消须等领取事务释放游标和行锁，再用独立事务归档终态。
+        claimed = await await_uninterruptible(_claim_run(run_id))
+        if claimed is None:
+            return None
+        run, conversation, user_message, current_attachments = claimed
         async with session_scope() as mem_session:
             memory_path = await profile_service.ensure_memory(
-                mem_session, user_id, self._memory_root,
+                mem_session, run.user_id, self._memory_root,
             )
         memory_before = await asyncio.to_thread(memory_path.stat)
         principal = ChatPrincipal(
-            user_id,
-            conversation_id,
-            safe_join(self._workspace_root, user_id, conversation_id),
+            run.user_id,
+            run.conversation_id,
+            safe_join(self._workspace_root, run.user_id, run.conversation_id),
             memory_path.parent,
         )
-        await self._broadcaster.publish(principal.user_id, status_payload)
+        await self._broadcaster.publish(principal.user_id, run_stream.run_status_payload(run))
         return _LoadedRun(
             run_id=run_id,
             user_id=principal.user_id,
             conversation_id=principal.conversation_id,
-            user_message_id=user_message_id,
-            user_content=user_content,
-            action=action,
-            enable_thinking=enable_thinking,
-            input_context=input_context,
-            resumable_context=resumable_context,
+            user_message_id=run.user_message_id,
+            user_content=user_message.content,
+            action=run.action,
+            enable_thinking=run.enable_thinking,
+            input_context=conversation.input_context or [],
+            resumable_context=(
+                (conversation.context_messages or None)
+                if run.action == "resume" and conversation.checkpoint_user_message_id == run.user_message_id
+                else None
+            ),
             current_attachments=current_attachments,
             principal=principal,
             memory_path=memory_path,
@@ -757,9 +751,7 @@ class RunService:
         # 取消会先关闭图流，内部最后一条压缩终态可能未被消费；收尾时补齐可回放状态。
         compaction_events = run_stream.close_compactions(timeline, status)
         effective_outcome = replace(outcome, error=error)
-        finished_payload: dict[str, Any] | None = None
         done_payload: dict[str, Any] | None = None
-        message_id: int | None = None
 
         try:
             async with session_scope() as session:
@@ -816,30 +808,23 @@ class RunService:
                 run.elapsed_ms, run.thinking_ms = elapsed_ms, outcome.thinking_ms
                 run.usage = run_usage
                 session.add(run)
-                finished_payload = run_stream.run_status_payload(run)
-
-            await run_stream.finalize_stream(
-                loaded.run_id,
-                seq,
-                status=status,
-                error=error,
-                message_id=message_id,
-                conversation_id=loaded.conversation_id,
-                user_id=loaded.user_id,
-                event_ttl=self.cfg.redis.event_ttl_seconds,
-                done_payload=done_payload,
-                extra_events=compaction_events,
-                finished_payload=finished_payload,
-                clear_checkpoint=(status == STATUS_COMPLETED),
-            )
         except Exception as exc:
             log_exception(exc, "结果保存未完成；原因：{}", error_reason(exc))
             save_error = "保存对话结果失败，请稍后重试"
-            await self.finish_run(
+            run = await self.finish_run(
                 loaded.run_id,
                 STATUS_FAILED,
                 save_error,
                 [("error", {"message": save_error, "retryable": False})],
+            )
+            if run is None:
+                return
+        else:
+            await run_stream.finalize_stream(
+                run, seq,
+                event_ttl=self.cfg.redis.event_ttl_seconds,
+                extra_events=compaction_events,
+                done_payload=done_payload,
             )
 
         try:
@@ -861,34 +846,21 @@ class RunService:
         run_log.info(
             "对话结束 status={} elapsed_ms={} prepare_ms={} model_calls={} tool_calls={} "
             "peak_concurrency={} tokens={}/{}/{} cached={} analyses={}",
-            status, elapsed_ms, prepare_ms, outcome.model_calls, len(outcome.tool_calls),
+            run.status, elapsed_ms, prepare_ms, outcome.model_calls, len(outcome.tool_calls),
             outcome.peak_concurrency, outcome.input_tokens, outcome.output_tokens,
             outcome.total_tokens, outcome.cached_tokens, len(outcome.analyses),
         )
 
-    async def _load_owned_run(
-        self,
-        session: AsyncSession,
-        user_id: str,
-        run_id: str,
-    ) -> AgentRun:
-        """校验运行归属与会话访问权限并返回 AgentRun 记录。"""
-        run = await session.get(AgentRun, run_id)
-        if run is None or run.user_id != user_id:
-            raise repo.ConversationNotFoundError("运行不存在")
-        await repo.assert_conversation_access(session, run.conversation_id, user_id)
-        return run
-
     async def get_run(self, user_id: str, run_id: str) -> RunResp:
         """只允许读取当前用户未删除会话的运行。"""
         async with readonly_session() as session:
-            run = await self._load_owned_run(session, user_id, run_id)
+            run = await repo.get_owned_run(session, user_id, run_id)
             return to_run_resp(run)
 
     async def cancel_run(self, user_id: str, run_id: str) -> RunResp:
         """验证归属并等待取消清理（含前台命令回收），已经结束的运行直接返回原有终态。"""
         async with readonly_session() as session:
-            run = await self._load_owned_run(session, user_id, run_id)
+            run = await repo.get_owned_run(session, user_id, run_id)
             if run.active_key is None:
                 return to_run_resp(run)
         task = self._tasks.get(run_id)
@@ -909,68 +881,46 @@ class RunService:
         extra_events: list[tuple[str, dict[str, Any]]] | None = None,
     ) -> AgentRun | None:
         """兜底提交运行终态：从 Redis Stream 回收正文与时间线、同步回写热断点并追加 end 帧。"""
-        finished_payload: dict[str, Any] | None = None
-        notify_user_id: str | None = None
-        final_message_id: int | None = None
-        conv_id: str | None = None
-        last_seq = 0
-        should_emit_end = False
-
         async with session_scope() as session:
             run = await session.get(AgentRun, run_id, with_for_update=True)
-            if run is not None and run.active_key is not None:
-                should_emit_end = True
-                last_seq, segments, recovered_timeline = await run_stream.recover_stream(run_id)
-                if (
-                    run.action in {"send", "resume"}
-                    and run.user_message_id is not None
-                    and run.assistant_message_id is None
-                    and status != STATUS_COMPLETED
-                ):
-                    ckpt = await run_stream.load_checkpoint(run.conversation_id, run.user_message_id)
-                    if run.action == "resume":
-                        await self._replace_previous_answer(
-                            session, run.conversation_id, run.user_message_id,
-                        )
-                    run.assistant_message_id = await _insert_answer(
-                        session, run.conversation_id, status, join_message_segments(segments),
+            if run is None or run.active_key is None:
+                return run
+            last_seq, segments, recovered_timeline = await run_stream.recover_stream(run_id)
+            if (
+                run.action in {"send", "resume"}
+                and run.user_message_id is not None
+                and run.assistant_message_id is None
+                and status != STATUS_COMPLETED
+            ):
+                ckpt = await run_stream.load_checkpoint(run.conversation_id, run.user_message_id)
+                if run.action == "resume":
+                    await self._replace_previous_answer(
+                        session, run.conversation_id, run.user_message_id,
                     )
-                    if ckpt is not None:
-                        conv = await session.get(Conversation, run.conversation_id)
-                        if conv is not None:
-                            conv.context_messages = ckpt["messages"]
-                            conv.context_tokens = int(ckpt.get("tokens") or conv.context_tokens)
-                            conv.context_breakdown = ckpt.get("breakdown") or conv.context_breakdown
-                            conv.checkpoint_user_message_id = run.user_message_id
-                            conv.updated_at = utcnow()
-                            session.add(conv)
-                if recovered_timeline and not run.timeline:
-                    run.timeline = recovered_timeline
-                extra_events = [*(extra_events or []), *run_stream.close_compactions(run.timeline, status)]
-                run.status, run.error = status, error
-                run.active_key, run.finished_at = None, utcnow()
-                session.add(run)
-                finished_payload = run_stream.run_status_payload(run)
-                notify_user_id = run.user_id
-                conv_id = run.conversation_id
-                final_message_id = run.assistant_message_id
-
-        if should_emit_end:
-            try:
-                await run_stream.finalize_stream(
-                    run_id,
-                    last_seq,
-                    status=status,
-                    error=error,
-                    message_id=final_message_id,
-                    conversation_id=conv_id,
-                    user_id=notify_user_id,
-                    event_ttl=self.cfg.redis.event_ttl_seconds,
-                    extra_events=extra_events,
-                    finished_payload=finished_payload,
+                run.assistant_message_id = await _insert_answer(
+                    session, run.conversation_id, status, join_message_segments(segments),
                 )
-            except Exception as exc:
-                logger.warning("兜底收尾写入 Redis 失败 run_id={}；原因：{}", run_id, error_reason(exc))
+                if ckpt is not None:
+                    conv = await session.get(Conversation, run.conversation_id)
+                    if conv is not None:
+                        conv.context_messages = ckpt["messages"]
+                        conv.context_tokens = int(ckpt.get("tokens") or conv.context_tokens)
+                        conv.context_breakdown = ckpt.get("breakdown") or conv.context_breakdown
+                        conv.checkpoint_user_message_id = run.user_message_id
+                        conv.updated_at = utcnow()
+                        session.add(conv)
+            if recovered_timeline and not run.timeline:
+                run.timeline = recovered_timeline
+            extra_events = [*(extra_events or []), *run_stream.close_compactions(run.timeline, status)]
+            run.status, run.error = status, error
+            run.active_key, run.finished_at = None, utcnow()
+            session.add(run)
+
+        await run_stream.finalize_stream(
+            run, last_seq,
+            event_ttl=self.cfg.redis.event_ttl_seconds,
+            extra_events=extra_events,
+        )
         return run
 
     def events(

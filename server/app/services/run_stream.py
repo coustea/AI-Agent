@@ -9,9 +9,11 @@ from typing import Any
 
 import anyio
 from loguru import logger
+from sqlalchemy.orm import defer
+from sqlmodel import select
 
 from app.agent.harness.context.messages import dump_messages
-from app.agent.runtime.contracts import ContextSnapshot
+from app.agent.runtime.contracts import STATUS_COMPLETED, ContextSnapshot
 from app.agent.runtime.stream import apply_message_event
 from app.core.database import readonly_session
 from app.core.logger import error_reason
@@ -240,54 +242,43 @@ async def recover_stream(
     return last_seq, segments, timeline
 
 
+def _end_payload(run: AgentRun) -> dict[str, Any]:
+    """从已归档的运行构造 SSE 终态。"""
+    return {"status": run.status, "message": run.error, "message_id": run.assistant_message_id}
+
+
 async def finalize_stream(
-    run_id: str,
+    run: AgentRun,
     seq: int,
     *,
-    status: str,
-    error: str,
-    message_id: int | None,
-    conversation_id: str | None,
-    user_id: str | None,
     event_ttl: int,
+    extra_events: list[tuple[str, dict[str, Any]]],
     done_payload: dict[str, Any] | None = None,
-    extra_events: list[tuple[str, dict[str, Any]]] | None = None,
-    finished_payload: dict[str, Any] | None = None,
-    clear_checkpoint: bool = False,
 ) -> None:
-    """单次 Redis 管道完成终态事件补帧、Stream TTL、断点清理与用户态广播。"""
-    events_key = run_events_key(run_id)
-    end_payload = {"status": status, "message": error, "message_id": message_id}
-    async with get_redis().pipeline(transaction=False) as pipe:
-        for name, data in extra_events or []:
-            seq += 1
-            pipe.xadd(
-                events_key,
-                {"name": name, "data": json.dumps(data, ensure_ascii=False)},
-                id=f"{seq}-0",
-            )
-        if done_payload is not None:
-            seq += 1
-            pipe.xadd(
-                events_key,
-                {"name": "done", "data": json.dumps(done_payload, ensure_ascii=False)},
-                id=f"{seq}-0",
-            )
-        seq += 1
-        pipe.xadd(
-            events_key,
-            {"name": "end", "data": json.dumps(end_payload, ensure_ascii=False)},
-            id=f"{seq}-0",
-        )
-        pipe.expire(events_key, event_ttl)
-        if clear_checkpoint and conversation_id:
-            pipe.delete(run_checkpoint_key(conversation_id))
-        if finished_payload is not None and user_id:
+    """按已提交的运行记录发布终态，并为热流设置过期时间。"""
+    events_key = run_events_key(run.id)
+    events = extra_events.copy()
+    if done_payload is not None:
+        events.append(("done", done_payload))
+    events.append(("end", _end_payload(run)))
+    try:
+        async with get_redis().pipeline(transaction=False) as pipe:
+            for cursor, (name, data) in enumerate(events, start=seq + 1):
+                pipe.xadd(
+                    events_key,
+                    {"name": name, "data": json.dumps(data, ensure_ascii=False)},
+                    id=f"{cursor}-0",
+                )
+            pipe.expire(events_key, event_ttl)
+            if run.status == STATUS_COMPLETED:
+                pipe.delete(run_checkpoint_key(run.conversation_id))
             pipe.publish(
-                user_runs_channel(user_id),
-                json.dumps(finished_payload, ensure_ascii=False),
+                user_runs_channel(run.user_id),
+                json.dumps(run_status_payload(run), ensure_ascii=False),
             )
-        await pipe.execute()
+            await pipe.execute()
+    except Exception as exc:
+        logger.warning("运行已归档，发布 Redis 终态失败 run_id={}；原因：{}", run.id, error_reason(exc))
 
 
 async def stream_run_events(
@@ -296,111 +287,64 @@ async def stream_run_events(
     *,
     context_window: int,
 ) -> AsyncGenerator[tuple[int, str, dict[str, Any]], None]:
-    """订阅 Redis Stream 实时事件流；24h 后热流过期时自动退化为 MySQL timeline 冷回放。"""
-    run_id = run.id
+    """按游标订阅运行事件；从头读取且热流已过期时回放归档时间线。"""
     cursor = after
     redis = get_redis()
-    events_key = run_events_key(run_id)
-
-    def _unpack_batch(resp: Any) -> list[tuple[int, str, dict[str, Any]]]:
-        """解包 XREAD 批次并推进本地整数游标。"""
-        nonlocal cursor
-        items: list[tuple[int, str, dict[str, Any]]] = []
-        for _, entries in resp:
-            for entry_id, fields in entries:
-                seq, name, data = parse_stream_entry(entry_id, fields)
-                cursor = seq
-                items.append((seq, name, data))
-                if name == "end":
-                    return items
-        return items
-
-    async def _drain_available() -> AsyncGenerator[tuple[int, str, dict[str, Any]], None]:
-        """非阻塞排空 Redis Stream 中当前游标之后的全部存量事件。"""
-        while True:
-            resp = await redis.xread({events_key: f"{cursor}-0"}, count=100)
-            if not resp:
-                return
-            for item in _unpack_batch(resp):
-                yield item
-                if item[1] == "end":
-                    return
-
-    # 终态运行先走非阻塞热流排空，热流已过期则从 MySQL timeline 冷回放。
-    if run.finished_at is not None:
-        saw_end = False
-        async for item in _drain_available():
-            yield item
-            if item[1] == "end":
-                saw_end = True
-                break
-        if saw_end:
-            return
-        key_exists = bool(await redis.exists(events_key))
-        async with readonly_session() as session:
-            current_run = await session.get(AgentRun, run_id)
-            if current_run is None:
-                return
-            conv = (
-                await session.get(Conversation, current_run.conversation_id)
-                if not key_exists and after == 0
-                else None
-            )
-        if not key_exists and after == 0:
-            for entry in current_run.timeline or []:
-                cursor += 1
-                yield cursor, str(entry["name"]), dict(entry["data"])
-            if current_run.assistant_message_id and current_run.status != "interrupted":
-                cursor += 1
-                yield cursor, "done", build_done_event(
-                    message_id=current_run.assistant_message_id,
-                    status=current_run.status,
-                    elapsed_ms=current_run.elapsed_ms,
-                    thinking_ms=current_run.thinking_ms,
-                    context_tokens=conv.context_tokens if conv is not None else 0,
-                    context_window=context_window,
-                    context_breakdown=conv.context_breakdown if conv is not None else None,
-                    usage=current_run.usage,
-                )
-        yield cursor, "end", {
-            "status": current_run.status,
-            "message": current_run.error,
-            "message_id": current_run.assistant_message_id,
-        }
-        return
-
-    # 活跃运行：XREAD BLOCK 零轮询直推，仅在 15s 静默窗口核对 DB 防止孤儿订阅。
+    events_key = run_events_key(run.id)
+    finished = run.finished_at is not None
     while True:
-        resp = await redis.xread(
-            {events_key: f"{cursor}-0"},
-            count=100,
-            block=STREAM_READ_BLOCK_MS,
+        batches = await redis.xread(
+            {events_key: f"{cursor}-0"}, count=100,
+            block=None if finished else STREAM_READ_BLOCK_MS,
         )
-        if resp:
-            for item in _unpack_batch(resp):
-                yield item
-                if item[1] == "end":
+        for _, entries in batches:
+            for entry_id, fields in entries:
+                cursor, name, data = parse_stream_entry(entry_id, fields)
+                yield cursor, name, data
+                if name == "end":
                     return
+        if batches:
             continue
+        if finished:
+            break
 
+        # 阻塞读取超时后核对持久状态；若此时运行已结束，下一轮非阻塞排空尾帧。
         async with readonly_session() as session:
-            current_run = await session.get(AgentRun, run_id)
-        if current_run is None:
-            return
-        if current_run.active_key is None:
-            saw_end = False
-            async for item in _drain_available():
-                yield item
-                if item[1] == "end":
-                    saw_end = True
-                    break
-            if not saw_end:
-                yield cursor, "end", {
-                    "status": current_run.status,
-                    "message": current_run.error,
-                    "message_id": current_run.assistant_message_id,
-                }
-            return
+            active_key = (await session.exec(
+                select(AgentRun.active_key).where(AgentRun.id == run.id)
+            )).one_or_none()
+        finished = active_key is None
+
+    # 紧凑时间线与热流分片的游标不对应，仅在尚未消费任何事件时完整回放。
+    async with readonly_session() as session:
+        statement = (
+            select(AgentRun, Conversation.context_tokens, Conversation.context_breakdown)
+            .join(Conversation, Conversation.id == AgentRun.conversation_id)
+            .where(AgentRun.id == run.id)
+        )
+        if cursor:
+            statement = statement.options(defer(AgentRun.timeline))
+        archive = (await session.exec(statement)).first()
+    if archive is None:
+        return
+    current, context_tokens, context_breakdown = archive
+    if cursor == 0:
+        for entry in current.timeline:
+            cursor += 1
+            yield cursor, str(entry["name"]), dict(entry["data"])
+        if current.assistant_message_id and current.status != "interrupted":
+            cursor += 1
+            yield cursor, "done", build_done_event(
+                message_id=current.assistant_message_id,
+                status=current.status,
+                elapsed_ms=current.elapsed_ms,
+                thinking_ms=current.thinking_ms,
+                context_tokens=context_tokens,
+                context_window=context_window,
+                context_breakdown=context_breakdown,
+                usage=current.usage,
+            )
+    yield cursor, "end", _end_payload(current)
 
 
 class UserRunBroadcaster:

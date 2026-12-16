@@ -60,13 +60,9 @@ async def list_conversations(
 ) -> list[ConversationResp]:
     """按最近活跃时间倒序列出当前用户的有效会话。"""
     rows = await repo.list_conversations(session, user_id, limit)
-    active_by_conv = {
-        run.conversation_id: run
-        for run in await repo.list_active_runs(session, user_id)
-    }
     return [
-        to_conversation_resp(conversation, active_by_conv.get(conversation.id), cfg=cfg)
-        for conversation in rows
+        to_conversation_resp(conversation, active_run, cfg=cfg)
+        for conversation, active_run in rows
     ]
 
 
@@ -77,7 +73,7 @@ async def delete_conversation(
     conversation = await repo.get_conversation(
         session, conversation_id, user_id, lock=True, include_snapshots=False,
     )
-    if await repo.get_active_run(session, conversation_id) is not None:
+    if await repo.has_active_run(session, conversation_id):
         raise ConversationBusyError("会话正在运行，请等待本轮结束")
     conversation.deleted_at = utcnow()
     session.add(conversation)

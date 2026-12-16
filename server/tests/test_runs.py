@@ -28,7 +28,7 @@ from app.agent.runtime.contracts import (
     RunOutcome,
     StreamEvent,
 )
-from app.schemas.chat import RegenerateRunReq, ResumeRunReq, SendRunReq
+from app.schemas.chat import RegenerateRunReq, ResumeRunReq, RunResp, SendRunReq
 from app.services.run_stream import append_timeline as _append_timeline
 from app.services.runs import AgentUnavailableError, RunService
 from app.core.config import settings
@@ -1263,7 +1263,7 @@ async def test_redis_checkpoint_zero_midrun_mysql_writes_and_resume_skips_comple
 
 
 async def test_cold_sse_replay_from_timeline_after_redis_expiry(
-    test_engine: Any, temp_roots: tuple[Path, Path],
+    test_engine: Any, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """24h 后 Redis 事件流过期，订阅已终结运行自动从 AgentRun.timeline 冷回放完整事件与终态。"""
     agent = ScriptAgent()
@@ -1289,6 +1289,47 @@ async def test_cold_sse_replay_from_timeline_after_redis_expiry(
         assert any(name == "message" and data.get("text") == "完整回答" for name, data in cold_frames)
         assert cold_frames[-1][0] == "done" and cold_frames[-1][1]["status"] == "completed"
         assert "event: end" in cold_resp.text
+
+        # 鉴权时仍在运行，开始读取时热流已过期，也应得到相同的持久化结果。
+        service = client._transport.app.state.run_service
+        monkeypatch.setattr("app.services.run_stream.STREAM_READ_BLOCK_MS", 1)
+        queued = RunResp.model_validate(started.json()["data"])
+        replay = [item async for item in service.events(queued, 0)]
+        assert [name for _, name, _ in replay] == [name for name, _ in cold_frames] + ["end"]
+        assert replay[-1][2]["message_id"] == cold_frames[-1][1]["message_id"]
+        resumed = [item async for item in service.events(queued, 3)]
+        assert [name for _, name, _ in resumed] == ["end"]
+
+
+async def test_publish_failure_after_commit_keeps_saved_result(
+    test_engine: Any, temp_roots: tuple[Path, Path],
+) -> None:
+    """终态通知失败后仍可读取已保存的答案，并且不会再次进入异常归档事务。"""
+    agent = ScriptAgent()
+    agent.release = asyncio.Event()
+    async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
+        headers = await login(client)
+        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        started = await client.post(
+            f"/api/v1/conversations/{conv}/runs", headers=headers,
+            json={"action": "send", "content": [{"type": "text", "text": "测试通知失败"}]},
+        )
+        run_id = started.json()["data"]["id"]
+        service = client._transport.app.state.run_service
+        await asyncio.wait_for(agent.started.wait(), timeout=5)
+        task = service._tasks[run_id]
+        with (
+            patch.object(get_redis(), "pipeline", side_effect=ConnectionError("redis offline")),
+            patch.object(service, "finish_run", wraps=service.finish_run) as recovery,
+        ):
+            agent.release.set()
+            await asyncio.wait_for(task, timeout=5)
+            recovery.assert_not_awaited()
+
+        saved = (await client.get(f"/api/v1/runs/{run_id}", headers=headers)).json()["data"]
+        assert saved["status"] == "completed" and saved["assistant_message_id"] is not None
+        messages = (await client.get(f"/api/v1/conversations/{conv}/messages", headers=headers)).json()["data"]
+        assert messages[-1]["id"] == saved["assistant_message_id"]
 
 
 async def test_redis_blocking_read_timeout_covers_stream_window() -> None:

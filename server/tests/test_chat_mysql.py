@@ -24,6 +24,7 @@ from app.services.runs import RunService
 from app.core.config import settings
 from app.models import AgentRun, Attachment, Conversation, Message
 from tests.conftest import make_test_client
+from tests.test_chat_api_sse import parse_sse
 
 
 @pytest_asyncio.fixture()
@@ -105,10 +106,21 @@ async def test_mysql_image_history_and_atomic_result(
         accepted = await client.post(f"/api/v1/conversations/{conv_id}/runs", headers=headers, json=request)
         assert accepted.status_code == 202
         run_id = accepted.json()["data"]["id"]
-        await client.get(f"/api/v1/runs/{run_id}/events", headers=headers)
+        stream = await client.get(f"/api/v1/runs/{run_id}/events", headers=headers)
+        progress = [
+            data for name, data in parse_sse(stream.text)
+            if name == "progress" and data.get("call_id") == "review-1"
+        ]
+        assert [data["state"] for data in progress] == ["running", "completed"]
+        conversations = (await client.get("/api/v1/conversations?limit=1", headers=headers)).json()["data"]
+        assert [(row["id"], row["active_run"]) for row in conversations] == [(conv_id, None)]
         history = (await client.get(f"/api/v1/conversations/{conv_id}/messages", headers=headers)).json()["data"]
         assert len(history) == 2 and history[0]["content"][0]["attachment"]["id"] == upload["id"]
-        assert [event["name"] for event in history[1]["events"]] == ["progress", "progress", "message"]
+        archived = history[1]["events"]
+        assert [event["name"] for event in archived] == ["progress", "message"]
+        assert archived[0]["data"]["call_id"] == "review-1"
+        assert archived[0]["data"]["state"] == "completed"
+        assert archived[1]["data"]["text"] == "看到了图片"
         first_answer = history[1]["id"]
         retry = await client.post(f"/api/v1/conversations/{conv_id}/runs", headers=headers,
                                   json={"action": "regenerate"})
