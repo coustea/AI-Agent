@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="632" viewBox="0 0 1200 632" role="img" aria-labelledby="title desc">
+  <title id="title">知识库检索路径</title>
+  <desc id="desc">智能体调用 search_knowledge，可同时查询公共和个人资料。两路分别检索后，工具返回片段和来源。</desc>
+  <defs>
+    <style>
+      text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", Arial, sans-serif; fill: #102344; font-size: 22px; text-anchor: middle }
+      .heading { font-weight: 650; font-size: 25px }
+      .small { font-size: 19px; fill: #405677 }
+      .note { font-weight: 600; font-size: 19px; fill: #126559 }
+      .arrow { fill: none; stroke: #275fc5; stroke-width: 2.6; marker-end: url(#tip) }
+    </style>
+    <marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path fill="#275fc5" d="M0 0 7 3.5 0 7Z"/></marker>
+  </defs>
+  <rect width="1200" height="632" fill="#fff" rx="20"/>
+  <g transform="translate(348 24)">
+    <rect width="504" height="96" rx="16" fill="#e7f1ff" stroke="#88ade4" stroke-width="2"/>
+    <text x="252" y="44" class="heading">知识库检索工具</text>
+    <text x="252" y="78" class="small">search_knowledge · scope = all</text>
+  </g>
+  <path class="arrow" d="M600 120V154H310V196"/>
+  <path class="arrow" d="M600 154H890V196"/>
+  <g transform="translate(50 198)">
+    <rect width="520" height="104" rx="16" fill="#f1f6ff" stroke="#b2cbef" stroke-width="2"/>
+    <text x="260" y="48" class="heading">公共知识库</text>
+    <text x="260" y="82" class="small">同步的 Markdown 文档与版本清单</text>
+  </g>
+  <g transform="translate(630 198)">
+    <rect width="520" height="104" rx="16" fill="#e9fbf5" stroke="#87cdb9" stroke-width="2"/>
+    <text x="260" y="48" class="heading">个人知识库</text>
+    <text x="260" y="82" class="small">当前用户上传的课程资料与笔记</text>
+  </g>
+  <path class="arrow" d="M310 302V345"/>
+  <path class="arrow" d="M890 302V345"/>
+  <g transform="translate(50 348)">
+    <rect width="520" height="104" rx="16" fill="#f1f6ff" stroke="#b2cbef" stroke-width="2"/>
+    <text x="260" y="48" class="heading">SQLite FTS5 全文检索</text>
+    <text x="260" y="82" class="small">保留章节、源文件路径和提交版本</text>
+  </g>
+  <g transform="translate(630 348)">
+    <rect width="520" height="104" rx="16" fill="#e9fbf5" stroke="#87cdb9" stroke-width="2"/>
+    <text x="260" y="48" class="heading">SQLite FTS5 全文检索</text>
+    <text x="260" y="82" class="small">启用向量模型后，用 RRF 融合两种排序</text>
+  </g>
+  <path d="M310 452V488H890V452" fill="none" stroke-width="2.6" stroke="#275fc5"/>
+  <path class="arrow" d="M600 488V520"/>
+  <g transform="translate(348 522)">
+    <rect width="504" height="90" rx="16" fill="#e7f1ff" stroke="#88ade4" stroke-width="2"/>
+    <text x="252" y="41" class="heading">合并检索结果</text>
+    <text x="252" y="75" class="small">返回原文片段和来源信息</text>
+  </g>
+</svg>
