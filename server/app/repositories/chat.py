@@ -6,8 +6,8 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
-from sqlalchemy import case, delete, func, or_
-from sqlalchemy.orm import defer
+from sqlalchemy import and_, case, delete, func, or_
+from sqlalchemy.orm import defer, load_only
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -110,43 +110,62 @@ async def get_conversation(
 
 async def list_conversations(
     session: AsyncSession, user_id: str, limit: int = 50
-) -> list[Conversation]:
-    """按最近活跃时间倒序列出当前用户的有效会话（跳过大体积上下文快照列）。
-
-    Args:
-        session: 当前数据库会话。
-        user_id: 会话所属用户。
-        limit: 路由已校验的返回数量上限。
-
-    Returns:
-        未软删除且属于当前用户的会话列表。
-    """
+) -> Sequence[tuple[Conversation, AgentRun | None]]:
+    """按最近活跃时间读取一页会话，并关联每个会话当前唯一的活跃运行摘要。"""
     statement = (
-        select(Conversation)
+        select(Conversation, AgentRun)
+        .outerjoin(AgentRun, and_(
+            AgentRun.active_key == Conversation.id,
+            AgentRun.user_id == Conversation.user_id,
+            AgentRun.conversation_id == Conversation.id,
+        ))
         .options(
             defer(Conversation.context_messages),
             defer(Conversation.input_context),
+            load_only(AgentRun.id, AgentRun.status, AgentRun.action, AgentRun.created_at),
         )
         .where(Conversation.user_id == user_id, col(Conversation.deleted_at).is_(None))
         .order_by(col(Conversation.updated_at).desc())
         .limit(limit)
     )
-    return list((await session.exec(statement)).all())
+    return (await session.exec(statement)).all()
 
 
-async def get_active_run(session: AsyncSession, conversation_id: str) -> AgentRun | None:
-    """查询占用会话的活动运行，调用方在同一事务中持有会话行锁。"""
-    statement = select(AgentRun).where(AgentRun.active_key == conversation_id)
-    return (await session.exec(statement)).first()
+async def has_active_run(session: AsyncSession, conversation_id: str) -> bool:
+    """仅查询运行主键，检查会话是否被占用。"""
+    statement = select(AgentRun.id).where(AgentRun.active_key == conversation_id)
+    return (await session.exec(statement)).first() is not None
 
 
 async def list_active_runs(session: AsyncSession, user_id: str) -> list[AgentRun]:
-    """一次查询当前用户全部活跃运行，避免会话列表 N+1 查询。"""
+    """读取用户订阅状态流时所需的活跃运行快照。"""
     statement = select(AgentRun).where(
         AgentRun.user_id == user_id,
         col(AgentRun.active_key).is_not(None),
-    )
+    ).options(load_only(
+        AgentRun.id, AgentRun.conversation_id, AgentRun.status,
+        AgentRun.action, AgentRun.created_at, AgentRun.error,
+    ))
     return list((await session.exec(statement)).all())
+
+
+async def get_owned_run(session: AsyncSession, user_id: str, run_id: str) -> AgentRun:
+    """查询用户在有效会话中的运行状态，跳过仅供历史回放使用的时间线。"""
+    statement = (
+        select(AgentRun)
+        .join(Conversation, Conversation.id == AgentRun.conversation_id)
+        .where(
+            AgentRun.id == run_id,
+            AgentRun.user_id == user_id,
+            Conversation.user_id == user_id,
+            col(Conversation.deleted_at).is_(None),
+        )
+        .options(defer(AgentRun.timeline))
+    )
+    run = (await session.exec(statement)).first()
+    if run is None:
+        raise ConversationNotFoundError("运行不存在")
+    return run
 
 
 async def find_active_conversation_ids(
