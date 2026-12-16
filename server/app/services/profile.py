@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from pathlib import Path
+from typing import cast, get_args
 
 from loguru import logger
 from sqlalchemy.exc import IntegrityError
@@ -102,24 +103,18 @@ def extract_memory_notes(content: str) -> str | None:
     return None
 
 
+_VALID_LEVELS = frozenset(get_args(ProficiencyLevel))
+_VALID_STYLES = frozenset(get_args(LearningStyle))
+
+
 def _normalize_level(value: str) -> ProficiencyLevel:
     """将数据库存储的熟练度归一化为合法枚举字面量。"""
-    if value == "beginner":
-        return "beginner"
-    if value == "advanced":
-        return "advanced"
-    return "intermediate"
+    return cast(ProficiencyLevel, value) if value in _VALID_LEVELS else "intermediate"
 
 
 def _normalize_style(value: str) -> LearningStyle:
     """将数据库存储的教学风格归一化为合法枚举字面量。"""
-    if value == "code_first":
-        return "code_first"
-    if value == "theory_first":
-        return "theory_first"
-    if value == "socratic":
-        return "socratic"
-    return "example_driven"
+    return cast(LearningStyle, value) if value in _VALID_STYLES else "example_driven"
 
 
 def _to_resp(profile: LearnerProfile) -> LearnerProfileResp:
@@ -160,11 +155,12 @@ async def ensure_memory(session: AsyncSession, user_id: str, memory_root: Path) 
     path = user_agents_md_path(user_id, memory_root)
     if path.exists():
         return path
+    profile = await _get_or_create(session, user_id)
+    await session.commit()
+    rendered = render_agents_md(profile).encode("utf-8")
     async with path_lock(path):
         if not path.exists():
-            profile = await _get_or_create(session, user_id)
-            await session.commit()
-            await asyncio.to_thread(write_atomic, path, render_agents_md(profile).encode("utf-8"))
+            await asyncio.to_thread(write_atomic, path, rendered)
     return path
 
 
@@ -175,14 +171,14 @@ async def sync_memory_from_disk(
 ) -> tuple[LearnerProfile, Path]:
     """确保用户 `AGENTS.md` 存在，并将运行期通过 `edit_file` 修改的记忆段落回写至 MySQL。"""
     path = user_agents_md_path(user_id, memory_root)
+    profile = await _get_or_create(session, user_id)
+    raw: str | None = None
     async with path_lock(path):
-        profile = await _get_or_create(session, user_id)
-        if not path.exists():
-            await session.commit()
+        if path.exists():
+            raw = await asyncio.to_thread(path.read_text, encoding="utf-8")
+        else:
             await asyncio.to_thread(write_atomic, path, render_agents_md(profile).encode("utf-8"))
-            return profile, path
-
-        raw = await asyncio.to_thread(path.read_text, encoding="utf-8")
+    if raw is not None:
         notes = extract_memory_notes(raw)
         if notes is not None and notes != profile.memory_notes.strip():
             profile.memory_notes = notes
@@ -190,8 +186,8 @@ async def sync_memory_from_disk(
             session.add(profile)
             await session.commit()
             logger.bind(user_id=user_id).info("同步长期记忆至数据库 chars={}", len(notes))
-        else:
-            await session.commit()
+            return profile, path
+    await session.commit()
     return profile, path
 
 
@@ -213,17 +209,18 @@ async def update_learner_profile(
 ) -> LearnerProfileResp:
     """更新学习者画像并即时覆写 /memory/AGENTS.md 供下一轮 Agent 生效。"""
     path = user_agents_md_path(user_id, memory_root)
+    profile = await _get_or_create(session, user_id)
+    profile.background = req.background.strip()
+    profile.learning_goal = req.learning_goal.strip()
+    profile.proficiency_level = req.proficiency_level
+    profile.learning_style = req.learning_style
+    profile.preferred_languages = _clean_tags(req.preferred_languages, 20)
+    profile.weak_points = _clean_tags(req.weak_points, 30)
+    profile.memory_notes = req.memory_notes.strip()
+    profile.updated_at = utcnow()
+    session.add(profile)
+    await session.commit()
+    rendered = render_agents_md(profile).encode("utf-8")
     async with path_lock(path):
-        profile = await _get_or_create(session, user_id)
-        profile.background = req.background.strip()
-        profile.learning_goal = req.learning_goal.strip()
-        profile.proficiency_level = req.proficiency_level
-        profile.learning_style = req.learning_style
-        profile.preferred_languages = _clean_tags(req.preferred_languages, 20)
-        profile.weak_points = _clean_tags(req.weak_points, 30)
-        profile.memory_notes = req.memory_notes.strip()
-        profile.updated_at = utcnow()
-        session.add(profile)
-        await session.commit()
-        await asyncio.to_thread(write_atomic, path, render_agents_md(profile).encode("utf-8"))
+        await asyncio.to_thread(write_atomic, path, rendered)
     return _to_resp(profile)

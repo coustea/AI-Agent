@@ -1,11 +1,21 @@
-import type { ReactNode } from "react";
-import { BookOpen, FileSpreadsheet, Presentation, Video } from "lucide-react";
+import { memo, type ReactNode } from "react";
+import {
+  ArrowUpRight,
+  BookOpen,
+  Brain,
+  FileSpreadsheet,
+  Library,
+  Presentation,
+  Video,
+} from "lucide-react";
 
 import { BrandMark } from "@/components/BrandMark";
 
 interface EmptyStateProps {
   username?: string;
   onPickPrompt: (text: string) => void;
+  onOpenKnowledge?: () => void;
+  onOpenProfile?: () => void;
   composer: ReactNode;
 }
 
@@ -48,14 +58,22 @@ function getGreeting(): string {
   return "晚上好";
 }
 
-export function EmptyState({ username, onPickPrompt, composer }: EmptyStateProps) {
+export const EmptyState = memo(function EmptyState({
+  username,
+  onPickPrompt,
+  onOpenKnowledge,
+  onOpenProfile,
+  composer,
+}: EmptyStateProps) {
   const greeting = getGreeting();
 
   return (
-    <div className="mx-auto flex min-h-full w-full max-w-[768px] flex-col justify-center px-4 py-12 sm:px-6">
+    <div className="mx-auto flex min-h-full w-full max-w-[768px] flex-col justify-center px-4 py-10 sm:px-6 sm:py-12">
       <div className="mb-7 flex flex-col items-center text-center">
-        <BrandMark className="mb-3.5 size-7 text-accent" />
-        <h2 className="font-serif text-[30px] font-normal tracking-[-0.025em] text-foreground sm:text-[36px]">
+        <div className="mb-3.5 flex size-10 items-center justify-center rounded-2xl bg-accent-soft text-accent ring-1 ring-accent/15">
+          <BrandMark className="size-5" />
+        </div>
+        <h2 className="font-serif text-[28px] font-normal tracking-[-0.025em] text-foreground sm:text-[34px]">
           {username ? `${greeting}，${username}` : `${greeting}，今天想学什么？`}
         </h2>
         <p className="mt-2 max-w-[46ch] text-[14px] leading-relaxed text-muted-foreground">
@@ -66,27 +84,61 @@ export function EmptyState({ username, onPickPrompt, composer }: EmptyStateProps
       {/* 居中悬浮主输入框 */}
       {composer}
 
-      {/* Claude / Gemini 风格轻量胶囊快捷指令 */}
-      <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+      {/* 2x2 结构化研习场景入口：清晰呈现任务标题与具体产出示例 */}
+      <div className="mt-6 grid grid-cols-1 gap-2 sm:grid-cols-2">
         {STARTERS.map((item) => {
           const Icon = item.icon;
           return (
             <button
               key={item.title}
               type="button"
-              title={item.description}
               onClick={() => onPickPrompt(item.prompt)}
-              className="group interactive-press inline-flex items-center gap-2 rounded-full border border-border/80 bg-card px-3.5 py-2 text-[13px] font-medium text-foreground/85 hover:border-border hover:bg-muted/70 hover:text-foreground"
+              className="group interactive-press flex items-start gap-3 rounded-2xl border border-border/80 bg-card/80 px-3.5 py-3 text-left transition-colors hover:border-accent/35 hover:bg-card"
             >
-              <Icon
-                className="size-3.5 shrink-0 text-muted-foreground transition-colors group-hover:text-accent"
-                aria-hidden="true"
-              />
-              <span>{item.title}</span>
+              <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-muted/80 text-muted-foreground transition-colors group-hover:bg-accent-soft group-hover:text-accent">
+                <Icon className="size-3.5" aria-hidden="true" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-1 text-[13px] font-medium text-foreground">
+                  <span className="truncate">{item.title}</span>
+                  <ArrowUpRight
+                    className="size-3.5 shrink-0 text-muted-foreground/50 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-accent"
+                    aria-hidden="true"
+                  />
+                </div>
+                <p className="mt-0.5 line-clamp-1 text-[12px] text-muted-foreground">
+                  {item.description}
+                </p>
+              </div>
             </button>
           );
         })}
       </div>
+
+      {(onOpenKnowledge || onOpenProfile) && (
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-xs text-muted-foreground">
+          {onOpenKnowledge && (
+            <button
+              type="button"
+              onClick={onOpenKnowledge}
+              className="inline-flex items-center gap-1.5 transition-colors hover:text-foreground"
+            >
+              <Library className="size-3.5 text-accent" aria-hidden="true" />
+              <span>导入个人知识库资料</span>
+            </button>
+          )}
+          {onOpenProfile && (
+            <button
+              type="button"
+              onClick={onOpenProfile}
+              className="inline-flex items-center gap-1.5 transition-colors hover:text-foreground"
+            >
+              <Brain className="size-3.5 text-accent" aria-hidden="true" />
+              <span>配置学习画像与长期记忆</span>
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
-}
+});

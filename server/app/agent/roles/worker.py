@@ -8,28 +8,27 @@ from langchain.agents.middleware import (
     AgentMiddleware,
     ModelCallLimitMiddleware,
     ModelRefusalMiddleware,
-    ModelRetryMiddleware,
     ToolErrorMiddleware,
 )
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool
 
+from deepagents.middleware.unsupported_content import UnsupportedContentMiddleware
 from app.agent.harness.middleware.context import ToolHistoryMiddleware
-from app.agent.harness.middleware.filesystem import WorkspaceFilesystemMiddleware
-from app.agent.harness.middleware.media import ToolMediaMiddleware
-from app.agent.harness.middleware.model_input import (
-    ContextInputMiddleware,
-    ModelInputMiddleware,
-    ModelResponseMiddleware,
+from app.agent.harness.middleware.filesystem import (
+    FileMutationMiddleware,
+    WorkspaceFilesystemMiddleware,
 )
+from app.agent.harness.middleware.media import ToolMediaMiddleware
+from app.agent.harness.middleware.response import ModelResponseMiddleware
 from app.agent.harness.middleware.summary import build_summary_middleware
-from app.agent.harness.middleware.tool_guard import FileMutationMiddleware, ShellGuardMiddleware
+from app.agent.harness.middleware.tool_guard import ShellGuardMiddleware
 from app.agent.harness.middleware.trace import ModelTraceMiddleware, ToolTraceMiddleware
 from app.agent.prompts.loader import build_workspace_prompt, join_blocks, load_prompt
 from app.agent.runtime.backend import build_backend
 from app.agent.runtime.contracts import AgentRunContext
 from app.agent.runtime.errors import format_tool_error
-from app.agent.runtime.model import RETRY_ERRORS
+from app.agent.runtime.model import configure_model_profile
 from app.agent.tools.attachments import build_find_attachments_tool, build_search_document_tool
 from app.agent.tools.mcp import DEFAULT_MCP_CONFIG
 from app.agent.tools.vision import build_review_tool
@@ -42,6 +41,8 @@ def build_worker_agent(
 ) -> SubAgent:
     """使用本轮共享上下文创建工作包执行智能体。"""
     cfg = run_ctx.cfg
+    model = configure_model_profile(model, cfg.agent.llm)
+    image_inputs = (getattr(model, "profile", None) or {}).get("image_inputs") is not False
     execution = cfg.agent.execution
     context = cfg.agent.context
     budget = cfg.agent.input_budget
@@ -53,17 +54,20 @@ def build_worker_agent(
         process_tracker=run_ctx.process_tracker,
     )
 
-    tools: list[BaseTool] = list(run_ctx.mcp_tools)
-    if run_ctx.find_attachments is not None:
-        tools.insert(0, build_search_document_tool(
-            run_ctx.find_attachments, worker_backend, agent_name="worker",
-        ))
-        tools.insert(0, build_find_attachments_tool(run_ctx.find_attachments))
-    if cfg.agent.vision.model:
-        tools.insert(0, build_review_tool(
+    # Worker 不接入个人知识库检索，只保留视觉、附件与全部 MCP 工具（适合做文件处理）。
+    tools: list[BaseTool] = []
+    if cfg.agent.vision.enabled:
+        tools.append(build_review_tool(
             worker_backend, agent_name="worker", resolve_attachment=run_ctx.resolve_attachment,
         ))
+    if run_ctx.find_attachments is not None:
+        tools.append(build_find_attachments_tool(run_ctx.find_attachments))
+        tools.append(build_search_document_tool(
+            run_ctx.find_attachments, worker_backend, agent_name="worker",
+        ))
+    tools.extend(run_ctx.mcp_tools)
 
+    # 与 Tutor 同序装配，区别是使用 Worker 角色后端与更低的子智能体模型调用上限。
     middleware: list[AgentMiddleware] = [
         SkillsMiddleware(
             backend=worker_backend,
@@ -84,32 +88,20 @@ def build_worker_agent(
         ToolTraceMiddleware("worker", principal=run_ctx.principal),
         ToolErrorMiddleware(on_error=format_tool_error),
         ToolMediaMiddleware(run_ctx.principal.workspace_dir),
+        ToolHistoryMiddleware(
+            trigger=max(1, int(budget * context.summary_trigger_ratio)),
+            keep=context.tool_results_keep,
+            image_inputs=image_inputs,
+        ),
+        build_summary_middleware(model, name="worker", backend=worker_backend, cfg=cfg),
         WorkspaceFilesystemMiddleware(
             backend=worker_backend,
             role="worker",
             max_execute_timeout=execution.shell_timeout,
-            tool_token_limit_before_evict=context.tool_result_tokens,
             resolve_attachment=run_ctx.resolve_attachment,
         ),
-        ContextInputMiddleware(
-            allow_images=cfg.agent.llm.image_inputs,
-            source_id=cfg.agent.llm.source_id,
-            resolve_attachment=run_ctx.resolve_attachment,
-        ),
-        ToolHistoryMiddleware(
-            trigger=max(1, int(budget * context.tool_clear_ratio)),
-            clear_at_least=max(1, int(budget * context.tool_clear_min_ratio)),
-            keep=context.tool_results_keep,
-        ),
-        build_summary_middleware(model, name="worker", backend=worker_backend, cfg=cfg),
-        ModelInputMiddleware("worker", worker_backend, resolve_attachment=run_ctx.resolve_attachment),
-        ModelRetryMiddleware(
-            max_retries=execution.model_retries,
-            retry_on=RETRY_ERRORS,
-            initial_delay=5.0,
-            on_failure="error",
-        ),
-        ModelTraceMiddleware("worker", principal=run_ctx.principal),
+        UnsupportedContentMiddleware(),
+        ModelTraceMiddleware("worker", principal=run_ctx.principal, input_budget=budget),
         ModelResponseMiddleware(
             agent_name="worker",
             source_id=cfg.agent.llm.source_id,
@@ -129,6 +121,7 @@ def build_worker_agent(
         FileMutationMiddleware(backend=worker_backend),
     ]
 
+    # 返回 SubAgent 配置字典，由 SubAgentMiddleware 在 task 工具调用时实例化。
     return {
         "name": prompt.name,
         "description": prompt.description,

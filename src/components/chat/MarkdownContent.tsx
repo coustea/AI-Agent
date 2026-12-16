@@ -2,6 +2,7 @@ import {
   Children,
   cloneElement,
   isValidElement,
+  memo,
   useState,
   type ComponentProps,
   type ReactElement,
@@ -19,10 +20,7 @@ import {
   Loader2,
   Maximize2,
   OctagonAlert,
-  RotateCcw,
   X,
-  ZoomIn,
-  ZoomOut,
 } from "lucide-react";
 import {
   defaultComponents,
@@ -31,25 +29,27 @@ import {
   type IconMap,
   type StreamdownTranslations,
 } from "streamdown";
-import { createCodePlugin } from "@streamdown/code";
 import { createMathPlugin } from "@streamdown/math";
 import { cjk } from "@streamdown/cjk";
 
-import { DiagramLightbox, MermaidDiagramBlock, SvgDiagramBlock } from "@/components/chat/DiagramBlock";
-
-const codePlugin = createCodePlugin({
-  themes: ["github-light", "github-dark"],
-});
+import {
+  DiagramLightbox,
+  HtmlDiagramBlock,
+  MermaidDiagramBlock,
+  SvgDiagramBlock,
+} from "@/components/chat/DiagramBlock";
+import { sharedCodePlugin } from "@/lib/codeHighlighter";
 
 const mathPlugin = createMathPlugin({
   singleDollarTextMath: true,
 });
 
 const plugins = {
-  code: codePlugin,
+  code: sharedCodePlugin,
   math: mathPlugin,
   cjk,
   renderers: [
+    { language: ["html"], component: HtmlDiagramBlock },
     { language: ["svg"], component: SvgDiagramBlock },
     { language: ["mermaid"], component: MermaidDiagramBlock },
   ],
@@ -90,10 +90,7 @@ const STREAMDOWN_ICONS: Partial<IconMap> = {
   ExternalLinkIcon: ExternalLink,
   Loader2Icon: Loader2,
   Maximize2Icon: Maximize2,
-  RotateCcwIcon: RotateCcw,
   XIcon: X,
-  ZoomInIcon: ZoomIn,
-  ZoomOutIcon: ZoomOut,
 };
 
 const STREAMDOWN_CONTROLS = {
@@ -191,15 +188,13 @@ function MarkdownImage({ src, alt, className, ...props }: ComponentProps<typeof 
           className={className ?? "max-h-96 w-auto max-w-full rounded-xl object-contain"}
         />
       </button>
-      {open && (
-        <DiagramLightbox
-          open={open}
-          onClose={() => setOpen(false)}
-          src={src}
-          alt={alt ?? ""}
-          download
-        />
-      )}
+      <DiagramLightbox
+        open={open}
+        onClose={() => setOpen(false)}
+        src={src}
+        alt={alt ?? ""}
+        download
+      />
     </span>
   );
 }
@@ -209,7 +204,7 @@ const MARKDOWN_COMPONENTS: Components = {
   img: MarkdownImage,
 };
 
-export function MarkdownContent({
+export const MarkdownContent = memo(function MarkdownContent({
   content,
   streaming = false,
 }: {
@@ -233,4 +228,4 @@ export function MarkdownContent({
       </Streamdown>
     </div>
   );
-}
+});

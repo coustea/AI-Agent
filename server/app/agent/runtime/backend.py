@@ -7,11 +7,9 @@ import contextlib
 import os
 import re
 import signal
-import sys
 import time
-from collections.abc import Awaitable
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal
 
 from deepagents.backends import CompositeBackend, FilesystemBackend, LocalShellBackend
 from deepagents.backends.utils import validate_path
@@ -19,8 +17,7 @@ from deepagents.backends.protocol import ExecuteResponse
 from deepagents.middleware.filesystem import FilesystemPermission
 
 from app.agent.runtime.contracts import ChatPrincipal
-
-_T = TypeVar("_T")
+from app.storage.workspace import await_uninterruptible
 
 # 子进程环境变量敏感名黑名单：剔除业务与供应商密钥，完整保留运行环境与工具链路径。
 _SENSITIVE_ENV_RE = re.compile(
@@ -32,21 +29,8 @@ _SENSITIVE_ENV_RE = re.compile(
 def sanitize_shell_env(source: dict[str, str] | None = None) -> dict[str, str]:
     """复制环境变量并按黑名单移除敏感密钥，保留全部系统与工具链运行变量。"""
     env = os.environ if source is None else source
+    # 采用黑名单而非白名单：子进程仍能继承 PATH、HOME、代理等工具链变量，只剔除密钥。
     return {key: value for key, value in env.items() if not _SENSITIVE_ENV_RE.match(key)}
-
-
-async def await_uninterruptible(awaitable: Awaitable[_T]) -> _T:
-    """屏蔽嵌套取消直至清理或提交完成，若期间收到取消则在收尾后补抛。"""
-    cancelled = False
-    task = asyncio.ensure_future(awaitable)
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            cancelled = True
-    if cancelled:
-        raise asyncio.CancelledError
-    return task.result()
 
 
 # 由 Agent 装配时传给官方 FilesystemMiddleware。
@@ -77,6 +61,8 @@ async def _read_bounded_stream(
     chunks: list[bytes] = []
     buffered = 0
     truncated = False
+    # 按块读取而不是 read() 一次性读空：超过上限后继续排空管道但不保留字节，
+    # 既能让子进程正常退出，又不会因为超大输出占满内存。
     while chunk := await stream.read(16384):
         if buffered < limit:
             remaining = limit - buffered
@@ -100,8 +86,6 @@ async def _drain_pipe(stream: asyncio.StreamReader | None) -> None:
 
 def _signal_process_group(pgid: int, sig: int) -> bool:
     """向当前运行独占的 POSIX 进程组发送信号；进程组不存在时返回 False。"""
-    if sys.platform == "win32":
-        return False
     try:
         os.killpg(pgid, sig)
         return True
@@ -113,8 +97,6 @@ def _is_process_group_alive(proc: asyncio.subprocess.Process) -> bool:
     """判断前台主进程或其独占 POSIX 进程组内是否仍有存活进程。"""
     if proc.returncode is None:
         return True
-    if sys.platform == "win32":
-        return False
     # POSIX 上主进程退出并回收后，继承同一 pgid 的后代仍可能继续存活。
     return _signal_process_group(proc.pid, 0)
 
@@ -125,15 +107,17 @@ async def _wait_group_exit(
     timeout: float,
 ) -> bool:
     """在截止时间内等待主进程回收、标准输出管道关闭且整个 POSIX 进程组完全退出。"""
-    deadline = time.monotonic() + max(0.0, timeout)
-    remaining = max(0.0, deadline - time.monotonic())
+    clamped = max(0.0, timeout)
+    deadline = time.monotonic() + clamped
     try:
+        # 同时等待主进程回收与 stdout/stderr 排空：只等 proc.wait() 可能在管道仍有数据时提前返回。
         await asyncio.wait_for(
             asyncio.gather(proc.wait(), _drain_pipe(proc.stdout), _drain_pipe(proc.stderr)),
-            timeout=remaining,
+            timeout=clamped,
         )
     except TimeoutError:
         return False
+    # 主进程退出不代表后代退出，继续探测同 pgid 的进程直到全部消失或超时。
     while _signal_process_group(pgid, 0):
         if time.monotonic() >= deadline:
             return False
@@ -150,20 +134,9 @@ async def terminate_process_group(
     if not _is_process_group_alive(proc):
         return
     pgid = proc.pid
-    if sys.platform == "win32":
-        with contextlib.suppress(ProcessLookupError):
-            proc.terminate()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=grace_seconds)
-        except TimeoutError:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            with contextlib.suppress(Exception):
-                await proc.wait()
-        return
-
     # start_new_session=True 保证 pgid == proc.pid 归本命令独占，即使主进程已退出也继续清理同组后代。
     _signal_process_group(pgid, signal.SIGTERM)
+    # 先给进程组一个短暂宽限期自行退出，超时后再升级为 SIGKILL。
     if await _wait_group_exit(proc, pgid, grace_seconds):
         return
     _signal_process_group(pgid, signal.SIGKILL)
@@ -193,10 +166,12 @@ class ProcessTracker:
         procs = list(self._active)
         if not procs:
             return
+        # 各进程组并行终止，再统一等待；收尾阶段屏蔽取消，确保不会留下后台进程继续写工作区。
         tasks = [asyncio.create_task(terminate_process_group(proc)) for proc in procs]
         try:
             await await_uninterruptible(asyncio.gather(*tasks, return_exceptions=True))
         finally:
+            # 无论终止是否成功都清空登记，避免下一轮重复处理已回收的进程对象。
             for proc in procs:
                 self._active.discard(proc)
 
@@ -234,6 +209,7 @@ class AsyncLocalShellBackend(LocalShellBackend):
 
         proc: asyncio.subprocess.Process | None = None
         try:
+            # 独立会话（新进程组）让后续信号只命中本命令及其后代，不波及其他会话。
             proc = await asyncio.create_subprocess_shell(
                 command,
                 stdin=asyncio.subprocess.DEVNULL,
@@ -241,13 +217,14 @@ class AsyncLocalShellBackend(LocalShellBackend):
                 stderr=asyncio.subprocess.PIPE,
                 cwd=str(self.cwd),
                 env=self._env,
-                start_new_session=(sys.platform != "win32"),
+                start_new_session=True,
             )
             if self._process_tracker is not None:
                 self._process_tracker.register(proc)
             try:
                 (stdout_bytes, stdout_truncated), (stderr_bytes, stderr_truncated), _ = await asyncio.wait_for(
                     asyncio.gather(
+                        # stdout/stderr 与 wait 并行消费，避免任一管道写满导致子进程阻塞。
                         _read_bounded_stream(proc.stdout, self._max_output_bytes),
                         _read_bounded_stream(proc.stderr, self._max_output_bytes),
                         proc.wait(),
@@ -255,6 +232,7 @@ class AsyncLocalShellBackend(LocalShellBackend):
                     timeout=effective_timeout,
                 )
             except TimeoutError:
+                # 超时后终止整个进程组，而不是只 kill 主进程，防止子命令继续占用工作区。
                 await await_uninterruptible(terminate_process_group(proc))
                 msg = (
                     f"Error: Command timed out after {effective_timeout} seconds (custom timeout). "
@@ -271,12 +249,14 @@ class AsyncLocalShellBackend(LocalShellBackend):
             if stdout_bytes:
                 output_parts.append(stdout_bytes.decode("utf-8", errors="replace"))
             if stderr_bytes:
+                # stderr 逐行加前缀，模型能区分正常输出与诊断信息。
                 stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
                 if stderr_text:
                     output_parts.extend(f"[stderr] {line}" for line in stderr_text.split("\n"))
 
             output = "\n".join(output_parts) if output_parts else "<no output>"
             truncated = stdout_truncated or stderr_truncated
+            # 字节上限按 UTF-8 计算；二次截断时忽略不完整字符，保证返回文本可解码。
             output_bytes = output.encode("utf-8")
             if len(output_bytes) > self._max_output_bytes:
                 output = output_bytes[: self._max_output_bytes].decode("utf-8", errors="ignore")
@@ -289,11 +269,13 @@ class AsyncLocalShellBackend(LocalShellBackend):
                 output = f"{output.rstrip()}\n\nExit code: {returncode}"
             return ExecuteResponse(output=output, exit_code=returncode, truncated=truncated)
         except asyncio.CancelledError:
+            # 取消路径同样先回收进程组，再继续抛出，避免调用方看到取消但命令仍在运行。
             if proc is not None:
                 with contextlib.suppress(asyncio.CancelledError):
                     await await_uninterruptible(terminate_process_group(proc))
             raise
         except Exception as exc:
+            # 启动失败、权限错误等普通异常转成工具回执，让模型可以换命令重试。
             if proc is not None:
                 await await_uninterruptible(terminate_process_group(proc))
             return ExecuteResponse(
@@ -317,18 +299,22 @@ def build_backend(
 ) -> CompositeBackend:
     """装配角色所需的原生后端；Explorer 只读，Tutor/Worker 默认启用脱敏环境本地 Shell。"""
     workspace = principal.workspace_dir
+    # 三个基础目录由后端保证存在，模型无需先执行 mkdir 才能写入。
     for name in ("attachments", "output", ".temp"):
         (workspace / name).mkdir(parents=True, exist_ok=True)
 
+    # 路由表把虚拟路径挂载到真实目录；附件与技能目录默认只读由权限中间件另行约束。
     routes = {
         "/attachments/": FilesystemBackend(root_dir=workspace / "attachments"),
         "/skills/": FilesystemBackend(root_dir=skills_dir),
     }
     if role == "tutor":
+        # 只有 Tutor 需要读写长期记忆目录，子智能体不直接接触记忆文件。
         principal.memory_dir.mkdir(parents=True, exist_ok=True)
         routes["/memory/"] = FilesystemBackend(root_dir=principal.memory_dir)
 
     backend = (
+        # Explorer 只读：使用纯文件系统后端，从根本上不提供命令执行能力。
         FilesystemBackend(root_dir=workspace)
         if role == "explorer"
         else AsyncLocalShellBackend(

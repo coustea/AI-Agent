@@ -5,6 +5,7 @@ import { cn } from "@/lib/utils";
 
 export const Sheet = DialogPrimitive.Root;
 export const SheetTitle = DialogPrimitive.Title;
+export const SheetClose = DialogPrimitive.Close;
 
 export function SheetContent({
   side = "right",
@@ -16,13 +17,13 @@ export function SheetContent({
 }) {
   return (
     <DialogPrimitive.Portal>
-      <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/55" />
+      <DialogPrimitive.Overlay className="overlay-fade-in fixed inset-0 z-50 bg-black/45 backdrop-blur-[1.5px]" />
       <DialogPrimitive.Content
         className={cn(
-          "fixed inset-y-0 z-50 flex h-full flex-col overscroll-contain bg-sidebar text-foreground shadow-lg",
+          "fixed inset-y-0 z-50 flex h-full flex-col overscroll-contain bg-sidebar text-foreground shadow-xl",
           side === "left"
-            ? "left-0 border-r border-border"
-            : "right-0 border-l border-border",
+            ? "sheet-slide-left left-0 border-r border-border"
+            : "sheet-slide-right right-0 border-l border-border",
           className,
         )}
         {...props}

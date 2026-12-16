@@ -102,17 +102,17 @@
 
 ---
 
-## 3. 独立文件导出与交互式 HTML 演示（`/output/`）
+## 3. 交互式原理演示与独立文件导出（内联 ` ```html ` vs `/output/`）
 
-默认直接在对话正文中输出 ` ```svg ` 或 ` ```mermaid `，无需落盘。仅在以下情况写入工作区 `output/`：
-1. 用户明确要求**下载 SVG 源文件 / 生成可交互演示网页**；
-2. 教学需要**滑块调参（如改变学习率/电阻/角度）或分步动画推演**。
+默认直接在对话正文中输出内联 **` ```html `**（推荐，含单步推演与滑块调参）、**` ```svg `** 或 **` ```mermaid `**，无需落盘。仅在以下情况写入工作区 `/output/`：
+1. 用户明确要求**导出/下载独立 `.html` 演示网页或 `.svg` 源文件**；
+2. 演示体量庞大（多视图联动、大段模拟器代码），需要宽阔的独立工作区预览窗口。
 
-### 独立交互 HTML 安全规范（适配前端 `iframe sandbox="allow-scripts"`）
-* **零外部网络请求**：禁止 `<script src="https://...">`、禁止外链字体与外部图片（环境无外网且易触发沙箱拦截），**必须**单文件内联 `<style>` + 原生 `<script>` + 内联 SVG 矢量图形 DOM。
-* **暖白陶土背景**：页面底色设为 `#FAF9F6`，主文字 `#1A1917`，控制按钮强调色 `#B54B2A`，与主站风格统一。
+### 独立交互 HTML 规范（适配前端共享 `HtmlSandboxFrame`）
+* **零外部网络请求**：禁止 `<script src="https://...">`、外链字体与外部图片，使用单文件内联 `<style>` + 原生 `<script>` + 内联 SVG DOM。
+* **亮/暗主题自适应**：直接使用宿主自动注入的 Mentorly CSS 语义变量（`var(--bg)`、`var(--card)`、`var(--fg)`、`var(--accent)`、`var(--tone-*)`，见 `visual_system.md`），无需硬编码纯白底色；常规内联演示直接参考 `html_diagrams.md` 第 4 节输出精简片段即可。
 
-最小单文件交互模板：
+最小独立文件 `/output/*.html` 模板：
 ```html
 <!doctype html>
 <html lang="zh-CN">
@@ -121,9 +121,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>交互式原理解析</title>
   <style>
-    body { margin: 0; padding: 24px; background: #FAF9F6; color: #1A1917; font-family: system-ui, sans-serif; }
+    body { margin: 0; padding: 24px; background: var(--bg, #FAF9F6); color: var(--fg, #1A1917); font-family: var(--font-sans, system-ui, sans-serif); }
     .controls { display: flex; gap: 12px; align-items: center; margin-bottom: 16px; }
-    button { background: #B54B2A; color: #FFFFFF; border: 0; border-radius: 8px; padding: 6px 14px; cursor: pointer; }
+    button { background: var(--accent, #B54B2A); color: #FFFFFF; border: 0; border-radius: 8px; padding: 6px 14px; cursor: pointer; }
     svg { width: 100%; max-width: 760px; display: block; }
   </style>
 </head>
@@ -133,8 +133,8 @@
     <span id="readout">4</span>
   </div>
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 120">
-    <rect id="bar" x="40" y="36" width="160" height="44" rx="8" fill="#FBF0EC" stroke="#D4846A" stroke-width="1.5"/>
-    <text id="label" x="56" y="63" font-size="13" fill="#9F3D1E">当前参数值：4</text>
+    <rect id="bar" x="40" y="36" width="160" height="44" rx="8" fill="var(--accent-soft, #FBF0EC)" stroke="var(--accent-border, #D4846A)" stroke-width="1.5"/>
+    <text id="label" x="56" y="63" font-size="13" fill="var(--accent-fg, #9F3D1E)">当前参数值：4</text>
   </svg>
   <script>
     const input = document.getElementById("param");

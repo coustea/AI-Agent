@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { Brain, ChevronRight, Loader2 } from "lucide-react";
 
 import { CopyButton } from "@/components/chat/CopyButton";
-import { formatElapsed } from "@/lib/files";
+import { useNowTicker } from "@/hooks/useNowTicker";
+import { formatElapsed } from "@/lib/format";
 
 export function ThinkingBlock({
   thinking,
@@ -16,7 +17,7 @@ export function ThinkingBlock({
   streaming: boolean;
 }) {
   const [open, setOpen] = useState(streaming);
-  const [now, setNow] = useState<number | null>(null);
+  const now = useNowTicker(streaming && startedAt !== undefined, 200);
   const manualRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
@@ -25,16 +26,6 @@ export function ThinkingBlock({
     if (manualRef.current) return;
     setOpen(streaming);
   }, [streaming]);
-
-  useEffect(() => {
-    if (!streaming || startedAt === undefined) {
-      setNow(null);
-      return;
-    }
-    setNow(Date.now());
-    const id = window.setInterval(() => setNow(Date.now()), 200);
-    return () => window.clearInterval(id);
-  }, [streaming, startedAt]);
 
   useEffect(() => {
     const el = scrollRef.current;

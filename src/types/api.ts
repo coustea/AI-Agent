@@ -25,15 +25,7 @@ export interface LearnerProfile {
   updated_at: string;
 }
 
-export interface LearnerProfileUpdatePayload {
-  background: string;
-  learning_goal: string;
-  proficiency_level: ProficiencyLevel;
-  learning_style: LearningStyle;
-  preferred_languages: string[];
-  weak_points: string[];
-  memory_notes: string;
-}
+export type LearnerProfileUpdatePayload = Omit<LearnerProfile, "user_id" | "updated_at">;
 
 export interface LoginResp {
   token: string;
@@ -49,10 +41,12 @@ export interface ContextBreakdown {
   tool_results: number;
 }
 
+export type RunAction = "send" | "regenerate" | "resume";
+
 export interface ActiveRunBrief {
   id: string;
   status: "queued" | "running";
-  action: "send" | "regenerate";
+  action: RunAction;
   created_at: string;
 }
 
@@ -82,23 +76,29 @@ export interface Attachment extends AttachmentBrief {
 }
 
 type RunStatus = "running" | "completed" | "failed" | "cancelled";
-
-export type TerminalOrActiveRunStatus = RunStatus | "queued" | "interrupted";
+type AnyRunStatus = RunStatus | "queued" | "interrupted";
 
 export interface AgentRun {
   id: string;
   conversation_id: string;
-  status: TerminalOrActiveRunStatus;
-  action: "send" | "regenerate";
+  user_message_id?: number | null;
+  assistant_message_id?: number | null;
+  status: AnyRunStatus;
+  action: RunAction;
+  enable_thinking?: boolean;
   error: string;
+  usage?: UsageEventData["cumulative_usage"] | null;
+  elapsed_ms?: number;
+  thinking_ms?: number;
   created_at: string;
+  finished_at?: string | null;
 }
 
 export interface UserRunStatusEvent {
   conversation_id: string;
   run_id: string;
-  status: TerminalOrActiveRunStatus;
-  action: "send" | "regenerate";
+  status: AnyRunStatus;
+  action: RunAction;
   created_at: string;
   title?: string;
   error: string;
@@ -122,19 +122,21 @@ export type MessageContentBlock =
 
 export type StartRunPayload =
   | { action: "send"; content: InputContentBlock[]; enable_thinking?: boolean }
-  | { action: "regenerate"; enable_thinking?: boolean };
+  | { action: "regenerate"; enable_thinking?: boolean }
+  | { action: "resume"; enable_thinking?: boolean };
 
-export type MessageTimelineEvent =
+type MessageTimelineEvent =
   | { name: "message"; data: MessageEventData }
   | { name: "progress"; data: ProgressEventData };
 
 export interface Message {
   id: number;
-  role: "user" | "assistant" | string;
+  role: "user" | "assistant";
   content: MessageContentBlock[];
   status: RunStatus | "interrupted";
   tokens?: number;
   usage?: UsageEventData["cumulative_usage"];
+  elapsed_ms?: number;
   events: MessageTimelineEvent[];
   run_id?: string | null;
   error?: string;
@@ -150,7 +152,6 @@ export interface WorkspaceFile {
 }
 
 export interface PreviewableFile {
-  id?: string;
   name: string;
   path?: string;
   size: number;
@@ -163,18 +164,14 @@ export interface MessageEventData {
   call_id?: string;
 }
 
-export interface ThinkingEventData {
-  text: string;
-  reset?: boolean;
-  call_id?: string;
-}
+export type ThinkingEventData = MessageEventData;
 
 export interface ErrorEventData {
   message: string;
   retryable?: boolean;
 }
 
-export interface KnowledgeSource {
+interface KnowledgeSource {
   title: string;
   heading: string;
   url: string;
@@ -197,8 +194,6 @@ export interface KnowledgeOverview {
   collections: KnowledgeCollection[];
   total_docs: number;
   total_bytes: number;
-  max_docs: number;
-  max_bytes: number;
 }
 
 export interface KnowledgeDocument {
@@ -208,7 +203,7 @@ export interface KnowledgeDocument {
   ext: string;
   size: number;
   chunk_count: number;
-  status: "indexing" | "ready" | "failed" | string;
+  status: "indexing" | "ready" | "failed";
   error: string;
   created_at: string;
   updated_at: string;
@@ -232,11 +227,17 @@ export interface ProgressEventData {
   parent_call_id?: string | null;
   step?: number;
   attempt?: number;
+  attempts?: number;
+  before_tokens?: number;
+  after_tokens?: number;
+  summary?: string;
   args?: Record<string, unknown>;
   result?: string;
+  detail?: string;
   sources?: KnowledgeSource[];
   name: string;
   state: "running" | "completed" | "failed" | "cancelled";
+  heartbeat?: boolean;
   elapsed_ms: number;
   startedAt?: number;
 }
@@ -276,7 +277,7 @@ export interface DoneEventData {
   cached_tokens?: number;
   model_calls?: number;
   peak_concurrency?: number;
-  tool_calls?: string[];
+  tool_calls?: string[] | null;
 }
 
 export interface ToolStep {
@@ -293,6 +294,7 @@ export interface ToolStep {
 }
 
 export type MessageBlock =
+  | { type: "compaction"; progress: ProgressEventData }
   | {
       type: "thinking";
       callId?: string;
@@ -307,15 +309,11 @@ export type MessageBlock =
 export interface ChatMessageItem extends Omit<Message, "content" | "events" | "status"> {
   content: string;
   contentBlocks?: MessageContentBlock[];
-  attachments?: AttachmentBrief[];
   status: Message["status"] | "streaming";
   clientId: string;
   blocks?: MessageBlock[];
   errorMessage?: string;
-  retryable?: boolean;
   elapsedMs?: number;
-  cachedTokens?: number;
-  modelCalls?: number;
   localOnly?: boolean;
   progress?: Record<string, ProgressEventData>;
 }

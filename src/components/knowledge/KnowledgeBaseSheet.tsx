@@ -1,5 +1,14 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type DragEvent,
+  type FormEvent,
+} from "react";
+import {
+  ArrowUpRight,
   BookOpen,
   CheckCircle2,
   CircleAlert,
@@ -9,15 +18,31 @@ import {
   Search,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
+import { Sheet, SheetClose, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
-import { formatBytes, formatShortTime } from "@/lib/files";
+import {
+  ALLOWED_DOCUMENT_EXTS,
+  formatBytes,
+  validateKnowledgeFile,
+} from "@/lib/files";
+import { formatShortTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type {
   KnowledgeCollection,
@@ -29,14 +54,21 @@ import type {
 interface KnowledgeBaseSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onInsertSnippet?: (text: string) => void;
 }
 
-// 与后端 storage/files.py 的非图片文档/代码白名单保持一致。
-const ACCEPTED_DOCS =
-  ".pdf,.docx,.doc,.md,.txt,.log,.csv,.json,.yaml,.yml,.toml,.ini,.xml,.py,.go,.js,.ts,.sql";
+type PendingDelete =
+  | { kind: "collection"; item: KnowledgeCollection }
+  | { kind: "document"; item: KnowledgeDocument };
 
-/** 个人知识库管理抽屉：集合管理、文档批量入库、配额展示与混合检索即时预览。 */
-export function KnowledgeBaseSheet({ open, onOpenChange }: KnowledgeBaseSheetProps) {
+const ACCEPTED_DOCS = ALLOWED_DOCUMENT_EXTS.join(",");
+
+/** 个人知识库管理抽屉：集合管理、文档批量/拖拽入库与按集合过滤的混合检索预览。 */
+export function KnowledgeBaseSheet({
+  open,
+  onOpenChange,
+  onInsertSnippet,
+}: KnowledgeBaseSheetProps) {
   const [overview, setOverview] = useState<KnowledgeOverview | null>(null);
   const [selectedId, setSelectedId] = useState<string>("");
   const [documents, setDocuments] = useState<KnowledgeDocument[]>([]);
@@ -44,14 +76,18 @@ export function KnowledgeBaseSheet({ open, onOpenChange }: KnowledgeBaseSheetPro
   const [loadingDocs, setLoadingDocs] = useState(false);
   const [creating, setCreating] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const [newName, setNewName] = useState("");
   const [newDesc, setNewDesc] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchCollectionId, setSearchCollectionId] = useState<string>("");
   const [searching, setSearching] = useState(false);
   const [hits, setHits] = useState<KnowledgeSearchHit[] | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // 拉取集合概览与用户配额，若先前选中的集合已被删除则回退到首个集合。
+  // 拉取集合概览与文档统计，若先前选中的集合已被删除则回退到首个集合。
   const loadOverview = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     try {
@@ -119,25 +155,49 @@ export function KnowledgeBaseSheet({ open, onOpenChange }: KnowledgeBaseSheetPro
     }
   };
 
-  const handleDeleteCollection = async (col: KnowledgeCollection) => {
+  const confirmDelete = async () => {
+    if (!pendingDelete) return;
+    setDeleteBusy(true);
     try {
-      await api.deleteKnowledgeBase(col.id);
-      toast.success(`已删除知识库「${col.name}」`);
-      await loadOverview();
+      if (pendingDelete.kind === "collection") {
+        await api.deleteKnowledgeBase(pendingDelete.item.id);
+        if (searchCollectionId === pendingDelete.item.id) setSearchCollectionId("");
+        toast.success(`已删除知识库「${pendingDelete.item.name}」`);
+        await loadOverview();
+      } else {
+        await api.deleteKnowledgeDocument(
+          pendingDelete.item.collection_id,
+          pendingDelete.item.id,
+        );
+        toast.success(`已移除「${pendingDelete.item.filename}」`);
+        await Promise.all([loadOverview(), loadDocuments(pendingDelete.item.collection_id)]);
+      }
+      setPendingDelete(null);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "删除知识库失败");
+      toast.error(err instanceof Error ? err.message : "删除失败");
+    } finally {
+      setDeleteBusy(false);
     }
   };
 
-  // 逐篇上传以便单篇解析失败或超配额时仍保留其余文档结果，最后统一刷新概览与列表。
-  const handleUploadFiles = async (e: ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []);
-    e.target.value = "";
-    if (!selectedId || files.length === 0) return;
+  // 前端先行校验格式与 10 MB 体积上限，再逐篇入库以便单篇失败不阻断其余文档。
+  const uploadFileList = async (incoming: File[]) => {
+    if (!selectedId || incoming.length === 0) return;
+    const validFiles: File[] = [];
+    for (const file of incoming) {
+      const err = validateKnowledgeFile(file);
+      if (err) {
+        toast.error(`${file.name}：${err}`);
+      } else {
+        validFiles.push(file);
+      }
+    }
+    if (validFiles.length === 0) return;
+
     setUploading(true);
     let okCount = 0;
     try {
-      for (const file of files) {
+      for (const file of validFiles) {
         try {
           const doc = await api.uploadKnowledgeDocument(selectedId, file);
           if (doc.status === "ready") okCount += 1;
@@ -155,13 +215,17 @@ export function KnowledgeBaseSheet({ open, onOpenChange }: KnowledgeBaseSheetPro
     }
   };
 
-  const handleDeleteDoc = async (doc: KnowledgeDocument) => {
-    try {
-      await api.deleteKnowledgeDocument(doc.collection_id, doc.id);
-      toast.success(`已移除「${doc.filename}」`);
-      await Promise.all([loadOverview(), loadDocuments(doc.collection_id)]);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "删除文档失败");
+  const handleUploadFiles = (e: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = "";
+    void uploadFileList(files);
+  };
+
+  const handleDropFiles = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragging(false);
+    if (e.dataTransfer.files?.length) {
+      void uploadFileList(Array.from(e.dataTransfer.files));
     }
   };
 
@@ -171,7 +235,11 @@ export function KnowledgeBaseSheet({ open, onOpenChange }: KnowledgeBaseSheetPro
     if (!q) return;
     setSearching(true);
     try {
-      const rows = await api.searchKnowledgeBases({ query: q, limit: 6 });
+      const rows = await api.searchKnowledgeBases({
+        query: q,
+        collection_id: searchCollectionId || undefined,
+        limit: 6,
+      });
       setHits(rows);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "检索失败");
@@ -181,24 +249,28 @@ export function KnowledgeBaseSheet({ open, onOpenChange }: KnowledgeBaseSheetPro
   };
 
   const selectedCollection = overview?.collections.find((c) => c.id === selectedId) ?? null;
-  const usagePct =
-    overview && overview.max_bytes > 0
-      ? Math.min(100, Math.round((overview.total_bytes / overview.max_bytes) * 100))
-      : 0;
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-[500px]">
-        <div className="flex h-12 shrink-0 items-center justify-between border-b border-border/70 px-4">
-          <div className="flex items-center gap-2">
-            <BookOpen className="size-4 text-accent" aria-hidden="true" />
-            <SheetTitle className="font-serif text-[15px] font-semibold">个人知识库</SheetTitle>
+        <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border/70 px-4">
+          <div className="flex min-w-0 items-center gap-2">
+            <BookOpen className="size-4 shrink-0 text-accent" aria-hidden="true" />
+            <SheetTitle className="truncate font-serif text-[15px] font-semibold">个人知识库</SheetTitle>
           </div>
-          {overview && (
-            <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-              {overview.total_docs}/{overview.max_docs} 篇 · {formatBytes(overview.total_bytes)}
-            </span>
-          )}
+          <div className="flex shrink-0 items-center gap-2">
+            {overview && (
+              <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                {overview.total_docs} 篇 · {formatBytes(overview.total_bytes)}
+              </span>
+            )}
+            <SheetClose
+              aria-label="关闭个人知识库"
+              className="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <X className="size-4" aria-hidden="true" />
+            </SheetClose>
+          </div>
         </div>
 
         {loading && !overview ? (
@@ -218,17 +290,9 @@ export function KnowledgeBaseSheet({ open, onOpenChange }: KnowledgeBaseSheetPro
                 </TabsTrigger>
               </TabsList>
               {overview && (
-                <div className="space-y-1">
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                    <div
-                      className="h-full rounded-full bg-accent transition-all"
-                      style={{ width: `${usagePct}%` }}
-                    />
-                  </div>
-                  <p className="text-[11px] text-muted-foreground">
-                    上传 PDF、Word、Markdown 或代码笔记后，Tutor 与 Explorer 可在所有会话中自动检索。
-                  </p>
-                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  上传 PDF、Word、Markdown 或代码笔记后，Tutor 与 Explorer 可在所有会话中自动检索。
+                </p>
               )}
             </div>
 
@@ -286,7 +350,7 @@ export function KnowledgeBaseSheet({ open, onOpenChange }: KnowledgeBaseSheetPro
                             <button
                               type="button"
                               aria-label={`删除知识库 ${col.name}`}
-                              onClick={() => void handleDeleteCollection(col)}
+                              onClick={() => setPendingDelete({ kind: "collection", item: col })}
                               className="ml-1 text-muted-foreground hover:text-destructive"
                             >
                               <Trash2 className="size-3" aria-hidden="true" />
@@ -303,7 +367,22 @@ export function KnowledgeBaseSheet({ open, onOpenChange }: KnowledgeBaseSheetPro
                 )}
 
                 {selectedCollection && (
-                  <div className="space-y-3 border-t border-border/70 pt-3">
+                  <div
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setDragging(true);
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        setDragging(false);
+                      }
+                    }}
+                    onDrop={handleDropFiles}
+                    className={cn(
+                      "space-y-3 rounded-xl border border-transparent border-t-border/70 pt-3 transition-colors",
+                      dragging && "border-dashed border-accent bg-accent-soft/35 p-3",
+                    )}
+                  >
                     <div className="flex items-center justify-between gap-2">
                       <div className="min-w-0">
                         <div className="truncate text-xs font-semibold text-foreground">
@@ -320,7 +399,7 @@ export function KnowledgeBaseSheet({ open, onOpenChange }: KnowledgeBaseSheetPro
                         type="file"
                         multiple
                         accept={ACCEPTED_DOCS}
-                        onChange={(e) => void handleUploadFiles(e)}
+                        onChange={handleUploadFiles}
                         className="hidden"
                       />
                       <Button
@@ -347,7 +426,7 @@ export function KnowledgeBaseSheet({ open, onOpenChange }: KnowledgeBaseSheetPro
                       </div>
                     ) : documents.length === 0 ? (
                       <div className="rounded-xl border border-dashed border-border p-5 text-center text-xs text-muted-foreground">
-                        暂无文档，点击「上传文档」导入 PDF、Word、Markdown 或代码笔记。
+                        暂无文档，点击「上传文档」或直接拖拽 PDF、Word、Markdown、代码文件到此处。
                       </div>
                     ) : (
                       <ul className="space-y-2">
@@ -361,7 +440,7 @@ export function KnowledgeBaseSheet({ open, onOpenChange }: KnowledgeBaseSheetPro
                               <div className="min-w-0">
                                 <div className="truncate font-medium text-foreground">{doc.filename}</div>
                                 <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-                                  <span>{formatBytes(doc.size)}</span>
+                                  <span className="font-mono tabular-nums">{formatBytes(doc.size)}</span>
                                   {doc.status === "ready" ? (
                                     <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
                                       <CheckCircle2 className="size-3" aria-hidden="true" />
@@ -384,7 +463,7 @@ export function KnowledgeBaseSheet({ open, onOpenChange }: KnowledgeBaseSheetPro
                             <button
                               type="button"
                               aria-label={`删除文档 ${doc.filename}`}
-                              onClick={() => void handleDeleteDoc(doc)}
+                              onClick={() => setPendingDelete({ kind: "document", item: doc })}
                               className="shrink-0 rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-destructive"
                             >
                               <Trash2 className="size-3.5" aria-hidden="true" />
@@ -398,22 +477,56 @@ export function KnowledgeBaseSheet({ open, onOpenChange }: KnowledgeBaseSheetPro
               </TabsContent>
 
               <TabsContent value="search" className="m-0 space-y-3 p-4">
-                <form onSubmit={handleSearch} className="flex gap-2">
-                  <Input
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="输入关键词或问题测试个人知识库召回…"
-                    maxLength={200}
-                    className="h-8 border-input text-xs"
-                  />
-                  <Button type="submit" size="sm" disabled={searching || !searchQuery.trim()} className="h-8 shrink-0 gap-1.5 text-xs">
-                    {searching ? (
-                      <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Search className="size-3.5" aria-hidden="true" />
-                    )}
-                    <span>检索</span>
-                  </Button>
+                <form onSubmit={handleSearch} className="space-y-2">
+                  <div className="flex gap-2">
+                    <Input
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="输入关键词或问题测试个人知识库召回…"
+                      maxLength={200}
+                      className="h-8 border-input text-xs"
+                    />
+                    <Button type="submit" size="sm" disabled={searching || !searchQuery.trim()} className="h-8 shrink-0 gap-1.5 text-xs">
+                      {searching ? (
+                        <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Search className="size-3.5" aria-hidden="true" />
+                      )}
+                      <span>检索</span>
+                    </Button>
+                  </div>
+
+                  {overview && overview.collections.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setSearchCollectionId("")}
+                        className={cn(
+                          "rounded-full px-2.5 py-0.5 text-[11px] transition-colors",
+                          searchCollectionId === ""
+                            ? "bg-foreground font-medium text-background"
+                            : "bg-muted/70 text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        全部集合
+                      </button>
+                      {overview.collections.map((col) => (
+                        <button
+                          key={col.id}
+                          type="button"
+                          onClick={() => setSearchCollectionId(col.id)}
+                          className={cn(
+                            "max-w-[160px] truncate rounded-full px-2.5 py-0.5 text-[11px] transition-colors",
+                            searchCollectionId === col.id
+                              ? "bg-foreground font-medium text-background"
+                              : "bg-muted/70 text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          {col.name}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </form>
 
                 {hits === null ? (
@@ -422,7 +535,7 @@ export function KnowledgeBaseSheet({ open, onOpenChange }: KnowledgeBaseSheetPro
                   </div>
                 ) : hits.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
-                    未命中相关片段，请确认已上传文档或换用其他关键词。
+                    未命中相关片段，请确认已上传文档或切换检索范围。
                   </div>
                 ) : (
                   <ul className="space-y-2.5">
@@ -436,13 +549,39 @@ export function KnowledgeBaseSheet({ open, onOpenChange }: KnowledgeBaseSheetPro
                             {hit.filename}
                             {hit.heading ? ` · ${hit.heading}` : ""}
                           </span>
-                          <span className="shrink-0 rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
-                            {hit.collection_name}
-                          </span>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <span className="rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10.5px] text-muted-foreground">
+                              {hit.collection_name}
+                            </span>
+                            {Number.isFinite(hit.score) && hit.score > 0 && (
+                              <span
+                                title="混合检索融合得分"
+                                className="font-mono text-[10px] tabular-nums text-muted-foreground"
+                              >
+                                {hit.score.toFixed(3)}
+                              </span>
+                            )}
+                          </div>
                         </div>
                         <p className="line-clamp-5 whitespace-pre-wrap leading-relaxed text-muted-foreground">
                           {hit.body}
                         </p>
+                        {onInsertSnippet && (
+                          <div className="flex justify-end pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onInsertSnippet(
+                                  `请结合我个人知识库《${hit.collection_name} / ${hit.filename}${hit.heading ? ` - ${hit.heading}` : ""}》中的以下内容为我深入讲解：\n\n${hit.body.slice(0, 600)}`,
+                                )
+                              }
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-accent transition-colors hover:bg-accent-soft"
+                            >
+                              <span>带入提问</span>
+                              <ArrowUpRight className="size-3" aria-hidden="true" />
+                            </button>
+                          </div>
+                        )}
                       </li>
                     ))}
                   </ul>
@@ -451,6 +590,33 @@ export function KnowledgeBaseSheet({ open, onOpenChange }: KnowledgeBaseSheetPro
             </div>
           </Tabs>
         )}
+
+        <AlertDialog open={Boolean(pendingDelete)} onOpenChange={(o) => !o && setPendingDelete(null)}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>
+                {pendingDelete?.kind === "collection" ? "确认删除该知识库集合？" : "确认移除该文档？"}
+              </AlertDialogTitle>
+              <AlertDialogDescription>
+                {pendingDelete?.kind === "collection"
+                  ? `将永久删除集合「${pendingDelete.item.name}」内的全部 ${pendingDelete.item.doc_count} 篇文档及检索索引，操作无法撤销。`
+                  : `将从知识库中永久移除「${pendingDelete?.item.filename ?? ""}」及其索引分块，操作无法撤销。`}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel autoFocus disabled={deleteBusy}>
+                取消
+              </AlertDialogCancel>
+              <AlertDialogAction
+                onClick={confirmDelete}
+                disabled={deleteBusy}
+                className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              >
+                {deleteBusy ? "删除中…" : "确认删除"}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </SheetContent>
     </Sheet>
   );

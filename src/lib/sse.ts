@@ -17,7 +17,7 @@ interface EndEventData {
   message_id?: number | null;
 }
 
-export interface StreamHandlers {
+interface StreamHandlers {
   onOpen?: (runId: string) => void;
   onEnd?: (data: EndEventData) => void;
   onProgress?: (data: ProgressEventData) => void;
@@ -29,7 +29,7 @@ export interface StreamHandlers {
   onDone?: (data: DoneEventData) => void;
 }
 
-export interface ParsedSseFrame {
+interface ParsedSseFrame {
   event: string;
   data: string;
 }
@@ -69,15 +69,16 @@ export function extractSseFrames(buffer: string): {
   return { frames, remainder };
 }
 
-export function dispatchSseFrame(frame: ParsedSseFrame, handlers: StreamHandlers): void {
-  let parsed: unknown;
+function parseSseJson(raw: string): unknown {
   try {
-    parsed = JSON.parse(frame.data);
+    return JSON.parse(raw);
   } catch {
     throw new Error("服务端返回了损坏的 SSE 数据");
   }
+}
 
-  switch (frame.event) {
+function dispatchParsedFrame(event: string, parsed: unknown, handlers: StreamHandlers): void {
+  switch (event) {
     case "progress":
       handlers.onProgress?.(parsed as ProgressEventData);
       break;
@@ -100,6 +101,10 @@ export function dispatchSseFrame(frame: ParsedSseFrame, handlers: StreamHandlers
       handlers.onDone?.(parsed as DoneEventData);
       break;
   }
+}
+
+export function dispatchSseFrame(frame: ParsedSseFrame, handlers: StreamHandlers): void {
+  dispatchParsedFrame(frame.event, parseSseJson(frame.data), handlers);
 }
 
 async function consumeSseResponse(
@@ -144,18 +149,23 @@ function isTransientSseError(error: unknown): boolean {
   return error instanceof ApiError && (error.status === 502 || error.status === 503 || error.status === 504);
 }
 
-async function waitReconnectDelay(signal?: AbortSignal): Promise<void> {
+const MAX_RECONNECT_DELAY_MS = 15_000;
+
+async function waitReconnectDelay(attempt: number, signal?: AbortSignal): Promise<void> {
+  // 指数退避（1s -> 2s -> 4s -> 8s -> 上限 15s）叠加随机抖动，避免服务端短暂不可用时每秒洪泛重连。
+  const baseMs = Math.min(MAX_RECONNECT_DELAY_MS, 1000 * 2 ** Math.min(attempt, 4));
+  const jitterMs = Math.floor(Math.random() * 250);
   await new Promise<void>((resolve, reject) => {
     const abort = () => { clearTimeout(timer); reject(signal?.reason); };
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", abort);
       resolve();
-    }, 1000);
+    }, baseMs + jitterMs);
     signal?.addEventListener("abort", abort, { once: true });
   });
 }
 
-export interface StreamRunOptions {
+interface StreamRunOptions {
   after?: number;
   saved?: boolean;
   onCursor?: (cursor: number) => void;
@@ -170,6 +180,7 @@ export async function streamRun(
   let cursor = options?.after ?? 0;
   let ended = false;
   let saved = options?.saved ?? false;
+  let reconnectAttempt = 0;
   handlers.onOpen?.(runId);
   while (!ended) {
     signal?.throwIfAborted();
@@ -177,7 +188,8 @@ export async function streamRun(
       await consumeSseResponse(
         `/api/v1/runs/${encodeURIComponent(runId)}/events?after=${cursor}`,
         (frame) => {
-          const data = JSON.parse(frame.data) as EndEventData & { cursor: number };
+          reconnectAttempt = 0;
+          const data = parseSseJson(frame.data) as EndEventData & { cursor: number };
           if (frame.event === "end") {
             ended = true;
             handlers.onEnd?.(data);
@@ -187,7 +199,7 @@ export async function streamRun(
             return;
           }
           if (data.cursor <= cursor) return;
-          dispatchSseFrame(frame, handlers);
+          dispatchParsedFrame(frame.event, data, handlers);
           cursor = data.cursor;
           options?.onCursor?.(cursor);
           if (frame.event === "done") saved = true;
@@ -198,12 +210,13 @@ export async function streamRun(
     } catch (error) {
       if (signal?.aborted || !isTransientSseError(error)) throw error;
       // 只重连观察流，绝不重新提交运行。
-      await waitReconnectDelay(signal);
+      await waitReconnectDelay(reconnectAttempt, signal);
+      reconnectAttempt += 1;
     }
   }
 }
 
-export interface UserRunStreamHandlers {
+interface UserRunStreamHandlers {
   onSnapshot?: (data: UserRunSnapshotEvent) => void;
   onStatus?: (data: UserRunStatusEvent) => void;
 }
@@ -212,18 +225,15 @@ export async function streamUserRunEvents(
   handlers: UserRunStreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
+  let reconnectAttempt = 0;
   while (!signal?.aborted) {
     signal?.throwIfAborted();
     try {
       await consumeSseResponse(
         "/api/v1/runs/stream",
         (frame) => {
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(frame.data);
-          } catch {
-            throw new Error("服务端返回了损坏的 SSE 数据");
-          }
+          reconnectAttempt = 0;
+          const parsed = parseSseJson(frame.data);
           if (frame.event === "snapshot") {
             handlers.onSnapshot?.(parsed as UserRunSnapshotEvent);
           } else if (frame.event === "run_status") {
@@ -236,7 +246,8 @@ export async function streamUserRunEvents(
       throw new TypeError("状态连接已断开");
     } catch (error) {
       if (signal?.aborted || !isTransientSseError(error)) throw error;
-      await waitReconnectDelay(signal);
+      await waitReconnectDelay(reconnectAttempt, signal);
+      reconnectAttempt += 1;
     }
   }
 }

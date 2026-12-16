@@ -48,7 +48,7 @@ export function ArtifactPreviewDialog({
   onSelectFile,
   onClose,
 }: ArtifactPreviewDialogProps) {
-  const [dualView, setDualView] = useState<DualViewMode>("rendered");
+  const [dualView, setDualView] = useState<DualViewMode>("preview");
   const [fullscreen, setFullscreen] = useState(false);
   const [downloading, setDownloading] = useState(false);
 
@@ -61,12 +61,12 @@ export function ArtifactPreviewDialog({
   );
   const currentIndex = useMemo(() => {
     if (!file || previewableList.length <= 1) return -1;
-    return previewableList.findIndex((item) => file.id ? item.id === file.id : item.download_url === file.download_url);
+    return previewableList.findIndex((item) => item.download_url === file.download_url);
   }, [file, previewableList]);
 
   useEffect(() => {
     if (!file) setFullscreen(false);
-    setDualView("rendered");
+    setDualView("preview");
   }, [file]);
 
   const handleDownload = async () => {
@@ -145,11 +145,11 @@ export function ArtifactPreviewDialog({
             {hasDualView && (
               <Tabs value={dualView} onValueChange={(v) => setDualView(v as DualViewMode)}>
                 <TabsList className="h-8">
-                  <TabsTrigger value="rendered" className="h-6 px-2.5 text-xs">
-                    {mode === "svg" || mode === "mermaid" ? "视图" : "渲染"}
+                  <TabsTrigger value="preview" className="h-6 px-2.5 text-xs">
+                    预览
                   </TabsTrigger>
-                  <TabsTrigger value="source" className="h-6 px-2.5 text-xs">
-                    源码
+                  <TabsTrigger value="code" className="h-6 px-2.5 text-xs">
+                    代码
                   </TabsTrigger>
                 </TabsList>
               </Tabs>
@@ -199,7 +199,7 @@ export function ArtifactPreviewDialog({
         <div className="min-h-0 flex-1 overflow-hidden bg-background">
           {file && (
             <FilePreview
-              key={file.id ?? file.download_url}
+              key={file.download_url}
               file={file}
               dualView={dualView}
               onDownload={() => void handleDownload()}

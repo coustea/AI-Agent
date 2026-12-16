@@ -6,7 +6,7 @@ import CodeMirror, { EditorView, type Extension } from "@uiw/react-codemirror";
 import { CopyButton } from "@/components/chat/CopyButton";
 import { useDocumentDarkMode } from "@/hooks/useTheme";
 
-export interface CodePreviewProps {
+interface CodePreviewProps {
   code: string;
   filename: string;
 }

@@ -4,10 +4,15 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Iterator
 from dataclasses import replace
+import os
 from pathlib import Path
 import sys
 from typing import Any
 from unittest.mock import patch
+
+# 在首次导入 app.core.config 前锁定测试专用 Redis DB /15，杜绝污染开发库 /0。
+TEST_REDIS_URL = "redis://127.0.0.1:6379/15"
+os.environ["MENTORLY_REDIS_URL"] = TEST_REDIS_URL
 
 from httpx import ASGITransport, AsyncClient
 import pytest
@@ -23,11 +28,12 @@ if str(SERVER_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVER_ROOT))
 
 from app.core import database as db_mod  # noqa: E402
+from app.core.redis import close_redis, init_redis  # noqa: E402
 from app import models as _models  # noqa: E402, F401
 from app.agent.runtime.backend import build_backend
 from app.agent.runtime.contracts import ChatPrincipal
 from app.agent.tools.vision import build_review_tool, get_vision_client  # noqa: E402
-from app.agent.runtime.model import _build_model  # noqa: E402
+from app.agent.runtime.model import clear_model_client_cache  # noqa: E402
 from app.agent.tools.search import get_search_client  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.core.config import settings  # noqa: E402
@@ -48,12 +54,12 @@ def review(tmp_path: Path) -> BaseTool:
 @pytest.fixture(autouse=True)
 def isolate_auxiliary_models() -> Iterator[None]:
     """清理实际模型客户端缓存，防止测试跨配置和事件循环复用。"""
-    _build_model.cache_clear()
+    clear_model_client_cache()
     get_vision_client.cache_clear()
     get_search_client.cache_clear()
 
     yield
-    _build_model.cache_clear()
+    clear_model_client_cache()
     get_vision_client.cache_clear()
     get_search_client.cache_clear()
 
@@ -62,14 +68,22 @@ def isolate_auxiliary_models() -> Iterator[None]:
 async def test_engine(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncGenerator[AsyncEngine, None]:
-    """创建独立 SQLite 文件，允许后台任务使用不同连接并模拟连接取消。"""
-    eng = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'test.sqlite'}", echo=False)
+    """创建独立 SQLite 文件并隔离 Redis 测试库 /15，允许后台任务并发访问并模拟连接取消。"""
+    eng = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'test.sqlite'}",
+        echo=False,
+        connect_args={"timeout": 30},
+    )
     async with eng.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
     monkeypatch.setattr(db_mod, "engine", eng)
+    redis_client = await init_redis(TEST_REDIS_URL)
+    await redis_client.flushdb()
     try:
         yield eng
     finally:
+        await redis_client.flushdb()
+        await close_redis()
         await eng.dispose()
 
 
@@ -121,7 +135,7 @@ async def run_to_end(client: AsyncClient, url: str, **kwargs: Any) -> Any:
 @pytest.fixture()
 def guard(tmp_path: Path) -> Any:
     """为命令与冲突预检测试提供真实原生路由后端。"""
-    from app.agent.harness.middleware.tool_guard import FileMutationMiddleware
+    from app.agent.harness.middleware.filesystem import FileMutationMiddleware
     from app.agent.runtime.contracts import ChatPrincipal
     from app.agent.runtime.backend import build_backend
     backend = build_backend(ChatPrincipal("u", "c", tmp_path, tmp_path / "memory"),

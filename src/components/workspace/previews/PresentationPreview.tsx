@@ -18,8 +18,8 @@ import {
 
 import { Button } from "@/components/ui/button";
 import { PreviewStatus } from "@/components/workspace/previews/PreviewStatus";
-import { TOOLBAR_FOCUSGROUP_ATTRS, useToolbarFocus } from "@/hooks/useToolbarFocus";
-import { cn } from "@/lib/utils";
+import { useFullscreenHud } from "@/hooks/useFullscreenHud";
+import { cn, handleToolbarArrowKeyDown, isShortcutSkipTarget } from "@/lib/utils";
 
 type PresentationViewMode = "single" | "scroll";
 
@@ -28,7 +28,7 @@ interface SlideOutlineItem {
   title: string;
 }
 
-export interface PresentationPreviewProps {
+interface PresentationPreviewProps {
   file: File;
   onDownload?: () => void;
 }
@@ -39,7 +39,7 @@ const ZOOM_STEP = 15;
 const MAX_OUTLINE_TITLE_CHARS = 36;
 
 /** 从单页幻灯片 DOM 中提取最具代表性的标题文本，缺省回退至页码标题。 */
-export function extractSlideTitle(slideEl: Element, slideNumber: number): string {
+function extractSlideTitle(slideEl: Element, slideNumber: number): string {
   const candidates = Array.from(slideEl.querySelectorAll("p, span, div, h1, h2, h3, h4, li, td, text"));
   const blocks = candidates.length > 0 ? candidates : [slideEl];
   let bestText = "";
@@ -75,13 +75,6 @@ export function extractSlideTitle(slideEl: Element, slideNumber: number): string
     : bestText;
 }
 
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof Element)) return false;
-  return Boolean(
-    target.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]'),
-  );
-}
-
 /** 专属 PPTX 演示文稿预览器：2D 自适应缩放、单页/连续视图、大纲目录与沉浸放映。 */
 export default function PresentationPreview({ file, onDownload }: PresentationPreviewProps) {
   const fullscreenRootRef = useRef<HTMLDivElement>(null);
@@ -90,8 +83,6 @@ export default function PresentationPreview({ file, onDownload }: PresentationPr
   const viewerRef = useRef<PptxViewer | null>(null);
   const slideSizeRef = useRef<{ width: number; height: number } | null>(null);
   const slidesRef = useRef<HTMLElement[]>([]);
-  const hidePillTimerRef = useRef<number | null>(null);
-  const toolbarRef = useToolbarFocus<HTMLDivElement>();
 
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [error, setError] = useState<string | null>(null);
@@ -102,8 +93,8 @@ export default function PresentationPreview({ file, onDownload }: PresentationPr
   const [showOutline, setShowOutline] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth >= 900 : true,
   );
-  const [isFullscreen, setIsFullscreen] = useState(false);
-  const [showFullscreenHud, setShowFullscreenHud] = useState(true);
+  const { isFullscreen, showFullscreenHud, bumpFullscreenHud, toggleFullscreen } =
+    useFullscreenHud(fullscreenRootRef);
 
   const totalSlides = outline.length;
 
@@ -134,16 +125,6 @@ export default function PresentationPreview({ file, onDownload }: PresentationPr
     const effectivePercent = Math.min(300, Math.max(25, fitScale * (zoom / 100) * 100));
     void viewer.setZoom(effectivePercent);
   }, [currentSlide, isFullscreen, viewMode, zoom]);
-
-  const bumpFullscreenHud = useCallback(() => {
-    setShowFullscreenHud(true);
-    if (hidePillTimerRef.current !== null) {
-      window.clearTimeout(hidePillTimerRef.current);
-    }
-    hidePillTimerRef.current = window.setTimeout(() => {
-      setShowFullscreenHud(false);
-    }, 3000);
-  }, []);
 
   // 打开并解析 PPTX
   useEffect(() => {
@@ -243,9 +224,8 @@ export default function PresentationPreview({ file, onDownload }: PresentationPr
     return () => {
       disposed = true;
       ctrl.abort();
-      viewerRef.current?.destroy();
+      (viewerRef.current ?? localViewer)?.destroy();
       viewerRef.current = null;
-      localViewer?.destroy();
       slidesRef.current = [];
       mountEl.replaceChildren();
     };
@@ -307,27 +287,6 @@ export default function PresentationPreview({ file, onDownload }: PresentationPr
     return () => io.disconnect();
   }, [status, viewMode, isFullscreen]);
 
-  // 监听原生全屏变更
-  useEffect(() => {
-    const onFullscreenChange = () => {
-      const active = document.fullscreenElement === fullscreenRootRef.current;
-      setIsFullscreen(active);
-      if (active) {
-        bumpFullscreenHud();
-      } else if (hidePillTimerRef.current !== null) {
-        window.clearTimeout(hidePillTimerRef.current);
-        hidePillTimerRef.current = null;
-      }
-    };
-    document.addEventListener("fullscreenchange", onFullscreenChange);
-    return () => {
-      document.removeEventListener("fullscreenchange", onFullscreenChange);
-      if (hidePillTimerRef.current !== null) {
-        window.clearTimeout(hidePillTimerRef.current);
-      }
-    };
-  }, [bumpFullscreenHud]);
-
   const goToSlide = useCallback(
     (slideNumber: number) => {
       if (totalSlides === 0) return;
@@ -344,20 +303,6 @@ export default function PresentationPreview({ file, onDownload }: PresentationPr
     [isFullscreen, totalSlides, viewMode],
   );
 
-  const toggleFullscreen = useCallback(async () => {
-    const root = fullscreenRootRef.current;
-    if (!root) return;
-    try {
-      if (document.fullscreenElement === root) {
-        await document.exitFullscreen();
-      } else if (root.requestFullscreen) {
-        await root.requestFullscreen();
-      }
-    } catch {
-      // 忽略浏览器权限策略限制导致的 requestFullscreen 拒绝
-    }
-  }, []);
-
   const zoomOut = useCallback(() => setZoom((z) => Math.max(ZOOM_MIN, z - ZOOM_STEP)), []);
   const zoomIn = useCallback(() => setZoom((z) => Math.min(ZOOM_MAX, z + ZOOM_STEP)), []);
   const zoomReset = useCallback(() => setZoom(100), []);
@@ -366,7 +311,7 @@ export default function PresentationPreview({ file, onDownload }: PresentationPr
   useEffect(() => {
     if (status !== "ready") return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.altKey || event.ctrlKey || event.metaKey || isEditableTarget(event.target)) return;
+      if (event.altKey || event.ctrlKey || event.metaKey || isShortcutSkipTarget(event.target)) return;
       const inSingle = isFullscreen || viewMode === "single";
 
       switch (event.key) {
@@ -654,10 +599,9 @@ export default function PresentationPreview({ file, onDownload }: PresentationPr
             style={{ width: `${progressPct}%` }}
           />
           <div
-            ref={toolbarRef}
             role="toolbar"
             aria-label="课件预览控制"
-            {...TOOLBAR_FOCUSGROUP_ATTRS}
+            onKeyDown={handleToolbarArrowKeyDown}
             className="flex flex-wrap items-center justify-between gap-2"
           >
             {/* 左侧：目录开关 + 单页/连续分段切换 */}

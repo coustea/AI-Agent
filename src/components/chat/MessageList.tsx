@@ -1,22 +1,28 @@
 import { memo, useEffect, useRef, useState } from "react";
-import { AlertCircle, ArrowDown, Loader2, RotateCcw } from "lucide-react";
+import { AlertCircle, ArrowDown, Loader2, Play, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
 
 import { BrandMark } from "@/components/BrandMark";
 import { CopyButton } from "@/components/chat/CopyButton";
+import { CompactionCard } from "@/components/chat/CompactionCard";
 import { MarkdownContent } from "@/components/chat/MarkdownContent";
 import { ThinkingBlock } from "@/components/chat/ThinkingBlock";
 import { ToolExecutionLedger } from "@/components/chat/ToolExecutionLedger";
 import { FileCard } from "@/components/files/FileCard";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useNowTicker } from "@/hooks/useNowTicker";
 import {
   downloadAuthenticatedFile,
-  formatElapsed,
-  formatInteger,
   previewModeOf,
 } from "@/lib/files";
-import { extractCopyText, extractUserCopyText, formatAgentLabel } from "@/lib/messageBlocks";
+import { formatElapsed, formatInteger } from "@/lib/format";
+import {
+  extractCopyText,
+  formatAgentLabel,
+  groupUserContentBlocks,
+  isIncompleteStatus,
+} from "@/lib/messageTimeline";
 import type {
   AttachmentBrief,
   ChatMessageItem,
@@ -30,38 +36,29 @@ interface MessageListProps {
   messages: ChatMessageItem[];
   loading: boolean;
   streaming: boolean;
-  onRetry: (assistantClientId: string) => void;
+  onRetry: (assistantClientId: string, mode?: "resume" | "regenerate") => void;
   onPreviewAttachment: (file: PreviewableFile) => void;
 }
 
 function StreamingStatusPill({ calls }: { calls: ProgressEventData[] }) {
-  const [now, setNow] = useState<number | null>(null);
-  const hasLiveStart = calls.some((c) => c.startedAt !== undefined);
-
-  useEffect(() => {
-    if (!hasLiveStart || calls.length === 0) {
-      setNow(null);
-      return;
-    }
-    setNow(Date.now());
-    const id = window.setInterval(() => setNow(Date.now()), 250);
-    return () => window.clearInterval(id);
-  }, [hasLiveStart, calls.length]);
+  const hasLiveStart = calls.some((c) => c.state === "running" && c.startedAt !== undefined);
+  const now = useNowTicker(hasLiveStart && calls.length > 0, 250);
 
   return (
     <div className="space-y-1">
       {calls.map((call) => {
+        const isRunning = call.state === "running";
         const liveMs =
-          now !== null && call.startedAt !== undefined
+          isRunning && now !== null && call.startedAt !== undefined
             ? Math.max(call.elapsed_ms, now - call.startedAt)
             : call.elapsed_ms;
         const agentLabel =
-          call.agent !== "tutor" && call.name !== "summary"
+          call.agent !== "tutor"
             ? `${formatAgentLabel(call.agent)} · `
             : "";
         const phaseLabel =
-          call.name === "summary" || call.phase === "summary"
-            ? "正在整理上下文"
+          call.detail?.trim()
+            ? call.detail.trim()
             : call.phase === "prepare"
               ? call.name
               : "等待模型响应";
@@ -81,7 +78,7 @@ function StreamingStatusPill({ calls }: { calls: ProgressEventData[] }) {
               {agentLabel}
               {phaseLabel}
               {attemptLabel}
-              {` · 已用时 ${formatElapsed(liveMs)}`}
+              {isRunning ? ` · 已用时 ${formatElapsed(liveMs)}` : ""}
             </span>
           </div>
         );
@@ -140,7 +137,8 @@ interface MessageRowProps {
   isLastMessage: boolean;
   hasPrevUser: boolean;
   globalStreaming: boolean;
-  onRetry: (assistantClientId: string) => void;
+  deferred: boolean;
+  onRetry: (assistantClientId: string, mode?: "resume" | "regenerate") => void;
   onPreviewAttachment: (file: PreviewableFile) => void;
 }
 
@@ -149,73 +147,50 @@ const MessageRow = memo(function MessageRow({
   isLastMessage,
   hasPrevUser,
   globalStreaming,
+  deferred,
   onRetry,
   onPreviewAttachment,
 }: MessageRowProps) {
+  const rowClass = deferred ? "message-deferred" : undefined;
+
   if (msg.role === "user") {
     const orderedBlocks: MessageContentBlock[] =
       msg.contentBlocks && msg.contentBlocks.length > 0
         ? msg.contentBlocks
-        : [
-            ...(msg.attachments ?? []).map(
-              (att): MessageContentBlock => ({
-                type: att.kind === "image" ? "image" : "file",
-                attachment_id: att.id,
-                attachment: att,
-              }),
-            ),
-            ...(msg.content ? [{ type: "text" as const, text: msg.content }] : []),
-          ];
+        : msg.content
+          ? [{ type: "text", text: msg.content }]
+          : [];
 
-    type AttachmentBlock = Extract<MessageContentBlock, { type: "image" | "file" }>;
-    type Segment =
-      | { kind: "text"; text: string; key: string }
-      | { kind: "attachments"; items: Array<{ block: AttachmentBlock; key: string }>; key: string };
-
-    // 按原始消息块顺序渲染，仅将紧邻的连续附件排在一行，绝不打乱图文交错顺序。
-    const segments: Segment[] = [];
-    orderedBlocks.forEach((block, idx) => {
-      if (block.type === "text") {
-        if (!block.text) return;
-        segments.push({ kind: "text", text: block.text, key: `${msg.clientId}-text-${idx}` });
-        return;
-      }
-      if (!block.attachment) return;
-      const last = segments[segments.length - 1];
-      const item = { block, key: `${msg.clientId}-att-${block.attachment_id}-${idx}` };
-      if (last?.kind === "attachments") {
-        last.items.push(item);
-      } else {
-        segments.push({ kind: "attachments", items: [item], key: `${msg.clientId}-atts-${idx}` });
-      }
-    });
-
-    const userCopyText = extractUserCopyText(orderedBlocks, msg.content);
+    const segments = groupUserContentBlocks(orderedBlocks);
+    const userCopyText = extractCopyText(orderedBlocks, msg.content);
 
     return (
-      <article data-role="user" className="group flex flex-col items-end gap-2">
-        {segments.map((segment) =>
+      <article
+        data-role="user"
+        className={rowClass ? `group flex flex-col items-end gap-2 ${rowClass}` : "group flex flex-col items-end gap-2"}
+      >
+        {segments.map((segment, segIdx) =>
           segment.kind === "text" ? (
             <div
-              key={segment.key}
+              key={`${msg.clientId}-text-${segIdx}`}
               data-block-type="text"
-              className="max-w-[80%] rounded-[20px] bg-secondary px-4.5 py-2.5 text-[15px] leading-[1.68] whitespace-pre-wrap break-words text-foreground"
+              className="max-w-[82%] rounded-[20px] border border-border/60 bg-secondary/90 px-4.5 py-2.5 text-[15px] leading-[1.68] whitespace-pre-wrap break-words text-foreground shadow-2xs"
             >
               {segment.text}
             </div>
           ) : (
             <div
-              key={segment.key}
+              key={`${msg.clientId}-atts-${segIdx}`}
               className="flex max-w-[90%] flex-wrap justify-end gap-2"
             >
-              {segment.items.map(({ block, key }) => (
+              {segment.items.map((item, itemIdx) => (
                 <div
-                  key={key}
-                  data-block-type={block.type}
-                  data-attachment-id={block.attachment_id}
+                  key={`${msg.clientId}-att-${item.attachment.id}-${itemIdx}`}
+                  data-block-type={item.type}
+                  data-attachment-id={item.attachment.id}
                 >
                   <MessageAttachmentItem
-                    item={block.attachment}
+                    item={item.attachment}
                     onPreview={onPreviewAttachment}
                   />
                 </div>
@@ -245,25 +220,34 @@ const MessageRow = memo(function MessageRow({
     progress.length === 0 &&
     !hasActiveThinking &&
     !hasRunningTool &&
-    lastBlock?.type !== "text";
+    lastBlock?.type !== "text" && lastBlock?.type !== "compaction";
   const copyText = extractCopyText(blocks, msg.content);
   const canRetry = isLastMessage && hasPrevUser && !globalStreaming;
-  const showRetry = canRetry && msg.errorMessage && msg.retryable;
-  const showRegenerate = canRetry && !showRetry && (copyText || msg.status === "cancelled");
+  const isIncomplete = isIncompleteStatus(msg.status);
+  const showErrorActions = canRetry && Boolean(msg.errorMessage) && isIncomplete;
+  const showFooterResume = canRetry && !showErrorActions && isIncomplete;
+  const showFooterRegenerate =
+    canRetry && !showErrorActions && (Boolean(copyText) || isIncomplete);
 
   const usageTooltipParts = [
     "供应商已返回的累计消耗，包含主代理、子代理和摘要；缺失 usage 的调用未计入",
   ];
-  if (msg.cachedTokens && msg.cachedTokens > 0) {
-    usageTooltipParts.push(`含缓存命中 ${formatInteger(msg.cachedTokens)} tokens`);
+  const cachedTokens = msg.usage?.cached_tokens ?? 0;
+  const modelCalls = msg.usage?.model_calls ?? 0;
+  if (cachedTokens > 0) {
+    usageTooltipParts.push(`含缓存命中 ${formatInteger(cachedTokens)} tokens`);
   }
-  if (msg.modelCalls && msg.modelCalls > 1) {
-    usageTooltipParts.push(`共 ${msg.modelCalls} 次模型调用`);
+  if (modelCalls > 1) {
+    usageTooltipParts.push(`共 ${modelCalls} 次模型调用`);
   }
 
   return (
-    <article className="group flex items-start gap-3.5">
-      <BrandMark className="mt-0.5 size-[18px] shrink-0 text-accent" />
+    <article
+      className={rowClass ? `group flex items-start gap-3 ${rowClass}` : "group flex items-start gap-3"}
+    >
+      <div className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-lg bg-accent-soft text-accent ring-1 ring-accent/15">
+        <BrandMark className="size-3.5" />
+      </div>
 
       <div className="min-w-0 flex-1 space-y-2">
         <div className="flex items-center justify-between gap-2">
@@ -289,6 +273,9 @@ const MessageRow = memo(function MessageRow({
         </div>
 
         {blocks.map((block, blockIdx) => {
+          if (block.type === "compaction") {
+            return <CompactionCard key={block.progress.call_id} progress={block.progress} />;
+          }
           if (block.type === "thinking") {
             return (
               <ThinkingBlock
@@ -342,22 +329,34 @@ const MessageRow = memo(function MessageRow({
               text={`${msg.errorMessage}${msg.run_id ? `\n运行编号：${msg.run_id}` : ""}`}
               label="复制错误信息"
             />
-            {showRetry && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => onRetry(msg.clientId)}
-                className="h-7 gap-1 border-destructive/50 bg-background px-2.5 text-xs text-destructive hover:bg-destructive hover:text-destructive-foreground"
-              >
-                <RotateCcw className="size-3" aria-hidden="true" />
-                <span>重试</span>
-              </Button>
+            {showErrorActions && (
+              <div className="flex items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="default"
+                  onClick={() => onRetry(msg.clientId, "resume")}
+                  className="h-7 gap-1 px-2.5 text-xs"
+                >
+                  <Play className="size-3" aria-hidden="true" />
+                  <span>继续执行</span>
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => onRetry(msg.clientId, "regenerate")}
+                  className="h-7 gap-1 border-destructive/40 bg-background px-2.5 text-xs text-destructive hover:bg-destructive hover:text-destructive-foreground"
+                >
+                  <RotateCcw className="size-3" aria-hidden="true" />
+                  <span>重新生成</span>
+                </Button>
+              </div>
             )}
           </div>
         )}
 
-        {!isStreamingMsg && (copyText || showRegenerate) && (
+        {!isStreamingMsg && (copyText || showFooterResume || showFooterRegenerate) && (
           <div
             className={
               isLastMessage
@@ -366,10 +365,20 @@ const MessageRow = memo(function MessageRow({
             }
           >
             {copyText && <CopyButton text={copyText} label="复制回答" />}
-            {showRegenerate && (
+            {showFooterResume && (
               <button
                 type="button"
-                onClick={() => onRetry(msg.clientId)}
+                onClick={() => onRetry(msg.clientId, "resume")}
+                className="inline-flex h-7 items-center gap-1 rounded-md bg-accent/12 px-2.5 text-xs font-medium text-accent transition-colors hover:bg-accent/20"
+              >
+                <Play className="size-3" aria-hidden="true" />
+                <span>继续执行</span>
+              </button>
+            )}
+            {showFooterRegenerate && (
+              <button
+                type="button"
+                onClick={() => onRetry(msg.clientId, "regenerate")}
                 className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
               >
                 <RotateCcw className="size-3" aria-hidden="true" />
@@ -393,6 +402,7 @@ export function MessageList({
   const scrollerRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
+  const showScrollBtnRef = useRef(false);
   const [showScrollBtn, setShowScrollBtn] = useState(false);
 
   const handleScroll = () => {
@@ -400,7 +410,11 @@ export function MessageList({
     if (!el) return;
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
     stickToBottomRef.current = nearBottom;
-    setShowScrollBtn(!nearBottom);
+    const shouldShow = !nearBottom;
+    if (showScrollBtnRef.current !== shouldShow) {
+      showScrollBtnRef.current = shouldShow;
+      setShowScrollBtn(shouldShow);
+    }
   };
 
   useEffect(() => {
@@ -435,24 +449,30 @@ export function MessageList({
     const el = scrollerRef.current;
     if (!el) return;
     stickToBottomRef.current = true;
+    showScrollBtnRef.current = false;
     setShowScrollBtn(false);
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   };
 
   if (loading) {
     return (
-      <div className="mx-auto w-full max-w-[768px] space-y-6 px-4 py-8 sm:px-6">
-        <Skeleton className="ml-auto h-12 w-2/3 rounded-2xl" />
-        <div className="space-y-2.5">
-          <Skeleton className="h-4 w-5/6" />
-          <Skeleton className="h-4 w-full" />
-          <Skeleton className="h-4 w-3/4" />
+      <div className="mx-auto w-full max-w-[768px] space-y-7 px-4 py-8 sm:px-6">
+        <Skeleton className="ml-auto h-11 w-3/5 rounded-[20px]" />
+        <div className="flex items-start gap-3">
+          <Skeleton className="size-6 shrink-0 rounded-lg" />
+          <div className="flex-1 space-y-2.5 pt-1">
+            <Skeleton className="h-3.5 w-24" />
+            <Skeleton className="h-4 w-5/6" />
+            <Skeleton className="h-4 w-full" />
+            <Skeleton className="h-4 w-2/3" />
+          </div>
         </div>
       </div>
     );
   }
 
   let seenUser = false;
+  const deferThreshold = messages.length > 10 ? messages.length - 6 : 0;
 
   return (
     <div className="relative min-h-0 flex-1">
@@ -461,7 +481,7 @@ export function MessageList({
         onScroll={handleScroll}
         className="h-full overflow-y-auto overscroll-contain px-4 pt-6 pb-10 sm:px-6 thin-scrollbar [scrollbar-gutter:stable]"
       >
-        <div ref={contentRef} className="mx-auto w-full max-w-[768px] space-y-9">
+        <div ref={contentRef} className="mx-auto w-full max-w-[768px] space-y-8">
           {messages.map((msg, idx) => {
             const hasPrevUser = seenUser;
             if (msg.role === "user") seenUser = true;
@@ -472,6 +492,7 @@ export function MessageList({
                 isLastMessage={idx === messages.length - 1}
                 hasPrevUser={hasPrevUser}
                 globalStreaming={streaming}
+                deferred={idx < deferThreshold && msg.status !== "streaming"}
                 onRetry={onRetry}
                 onPreviewAttachment={onPreviewAttachment}
               />
@@ -487,10 +508,10 @@ export function MessageList({
           variant="outline"
           onClick={scrollToBottom}
           aria-label="滚动到底部"
-          className="absolute bottom-3 left-1/2 h-8 -translate-x-1/2 gap-1.5 rounded-full border-border bg-card px-3.5 text-xs shadow-md hover:bg-muted"
+          className="absolute bottom-3 left-1/2 h-8 -translate-x-1/2 gap-1.5 rounded-full border-border bg-card/92 px-3.5 text-xs shadow-md backdrop-blur-sm hover:bg-muted"
         >
-          <ArrowDown className="size-3.5" aria-hidden="true" />
-          <span>回到底部</span>
+          <ArrowDown className="size-3.5 text-accent" aria-hidden="true" />
+          <span>{streaming ? "有新内容 · 回到底部" : "回到底部"}</span>
         </Button>
       )}
     </div>

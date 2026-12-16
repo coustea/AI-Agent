@@ -25,6 +25,7 @@ from app.core.logger import error_reason, log_exception
 
 DEFAULT_MCP_CONFIG = SERVER_DIR / "config" / "mcp.json"
 
+# 子进程/传输断开类错误的关键词特征：只对这类故障触发重连重试，业务异常不重试。
 _RECOVERABLE_ERROR_HINTS = (
     "closed",
     "broken pipe",
@@ -47,6 +48,7 @@ def _is_transport_error(exc: BaseException) -> bool:
 @asynccontextmanager
 async def _capture_stderr(name: str, transport: StdioTransport) -> AsyncIterator[None]:
     """通过官方传输参数接管子进程 stderr，逐行脱敏并与服务名称关联。"""
+    # 用操作系统管道接管传输层日志写入，既保留厂商原始诊断，又能逐行绑定服务名。
     read_fd, write_fd = os.pipe()
     reader = asyncio.StreamReader()
     pipe, _ = await asyncio.get_running_loop().connect_read_pipe(
@@ -62,6 +64,7 @@ async def _capture_stderr(name: str, transport: StdioTransport) -> AsyncIterator
         buffer = ""
         omitted = False
         while chunk := await reader.read(4096):
+            # 增量解码并按换行切分；单行超过 8KB 直接标记省略，避免日志被超长行占满。
             for part in decoder.decode(chunk).splitlines(keepends=True):
                 buffer += part
                 if len(buffer) > 8192:
@@ -72,6 +75,7 @@ async def _capture_stderr(name: str, transport: StdioTransport) -> AsyncIterator
                         "[超长单行已省略]" if omitted else buffer.rstrip(),
                     )
                     buffer, omitted = "", False
+        # 进程退出时可能还有未换行的尾部内容，同样输出。
         if buffer or omitted:
             logger.bind(mcp_server=name).info(
                 "MCP 子进程诊断 {}",
@@ -82,6 +86,7 @@ async def _capture_stderr(name: str, transport: StdioTransport) -> AsyncIterator
     try:
         yield
     finally:
+        # 关闭写端让子进程 stderr 读到 EOF，再等排空任务结束并关闭读端，避免任务悬挂。
         writer.close()
         await asyncio.sleep(0)
         pipe.close()
@@ -95,6 +100,7 @@ def _expand_env(value: Any) -> Any:
     if isinstance(value, list):
         return [_expand_env(item) for item in value]
     if isinstance(value, str):
+        # os.environ[...] 缺失时直接抛 KeyError，显式暴露配置问题而不是发送占位符。
         return re.sub(
             r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}",
             lambda match: os.environ[match.group(1)],
@@ -106,6 +112,7 @@ def _expand_env(value: Any) -> Any:
 def _load_mcp_config(path: Path) -> dict[str, Any] | None:
     """读取并校验 MCP 配置文件，未启用或服务列表为空时返回 None。"""
     if path == DEFAULT_MCP_CONFIG and not path.exists():
+        # 默认配置缺失视为“未启用”，自定义路径缺失则让读取异常向上暴露配置错误。
         logger.info("MCP 未启用：配置文件不存在 path={}", path)
         return None
     config = _expand_env(json.loads(path.read_text(encoding="utf-8")))
@@ -146,6 +153,7 @@ class MCPManager:
     async def _close_locked(self) -> None:
         """在持锁状态下关闭当前连接栈。"""
         stack = self._stack
+        # 先清空状态再关闭资源，关闭过程中抛错也不会留下已失效的连接栈引用。
         self._stack = None
         self._raw_tools = {}
         if stack is not None:
@@ -158,6 +166,7 @@ class MCPManager:
         assert self._config is not None
         servers = list(self._config["mcpServers"])
         logger.info("MCP 开始连接 path={} servers={}", self.path, servers)
+        # ClientGroup 统一管理多个 MCP Server；stdio 传输额外接管 stderr 输出。
         group = ClientGroup.from_config(MCPConfig.model_validate(self._config))
         stack = AsyncExitStack()
         try:
@@ -165,9 +174,11 @@ class MCPManager:
                 if isinstance(client.transport, StdioTransport):
                     await stack.enter_async_context(_capture_stderr(name, client.transport))
                 stack.push_async_callback(client.close)
+            # MCPAdapter 把远端 MCP 工具转换为 LangChain 工具，随后逐个包装以支持重连。
             adapter = await stack.enter_async_context(MCPAdapter(group))
             tools = await adapter.list_tools()
         except Exception as exc:
+            # 发现失败立即释放已建立的子进程连接，避免遗留孤儿进程。
             await stack.aclose()
             log_exception(
                 exc,
@@ -178,6 +189,7 @@ class MCPManager:
             raise
         self._stack = stack
         self._raw_tools = {tool.name: tool for tool in tools}
+        # 成功建立新连接后递增代次，令仍在等待锁的旧故障协程跳过重复重连。
         self._generation += 1
         logger.info("MCP 工具发现完成 count={} tools={}", len(tools), list(self._raw_tools))
 
@@ -194,6 +206,7 @@ class MCPManager:
     async def invoke_tool(self, tool_name: str, kwargs: dict[str, Any]) -> Any:
         """调用底层 MCP 工具；遇传输中断时自动重连并重试一次。"""
         for attempt in range(2):
+            # 记录调用开始时的连接代次；若失败后重连成功，代次会递增。
             generation = self._generation
             target = self._raw_tools.get(tool_name)
             if target is None:
@@ -223,8 +236,10 @@ class MCPManager:
 
         async def _call(**kwargs: Any) -> Any:
             """转发工具参数至 MCPManager 执行并在断线时自愈重试。"""
+            # 每次调用按名称重新查找当前连接下的底层工具，重连后自动指向新实例。
             return await self.invoke_tool(tool_name, kwargs)
 
+        # 保留原工具名称、描述、参数 Schema 与响应格式，只替换执行入口。
         return StructuredTool(
             name=tool.name,
             description=tool.description,

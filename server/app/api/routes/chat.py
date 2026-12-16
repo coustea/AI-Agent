@@ -8,8 +8,9 @@ from fastapi import APIRouter, File, Form, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
-from app.api.deps import CurrentUser, DbSession, EventRunDep, RunServiceDep
+from app.api.deps import CurrentUser, DbSession, EventRunDep, RunServiceDep, SettingsDep
 from app.api.response import fail, ok
+from app.repositories.chat import AttachmentNotFoundError
 from app.schemas.chat import (
     AttachmentLookupReq,
     CreateConversationReq,
@@ -26,13 +27,13 @@ router = APIRouter()
 async def create_conversation(
     identity: CurrentUser,
     session: DbSession,
-    runs: RunServiceDep,
+    cfg: SettingsDep,
     payload: CreateConversationReq | None = None,
 ) -> JSONResponse:
     """创建新对话会话。"""
     title = payload.title if payload is not None else ""
     conversation = await chat_service.create_conversation(
-        session, identity.user_id, title, cfg=runs.cfg,
+        session, identity.user_id, title, cfg=cfg,
     )
     return ok(conversation)
 
@@ -41,12 +42,12 @@ async def create_conversation(
 async def list_conversations(
     identity: CurrentUser,
     session: DbSession,
-    runs: RunServiceDep,
+    cfg: SettingsDep,
     limit: int = Query(default=50, ge=1, le=200),
 ) -> JSONResponse:
     """查询当前登录用户的会话列表。"""
     items = await chat_service.list_conversations(
-        session, identity.user_id, limit, cfg=runs.cfg,
+        session, identity.user_id, limit, cfg=cfg,
     )
     return ok(items)
 
@@ -59,10 +60,7 @@ async def rename_conversation(
     session: DbSession,
 ) -> JSONResponse:
     """校验归属后修改会话标题。"""
-    try:
-        await chat_service.rename_conversation(session, conversation_id, identity.user_id, payload.title)
-    except ValueError as exc:
-        return fail(400, str(exc))
+    await chat_service.rename_conversation(session, conversation_id, identity.user_id, payload.title)
     return ok({"ok": True})
 
 
@@ -153,7 +151,7 @@ async def lookup_attachment(
     payload: AttachmentLookupReq,
     identity: CurrentUser,
     session: DbSession,
-    runs: RunServiceDep,
+    cfg: SettingsDep,
 ) -> JSONResponse:
     """校验会话归属后查询可复用附件，未命中时明确返回 null。"""
     attachment = await attachments_service.lookup_attachment(
@@ -162,7 +160,7 @@ async def lookup_attachment(
         conversation_id=payload.conversation_id,
         sha256=payload.sha256,
         size=payload.size,
-        cfg=runs.cfg,
+        cfg=cfg,
     )
     return ok({"attachment": attachment})
 
@@ -171,14 +169,14 @@ async def lookup_attachment(
 async def upload_attachment(
     identity: CurrentUser,
     session: DbSession,
-    runs: RunServiceDep,
+    cfg: SettingsDep,
     conversation_id: str = Form(...),
     sha256: str = Form(...),
     file: UploadFile = File(...),
 ) -> JSONResponse:
     """上传文档或图片附件到指定会话工作区。"""
     # 多读取一个字节即可识别超限附件，无需先把任意大小的上传文件全部读入内存。
-    data = await file.read(runs.cfg.chat.max_attachment_bytes + 1)
+    data = await file.read(cfg.chat.max_attachment_bytes + 1)
     attachment = await attachments_service.upload_attachment(
         session,
         user_id=identity.user_id,
@@ -186,7 +184,7 @@ async def upload_attachment(
         filename=file.filename or "attachment",
         data=data,
         sha256=sha256,
-        cfg=runs.cfg,
+        cfg=cfg,
     )
     return ok(attachment)
 
@@ -196,7 +194,7 @@ async def download_attachment(
     attachment_id: str,
     identity: CurrentUser,
     session: DbSession,
-    runs: RunServiceDep,
+    cfg: SettingsDep,
 ) -> FileResponse | JSONResponse:
     """校验归属后下载或预览原始附件文件。"""
     try:
@@ -205,9 +203,9 @@ async def download_attachment(
             session,
             user_id=identity.user_id,
             attachment_id=attachment_id,
-            cfg=runs.cfg,
+            cfg=cfg,
         )
-    except attachments_service.AttachmentNotFoundError:
+    except AttachmentNotFoundError:
         return fail(404, "附件不存在")
     except FileNotFoundError:
         return fail(404, "附件文件已丢失")
@@ -226,14 +224,14 @@ async def list_outputs(
     conversation_id: str,
     identity: CurrentUser,
     session: DbSession,
-    runs: RunServiceDep,
+    cfg: SettingsDep,
 ) -> JSONResponse:
     """读取当前会话 output 目录内的产物列表。"""
     return ok(await chat_service.list_outputs(
         session,
         user_id=identity.user_id,
         conversation_id=conversation_id,
-        cfg=runs.cfg,
+        cfg=cfg,
     ))
 
 
@@ -243,7 +241,7 @@ async def output_content(
     file_path: str,
     identity: CurrentUser,
     session: DbSession,
-    runs: RunServiceDep,
+    cfg: SettingsDep,
 ) -> FileResponse | JSONResponse:
     """鉴权后按路径传输 output 成品，复用 FileResponse 的 MIME、Range 和下载支持。"""
     try:
@@ -252,7 +250,7 @@ async def output_content(
             user_id=identity.user_id,
             conversation_id=conversation_id,
             file_path=file_path,
-            cfg=runs.cfg,
+            cfg=cfg,
         )
     except FileNotFoundError:
         return fail(404, "产物不存在或文件已丢失")

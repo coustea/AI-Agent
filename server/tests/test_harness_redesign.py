@@ -22,9 +22,6 @@ from app.agent.harness.context.images import (
     CONTENT_FULL,
     TURN_ATTACHMENT_STATE,
     TurnAttachmentState,
-    encode_model_messages,
-    image_block,
-    materialize_model_text,
 )
 from app.agent.harness.context.tokens import (
     IMAGE_CAPTION_FLAG,
@@ -33,15 +30,11 @@ from app.agent.harness.context.tokens import (
     estimate_message_tokens,
 )
 from app.agent.harness.middleware.context import ToolHistoryMiddleware
+from app.agent.harness.middleware.filesystem import FileMutationMiddleware
 from app.agent.harness.middleware.media import ToolMediaMiddleware, store_tool_media
-from app.agent.harness.middleware.model_input import (
-    ContextInputMiddleware,
-    ModelInputMiddleware,
-    ModelResponseMiddleware,
-)
+from app.agent.harness.middleware.response import ModelResponseMiddleware
 from app.agent.harness.middleware.summary import _fit_summary_text, build_summary_middleware
 from app.agent.harness.middleware.tool_guard import (
-    FileMutationMiddleware,
     ShellGuardMiddleware,
     check_command,
 )
@@ -176,54 +169,6 @@ async def test_shell_guard_handles_empty_quotes_and_mutation_lock_survives_doubl
     assert write_finished
 
 
-async def test_allow_images_false_never_mutates_persisted_graph_state(tmp_path: Path) -> None:
-    """allow_images=False 仅在模型请求副本中降级图片，绝不覆写持久 state['messages']；工具清理仍正常持久。"""
-    img_path = tmp_path / "attachments" / "demo.png"
-    img_path.parent.mkdir(parents=True, exist_ok=True)
-    img_path.write_bytes(_png_bytes())
-    ref = {
-        "attachment_id": "att-1",
-        "filename": "demo.png",
-        "kind": "image",
-        "mime": "image/png",
-        "stored": "attachments/demo.png",
-    }
-    captured_reqs: list[list[BaseMessage]] = []
-
-    class _InspectModel(_BoundFakeModel):
-        """记录实际发往模型的请求消息。"""
-
-        def _generate(self, messages: list[BaseMessage], *args: Any, **kwargs: Any) -> Any:
-            """保存每轮收到的消息列表。"""
-            captured_reqs.append(list(messages))
-            return super()._generate(messages, *args, **kwargs)
-
-    model = _InspectModel(messages=iter([AIMessage(content="收到")]))
-    graph = create_agent(
-        model=model,
-        middleware=[
-            ContextInputMiddleware(allow_images=False, source_id="src"),
-            ToolHistoryMiddleware(trigger=1, clear_at_least=1, keep=0),
-            ModelInputMiddleware("tutor", workspace_backend(tmp_path)),
-            ModelResponseMiddleware(source_id="src"),
-        ],
-    )
-    state = await graph.ainvoke({
-        "messages": [
-            HumanMessage(id="u1", content=[{"type": "text", "text": "看图"}, image_block(ref)]),
-            AIMessage(id="a1", content="", tool_calls=[{"id": "tc1", "name": "read_file", "args": {"file_path": "/x"}}]),
-            ToolMessage(id="t1", content="冗长工具输出" * 80, tool_call_id="tc1", name="read_file"),
-        ]
-    })
-    # 持久图状态中：原始用户图片块必须保持原样未被降级覆盖，而工具回执已通过 ToolHistoryMiddleware 清理。
-    persisted_user = state["messages"][0]
-    assert isinstance(persisted_user.content, list)
-    assert persisted_user.content[1]["type"] == "image"
-    assert state["messages"][2].content == "[cleared]"
-    # 模型实际收到的请求副本中：图片已被降级为文本引用。
-    sent_user = next(m for m in captured_reqs[0] if isinstance(m, HumanMessage))
-    assert isinstance(sent_user.content, list)
-    assert all(isinstance(b, dict) and b.get("type") != "image" for b in sent_user.content)
 
 
 async def test_model_response_emits_pre_strip_reasoning_and_post_strip_text(
@@ -296,7 +241,7 @@ async def test_overflow_summarization_preserves_current_doc_and_caps_summary_inp
             context=replace(
                 settings.agent.context,
                 context_window=4096,
-                summary_target_ratio=0.2,
+                summary_trigger_ratio=0.80,
             ),
         ),
     )
@@ -328,59 +273,6 @@ async def test_overflow_summarization_preserves_current_doc_and_caps_summary_inp
     assert "头部背景" in fitted and "尾部最新进展" in fitted
 
 
-async def test_turn_attachment_cache_avoids_repeated_resolve_and_tokens_sig_is_accurate(
-    tmp_path: Path,
-) -> None:
-    """同一轮次多次 materialize/encode 仅解析一次附件；tokens 指纹感知等长变更并排除图片身份标签。"""
-    img_path = tmp_path / "attachments" / "a.png"
-    img_path.parent.mkdir(parents=True, exist_ok=True)
-    img_path.write_bytes(_png_bytes())
-    ref = {
-        "attachment_id": "att-cache-1",
-        "filename": "a.png",
-        "kind": "image",
-        "mime": "image/png",
-        "stored": "attachments/a.png",
-    }
-    resolve_calls = 0
-
-    async def resolver(key: str) -> str | None:
-        """计数异步解析次数。"""
-        nonlocal resolve_calls
-        resolve_calls += 1
-        return "att-cache-1" if key in {"att-cache-1", "attachments/a.png"} else None
-
-    state = TurnAttachmentState()
-    token = TURN_ATTACHMENT_STATE.set(state)
-    try:
-        msgs: list[BaseMessage] = [HumanMessage(content=[{"type": "text", "text": "看图"}, image_block(ref)])]
-        step1 = await materialize_model_text(msgs, resolve_attachment=resolver)
-        step2 = await materialize_model_text(step1, resolve_attachment=resolver)
-        encoded = await encode_model_messages(
-            step2, workspace_backend(tmp_path), agent_name="tutor",
-            resolve_attachment=resolver, materialize=False,
-        )
-        assert step2 is step1
-        assert resolve_calls == 1
-        assert "att-cache-1" in state.accessed_for("tutor:root")
-        assert encoded is not step2
-    finally:
-        TURN_ATTACHMENT_STATE.reset(token)
-
-    # tokens 指纹：等长 ASCII -> 中文变更必须重新估算；IMAGE_CAPTION_FLAG 不计入 details["attachments"]；缺 text 键不报错。
-    msg = HumanMessage(content="abcd")
-    ascii_tokens, _ = estimate_message_tokens(msg)
-    msg.content = "中文字符"
-    cjk_tokens, _ = estimate_message_tokens(msg)
-    assert cjk_tokens > ascii_tokens
-
-    caption_msg = HumanMessage(content=[
-        {"type": "text", "text": "[已读图片 | attachment_id=att-1]", "extras": {"attachment_id": "att-1", IMAGE_CAPTION_FLAG: True}},
-        {"type": "text"},
-    ])
-    details: dict[str, int] = {}
-    estimate_context([caption_msg], details=details)
-    assert details.get("attachments", 0) == 0
 
 
 async def test_shell_backend_bounded_output_and_subagent_prompt_and_http_contracts(

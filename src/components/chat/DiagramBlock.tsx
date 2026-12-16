@@ -1,52 +1,47 @@
-import { useEffect, useId, useMemo, useState, type ReactNode } from "react";
-import { createMermaidPlugin } from "@streamdown/mermaid";
-import { Code2, Download, Eye, Maximize2, RotateCcw } from "lucide-react";
+import { lazy, Suspense, useEffect, useId, useMemo, useState } from "react";
+import { Download, RotateCcw, X } from "lucide-react";
 import type { CustomRendererProps } from "streamdown";
-import Lightbox, { type SlideImage } from "yet-another-react-lightbox";
-import DownloadPlugin from "yet-another-react-lightbox/plugins/download";
-import Fullscreen from "yet-another-react-lightbox/plugins/fullscreen";
-import Zoom from "yet-another-react-lightbox/plugins/zoom";
 
-import { CopyButton } from "@/components/chat/CopyButton";
+import type { DiagramLightboxProps } from "@/components/chat/DiagramLightbox";
+import { HtmlSandboxFrame } from "@/components/chat/HtmlSandboxFrame";
+import {
+  HighlightedCodeView,
+  VisualBlockFrame,
+  type VisualBlockMode,
+} from "@/components/chat/VisualBlockFrame";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useDocumentDarkMode } from "@/hooks/useTheme";
-import { triggerFileDownload } from "@/lib/files";
-import { cn } from "@/lib/utils";
+import { downloadBlobContent, triggerFileDownload } from "@/lib/files";
+import { buildDownloadableHtmlDocument, isVisualHtml } from "@/lib/htmlDiagram";
 
-const mermaidPlugin = createMermaidPlugin();
-const LIGHTBOX_PLUGINS = [Zoom, Fullscreen, DownloadPlugin];
-const LIGHTBOX_RENDER = { buttonPrev: () => null, buttonNext: () => null };
+const LazyDiagramLightbox = lazy(() => import("@/components/chat/DiagramLightbox"));
 
-interface DiagramLightboxProps {
-  open: boolean;
-  onClose: () => void;
-  src: string;
-  alt: string;
-  download?: SlideImage["download"];
-  imageClassName?: string;
+type MermaidPlugin = ReturnType<typeof import("@streamdown/mermaid").createMermaidPlugin>;
+let mermaidPluginPromise: Promise<MermaidPlugin> | null = null;
+
+/** 仅在消息真正出现 Mermaid 图块时才动态加载 Mermaid 渲染引擎，显著缩减首屏包体积。 */
+function loadMermaidPlugin(): Promise<MermaidPlugin> {
+  if (!mermaidPluginPromise) {
+    mermaidPluginPromise = import("@streamdown/mermaid").then((mod) => mod.createMermaidPlugin());
+  }
+  return mermaidPluginPromise;
 }
 
-export function DiagramLightbox({
-  open,
-  onClose,
-  src,
-  alt,
-  download,
-  imageClassName,
-}: DiagramLightboxProps) {
+export function DiagramLightbox(props: DiagramLightboxProps) {
+  if (!props.open) return null;
   return (
-    <Lightbox
-      open={open}
-      close={onClose}
-      slides={[{ src, alt, download }]}
-      plugins={LIGHTBOX_PLUGINS}
-      carousel={{
-        finite: true,
-        ...(imageClassName ? { imageProps: { className: imageClassName } } : {}),
-      }}
-      render={LIGHTBOX_RENDER}
-      zoom={{ maxZoomPixelRatio: 5, scrollToZoom: true }}
-    />
+    <Suspense fallback={null}>
+      <LazyDiagramLightbox {...props} />
+    </Suspense>
   );
 }
 
@@ -123,83 +118,131 @@ function serializeSvgMarkup(rawSvg: string): string {
   return el ? new XMLSerializer().serializeToString(el) : rawSvg;
 }
 
-interface DiagramToolbarProps {
-  code: string;
-  showSource: boolean;
-  onToggleSource: () => void;
-  sourceAriaLabel: string;
-  copyLabel: string;
-  blobUrl: string | null;
-  onFullscreen: () => void;
-  extraAction?: ReactNode;
-  className?: string;
-}
+/**
+ * 标准 ` ```html ` 代码块渲染器：
+ * - 含样式/完整文档/矢量/画布标签的 HTML 默认进入「预览」态，安全沙箱内联渲染；
+ * - 纯标签教学小片段默认进入「代码」态（Shiki 语法高亮），右上角仍支持一键切换「预览」。
+ */
+export function HtmlDiagramBlock({ code, isIncomplete }: CustomRendererProps) {
+  const isDark = useDocumentDarkMode();
+  const visual = useMemo(() => isVisualHtml(code), [code]);
+  const [userMode, setUserMode] = useState<VisualBlockMode | null>(null);
+  const [fullscreenOpen, setFullscreenOpen] = useState(false);
+  const [fullscreenMode, setFullscreenMode] = useState<VisualBlockMode>("preview");
 
-function DiagramToolbar({
-  code,
-  showSource,
-  onToggleSource,
-  sourceAriaLabel,
-  copyLabel,
-  blobUrl,
-  onFullscreen,
-  extraAction,
-  className,
-}: DiagramToolbarProps) {
+  const mode: VisualBlockMode = userMode ?? (visual ? "preview" : "code");
+  const trimmed = code.trim();
+  const canRenderPreview = !isIncomplete && trimmed.length > 0;
+
+  const handleDownloadHtml = () => {
+    if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
+    downloadBlobContent(buildDownloadableHtmlDocument(code, isDark), "diagram.html", "text/html;charset=utf-8");
+  };
+
   return (
-    <div
-      className={cn(
-        "absolute z-10 flex items-center gap-0.5 rounded-lg bg-background/85 px-1 py-0.5 text-xs text-muted-foreground shadow-xs backdrop-blur-xs",
-        className,
-      )}
-    >
-      <button
-        type="button"
-        onClick={onToggleSource}
-        aria-label={sourceAriaLabel}
-        title={showSource ? "查看图解" : "查看源码"}
-        className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11.5px] transition-colors hover:bg-muted hover:text-foreground"
+    <>
+      <VisualBlockFrame
+        label={visual ? "HTML 图解" : "HTML"}
+        ariaLabel="HTML 图解"
+        code={code}
+        highlightLanguage="html"
+        mode={mode}
+        onModeChange={setUserMode}
+        isIncomplete={isIncomplete}
+        statusText={isIncomplete && visual ? "正在构建交互式图解…" : undefined}
+        copyLabel="复制 HTML 源码"
+        onDownload={handleDownloadHtml}
+        downloadLabel="下载 HTML 文件"
+        downloadTitle="下载 .html"
+        downloadDisabled={!canRenderPreview}
+        onFullscreen={() => {
+          setFullscreenMode("preview");
+          setFullscreenOpen(true);
+        }}
+        fullscreenDisabled={!canRenderPreview}
       >
-        {showSource ? (
-          <>
-            <Eye className="size-3.5" aria-hidden="true" />
-            <span>视图</span>
-          </>
+        {isIncomplete ? (
+          <div className="p-4">
+            <Skeleton className="h-48 w-full rounded-lg" />
+          </div>
         ) : (
-          <>
-            <Code2 className="size-3.5" aria-hidden="true" />
-            <span>源码</span>
-          </>
+          <HtmlSandboxFrame
+            code={code}
+            title="HTML 图解预览"
+            strictCsp
+            autoHeight
+            onSwitchToCode={() => setUserMode("code")}
+          />
         )}
-      </button>
-      <CopyButton text={code} label={copyLabel} iconOnly />
-      <button
-        type="button"
-        disabled={!blobUrl}
-        onClick={() => blobUrl && triggerFileDownload(blobUrl, "diagram.svg")}
-        aria-label="下载 SVG 文件"
-        title="下载 .svg"
-        className="inline-flex size-7 items-center justify-center rounded-md transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
-      >
-        <Download className="size-3.5" aria-hidden="true" />
-      </button>
-      {extraAction}
-      <button
-        type="button"
-        disabled={!blobUrl}
-        onClick={onFullscreen}
-        aria-label="全屏缩放查看图解"
-        title="全屏查看"
-        className="inline-flex size-7 items-center justify-center rounded-md transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
-      >
-        <Maximize2 className="size-3.5" aria-hidden="true" />
-      </button>
-    </div>
+      </VisualBlockFrame>
+
+      {fullscreenOpen && canRenderPreview && (
+        <Dialog open={fullscreenOpen} onOpenChange={setFullscreenOpen}>
+          <DialogContent
+            showCloseButton={false}
+            className="flex h-[88dvh] w-full max-w-[min(94vw,1180px)] flex-col gap-0 overflow-hidden p-0"
+          >
+            <DialogHeader className="flex shrink-0 flex-row items-center justify-between gap-3 border-b border-border/70 px-4 py-3">
+              <DialogTitle className="truncate text-sm font-semibold">HTML 交互图解</DialogTitle>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Tabs
+                  value={fullscreenMode}
+                  onValueChange={(v) => setFullscreenMode(v as VisualBlockMode)}
+                >
+                  <TabsList className="h-8">
+                    <TabsTrigger value="preview" className="h-6 px-2.5 text-xs">
+                      预览
+                    </TabsTrigger>
+                    <TabsTrigger value="code" className="h-6 px-2.5 text-xs">
+                      代码
+                    </TabsTrigger>
+                  </TabsList>
+                </Tabs>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={handleDownloadHtml}
+                  className="h-8 gap-1.5 text-xs"
+                >
+                  <Download className="size-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">下载 .html</span>
+                </Button>
+                <DialogClose
+                  aria-label="关闭全屏预览"
+                  className="flex size-8 items-center justify-center rounded-lg border border-transparent text-muted-foreground transition-colors hover:border-border hover:bg-muted hover:text-foreground"
+                >
+                  <X className="size-4" aria-hidden="true" />
+                </DialogClose>
+              </div>
+            </DialogHeader>
+
+            <div className="min-h-0 flex-1 overflow-hidden bg-background">
+              {fullscreenMode === "code" ? (
+                <HighlightedCodeView
+                  code={code}
+                  language="html"
+                  className="h-full max-h-none p-5"
+                />
+              ) : (
+                <HtmlSandboxFrame
+                  code={code}
+                  title="HTML 交互图解全屏预览"
+                  strictCsp
+                  autoHeight={false}
+                  onSwitchToCode={() => setFullscreenMode("code")}
+                />
+              )}
+            </div>
+          </DialogContent>
+        </Dialog>
+      )}
+    </>
   );
 }
 
 export function SvgDiagramBlock({ code, isIncomplete }: CustomRendererProps) {
-  const [showSource, setShowSource] = useState(false);
+  const [userMode, setUserMode] = useState<VisualBlockMode | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
 
@@ -207,6 +250,7 @@ export function SvgDiagramBlock({ code, isIncomplete }: CustomRendererProps) {
   const validSvg = !isIncomplete && /<svg[\s>]/i.test(trimmed) && /<\/svg>/i.test(trimmed);
   const dims = useMemo(() => parseSvgDimensions(code), [code]);
   const aspectStyle = dims ? { aspectRatio: `${dims.width} / ${dims.height}` } : undefined;
+  const mode: VisualBlockMode = !isIncomplete && !validSvg ? "code" : (userMode ?? "preview");
 
   useEffect(() => {
     if (!validSvg || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
@@ -218,70 +262,53 @@ export function SvgDiagramBlock({ code, isIncomplete }: CustomRendererProps) {
     return () => URL.revokeObjectURL(url);
   }, [code, validSvg]);
 
-  if (isIncomplete) {
-    return (
-      <figure aria-label="SVG 图解" className="my-4 rounded-xl bg-sidebar/55 p-4">
-        <div className="mb-3 flex items-center justify-between text-xs text-muted-foreground">
-          <span>正在绘制矢量图解…</span>
-        </div>
-        <Skeleton style={aspectStyle} className="max-h-[min(65vh,34rem)] min-h-40 w-full rounded-lg" />
-      </figure>
-    );
-  }
-
-  if (!validSvg) {
-    return (
-      <figure aria-label="SVG 图解源码" className="my-4 rounded-xl bg-sidebar/55 p-3.5">
-        <div className="mb-2 flex items-center justify-between text-xs text-muted-foreground">
-          <span>SVG 源码（未检测到完整图形节点）</span>
-          <CopyButton text={code} label="复制源码" iconOnly />
-        </div>
-        <pre className="max-h-80 overflow-auto font-mono text-[12px] leading-relaxed text-foreground/90 thin-scrollbar">
-          <code>{code}</code>
-        </pre>
-      </figure>
-    );
-  }
-
   return (
-    <figure
-      aria-label="SVG 图解"
-      className="group/diagram relative my-4 rounded-xl bg-transparent px-2 pt-9 pb-3 dark:bg-[#FAF8F4]/95 dark:px-4 dark:pt-10 dark:pb-4"
-    >
-      <DiagramToolbar
+    <>
+      <VisualBlockFrame
+        label="SVG"
+        ariaLabel="SVG 图解"
         code={code}
-        showSource={showSource}
-        onToggleSource={() => setShowSource((v) => !v)}
-        sourceAriaLabel={showSource ? "查看渲染图解" : "查看 SVG 源码"}
+        highlightLanguage="xml"
+        mode={mode}
+        onModeChange={setUserMode}
+        isIncomplete={isIncomplete}
+        statusText={
+          isIncomplete
+            ? "正在绘制矢量图解…"
+            : !validSvg
+              ? "未检测到完整图形节点"
+              : undefined
+        }
+        previewDisabled={!isIncomplete && !validSvg}
         copyLabel="复制 SVG 源码"
-        blobUrl={blobUrl}
+        onDownload={() => blobUrl && triggerFileDownload(blobUrl, "diagram.svg")}
+        downloadLabel="下载 SVG 文件"
+        downloadTitle="下载 .svg"
+        downloadDisabled={!blobUrl}
         onFullscreen={() => setLightboxOpen(true)}
-        className="top-2 right-2 bg-background/90 dark:bg-card/90"
-      />
-
-      {showSource ? (
-        <pre className="max-h-96 overflow-auto rounded-lg bg-sidebar/70 p-3.5 font-mono text-[12px] leading-relaxed text-foreground/90 thin-scrollbar">
-          <code>{code}</code>
-        </pre>
-      ) : blobUrl ? (
-        <button
-          type="button"
-          onClick={() => setLightboxOpen(true)}
-          aria-label="点击放大查看 SVG 图解"
-          className="mx-auto block w-full cursor-zoom-in rounded-lg text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
-        >
-          <img
-            src={blobUrl}
-            alt="矢量图解"
-            width={dims?.width}
-            height={dims?.height}
-            style={aspectStyle}
-            className="mx-auto max-h-[min(65vh,34rem)] w-auto max-w-full object-contain"
-          />
-        </button>
-      ) : (
-        <Skeleton style={aspectStyle} className="max-h-[min(65vh,34rem)] min-h-40 w-full rounded-lg" />
-      )}
+        fullscreenDisabled={!blobUrl}
+        bodyClassName="bg-transparent p-4 dark:bg-[#FAF8F4]/95"
+      >
+        {!isIncomplete && blobUrl ? (
+          <button
+            type="button"
+            onClick={() => setLightboxOpen(true)}
+            aria-label="点击放大查看 SVG 图解"
+            className="mx-auto block w-full cursor-zoom-in rounded-lg text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+          >
+            <img
+              src={blobUrl}
+              alt="矢量图解"
+              width={dims?.width}
+              height={dims?.height}
+              style={aspectStyle}
+              className="mx-auto max-h-[min(65vh,34rem)] w-auto max-w-full object-contain"
+            />
+          </button>
+        ) : (
+          <Skeleton style={aspectStyle} className="max-h-[min(65vh,34rem)] min-h-40 w-full rounded-lg" />
+        )}
+      </VisualBlockFrame>
 
       {lightboxOpen && blobUrl && (
         <DiagramLightbox
@@ -293,7 +320,7 @@ export function SvgDiagramBlock({ code, isIncomplete }: CustomRendererProps) {
           imageClassName="diagram-light-surface rounded-lg p-4"
         />
       )}
-    </figure>
+    </>
   );
 }
 
@@ -309,30 +336,32 @@ export function MermaidDiagramBlock({
   const [svgMarkup, setSvgMarkup] = useState("");
   const [renderError, setRenderError] = useState<string | null>(null);
   const [retryToken, setRetryToken] = useState(0);
-  const [showSource, setShowSource] = useState(false);
+  const [mode, setMode] = useState<VisualBlockMode>("preview");
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
 
   const trimmed = code.trim();
   const mermaidConfig = useMemo(() => buildMermaidConfig(isDark), [isDark]);
 
-  // 流式未闭合时不触发 mermaid.render()，避免反复往 body 挂载离屏节点造成视口闪烁
+  // 流式未闭合时不触发 mermaid.render()，避免反复往 body 挂载离屏节点造成视口闪烁。
   useEffect(() => {
     if (isIncomplete || !trimmed) return;
 
     let cancelled = false;
     const renderId = `mmd-${safeUid}-${retryToken}`;
-    const instance = mermaidPlugin.getMermaid(mermaidConfig);
 
     setRenderError(null);
 
-    void instance
-      .render(renderId, trimmed)
+    void loadMermaidPlugin()
+      .then((plugin) => plugin.getMermaid(mermaidConfig).render(renderId, trimmed))
       .then(({ svg }) => {
         if (!cancelled) setSvgMarkup(svg);
       })
       .catch((err: unknown) => {
-        if (!cancelled) setRenderError(err instanceof Error ? err.message : "Mermaid 图表渲染失败");
+        if (!cancelled) {
+          setSvgMarkup("");
+          setRenderError(err instanceof Error ? err.message : "Mermaid 图表渲染失败");
+        }
       })
       .finally(() => {
         if (typeof document !== "undefined") {
@@ -361,128 +390,110 @@ export function MermaidDiagramBlock({
 
   const handleDownloadMmd = () => {
     if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
-    const url = URL.createObjectURL(new Blob([code], { type: "text/plain;charset=utf-8" }));
-    triggerFileDownload(url, "diagram.mmd");
-    URL.revokeObjectURL(url);
+    downloadBlobContent(code, "diagram.mmd", "text/plain;charset=utf-8");
   };
 
-  if (isIncomplete) {
-    return (
-      <figure aria-label="Mermaid 图解" className="my-4 rounded-xl bg-sidebar/55 p-4">
-        <div className="mb-3 flex items-center justify-between text-xs text-muted-foreground">
-          <span>正在绘制矢量图解…</span>
-          <button
-            type="button"
-            onClick={() => setShowSource((v) => !v)}
-            className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-          >
-            <Code2 className="size-3.5" aria-hidden="true" />
-            <span>{showSource ? "占位" : "源码"}</span>
-          </button>
-        </div>
-        {showSource ? (
-          <pre className="max-h-72 overflow-auto font-mono text-[12px] leading-relaxed text-foreground/90 thin-scrollbar">
-            <code>{code}</code>
-          </pre>
-        ) : (
-          <Skeleton className="h-44 w-full rounded-lg" />
-        )}
-      </figure>
-    );
-  }
-
-  if (renderError && !svgMarkup) {
-    return (
-      <div className="my-4 space-y-2 rounded-xl border border-destructive/35 bg-destructive-subtle p-3.5 text-xs text-destructive">
-        <div className="flex items-center justify-between gap-2">
-          <span className="font-medium">Mermaid 图表渲染失败：{renderError}</span>
+  const previewBody = !isIncomplete && renderError && !svgMarkup ? (
+    <div className="space-y-2 rounded-lg border border-destructive/35 bg-destructive-subtle p-3.5 text-xs text-destructive">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-medium">Mermaid 图表渲染失败：{renderError}</span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {!embedded && (
+            <button
+              type="button"
+              onClick={() => setMode("code")}
+              className="inline-flex h-6 items-center rounded-md border border-destructive/35 bg-background px-2 text-[11px] text-foreground hover:bg-muted"
+            >
+              查看代码
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setRetryToken((n) => n + 1)}
-            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-destructive/35 bg-background px-2 text-[11px] text-foreground hover:bg-muted"
+            className="inline-flex h-6 items-center gap-1 rounded-md border border-destructive/35 bg-background px-2 text-[11px] text-foreground hover:bg-muted"
           >
             <RotateCcw className="size-3" aria-hidden="true" />
             <span>重试</span>
           </button>
         </div>
-        <details className="text-foreground/80">
-          <summary className="cursor-pointer select-none text-[11px] text-muted-foreground">
-            查看原始定义
-          </summary>
-          <pre className="mt-1.5 max-h-48 overflow-auto rounded-md bg-background/85 p-2.5 font-mono text-[11px] thin-scrollbar">
-            <code>{code}</code>
-          </pre>
-        </details>
       </div>
+    </div>
+  ) : !isIncomplete && svgMarkup ? (
+    <button
+      type="button"
+      disabled={!blobUrl}
+      onClick={() => blobUrl && setLightboxOpen(true)}
+      aria-label="点击放大查看 Mermaid 图解"
+      className="mx-auto block w-full cursor-zoom-in rounded-lg text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+    >
+      <div
+        style={aspectRatio ? { aspectRatio } : undefined}
+        className="mx-auto flex w-full items-center justify-center overflow-x-auto thin-scrollbar [&_svg]:mx-auto [&_svg]:h-auto [&_svg]:max-h-[min(70vh,38rem)] [&_svg]:w-auto [&_svg]:max-w-full"
+        dangerouslySetInnerHTML={{ __html: svgMarkup }}
+      />
+    </button>
+  ) : (
+    <Skeleton className="h-44 w-full rounded-lg" />
+  );
+
+  const lightbox = lightboxOpen && blobUrl ? (
+    <DiagramLightbox
+      open={lightboxOpen}
+      onClose={() => setLightboxOpen(false)}
+      src={blobUrl}
+      alt="Mermaid 图解"
+      download={{ url: blobUrl, filename: "diagram.svg" }}
+      imageClassName="rounded-lg bg-card p-4"
+    />
+  ) : null;
+
+  if (embedded) {
+    return (
+      <figure
+        aria-label="Mermaid 图解"
+        className="flex h-full min-h-0 flex-col justify-center overflow-auto overscroll-contain bg-background px-6 py-8 thin-scrollbar"
+      >
+        {previewBody}
+        {lightbox}
+      </figure>
     );
   }
 
   return (
-    <figure
-      aria-label="Mermaid 图解"
-      className={cn(
-        "group/diagram relative",
-        embedded
-          ? "flex h-full min-h-0 flex-col justify-center overflow-auto overscroll-contain bg-background px-6 py-8 thin-scrollbar"
-          : "my-4 rounded-xl bg-card/75 px-4 pt-10 pb-5 dark:bg-card/85",
-      )}
-    >
-      {!embedded && (
-        <DiagramToolbar
-          code={code}
-          showSource={showSource}
-          onToggleSource={() => setShowSource((v) => !v)}
-          sourceAriaLabel={showSource ? "查看渲染图解" : "查看 Mermaid 源码"}
-          copyLabel="复制 Mermaid 源码"
-          blobUrl={blobUrl}
-          onFullscreen={() => setLightboxOpen(true)}
-          className="top-2.5 right-3"
-          extraAction={
-            <button
-              type="button"
-              onClick={handleDownloadMmd}
-              aria-label="下载 .mmd 源码"
-              title="下载 .mmd"
-              className="inline-flex h-7 items-center rounded-md px-1.5 font-mono text-[10.5px] transition-colors hover:bg-muted hover:text-foreground"
-            >
-              .mmd
-            </button>
-          }
-        />
-      )}
+    <>
+      <VisualBlockFrame
+        label="Mermaid"
+        ariaLabel="Mermaid 图解"
+        code={code}
+        highlightLanguage="mermaid"
+        mode={mode}
+        onModeChange={setMode}
+        isIncomplete={isIncomplete}
+        statusText={isIncomplete ? "正在绘制矢量图解…" : undefined}
+        copyLabel="复制 Mermaid 源码"
+        onDownload={() => blobUrl && triggerFileDownload(blobUrl, "diagram.svg")}
+        downloadLabel="下载 SVG 文件"
+        downloadTitle="下载 .svg"
+        downloadDisabled={!blobUrl}
+        extraActions={
+          <button
+            type="button"
+            onClick={handleDownloadMmd}
+            aria-label="下载 .mmd 源码"
+            title="下载 .mmd"
+            className="inline-flex h-7 items-center rounded-md px-1.5 font-mono text-[10.5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            .mmd
+          </button>
+        }
+        onFullscreen={() => setLightboxOpen(true)}
+        fullscreenDisabled={!blobUrl}
+        bodyClassName="p-4"
+      >
+        {previewBody}
+      </VisualBlockFrame>
 
-      {showSource ? (
-        <pre className="max-h-96 overflow-auto rounded-lg bg-sidebar/70 p-3.5 font-mono text-[12px] leading-relaxed text-foreground/90 thin-scrollbar">
-          <code>{code}</code>
-        </pre>
-      ) : svgMarkup ? (
-        <button
-          type="button"
-          disabled={!blobUrl}
-          onClick={() => blobUrl && setLightboxOpen(true)}
-          aria-label="点击放大查看 Mermaid 图解"
-          className="mx-auto block w-full cursor-zoom-in rounded-lg text-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
-        >
-          <div
-            style={aspectRatio ? { aspectRatio } : undefined}
-            className="mx-auto flex w-full items-center justify-center overflow-x-auto thin-scrollbar [&_svg]:mx-auto [&_svg]:h-auto [&_svg]:max-h-[min(70vh,38rem)] [&_svg]:w-auto [&_svg]:max-w-full"
-            dangerouslySetInnerHTML={{ __html: svgMarkup }}
-          />
-        </button>
-      ) : (
-        <Skeleton className="h-44 w-full rounded-lg" />
-      )}
-
-      {lightboxOpen && blobUrl && (
-        <DiagramLightbox
-          open={lightboxOpen}
-          onClose={() => setLightboxOpen(false)}
-          src={blobUrl}
-          alt="Mermaid 图解"
-          download={{ url: blobUrl, filename: "diagram.svg" }}
-          imageClassName="rounded-lg bg-card p-4"
-        />
-      )}
-    </figure>
+      {lightbox}
+    </>
   );
 }

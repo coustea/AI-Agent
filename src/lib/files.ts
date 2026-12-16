@@ -1,16 +1,44 @@
-import { authHeaders, parseErrorResponse } from "@/lib/api";
+import { fetchAuthenticatedBlob } from "@/lib/api";
 
-export const ALLOWED_ATTACHMENT_EXTS = [
-  ".doc",
-  ".docx",
+/** 与后端 storage/files.py 完全对齐的非图片文档与代码扩展名白名单（供个人知识库与对话附件共用）。 */
+export const ALLOWED_DOCUMENT_EXTS = [
   ".pdf",
+  ".docx",
+  ".doc",
   ".md",
+  ".txt",
+  ".log",
+  ".csv",
+  ".json",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".ini",
+  ".xml",
+  ".py",
+  ".go",
+  ".js",
+  ".ts",
+  ".sql",
+] as const;
+
+/** 与后端 storage/files.py 对齐的图片附件扩展名白名单。 */
+const ALLOWED_IMAGE_EXTS = [
   ".png",
   ".jpg",
   ".jpeg",
   ".webp",
   ".gif",
 ] as const;
+
+/** 对话附件允许上传的全部扩展名（文档/代码 + 图片）。 */
+export const ALLOWED_ATTACHMENT_EXTS = [
+  ...ALLOWED_DOCUMENT_EXTS,
+  ...ALLOWED_IMAGE_EXTS,
+] as const;
+
+const ALLOWED_DOCUMENT_EXT_SET: ReadonlySet<string> = new Set(ALLOWED_DOCUMENT_EXTS);
+const ALLOWED_ATTACHMENT_EXT_SET: ReadonlySet<string> = new Set(ALLOWED_ATTACHMENT_EXTS);
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export const MAX_ATTACHMENTS_PER_MESSAGE = 5;
 
@@ -37,105 +65,47 @@ interface FileTypeSpec {
   label?: string;
 }
 
+function mapExts(exts: readonly string[], spec: FileTypeSpec): Record<string, FileTypeSpec> {
+  return Object.fromEntries(exts.map((ext) => [ext, spec]));
+}
+
 const FILE_TYPES: Record<string, FileTypeSpec> = {
   // 文档与表格
-  ".doc": { category: "document", preview: "office" },
-  ".docx": { category: "document", preview: "office" },
-  ".docm": { category: "document", preview: "office" },
-  ".dot": { category: "document", preview: "office" },
-  ".dotx": { category: "document", preview: "office" },
-  ".odt": { category: "document", preview: "office" },
-  ".rtf": { category: "document", preview: "office" },
+  ...mapExts(
+    [".doc", ".docx", ".docm", ".dot", ".dotx", ".odt", ".rtf", ".xls", ".xlsx", ".xlsm", ".xlsb", ".ods", ".csv", ".tsv"],
+    { category: "document", preview: "office" },
+  ),
   ".pdf": { category: "document", preview: "pdf" },
   ".md": { category: "document", preview: "markdown", label: "Markdown" },
-  ".txt": { category: "document", preview: "text" },
-  ".log": { category: "document", preview: "text" },
-  ".xls": { category: "document", preview: "office" },
-  ".xlsx": { category: "document", preview: "office" },
-  ".xlsm": { category: "document", preview: "office" },
-  ".xlsb": { category: "document", preview: "office" },
-  ".ods": { category: "document", preview: "office" },
-  ".csv": { category: "document", preview: "office" },
-  ".tsv": { category: "document", preview: "office" },
+  ...mapExts([".txt", ".log"], { category: "document", preview: "text" }),
   // 课件
-  ".ppt": { category: "slides", preview: "office" },
-  ".pot": { category: "slides", preview: "office" },
-  ".pptx": { category: "slides", preview: "office" },
-  ".pptm": { category: "slides", preview: "office" },
-  ".potx": { category: "slides", preview: "office" },
-  ".potm": { category: "slides", preview: "office" },
-  ".ppsx": { category: "slides", preview: "office" },
-  ".ppsm": { category: "slides", preview: "office" },
-  ".odp": { category: "slides", preview: "office" },
+  ...mapExts(
+    [".ppt", ".pot", ".pptx", ".pptm", ".potx", ".potm", ".ppsx", ".ppsm", ".odp"],
+    { category: "slides", preview: "office" },
+  ),
   // 图解
   ".excalidraw": { category: "diagram", preview: "code", label: "Excalidraw" },
-  ".mmd": { category: "diagram", preview: "mermaid", label: "Mermaid" },
-  ".mermaid": { category: "diagram", preview: "mermaid", label: "Mermaid" },
+  ...mapExts([".mmd", ".mermaid"], { category: "diagram", preview: "mermaid", label: "Mermaid" }),
   ".svg": { category: "diagram", preview: "svg" },
   // 音视频
-  ".mp4": { category: "video", preview: "video" },
-  ".webm": { category: "video", preview: "video" },
-  ".mov": { category: "video", preview: "video" },
-  ".m4v": { category: "video", preview: "video" },
-  ".mkv": { category: "video", preview: "video" },
-  ".avi": { category: "video", preview: "video" },
-  ".flv": { category: "video", preview: "video" },
-  ".mpeg": { category: "video", preview: "video" },
-  ".mpg": { category: "video", preview: "video" },
-  ".m2ts": { category: "video", preview: "video" },
-  ".mts": { category: "video", preview: "video" },
-  ".ogv": { category: "video", preview: "video" },
-  ".mp3": { category: "video", preview: "audio" },
-  ".wav": { category: "video", preview: "audio" },
-  ".m4a": { category: "video", preview: "audio" },
-  ".ogg": { category: "video", preview: "audio" },
-  ".flac": { category: "video", preview: "audio" },
-  ".aac": { category: "video", preview: "audio" },
-  ".opus": { category: "video", preview: "audio" },
+  ...mapExts(
+    [".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi", ".flv", ".mpeg", ".mpg", ".m2ts", ".mts", ".ogv"],
+    { category: "video", preview: "video" },
+  ),
+  ...mapExts([".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus"], { category: "video", preview: "audio" }),
   // 图片
-  ".png": { category: "image", preview: "image" },
-  ".jpg": { category: "image", preview: "image" },
-  ".jpeg": { category: "image", preview: "image" },
-  ".webp": { category: "image", preview: "image" },
-  ".gif": { category: "image", preview: "image" },
-  ".bmp": { category: "image", preview: "image" },
+  ...mapExts([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"], { category: "image", preview: "image" }),
   // 网页与代码
-  ".html": { category: "code", preview: "html" },
-  ".htm": { category: "code", preview: "html" },
-  ".css": { category: "code", preview: "code" },
-  ".scss": { category: "code", preview: "code" },
-  ".less": { category: "code", preview: "code" },
-  ".json": { category: "code", preview: "code" },
-  ".py": { category: "code", preview: "code" },
-  ".js": { category: "code", preview: "code" },
-  ".jsx": { category: "code", preview: "code" },
-  ".mjs": { category: "code", preview: "code" },
-  ".cjs": { category: "code", preview: "code" },
-  ".ts": { category: "code", preview: "code" },
-  ".tsx": { category: "code", preview: "code" },
-  ".go": { category: "code", preview: "code" },
-  ".java": { category: "code", preview: "code" },
-  ".kt": { category: "code", preview: "code" },
-  ".c": { category: "code", preview: "code" },
-  ".cpp": { category: "code", preview: "code" },
-  ".h": { category: "code", preview: "code" },
-  ".hpp": { category: "code", preview: "code" },
-  ".rs": { category: "code", preview: "code" },
-  ".rb": { category: "code", preview: "code" },
-  ".php": { category: "code", preview: "code" },
-  ".swift": { category: "code", preview: "code" },
-  ".vue": { category: "code", preview: "code" },
-  ".sh": { category: "code", preview: "code" },
-  ".bash": { category: "code", preview: "code" },
-  ".zsh": { category: "code", preview: "code" },
-  ".sql": { category: "code", preview: "code" },
-  ".yaml": { category: "code", preview: "code" },
-  ".yml": { category: "code", preview: "code" },
-  ".toml": { category: "code", preview: "code" },
-  ".xml": { category: "code", preview: "code" },
-  ".diff": { category: "code", preview: "code" },
-  ".ini": { category: "code", preview: "code" },
-  ".env": { category: "code", preview: "code" },
+  ...mapExts([".html", ".htm"], { category: "code", preview: "html" }),
+  ...mapExts(
+    [
+      ".css", ".scss", ".less", ".json", ".py", ".js", ".jsx", ".mjs", ".cjs",
+      ".ts", ".tsx", ".go", ".java", ".kt", ".c", ".cpp", ".h", ".hpp",
+      ".rs", ".rb", ".php", ".swift", ".vue", ".sh", ".bash", ".zsh",
+      ".sql", ".yaml", ".yml", ".toml", ".xml", ".diff", ".ini", ".env",
+    ],
+    { category: "code", preview: "code" },
+  ),
 };
 
 export function getExtension(filename: string): string {
@@ -162,56 +132,43 @@ export function previewModeOf(filename: string): PreviewMode {
   return FILE_TYPES[getExtension(filename)]?.preview ?? "none";
 }
 
-export function validateAttachmentFile(file: File): string | null {
+function validateUploadFile(
+  file: File,
+  allowedExts: ReadonlySet<string>,
+  unsupportedHint: string,
+  sizeLabel: string,
+): string | null {
   const ext = getExtension(file.name);
-  if (!ALLOWED_ATTACHMENT_EXTS.includes(ext as (typeof ALLOWED_ATTACHMENT_EXTS)[number])) {
-    return `仅支持 ${ALLOWED_ATTACHMENT_EXTS.join(" / ")} 格式`;
-  }
-  if (file.size <= 0) {
-    return "文件内容为空";
-  }
-  if (file.size > MAX_ATTACHMENT_BYTES) {
-    return "单个附件不能超过 10 MB";
-  }
+  if (!allowedExts.has(ext)) return unsupportedHint;
+  if (file.size <= 0) return "文件内容为空";
+  if (file.size > MAX_ATTACHMENT_BYTES) return `${sizeLabel}不能超过 10 MB`;
   return null;
+}
+
+/** 校验对话附件格式、非空与 10 MB 体积上限。 */
+export function validateAttachmentFile(file: File): string | null {
+  return validateUploadFile(
+    file,
+    ALLOWED_ATTACHMENT_EXT_SET,
+    "仅支持文档/代码（.pdf / .docx / .doc / .md / .txt / .py / .ts 等）及图片（.png / .jpg / .webp / .gif）",
+    "单个附件",
+  );
+}
+
+/** 校验个人知识库入库文档格式（不含图片）、非空与 10 MB 体积上限。 */
+export function validateKnowledgeFile(file: File): string | null {
+  return validateUploadFile(
+    file,
+    ALLOWED_DOCUMENT_EXT_SET,
+    "仅支持文档与代码格式（.pdf / .docx / .doc / .md / .txt / .py / .ts 等），不支持图片",
+    "单个文档",
+  );
 }
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-export function formatElapsed(ms?: number): string {
-  if (ms === undefined || ms < 0) return "";
-  if (ms < 1000) return `${ms} ms`;
-  return `${(ms / 1000).toFixed(1)} s`;
-}
-
-const INT_FMT = new Intl.NumberFormat("zh-CN");
-const SHORT_DATETIME_FMT = new Intl.DateTimeFormat("zh-CN", {
-  month: "2-digit",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-});
-const SHORT_TIME_FMT = new Intl.DateTimeFormat("zh-CN", {
-  hour: "2-digit",
-  minute: "2-digit",
-});
-
-export function formatInteger(value: number): string {
-  return INT_FMT.format(value);
-}
-
-export function formatShortDateTime(iso: string): string {
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? "" : SHORT_DATETIME_FMT.format(d);
-}
-
-export function formatShortTime(iso: string): string {
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? "" : SHORT_TIME_FMT.format(d);
 }
 
 export function triggerFileDownload(url: string, filename: string): void {
@@ -223,20 +180,10 @@ export function triggerFileDownload(url: string, filename: string): void {
   link.remove();
 }
 
-async function fetchAuthenticated(url: string, signal?: AbortSignal): Promise<Response> {
-  const res = await fetch(url, { headers: authHeaders(), signal });
-  if (!res.ok) {
-    throw await parseErrorResponse(res);
-  }
-  return res;
-}
-
-export async function fetchAuthenticatedBlob(url: string, signal?: AbortSignal): Promise<Blob> {
-  return (await fetchAuthenticated(url, signal)).blob();
-}
-
-export async function fetchAuthenticatedText(url: string, signal?: AbortSignal): Promise<string> {
-  return (await fetchAuthenticated(url, signal)).text();
+export function downloadBlobContent(content: string, filename: string, mime: string): void {
+  const objectUrl = URL.createObjectURL(new Blob([content], { type: mime }));
+  triggerFileDownload(objectUrl, filename);
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
 }
 
 export async function downloadAuthenticatedFile(url: string, filename: string): Promise<void> {

@@ -54,15 +54,9 @@ IMPLEMENTATION_PLAN.md
 server/.langgraph_api/
 server/data/
 server/doc/
-server/GEMINI.md
-server/mindmap.zip
-server/test_pdf_md.py
 
 # Worktrees
 .worktrees/
-
-# Remotion local fixtures
-video-render/fixtures/
 
 # Documentation
 docs/
@@ -80,7 +74,6 @@ openspec/
 # Server temporary files
 server/tmp/
 server/static/videos/
-server/ruvector.db
 
 # Python cache
 __pycache__/
@@ -91,11 +84,6 @@ __pycache__/
 *.db
 *.db-shm
 *.db-wal
-
-# Python bytecode
-__pycache__/
-*.pyc
-*.pyo
 
 # Generated static files
 server/static/

@@ -6,21 +6,29 @@ import {
   formatBytes,
   previewModeOf,
   validateAttachmentFile,
+  validateKnowledgeFile,
 } from "@/lib/files";
 
 describe("file helpers and attachment validation", () => {
   it("validates supported extensions and size cap", () => {
     const okPdf = new File(["hello"], "notes.pdf", { type: "application/pdf" });
     expect(validateAttachmentFile(okPdf)).toBeNull();
+    expect(validateKnowledgeFile(okPdf)).toBeNull();
+
+    const okCode = new File(["print(1)"], "demo.py", { type: "text/x-python" });
+    expect(validateAttachmentFile(okCode)).toBeNull();
+    expect(validateKnowledgeFile(okCode)).toBeNull();
 
     const okImg = new File(["img"], "photo.png", { type: "image/png" });
     expect(validateAttachmentFile(okImg)).toBeNull();
+    expect(validateKnowledgeFile(okImg)).toContain("不支持图片");
 
     const badExe = new File(["bin"], "app.exe");
     expect(validateAttachmentFile(badExe)).toContain(".pdf");
 
     const huge = new File([new Uint8Array(11 * 1024 * 1024)], "big.md");
     expect(validateAttachmentFile(huge)).toContain("10 MB");
+    expect(validateKnowledgeFile(huge)).toContain("10 MB");
   });
 
   it("classifies files and preview modes from one registry", () => {

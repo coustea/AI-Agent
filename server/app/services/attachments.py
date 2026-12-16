@@ -4,13 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
 from uuid import uuid4
 
 from loguru import logger
-from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.agent.harness.context.messages import extract_message_text
@@ -26,24 +23,17 @@ from app.models import (
     Attachment,
     AttachmentAnalysis,
     AttachmentAnalysisItem,
-    Message,
-    MessageAttachment,
 )
 from app.repositories import chat as repo
 from app.schemas.chat import AttachmentResp
 from app.storage.files import (
-    KIND_IMAGE,
-    extract_attachment,
+    extract_document_to_file,
+    file_matches_sha256,
     get_attachment_kind,
-    get_attachment_path,
-    original_matches,
     sanitize_filename,
     validate_upload,
-    write_original,
 )
-from app.storage.workspace import guess_mime, safe_join
-
-AttachmentNotFoundError = repo.AttachmentNotFoundError
+from app.storage.workspace import await_uninterruptible, guess_mime, safe_join, write_atomic
 
 
 def attachment_response(attachment: Attachment) -> AttachmentResp:
@@ -67,9 +57,33 @@ def _extracted_exists(attachment: Attachment, workspace_dir: Path) -> bool:
     return safe_join(workspace_dir, attachment.extracted_path).is_file()
 
 
-def _escape_like(value: str) -> str:
-    """转义 SQL LIKE 通配符，避免用户输入 % 或 _ 触发非预期模糊匹配。"""
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+def _extract_into_attachment(attachment: Attachment, data: bytes, workspace_dir: Path) -> None:
+    """调用纯文件层提取文档全文并将派生路径、字数或告警写回附件实体。"""
+    extracted_rel = f"attachments/{attachment.id}.extracted.md"
+    written, text_len, err = extract_document_to_file(
+        ext=attachment.ext,
+        kind=attachment.kind,
+        data=data,
+        dest_path=safe_join(workspace_dir, extracted_rel),
+        temp_dir=workspace_dir / ".temp",
+        log_id=attachment.id,
+    )
+    if written:
+        attachment.extracted_path = extracted_rel
+        attachment.text_length = text_len
+    if err:
+        attachment.extract_error = err
+
+
+async def _ensure_attachment_files(attachment: Attachment, data: bytes, workspace_dir: Path) -> None:
+    """补齐已有附件缺失的原件或派生全文文件，确保幂等复用时磁盘完整。"""
+    original_path = safe_join(workspace_dir, attachment.stored)
+    if not await asyncio.to_thread(
+        file_matches_sha256, original_path, expected_size=attachment.size, expected_sha256=attachment.sha256,
+    ):
+        await await_uninterruptible(asyncio.to_thread(write_atomic, original_path, data))
+    if not await asyncio.to_thread(_extracted_exists, attachment, workspace_dir):
+        await asyncio.to_thread(_extract_into_attachment, attachment, data, workspace_dir)
 
 
 async def lookup_attachment(
@@ -88,7 +102,10 @@ async def lookup_attachment(
     workspace_dir = safe_join(cfg.chat_workspace_dir, user_id, conversation_id)
     if attachment is None or attachment.size != size:
         return None
-    if not await asyncio.to_thread(original_matches, attachment, workspace_dir):
+    original_path = safe_join(workspace_dir, attachment.stored)
+    if not await asyncio.to_thread(
+        file_matches_sha256, original_path, expected_size=attachment.size, expected_sha256=attachment.sha256,
+    ):
         return None
     if not await asyncio.to_thread(_extracted_exists, attachment, workspace_dir):
         return None
@@ -105,37 +122,17 @@ async def upload_attachment(
     sha256: str,
     cfg: AppSettings = settings,
 ) -> AttachmentResp:
-    """校验并保存原件，通过唯一约束收敛同会话内的并发上传。
-
-    Args:
-        session: 当前请求会话，提交及回滚由本操作负责。
-        user_id: 当前认证用户。
-        conversation_id: 已创建的目标会话。
-        filename: 原始展示名称，不用于物理文件命名。
-        data: 大小受限的原始文件字节。
-        sha256: 浏览器计算的摘要，必须与后端重算结果一致。
-        cfg: 应用配置快照。
-
-    Returns:
-        新附件或复用的原附件；名称、解析缓存和 ID 保持一致。
-
-    Raises:
-        InvalidUploadError: 文件格式、大小或摘要不合法。
-        repo.ConversationNotFoundError: 会话不存在或不属于当前用户。
-    """
+    """校验并保存原件，通过唯一约束收敛同会话内的并发上传。"""
     await repo.assert_conversation_access(session, conversation_id, user_id)
     ext = await asyncio.to_thread(
         validate_upload, filename, data, sha256,
         max_bytes=cfg.chat.max_attachment_bytes,
     )
     attachment = await repo.find_attachment_by_hash(session, conversation_id, sha256)
-    await session.commit()  # 结束读取事务，磁盘操作不占用数据库连接。
+    await session.commit()
     workspace_dir = safe_join(cfg.chat_workspace_dir, user_id, conversation_id)
     if attachment is not None:
-        if not await asyncio.to_thread(original_matches, attachment, workspace_dir):
-            await write_original(attachment, data, workspace_dir)
-        if not await asyncio.to_thread(_extracted_exists, attachment, workspace_dir):
-            await asyncio.to_thread(extract_attachment, attachment, data, workspace_dir)
+        await _ensure_attachment_files(attachment, data, workspace_dir)
         return attachment_response(attachment)
 
     attachment_id = str(uuid4())
@@ -150,19 +147,13 @@ async def upload_attachment(
         sha256=sha256,
         stored=f"attachments/{attachment_id}{ext}",
     )
-    candidate = get_attachment_path(attachment, workspace_dir)
+    candidate = safe_join(workspace_dir, attachment.stored)
     extracted = safe_join(workspace_dir, f"attachments/{attachment_id}.extracted.md")
     try:
-        await write_original(attachment, data, workspace_dir)
-        # 与原件一样，派生全文创建完成后才发布附件记录。
-        extraction = asyncio.create_task(asyncio.to_thread(
-            extract_attachment, attachment, data, workspace_dir,
-        ))
-        try:
-            await asyncio.shield(extraction)
-        except asyncio.CancelledError:
-            await extraction
-            raise
+        await await_uninterruptible(asyncio.to_thread(write_atomic, candidate, data))
+        await await_uninterruptible(
+            asyncio.to_thread(_extract_into_attachment, attachment, data, workspace_dir)
+        )
         session.add(attachment)
         await session.flush()
         await session.commit()
@@ -174,10 +165,7 @@ async def upload_attachment(
         if winner is None:
             raise
         await session.commit()
-        if not await asyncio.to_thread(original_matches, winner, workspace_dir):
-            await write_original(winner, data, workspace_dir)
-        if not await asyncio.to_thread(_extracted_exists, winner, workspace_dir):
-            await asyncio.to_thread(extract_attachment, winner, data, workspace_dir)
+        await _ensure_attachment_files(winner, data, workspace_dir)
         attachment = winner
     except BaseException:
         candidate.unlink(missing_ok=True)
@@ -200,11 +188,11 @@ async def get_attachment_file(
 ) -> tuple[Attachment, Path]:
     """校验附件用户归属并返回物理文件路径供安全下载。"""
     attachment = await repo.get_attachment_for_user(session, attachment_id, user_id)
-    path = get_attachment_path(
-        attachment,
+    path = safe_join(
         safe_join(cfg.chat_workspace_dir, user_id, attachment.conversation_id),
+        attachment.stored,
     )
-    if not path.is_file():
+    if not await asyncio.to_thread(path.is_file):
         raise FileNotFoundError("附件原件已丢失")
     return attachment, path
 
@@ -229,24 +217,13 @@ async def query_conversation_attachments(
     clamped_limit = max(1, min(50, limit))
     clamped_analyses_limit = max(1, min(20, analyses_limit))
 
-    # 全会话统计直接走 message_attachments 聚合，不扫描 messages 表。
-    totals_row = (await session.exec(
-        select(
-            func.count(col(MessageAttachment.id)),
-            func.count(func.distinct(MessageAttachment.attachment_id)),
-        ).where(
-            MessageAttachment.conversation_id == conversation_id,
-            col(MessageAttachment.message_id) <= max_user_message_id,
-        )
-    )).one()
-    total_sends, total_files = int(totals_row[0]), int(totals_row[1])
+    total_sends, total_files = await repo.get_attachment_mention_totals(
+        session, conversation_id, max_user_message_id,
+    )
     if total_sends == 0:
         return AttachmentQueryResult(total_sends=0, total_files=0, matched_count=0, items=())
 
-    filters: list[Any] = [
-        MessageAttachment.conversation_id == conversation_id,
-        col(MessageAttachment.message_id) <= max_user_message_id,
-    ]
+    target_message_id: int | None = None
     if message_position is not None and message_position != 0:
         target_message_id = await repo.resolve_user_message_id_by_position(
             session, conversation_id, max_user_message_id, message_position,
@@ -255,77 +232,27 @@ async def query_conversation_attachments(
             return AttachmentQueryResult(
                 total_sends=total_sends, total_files=total_files, matched_count=0, items=(),
             )
-        filters.append(MessageAttachment.message_id == target_message_id)
 
-    target_id = attachment_id.strip()
-    if target_id:
-        filters.append(MessageAttachment.attachment_id == target_id)
-
-    normalized_kind = (kind or "all").strip().lower()
-    if normalized_kind == "document":
-        filters.append(MessageAttachment.attachment_kind != KIND_IMAGE)
-    elif normalized_kind not in {"", "all"}:
-        filters.append(MessageAttachment.attachment_kind == normalized_kind)
-
-    needle = query.strip()
-    if needle:
-        pattern = f"%{_escape_like(needle)}%"
-        filters.append(or_(
-            col(Attachment.filename).ilike(pattern, escape="\\"),
-            col(MessageAttachment.message_excerpt).ilike(pattern, escape="\\"),
-        ))
-
-    count_stmt = (
-        select(func.count(col(MessageAttachment.id)))
-        .join(Attachment, Attachment.id == MessageAttachment.attachment_id)
-        .where(*filters)
+    matched_count, limited_rows = await repo.query_attachment_mentions(
+        session,
+        conversation_id=conversation_id,
+        max_user_message_id=max_user_message_id,
+        target_message_id=target_message_id,
+        attachment_id=attachment_id.strip(),
+        kind=(kind or "all").strip().lower(),
+        query=query.strip(),
+        position=position,
+        limit=clamped_limit,
     )
-    matched_count = int((await session.exec(count_stmt)).one())
-    if matched_count == 0:
-        return AttachmentQueryResult(
-            total_sends=total_sends, total_files=total_files, matched_count=0, items=(),
-        )
-
-    rows_stmt = (
-        select(MessageAttachment, Attachment)
-        .join(Attachment, Attachment.id == MessageAttachment.attachment_id)
-        .where(*filters)
-    )
-    if position is not None and position != 0:
-        if (position > 0 and position > matched_count) or (position < 0 and -position > matched_count):
-            return AttachmentQueryResult(
-                total_sends=total_sends, total_files=total_files, matched_count=0, items=(),
-            )
-        order_col = col(MessageAttachment.send_seq).asc() if position > 0 else col(MessageAttachment.send_seq).desc()
-        offset = position - 1 if position > 0 else (-position) - 1
-        limited_rows = list((await session.exec(rows_stmt.order_by(order_col).offset(offset).limit(1))).all())
-        matched_count = len(limited_rows)
-    else:
-        limited_rows = list((await session.exec(
-            rows_stmt.order_by(col(MessageAttachment.send_seq).asc()).limit(clamped_limit)
-        )).all())
-
     if not limited_rows:
         return AttachmentQueryResult(
             total_sends=total_sends, total_files=total_files, matched_count=0, items=(),
         )
 
     matched_attachment_ids = list(dict.fromkeys(att.id for _, att in limited_rows))
-    send_count_rows = (await session.exec(
-        select(
-            MessageAttachment.attachment_id,
-            func.count(col(MessageAttachment.id)),
-        )
-        .where(
-            MessageAttachment.conversation_id == conversation_id,
-            col(MessageAttachment.message_id) <= max_user_message_id,
-            col(MessageAttachment.attachment_id).in_(matched_attachment_ids),
-        )
-        .group_by(MessageAttachment.attachment_id)
-    )).all()
-    send_counts = {str(aid): int(cnt) for aid, cnt in send_count_rows}
-
-    # 仅使用数据库聚合统计有效历史分析数量；include_analyses=False 时完全不读取分析正文。
+    send_counts = await repo.count_attachment_sends(
+        session, conversation_id, max_user_message_id, matched_attachment_ids,
+    )
     analysis_counts = await repo.count_attachment_analyses(
         session,
         conversation_id,
@@ -345,23 +272,18 @@ async def query_conversation_attachments(
         analysis_ids = [row.id for _, row in bounded_pairs if row.id is not None]
         related_by_analysis = await repo.list_analysis_item_ids(session, analysis_ids)
 
-        # 仅按需读取未冗余存储提问或正文的关联消息，避免加载无关历史消息。
         needed_msg_ids: set[int] = set()
         for _, row in bounded_pairs:
             if not row.prompt.strip():
                 needed_msg_ids.add(row.user_message_id)
             if row.result_text is None:
                 needed_msg_ids.add(row.assistant_message_id)
-        msg_text_by_id: dict[int, str] = {}
-        if needed_msg_ids:
-            related_messages = (
-                await session.exec(select(Message).where(col(Message.id).in_(list(needed_msg_ids))))
-            ).all()
-            msg_text_by_id = {
-                msg.id: extract_message_text(msg.content).strip()
-                for msg in related_messages
-                if msg.id is not None
-            }
+        related_messages = await repo.list_messages_by_ids(session, list(needed_msg_ids))
+        msg_text_by_id = {
+            msg.id: extract_message_text(msg.content).strip()
+            for msg in related_messages
+            if msg.id is not None
+        }
 
         for att_id, row in bounded_pairs:
             if row.id is None:
@@ -435,7 +357,6 @@ async def save_attachment_analyses(
     now = utcnow()
     rows: list[AttachmentAnalysis] = []
     seen_groups: set[tuple[object, ...]] = set()
-    # 持久化边界与模型输出层执行同一规则：多组 Tutor 分析或任何非 Tutor/review 分析必须带独立结论。
     tutor_model_count = sum(
         1 for draft in drafts if draft.source == "model" and draft.agent == "tutor"
     )
@@ -444,7 +365,6 @@ async def save_attachment_analyses(
         if not raw_ids or any(not isinstance(aid, str) or not aid.strip() for aid in raw_ids):
             continue
         declared_ids = tuple(dict.fromkeys(aid.strip() for aid in raw_ids))
-        # 联合分析必须保持完整来源集合：任一附件不属于截至本轮的已发送集合即拒绝整组，严禁缩集合归档。
         if any(aid not in allowed_attachment_ids for aid in declared_ids):
             continue
         clean_result = (

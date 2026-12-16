@@ -112,6 +112,9 @@ class Conversation(SQLModel, table=True):
     input_context: list[dict[str, Any]] | None = Field(
         default=None, sa_column=Column(JSON, nullable=True),
     )
+    checkpoint_user_message_id: int | None = Field(
+        default=None, sa_column=Column(_PK_BIGINT, nullable=True),
+    )
     context_tokens: int = Field(
         default=0,
         sa_column=Column(Integer, nullable=False, default=0),
@@ -167,39 +170,47 @@ class AgentRun(SQLModel, table=True):
     """独立于连接的 Agent 轮次；active_key 保证每个会话最多一个活动任务。"""
 
     __tablename__ = "agent_runs"
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True, max_length=36)
-    user_id: str = Field(max_length=36)
-    conversation_id: str = Field(max_length=36, index=True)
+    id: str = Field(
+        default_factory=lambda: str(uuid.uuid4()),
+        sa_column=Column(String(36), primary_key=True),
+    )
+    user_id: str = Field(sa_column=Column(String(36), nullable=False, index=True))
+    conversation_id: str = Field(
+        sa_column=Column(
+            String(36),
+            ForeignKey("conversations.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        )
+    )
     user_message_id: int | None = Field(default=None, sa_column=Column(
         _PK_BIGINT, ForeignKey("messages.id", ondelete="SET NULL"), nullable=True,
     ))
     assistant_message_id: int | None = Field(default=None, sa_column=Column(
         _PK_BIGINT, ForeignKey("messages.id", ondelete="SET NULL"), nullable=True, index=True,
     ))
-    active_key: str | None = Field(default=None, max_length=36, unique=True)
-    status: str = Field(default="queued", max_length=16, index=True)
-    action: str = Field(default="send", max_length=16)
+    active_key: str | None = Field(
+        default=None, sa_column=Column(String(36), nullable=True, unique=True),
+    )
+    status: str = Field(
+        default="queued", sa_column=Column(String(16), nullable=False, index=True, default="queued"),
+    )
+    action: str = Field(
+        default="send", sa_column=Column(String(16), nullable=False, default="send"),
+    )
     enable_thinking: bool = Field(
         default=False,
         sa_column=Column(Boolean, nullable=False, default=False),
     )
     error: str = Field(default="", sa_column=Column(Text, nullable=False))
     usage: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON, nullable=True))
+    timeline: list[dict[str, Any]] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False),
+    )
     elapsed_ms: int = Field(default=0, sa_column=Column(Integer, nullable=False))
     thinking_ms: int = Field(default=0, sa_column=Column(Integer, nullable=False))
     created_at: datetime = Field(default_factory=utcnow, sa_column=Column(UtcDateTime(), nullable=False))
     finished_at: datetime | None = Field(default=None, sa_column=Column(UtcDateTime()))
-
-
-class RunEvent(SQLModel, table=True):
-    """按递增游标保存事件，连接恢复时仅补发尚未消费的内容。"""
-
-    __tablename__ = "run_events"
-    __table_args__ = (Index("idx_run_events_cursor", "run_id", "id"),)
-    id: int | None = Field(default=None, sa_column=Column(_PK_BIGINT, primary_key=True, autoincrement=True))
-    run_id: str = Field(max_length=36)
-    name: str = Field(max_length=32)
-    data: dict[str, Any] = Field(sa_column=Column(JSON, nullable=False))
 
 
 class Attachment(SQLModel, table=True):
@@ -433,35 +444,6 @@ class KnowledgeDocument(SQLModel, table=True):
         default_factory=utcnow,
         sa_column=Column(UtcDateTime(), nullable=False),
     )
-    updated_at: datetime = Field(
-        default_factory=utcnow,
-        sa_column=Column(UtcDateTime(), nullable=False),
-    )
-
-
-class UserDailyUsage(SQLModel, table=True):
-    """按用户与 UTC 日期聚合的 Token 与运行次数配额账本。"""
-
-    __tablename__ = "user_daily_usage"
-    __table_args__ = (
-        UniqueConstraint("user_id", "usage_date", name="uq_user_daily_usage"),
-    )
-
-    id: int | None = Field(
-        default=None,
-        sa_column=Column(_PK_BIGINT, primary_key=True, autoincrement=True),
-    )
-    user_id: str = Field(
-        sa_column=Column(
-            String(36),
-            ForeignKey("users.id", ondelete="CASCADE"),
-            nullable=False,
-        ),
-    )
-    usage_date: str = Field(sa_column=Column(String(10), nullable=False))
-    run_count: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
-    total_tokens: int = Field(default=0, sa_column=Column(BigInteger, nullable=False, default=0))
-    cached_tokens: int = Field(default=0, sa_column=Column(BigInteger, nullable=False, default=0))
     updated_at: datetime = Field(
         default_factory=utcnow,
         sa_column=Column(UtcDateTime(), nullable=False),

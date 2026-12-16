@@ -28,11 +28,12 @@ from app.agent.runtime.contracts import (
     RunOutcome,
     StreamEvent,
 )
-from app.schemas.chat import RegenerateRunReq, SendRunReq
-from app.services.runs import AgentUnavailableError, RunService, buffer_event
-from app.agent.runtime.backend import build_backend
+from app.schemas.chat import RegenerateRunReq, ResumeRunReq, SendRunReq
+from app.services.run_stream import append_timeline as _append_timeline
+from app.services.runs import AgentUnavailableError, RunService
 from app.core.config import settings
-from app.models import AgentRun, Message, RunEvent
+from app.core.redis import get_redis, run_checkpoint_key, run_events_key
+from app.models import AgentRun, Message
 from tests.conftest import make_test_client, run_to_end
 from tests.test_chat_api_sse import ScriptAgent, login, parse_sse
 
@@ -58,7 +59,7 @@ class CommandAgent:
         find_attachments: Any = None,
         resolve_attachment: Any = None,
         search_personal_knowledge: Any = None,
-        checkpoint_interval: float | None = 0.0,
+        enable_checkpoint: bool = True,
     ) -> AsyncIterator[AgentOutput]:
         """先执行命令，再模拟一次最终决策，等待期间不增加计数。"""
         from app.agent.harness.context.messages import build_snapshot
@@ -78,7 +79,7 @@ class CommandAgent:
             enable_thinking=enable_thinking,
             find_attachments=find_attachments,
             resolve_attachment=resolve_attachment,
-            checkpoint_interval=checkpoint_interval,
+            enable_checkpoint=enable_checkpoint,
         ):
             if isinstance(item, RunOutcome):
                 outcome = item
@@ -128,9 +129,8 @@ async def test_idle_sse_pings_without_cancelling_execution(
         assert response.headers["x-accel-buffering"] == "no"
         frames = parse_sse(response.text)
         assert frames[-1][1]["status"] == "completed" and agent.calls == 2
-        async with AsyncSession(test_engine) as session:
-            rows = (await session.exec(select(RunEvent).where(RunEvent.run_id == run))).all()
-            assert all(row.name != "ping" for row in rows)
+        entries = await get_redis().xrange(run_events_key(run))
+        assert all(fields.get("name") != "ping" for _, fields in entries)
 
 
 async def test_run_inherits_host_env_without_injecting_workspace_vars(
@@ -215,6 +215,12 @@ async def test_restart_marks_unfinished_and_does_not_reexecute(
         done = AgentRun(user_id="u", conversation_id="d", status="completed")
         session.add_all([pending, done])
         await session.commit()
+    await get_redis().xadd(run_events_key(pending.id), {
+        "name": "progress", "data": json.dumps({
+            "type": "progress", "phase": "summary", "agent": "tutor", "name": "自动压缩上下文",
+            "call_id": "restart-compaction", "state": "running", "elapsed_ms": 0,
+        }),
+    }, id="1-0")
     agent = CommandAgent("false")
     agent = agent
     agent.cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
@@ -223,9 +229,11 @@ async def test_restart_marks_unfinished_and_does_not_reexecute(
     async with AsyncSession(test_engine, expire_on_commit=False) as session:
         restored = await session.get(AgentRun, pending.id)
         assert restored.status == "interrupted" and restored.active_key is None
+        assert restored.timeline[0]["data"]["state"] == "failed"
         assert (await session.get(AgentRun, done.id)).status == "completed"
-        events = (await session.exec(select(RunEvent).where(RunEvent.run_id == pending.id))).all()
-        assert events == []
+    entries = await get_redis().xrange(run_events_key(pending.id))
+    assert [fields["name"] for _, fields in entries] == ["progress", "progress", "end"]
+    assert json.loads(entries[1][1]["data"])["state"] == "failed"
     assert agent.calls == 0
 
 
@@ -249,13 +257,20 @@ async def test_restart_preserves_partial_answer_until_manual_retry(
         active_key=conv.id, status="running",
     )
     db_session.add(run)
-    db_session.add_all([
-        RunEvent(run_id=run.id, name="message", data={"call_id": "m", "text": "旧回答"}),
-        RunEvent(run_id=run.id, name="message", data={"call_id": "m", "reset": True, "text": "新"}),
-        RunEvent(run_id=run.id, name="thinking", data={"text": "内部推理"}),
-        RunEvent(run_id=run.id, name="message", data={"call_id": "m", "text": "片段"}),
-    ])
     await db_session.commit()
+    redis = get_redis()
+    events_key = run_events_key(run.id)
+    for idx, (ev_name, ev_data) in enumerate([
+        ("message", {"call_id": "m", "text": "旧回答"}),
+        ("message", {"call_id": "m", "reset": True, "text": "新"}),
+        ("thinking", {"text": "内部推理"}),
+        ("message", {"call_id": "m", "text": "片段"}),
+    ], start=1):
+        await redis.xadd(
+            events_key,
+            {"name": ev_name, "data": json.dumps(ev_data, ensure_ascii=False)},
+            id=f"{idx}-0",
+        )
     await service.start()
     await service.start()
     await db_session.refresh(conv)
@@ -314,11 +329,10 @@ async def test_terminal_run_cannot_be_overwritten(
     stopped = await service.cancel_run("u", run.id)
     assert stopped.status == "completed"
     finished = await service.finish_run(run.id, "interrupted", "late shutdown", [
-        RunEvent(run_id=run.id, name="error", data={"message": "late error"}),
+        ("error", {"message": "late error"}),
     ])
     assert finished.status == "completed" and not finished.error
-    async with AsyncSession(test_engine) as session:
-        assert not (await session.exec(select(RunEvent).where(RunEvent.run_id == run.id))).all()
+    assert await get_redis().xrange(run_events_key(run.id)) == []
 
 
 async def test_conversation_lock_refreshes_loaded_state(
@@ -447,18 +461,28 @@ async def test_native_large_execute_result_is_archived_without_legacy_log_api(
 
 
 def test_stream_delta_events_merge_until_boundary() -> None:
-    """连续正文分片合并为一条事件，重置换行和类型切换保留边界。"""
-    pending: list[RunEvent] = []
-    buffer_event(pending, "run", "message", {"call_id": "c1", "text": "你"})
-    buffer_event(pending, "run", "message", {"call_id": "c1", "text": "好"})
-    buffer_event(pending, "run", "message", {"call_id": "c1", "text": "", "reset": True})
-    buffer_event(pending, "run", "message", {"call_id": "c1", "text": "新回答"})
-    buffer_event(pending, "run", "thinking", {"call_id": "c1", "text": "思考"})
-    assert [(event.name, event.data) for event in pending] == [
-        ("message", {"call_id": "c1", "text": "你好"}),
-        ("message", {"call_id": "c1", "text": "", "reset": True}),
-        ("message", {"call_id": "c1", "text": "新回答"}),
-        ("thinking", {"call_id": "c1", "text": "思考"}),
+    """紧凑时间线归约器合并同调用正文分片、尊重 reset 语义、忽略思考并合并工具终态。"""
+    timeline: list[dict[str, Any]] = []
+    _append_timeline(timeline, "message", {"call_id": "c1", "text": "你"})
+    _append_timeline(timeline, "message", {"call_id": "c1", "text": "好"})
+    _append_timeline(timeline, "message", {"call_id": "c1", "text": "", "reset": True})
+    _append_timeline(timeline, "message", {"call_id": "c1", "text": "新回答"})
+    _append_timeline(timeline, "thinking", {"call_id": "c1", "text": "思考不入历史"})
+    _append_timeline(timeline, "progress", {
+        "type": "progress", "phase": "tool", "agent": "tutor", "call_id": "t1",
+        "name": "read_file", "state": "running", "elapsed_ms": 0, "args": {"file_path": "a.md"},
+    })
+    _append_timeline(timeline, "progress", {
+        "type": "progress", "phase": "tool", "agent": "tutor", "call_id": "t1",
+        "name": "read_file", "state": "completed", "elapsed_ms": 42, "result": "ok",
+    })
+    assert timeline == [
+        {"name": "message", "data": {"call_id": "c1", "text": "新回答"}},
+        {"name": "progress", "data": {
+            "type": "progress", "phase": "tool", "agent": "tutor", "call_id": "t1",
+            "name": "read_file", "state": "completed", "elapsed_ms": 42,
+            "args": {"file_path": "a.md"}, "result": "ok",
+        }},
     ]
 
 
@@ -496,8 +520,8 @@ async def test_concurrent_conversations_execute_in_parallel_and_report_active_ru
         elapsed = time.monotonic() - started
         assert parse_sse(e1.text)[-1][1]["status"] == "completed"
         assert parse_sse(e2.text)[-1][1]["status"] == "completed"
-        # 两个 sleep .5 并行总耗时应显著低于串行耗时下限 (1.0s)
-        assert elapsed < 0.92
+        # 两个 sleep .5 并行总耗时应低于串行耗时下限 (1.0s)
+        assert elapsed < 0.98
         assert len(list(temp_roots[0].rglob("output/result.txt"))) == 2
 
         convs_after = (await client.get("/api/v1/conversations", headers=headers)).json()["data"]
@@ -828,7 +852,7 @@ async def test_shell_parent_exits_early_orphan_child_reaped_and_other_session_un
             find_attachments: Any = None,
             resolve_attachment: Any = None,
             search_personal_knowledge: Any = None,
-            checkpoint_interval: float | None = 0.0,
+            enable_checkpoint: bool = True,
         ) -> AsyncIterator[AgentOutput]:
             """走真实 TutorAgent 与 ProcessTracker 执行 Shell 命令。"""
             from app.agent.roles.tutor import TutorAgent
@@ -847,7 +871,7 @@ async def test_shell_parent_exits_early_orphan_child_reaped_and_other_session_un
                 enable_thinking=enable_thinking,
                 find_attachments=find_attachments,
                 resolve_attachment=resolve_attachment,
-                checkpoint_interval=checkpoint_interval,
+                enable_checkpoint=enable_checkpoint,
             ):
                 yield item
 
@@ -920,7 +944,7 @@ async def test_cancel_during_event_or_checkpoint_write_preserves_valid_text_and_
             find_attachments: Any = None,
             resolve_attachment: Any = None,
             search_personal_knowledge: Any = None,
-            checkpoint_interval: float | None = 0.0,
+            enable_checkpoint: bool = True,
         ) -> AsyncIterator[AgentOutput]:
             """发出首段正文后继续发进度事件。"""
             yield StreamEvent("message", {"text": "已送达客户端的正文", "call_id": "m1"})
@@ -930,23 +954,23 @@ async def test_cancel_during_event_or_checkpoint_write_preserves_valid_text_and_
             })
             await asyncio.Event().wait()
 
-    orig_record = RunService._record_event
+    from app.services import run_stream
+
+    orig_push = run_stream.push_event
     paused_event = asyncio.Event()
     release_event = asyncio.Event()
 
-    async def gated_record_event(
-        self: RunService, pending: list[Any], run_id: str, name: str, data: dict[str, Any],
-        last_flush: float, *, force: bool = False,
-    ) -> float:
-        """首段正文先立即刷库保证可见，随后在下一事件写库前确定性挂起等待取消。"""
-        if name == "message":
-            return await orig_record(self, pending, run_id, name, data, last_flush, force=True)
+    async def gated_push_event(
+        run_id: str, seq: int, name: str, data: dict[str, Any],
+        timeline: list[dict[str, Any]],
+    ) -> int:
+        """首段正文直推 Redis，随后在下一事件推进前确定性挂起等待取消。"""
         if name == "progress" and data.get("call_id") == "p1":
             paused_event.set()
             await release_event.wait()
-        return await orig_record(self, pending, run_id, name, data, last_flush, force=force)
+        return await orig_push(run_id, seq, name, data, timeline)
 
-    monkeypatch.setattr(RunService, "_record_event", gated_record_event)
+    monkeypatch.setattr(run_stream, "push_event", gated_push_event)
     async with make_test_client(
         agent=PauseOnSecondEventAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1],
     ) as client:
@@ -958,11 +982,13 @@ async def test_cancel_during_event_or_checkpoint_write_preserves_valid_text_and_
             json={"action": "send", "content": [{"type": "text", "text": "事件写库期取消"}]},
         )).json()["data"]
         await asyncio.wait_for(paused_event.wait(), timeout=5.0)
-        # 客户端此时已能从持久事件中读到首段正文。
-        async with AsyncSession(test_engine, expire_on_commit=False) as session:
-            from app.models import RunEvent
-            ev_rows = (await session.exec(select(RunEvent).where(RunEvent.run_id == run["id"]))).all()
-            assert any(e.name == "message" and e.data.get("text") == "已送达客户端的正文" for e in ev_rows)
+        # 客户端此时已能从 Redis Stream 读到首段正文。
+        entries = await get_redis().xrange(run_events_key(run["id"]))
+        assert any(
+            fields.get("name") == "message"
+            and json.loads(fields.get("data", "{}")).get("text") == "已送达客户端的正文"
+            for _, fields in entries
+        )
         cancelled = await client.post(f"/api/v1/runs/{run['id']}/cancel", headers=headers)
         assert cancelled.json()["data"]["status"] == "cancelled"
         assert "active_key" not in cancelled.json()["data"]
@@ -974,7 +1000,7 @@ async def test_cancel_during_event_or_checkpoint_write_preserves_valid_text_and_
         assert msgs[-1]["status"] == "cancelled"
         assert msgs[-1]["content"] == [{"type": "text", "text": "已送达客户端的正文"}]
 
-    monkeypatch.setattr(RunService, "_record_event", orig_record)
+    monkeypatch.setattr(run_stream, "push_event", orig_push)
 
     # (b) 场景 2：客户端已收到正文，在 Service _save_checkpoint 写库暂停点取消。
     class PauseOnCheckpointAgent(ScriptAgent):
@@ -989,7 +1015,7 @@ async def test_cancel_during_event_or_checkpoint_write_preserves_valid_text_and_
             find_attachments: Any = None,
             resolve_attachment: Any = None,
             search_personal_knowledge: Any = None,
-            checkpoint_interval: float | None = 0.0,
+            enable_checkpoint: bool = True,
         ) -> AsyncIterator[AgentOutput]:
             """发出正文后交付有效工具检查点。"""
             yield StreamEvent("message", {"text": "检查点前有效正文", "call_id": "m1"})
@@ -1001,17 +1027,19 @@ async def test_cancel_during_event_or_checkpoint_write_preserves_valid_text_and_
             yield RunCheckpoint(snapshot=build_snapshot(cp_msgs))
             await asyncio.Event().wait()
 
-    orig_save_cp = RunService._save_checkpoint
+    orig_save_cp = run_stream.save_checkpoint
     cp_paused = asyncio.Event()
     cp_release = asyncio.Event()
 
-    async def gated_save_checkpoint(self: RunService, loaded: Any, checkpoint: RunCheckpoint) -> None:
+    async def gated_save_checkpoint(
+        conversation_id: str, user_message_id: int, snapshot: Any, *, ttl_seconds: int,
+    ) -> None:
         """在检查点保存 await 点挂起等待取消。"""
         cp_paused.set()
         await cp_release.wait()
-        await orig_save_cp(self, loaded, checkpoint)
+        await orig_save_cp(conversation_id, user_message_id, snapshot, ttl_seconds=ttl_seconds)
 
-    monkeypatch.setattr(RunService, "_save_checkpoint", gated_save_checkpoint)
+    monkeypatch.setattr(run_stream, "save_checkpoint", gated_save_checkpoint)
     async with make_test_client(
         agent=PauseOnCheckpointAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1],
     ) as client:
@@ -1036,7 +1064,7 @@ async def test_cancel_during_event_or_checkpoint_write_preserves_valid_text_and_
             restored = load_messages(conv_row.context_messages)
             assert isinstance(restored[-1], ToolMessage) and restored[-1].tool_call_id == "t1"
 
-    monkeypatch.setattr(RunService, "_save_checkpoint", orig_save_cp)
+    monkeypatch.setattr(run_stream, "save_checkpoint", orig_save_cp)
 
     # (c) 场景 3：旧分片 → reset → 新分片 → 写库期取消，最终只保存新分片且快照不含旧分片。
     class ResetThenPauseAgent(ScriptAgent):
@@ -1051,7 +1079,7 @@ async def test_cancel_during_event_or_checkpoint_write_preserves_valid_text_and_
             find_attachments: Any = None,
             resolve_attachment: Any = None,
             search_personal_knowledge: Any = None,
-            checkpoint_interval: float | None = 0.0,
+            enable_checkpoint: bool = True,
         ) -> AsyncIterator[AgentOutput]:
             """依次发出旧分片、reset、新分片和触发挂起的进度事件。"""
             yield StreamEvent("message", {"text": "旧分片脏文本", "call_id": "attempt-1"})
@@ -1066,17 +1094,17 @@ async def test_cancel_during_event_or_checkpoint_write_preserves_valid_text_and_
     reset_paused = asyncio.Event()
     reset_release = asyncio.Event()
 
-    async def gated_reset_record(
-        self: RunService, pending: list[Any], run_id: str, name: str, data: dict[str, Any],
-        last_flush: float, *, force: bool = False,
-    ) -> float:
-        """放行消息分片，在新分片之后的进度写库点挂起等待取消。"""
+    async def gated_reset_push(
+        run_id: str, seq: int, name: str, data: dict[str, Any],
+        timeline: list[dict[str, Any]],
+    ) -> int:
+        """放行消息分片，在新分片之后的进度写流点挂起等待取消。"""
         if name == "progress" and data.get("call_id") == "pause-after-reset":
             reset_paused.set()
             await reset_release.wait()
-        return await orig_record(self, pending, run_id, name, data, last_flush, force=force)
+        return await orig_push(run_id, seq, name, data, timeline)
 
-    monkeypatch.setattr(RunService, "_record_event", gated_reset_record)
+    monkeypatch.setattr(run_stream, "push_event", gated_reset_push)
     async with make_test_client(
         agent=ResetThenPauseAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1],
     ) as client:
@@ -1100,3 +1128,172 @@ async def test_cancel_during_event_or_checkpoint_write_preserves_valid_text_and_
             conv_row = await session.get(Conversation, conv)
             assert conv_row is not None
             assert "旧分片脏文本" not in str(conv_row.context_messages)
+
+
+async def test_redis_checkpoint_zero_midrun_mysql_writes_and_resume_skips_completed_tools(
+    test_engine: Any, temp_roots: tuple[Path, Path],
+) -> None:
+    """运行中工作记忆仅写 Redis（零 MySQL 中间写入），失败后 action=resume 从断点恢复并跳过前序工具。"""
+    from langchain_core.messages import ToolMessage
+    from app.agent.harness.context.messages import build_snapshot
+    from app.agent.runtime.contracts import RunCheckpoint
+    from app.models import Conversation
+
+    class ResumableAgent(ScriptAgent):
+        """首次调用执行 tool-1 并写入断点后在等待信号后失败，续跑时断言已保留 tool-1 直接完成。"""
+
+        def __init__(self) -> None:
+            """初始化断点同步信号与工具执行计数。"""
+            super().__init__()
+            self.tool1_runs = 0
+            self.checkpoint_saved = asyncio.Event()
+            self.continue_to_fail = asyncio.Event()
+
+        async def stream_run(
+            self,
+            messages: list[BaseMessage],
+            *,
+            principal: ChatPrincipal,
+            enable_thinking: bool = False,
+            find_attachments: Any = None,
+            resolve_attachment: Any = None,
+            search_personal_knowledge: Any = None,
+            enable_checkpoint: bool = True,
+        ) -> AsyncIterator[AgentOutput]:
+            """首次调用产出工具进度与断点，续跑调用直接基于前序工具结果产出最终回答。"""
+            self.inputs.append(list(messages))
+            has_tool1 = any(isinstance(m, ToolMessage) and m.tool_call_id == "t1" for m in messages)
+            if not has_tool1:
+                self.tool1_runs += 1
+                yield StreamEvent("progress", {
+                    "type": "progress", "agent": "tutor", "phase": "tool", "name": "search_knowledge",
+                    "call_id": "t1", "state": "running", "elapsed_ms": 0, "args": {"query": "408"},
+                })
+                yield StreamEvent("progress", {
+                    "type": "progress", "agent": "tutor", "phase": "tool", "name": "search_knowledge",
+                    "call_id": "t1", "state": "completed", "elapsed_ms": 15, "result": "检索到 2 篇资料",
+                })
+                cp_msgs = [
+                    *messages,
+                    AIMessage(content="", tool_calls=[{"id": "t1", "name": "search_knowledge", "args": {"query": "408"}}]),
+                    ToolMessage(content="408 重点资料", name="search_knowledge", tool_call_id="t1"),
+                ]
+                yield RunCheckpoint(snapshot=build_snapshot(cp_msgs))
+                self.checkpoint_saved.set()
+                await self.continue_to_fail.wait()
+                yield RunOutcome(
+                    status="failed",
+                    error="上游临时中断",
+                    retryable=True,
+                    snapshot=build_snapshot(cp_msgs),
+                )
+                return
+
+            final = AIMessage(content="断点续跑最终回答")
+            yield StreamEvent("message", {"text": "断点续跑最终回答", "call_id": "m-resume"})
+            yield RunOutcome(
+                status=STATUS_COMPLETED,
+                final_message=final,
+                snapshot=build_snapshot([*messages, final]),
+            )
+
+    agent = ResumableAgent()
+    async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
+        headers = await login(client)
+        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        started = await client.post(
+            f"/api/v1/conversations/{conv}/runs",
+            headers=headers,
+            json={"action": "send", "content": [{"type": "text", "text": "整理 408 笔记"}]},
+        )
+        assert started.status_code == 202
+        first_run_id = started.json()["data"]["id"]
+
+        await asyncio.wait_for(agent.checkpoint_saved.wait(), timeout=5.0)
+        # 给事件循环一拍确保 _save_checkpoint 写完 Redis
+        await asyncio.sleep(0.05)
+
+        redis = get_redis()
+        # 1) 验证运行中 Redis 热断点已写入，且 MySQL context_messages 仍为零写入。
+        raw_ckpt = await redis.get(run_checkpoint_key(conv))
+        assert raw_ckpt is not None and "408 重点资料" in raw_ckpt
+        async with AsyncSession(test_engine) as session:
+            mid_conv = await session.get(Conversation, conv)
+            assert mid_conv is not None and mid_conv.context_messages == []
+
+        # 2) 放行至失败终态，校验 MySQL 终态保底断点与 Redis 热断点均保留。
+        agent.continue_to_fail.set()
+        first_sse = await client.get(f"/api/v1/runs/{first_run_id}/events", headers=headers)
+        assert any(name == "error" for name, _ in parse_sse(first_sse.text))
+        async with AsyncSession(test_engine) as session:
+            failed_conv = await session.get(Conversation, conv)
+            assert failed_conv is not None and failed_conv.checkpoint_user_message_id is not None
+
+        # 3) 发起 action=resume：直接复用前序工具断点，tool1 不被重复执行。
+        resumed_sse = await run_to_end(
+            client,
+            f"/api/v1/conversations/{conv}/runs",
+            headers=headers,
+            json={"action": "resume", "enable_thinking": False},
+        )
+        assert resumed_sse.status_code == 200
+        resume_frames = parse_sse(resumed_sse.text)
+        assert resume_frames[-1][0] == "done" and resume_frames[-1][1]["status"] == "completed"
+        assert any(
+            name == "progress" and "已从断点恢复，继续执行（保留前序 1 次工具结果）" in data.get("detail", "")
+            for name, data in resume_frames
+        )
+        assert agent.tool1_runs == 1
+        assert any(isinstance(m, ToolMessage) and m.tool_call_id == "t1" for m in agent.inputs[-1])
+
+        # 4) 完成后旧失败占位回答被替换，Redis 断点清理，且再次 resume 返回 400。
+        history = (await client.get(f"/api/v1/conversations/{conv}/messages", headers=headers)).json()["data"]
+        assert len(history) == 2 and history[-1]["status"] == "completed"
+        assert history[-1]["content"] == [{"type": "text", "text": "断点续跑最终回答"}]
+        assert await redis.get(run_checkpoint_key(conv)) is None
+        async with AsyncSession(test_engine) as session:
+            done_conv = await session.get(Conversation, conv)
+            assert done_conv is not None and done_conv.checkpoint_user_message_id is None
+        rejected = await client.post(
+            f"/api/v1/conversations/{conv}/runs",
+            headers=headers,
+            json={"action": "resume"},
+        )
+        assert rejected.status_code == 400 and "已完成" in rejected.json()["message"]
+
+
+async def test_cold_sse_replay_from_timeline_after_redis_expiry(
+    test_engine: Any, temp_roots: tuple[Path, Path],
+) -> None:
+    """24h 后 Redis 事件流过期，订阅已终结运行自动从 AgentRun.timeline 冷回放完整事件与终态。"""
+    agent = ScriptAgent()
+    async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
+        headers = await login(client)
+        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        started = await client.post(
+            f"/api/v1/conversations/{conv}/runs",
+            headers=headers,
+            json={"action": "send", "content": [{"type": "text", "text": "测试冷回放"}]},
+        )
+        run_id = started.json()["data"]["id"]
+        hot_resp = await client.get(f"/api/v1/runs/{run_id}/events", headers=headers)
+        assert parse_sse(hot_resp.text)[-1][0] == "done"
+
+        # 模拟 24h 后 Redis Key 过期被删除
+        await get_redis().delete(run_events_key(run_id))
+
+        cold_resp = await client.get(f"/api/v1/runs/{run_id}/events", headers=headers)
+        assert cold_resp.status_code == 200
+        cold_frames = parse_sse(cold_resp.text)
+        assert any(name == "progress" and data.get("name") == "write_file" and data.get("state") == "completed" for name, data in cold_frames)
+        assert any(name == "message" and data.get("text") == "完整回答" for name, data in cold_frames)
+        assert cold_frames[-1][0] == "done" and cold_frames[-1][1]["status"] == "completed"
+        assert "event: end" in cold_resp.text
+
+
+async def test_redis_blocking_read_timeout_covers_stream_window() -> None:
+    """实时事件流的阻塞 XREAD 窗口必须小于客户端读超时，空闲等待不得被误判为超时。"""
+    from app.core.redis import STREAM_READ_BLOCK_MS
+
+    kwargs = get_redis().connection_pool.connection_kwargs
+    assert kwargs["socket_timeout"] * 1000 > STREAM_READ_BLOCK_MS

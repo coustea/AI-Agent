@@ -33,11 +33,6 @@ class UserNotFoundError(Exception):
     """用户不存在异常。"""
 
 
-def _to_user_resp(user: User) -> UserResp:
-    """将 User ORM 记录转为对外 DTO。"""
-    return UserResp(id=user.id, username=user.username, email=user.email)
-
-
 async def register(session: AsyncSession, req: RegisterReq) -> LoginResp:
     """校验注册信息、创建用户并签发 JWT Token。
 
@@ -59,9 +54,6 @@ async def register(session: AsyncSession, req: RegisterReq) -> LoginResp:
     if len(username) < 2:
         raise ValueError("用户名长度不能少于 2 个字符")
 
-    if len(req.password.encode("utf-8")) > 72:
-        raise ValueError("密码长度不能超过 72 字节")
-
     existing = (await session.exec(select(User).where(User.email == email))).first()
     if existing is not None:
         raise EmailTakenError("该邮箱已被注册")
@@ -80,7 +72,7 @@ async def register(session: AsyncSession, req: RegisterReq) -> LoginResp:
         await session.rollback()
         raise EmailTakenError("该邮箱已被注册") from exc
     logger.bind(user_id=user.id).info("用户注册成功")
-    return LoginResp(token=create_token(user), user=_to_user_resp(user))
+    return LoginResp(token=create_token(user), user=UserResp.model_validate(user))
 
 
 async def login(session: AsyncSession, req: LoginReq) -> LoginResp:
@@ -92,7 +84,7 @@ async def login(session: AsyncSession, req: LoginReq) -> LoginResp:
     if user.status != 1:
         raise UserDisabledError("当前账号已被禁用")
     logger.bind(user_id=user.id).info("用户登录成功")
-    return LoginResp(token=create_token(user), user=_to_user_resp(user))
+    return LoginResp(token=create_token(user), user=UserResp.model_validate(user))
 
 
 async def get_profile(session: AsyncSession, user_id: str) -> UserResp:
@@ -100,4 +92,4 @@ async def get_profile(session: AsyncSession, user_id: str) -> UserResp:
     user = await session.get(User, user_id)
     if user is None:
         raise UserNotFoundError("用户不存在")
-    return _to_user_resp(user)
+    return UserResp.model_validate(user)

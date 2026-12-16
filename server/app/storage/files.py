@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import shutil
 import subprocess
 import tempfile
 from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING
 from zipfile import BadZipFile, ZipFile
 
 import fitz
@@ -19,18 +17,11 @@ from PIL import Image, UnidentifiedImageError
 
 from app.core.config import settings
 from app.core.logger import error_reason, log_exception
-from app.storage.workspace import safe_join, write_atomic
+from app.storage.workspace import write_atomic
 
-if TYPE_CHECKING:
-    from app.models import Attachment
-
-KIND_DOC = "doc"
-KIND_DOCX = "docx"
 KIND_PDF = "pdf"
-KIND_TEXT = "text"
 KIND_IMAGE = "image"
-KIND_UNKNOWN = "unknown"
-DEFAULT_DOC_EXTRACT_TIMEOUT = 30.0
+_DEFAULT_DOC_EXTRACT_TIMEOUT = 30.0
 
 _TEXT_EXTS = {
     ".txt", ".md", ".log", ".csv", ".json", ".yaml", ".yml",
@@ -44,10 +35,10 @@ _IMAGE_FORMATS = {
     ".gif": "GIF",
 }
 _ATTACHMENT_KINDS = {
-    **{ext: KIND_TEXT for ext in _TEXT_EXTS},
+    **{ext: "text" for ext in _TEXT_EXTS},
     **{ext: KIND_IMAGE for ext in _IMAGE_FORMATS},
-    ".doc": KIND_DOC,
-    ".docx": KIND_DOCX,
+    ".doc": "doc",
+    ".docx": "docx",
     ".pdf": KIND_PDF,
 }
 SUPPORTED_EXTS = frozenset(_ATTACHMENT_KINDS)
@@ -59,7 +50,7 @@ class InvalidUploadError(ValueError):
 
 def get_attachment_kind(ext: str) -> str:
     """按扩展名确定附件类别。"""
-    return _ATTACHMENT_KINDS.get(ext.lower(), KIND_UNKNOWN)
+    return _ATTACHMENT_KINDS.get(ext.lower(), "unknown")
 
 
 def sanitize_filename(name: str) -> str:
@@ -67,11 +58,6 @@ def sanitize_filename(name: str) -> str:
     name = name.strip().replace("\\", "/")
     cleaned = Path(name).name.replace("\x00", "")
     return cleaned[:120] if cleaned and cleaned not in {".", ".."} else "attachment"
-
-
-def get_attachment_path(attachment: Attachment, workspace_dir: Path) -> Path:
-    """解析当前会话内的附件原件路径。"""
-    return safe_join(workspace_dir, attachment.stored)
 
 
 
@@ -132,7 +118,7 @@ def _validate_content(ext: str, data: bytes) -> None:
 
 
 def extract_document_text(
-    ext: str, data: bytes, *, temp_dir: Path | None = None, timeout: float = DEFAULT_DOC_EXTRACT_TIMEOUT,
+    ext: str, data: bytes, *, temp_dir: Path | None = None, timeout: float = _DEFAULT_DOC_EXTRACT_TIMEOUT,
 ) -> str:
     """提取文本、PDF、DOCX 或 DOC 内容；DOC 外部转换使用默认或指定超时。"""
     ext = ext.lower()
@@ -192,26 +178,29 @@ def extract_document_text(
     raise InvalidUploadError(f"不支持的文档格式：{ext}")
 
 
-def extract_attachment(attachment: Attachment, data: bytes, workspace_dir: Path) -> None:
-    """上传时提取文档全文到会话目录；失败保留原件并返回警告。"""
-    if attachment.kind == KIND_IMAGE:
-        return
+def extract_document_to_file(
+    *,
+    ext: str,
+    kind: str,
+    data: bytes,
+    dest_path: Path,
+    temp_dir: Path,
+    log_id: str = "",
+) -> tuple[bool, int, str]:
+    """提取文档全文并原子写入目标文件，返回 (是否产出文件, 字符数, 错误说明)，不耦合 ORM。"""
+    if kind == KIND_IMAGE:
+        return False, 0, ""
     try:
-        text = extract_document_text(
-            attachment.ext, data, temp_dir=workspace_dir / ".temp",
-        )
+        text = extract_document_text(ext, data, temp_dir=temp_dir)
         if not text:
-            return
-        extracted_path = f"attachments/{attachment.id}.extracted.md"
-        write_atomic(
-            safe_join(workspace_dir, extracted_path), text.encode("utf-8"),
-        )
-        attachment.extracted_path = extracted_path
-        attachment.text_length = len(text)
+            return False, 0, ""
+        write_atomic(dest_path, text.encode("utf-8"))
+        return True, len(text), ""
     except Exception as exc:
-        attachment.extract_error = f"文档提取失败（{type(exc).__name__}）"
+        err = f"文档提取失败（{type(exc).__name__}）"
         log_exception(exc, "附件提取失败 attachment_id={}；原因：{}",
-                      attachment.id, error_reason(exc), level="WARNING")
+                      log_id, error_reason(exc), level="WARNING")
+        return False, 0, err
 
 
 def validate_upload(
@@ -241,26 +230,12 @@ def validate_upload(
     return ext
 
 
-def original_matches(attachment: Attachment, workspace_dir: Path) -> bool:
-    """去重命中前确认原件存在、大小和摘要均正确。"""
+def file_matches_sha256(path: Path, *, expected_size: int, expected_sha256: str) -> bool:
+    """确认磁盘原件存在、字节长度与 SHA-256 摘要均与预期一致。"""
     try:
-        path = get_attachment_path(attachment, workspace_dir)
-        if not path.is_file() or path.stat().st_size != attachment.size:
+        if not path.is_file() or path.stat().st_size != expected_size:
             return False
         with path.open("rb") as file:
-            return hashlib.file_digest(file, "sha256").hexdigest() == attachment.sha256
+            return hashlib.file_digest(file, "sha256").hexdigest() == expected_sha256
     except OSError:
         return False
-
-
-
-async def write_original(attachment: Attachment, data: bytes, workspace_dir: Path) -> None:
-    """在线程中原子写入；收到取消时等待写入结束再传播取消。"""
-    task = asyncio.create_task(
-        asyncio.to_thread(write_atomic, get_attachment_path(attachment, workspace_dir), data)
-    )
-    try:
-        await asyncio.shield(task)
-    except asyncio.CancelledError:
-        await task
-        raise

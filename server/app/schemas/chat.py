@@ -52,7 +52,15 @@ class RegenerateRunReq(BaseModel):
     enable_thinking: bool = False
 
 
-StartRunReq = Annotated[SendRunReq | RegenerateRunReq, Field(discriminator="action")]
+class ResumeRunReq(BaseModel):
+    """从最新工作记忆断点继续执行未完成的上一轮对话（无断点时自动回退至上轮提问起点）。"""
+
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["resume"]
+    enable_thinking: bool = False
+
+
+StartRunReq = Annotated[SendRunReq | RegenerateRunReq | ResumeRunReq, Field(discriminator="action")]
 
 
 class ContextBreakdownResp(BaseModel):
@@ -106,8 +114,8 @@ class ConversationResp(BaseModel):
     updated_at: datetime
 
 
-class AttachmentBrief(BaseModel):
-    """历史消息内联展示的附件轻量摘要。"""
+class AttachmentResp(BaseModel):
+    """附件上传与历史消息内联展示共用的响应（含预提取字数与非阻断提取警告）。"""
 
     id: str
     filename: str
@@ -115,11 +123,6 @@ class AttachmentBrief(BaseModel):
     mime: str
     size: int
     download_url: str
-
-
-class AttachmentResp(AttachmentBrief):
-    """附件上传完成响应（含预提取字数与非阻断提取警告）。"""
-
     text_length: int = 0
     extract_error: str = ""
 
@@ -142,6 +145,7 @@ class MessageResp(BaseModel):
     tokens: int = 0
     events: list[dict[str, Any]] = Field(default_factory=list)
     usage: dict[str, Any] | None = None
+    elapsed_ms: int = 0
     run_id: str | None = None
     error: str = ""
     created_at: datetime

@@ -1,4 +1,4 @@
-"""将工具回执中的图片和文件转换为工作区引用。"""
+"""工具结果媒体适配：进入图状态前持久化图片为 Blob 引用，其他文件保留工作区引用。"""
 
 import asyncio
 import base64
@@ -10,12 +10,19 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from deepagents.backends import FilesystemBackend
 from langchain.agents.middleware.types import AgentMiddleware, ToolCallRequest
-from langchain_core.messages import BaseMessage, ToolMessage, convert_to_messages
+from langchain_core.messages import BaseMessage, ToolMessage
 from langchain_core.tools import ToolException
 from langgraph.types import Command
 
-from app.agent.harness.context.images import CONTENT_REFERENCE, image_block
+from app.agent.harness.context.images import (
+    CONTENT_REFERENCE,
+    attachment_reference_block,
+    blob_image_block,
+    persist_image_blob,
+)
+from app.agent.harness.context.messages import extract_command_messages
 from app.agent.harness.context.tokens import replace_message
 from app.storage.workspace import safe_join, write_atomic
 
@@ -23,9 +30,10 @@ from app.storage.workspace import safe_join, write_atomic
 async def store_tool_media[MessageT: BaseMessage](
     message: MessageT, workspace_dir: Path,
 ) -> MessageT:
-    """将外部工具的内联媒体保存为会话文件，图状态仅保留路径。"""
+    """把工具回执中的内联图片写入工作区与 Blob，图状态只保留可恢复引用。"""
     content = message.content
     if isinstance(content, list):
+        storage = FilesystemBackend(root_dir=workspace_dir)
         blocks: list[str | dict[str, Any]] = []
         for block in content:
             if not isinstance(block, dict):
@@ -48,12 +56,37 @@ async def store_tool_media[MessageT: BaseMessage](
                 continue
 
             encoded = block.get("base64")
-            if encoded is None and not source.startswith("data:") and (
-                block.get("extras", {}).get("stored") or not source
-            ):
-                # 原件引用已可直接保存；只有供应商文件 ID 的块由模型适配层处理。
+            ref = block.get("extras") if isinstance(block.get("extras"), dict) else {}
+            if kind == "image" and (block.get("deepagents_blob") or ref.get("stored")):
                 blocks.append(block)
                 continue
+            if encoded is None and not source.startswith("data:"):
+                if kind == "image" and source.startswith(("http://", "https://")):
+                    blocks.append(block)
+                    blocks.append({
+                        "type": "text",
+                        "text": f"图片：{Path(source).name or source}；原件：{source}。",
+                        "extras": {"stored": source, "filename": Path(source).name or source, "kind": "image", "mime": str(block.get("mime_type") or "image/png"), "content_state": CONTENT_REFERENCE},
+                    })
+                    continue
+                if encoded is None and source and kind == "image" and not source.startswith(("http://", "https://")):
+                    local_path = safe_join(workspace_dir, source.lstrip("/"))
+                    if local_path.is_file():
+                        raw_bytes = await asyncio.to_thread(local_path.read_bytes)
+                        mime = str(block.get("mime_type") or mimetypes.guess_type(local_path.name)[0] or "image/png")
+                        digest = await persist_image_blob(storage, raw_bytes, mime)
+                        if digest is not None:
+                            stored = source.lstrip("/")
+                            meta = {"stored": stored, "filename": Path(stored).name, "kind": "image", "mime": mime}
+                            blocks.append(blob_image_block(meta, digest))
+                            blocks.append(attachment_reference_block(
+                                {**meta, "content_state": CONTENT_REFERENCE},
+                                text=f"图片：{meta['filename']}；原件：/{stored}。",
+                            ))
+                            continue
+                if not source:
+                    blocks.append(block)
+                    continue
             mime = str(block.get("mime_type") or "application/octet-stream").split(";", 1)[0].strip()
             mime = mime or "application/octet-stream"
             if source.startswith("data:"):
@@ -75,19 +108,22 @@ async def store_tool_media[MessageT: BaseMessage](
                     raise ToolException("工具内联媒体 base64 解码失败") from exc
                 extension = mimetypes.guess_extension(mime) or ".bin"
                 stored = f".temp/tool-media/{uuid4().hex}{extension}"
-                await asyncio.to_thread(
-                    write_atomic, safe_join(workspace_dir, stored), raw_bytes,
-                )
+                await asyncio.to_thread(write_atomic, safe_join(workspace_dir, stored), raw_bytes)
                 url = "/" + stored
-            ref = {"stored": stored, "filename": Path(stored).name,
-                   "kind": kind, "mime": mime}
+            meta = {"stored": stored, "filename": Path(stored).name, "kind": kind, "mime": mime}
             if kind == "image":
-                blocks.append(image_block(ref))
+                digest = await persist_image_blob(storage, raw_bytes, mime) if encoded is not None else None
+                if digest is not None:
+                    blocks.append(blob_image_block(meta, digest))
+                blocks.append(attachment_reference_block(
+                    {**meta, "content_state": CONTENT_REFERENCE},
+                    text=f"图片：{meta['filename']}；原件：/{stored}。",
+                ))
             else:
                 blocks.append({
                     "type": "text",
                     "text": f"工具文件：{url}",
-                    "extras": {**ref, "content_state": CONTENT_REFERENCE},
+                    "extras": {**meta, "content_state": CONTENT_REFERENCE},
                 })
         content = blocks
     updates: dict[str, Any] = {}
@@ -95,7 +131,6 @@ async def store_tool_media[MessageT: BaseMessage](
         updates["content"] = content
     if (isinstance(message, ToolMessage) and isinstance(message.artifact, dict)
             and "structured_content" in message.artifact):
-        # MCP artifact 不参与推理或界面展示，不重复保存可能含二进制的原始回执。
         updates["artifact"] = None
     return replace_message(message, **updates) if updates else message
 
@@ -111,14 +146,13 @@ class ToolMediaMiddleware(AgentMiddleware):
         self, request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
-        """将最终工具结果中的二进制转换为会话文件引用。"""
+        """将最终工具结果中的图片转换为 Blob 引用，文件转换为工作区引用。"""
         result = await handler(request)
         if isinstance(result, ToolMessage):
             return await store_tool_media(result, self.workspace_dir)
-        updates = dict(result.update or ())
-        if "messages" in updates:
-            value = updates["messages"]
-            messages = convert_to_messages([value] if isinstance(value, (BaseMessage, dict)) else value)
+        messages = extract_command_messages(result)
+        if messages:
+            updates = dict(result.update or ())
             updates["messages"] = [
                 await store_tool_media(message, self.workspace_dir) for message in messages
             ]

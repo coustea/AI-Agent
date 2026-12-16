@@ -110,6 +110,7 @@ async def test_outputs_http_listing_download_and_permissions(
         for item in files:
             response = await client.get(item["download_url"], headers=headers)
             assert response.status_code == 200 and len(response.content) == item["size"]
+            assert "filename*=utf-8''" in response.headers["content-disposition"].lower()
             assert (await client.get(item["download_url"], headers=other_headers)).status_code == 404
         assert (await client.get(f"/api/v1/conversations/{conv}/outputs", headers=other_headers)).status_code == 404
         assert (await client.get(f"/api/v1/conversations/{conv}/outputs/file?path=%E5%B7%A5%E7%A8%8B/index.html", headers=headers)).status_code in {400, 403, 404}

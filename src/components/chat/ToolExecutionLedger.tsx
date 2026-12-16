@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import {
   BookOpen,
   Bot,
@@ -25,8 +25,10 @@ import {
 } from "lucide-react";
 
 import { CopyButton } from "@/components/chat/CopyButton";
-import { formatBytes, formatElapsed } from "@/lib/files";
-import { formatAgentLabel } from "@/lib/messageBlocks";
+import { useNowTicker } from "@/hooks/useNowTicker";
+import { formatBytes } from "@/lib/files";
+import { formatElapsed } from "@/lib/format";
+import { formatAgentLabel } from "@/lib/messageTimeline";
 import { cn } from "@/lib/utils";
 import type { ToolStep } from "@/types/api";
 
@@ -273,27 +275,40 @@ function ToolRailRow({
 
       {expanded && step.sources?.length ? (
         <ul className="my-1.5 space-y-1.5 text-xs leading-relaxed">
-          {step.sources.map((source, idx) => (
-            <li key={`${source.url || source.title}-${source.heading}-${idx}`} className="break-words">
-              {source.url ? (
-                <a
-                  href={source.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-foreground underline decoration-border underline-offset-2 hover:decoration-current"
-                >
-                  {source.title}
-                  {source.heading !== source.title && ` · ${source.heading}`}
-                </a>
-              ) : (
-                <span className="font-medium text-foreground">
-                  {source.title}
-                  {source.heading && source.heading !== source.title && ` · ${source.heading}`}
-                </span>
-              )}
-              <span className="ml-2 text-muted-foreground">{source.license}</span>
-            </li>
-          ))}
+          {step.sources.map((source, idx) => {
+            const isPersonal = source.source_type === "personal";
+            return (
+              <li
+                key={`${source.url || source.title}-${source.heading}-${idx}`}
+                className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 break-words"
+              >
+                {isPersonal && (
+                  <span className="inline-flex shrink-0 items-center rounded border border-accent/25 bg-accent-soft px-1.5 py-px text-[10px] font-medium text-accent">
+                    个人知识库{source.collection_name ? ` · ${source.collection_name}` : ""}
+                  </span>
+                )}
+                {source.url ? (
+                  <a
+                    href={source.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-foreground underline decoration-border underline-offset-2 hover:decoration-current"
+                  >
+                    {source.title}
+                    {source.heading !== source.title && ` · ${source.heading}`}
+                  </a>
+                ) : (
+                  <span className="font-medium text-foreground">
+                    {source.title}
+                    {source.heading && source.heading !== source.title && ` · ${source.heading}`}
+                  </span>
+                )}
+                {source.license && (
+                  <span className="text-[11px] text-muted-foreground">{source.license}</span>
+                )}
+              </li>
+            );
+          })}
         </ul>
       ) : expanded && detailText && (
         <div
@@ -334,40 +349,33 @@ function ToolRailRow({
   );
 }
 
-export function ToolExecutionLedger({ steps }: { steps: ToolStep[] }) {
+export const ToolExecutionLedger = memo(function ToolExecutionLedger({ steps }: { steps: ToolStep[] }) {
   const hasRunning = steps.some((s) => s.status === "running");
   const hasFailed = steps.some((s) => s.status === "failed");
   const [open, setOpen] = useState(hasRunning || hasFailed);
-  const [now, setNow] = useState<number | null>(null);
+  const now = useNowTicker(hasRunning, 250);
 
   useEffect(() => {
     if (hasRunning) setOpen(true);
   }, [hasRunning]);
 
-  useEffect(() => {
-    if (!hasRunning) {
-      setNow(null);
-      return;
+  const { topLevel, childrenByParent } = useMemo(() => {
+    const callIds = new Set(steps.map((s) => s.callId));
+    const byParent = new Map<string, ToolStep[]>();
+    const roots: ToolStep[] = [];
+    for (const step of steps) {
+      if (step.parentCallId && callIds.has(step.parentCallId)) {
+        const bucket = byParent.get(step.parentCallId);
+        if (bucket) bucket.push(step);
+        else byParent.set(step.parentCallId, [step]);
+      } else {
+        roots.push(step);
+      }
     }
-    setNow(Date.now());
-    const id = window.setInterval(() => setNow(Date.now()), 250);
-    return () => window.clearInterval(id);
-  }, [hasRunning]);
+    return { topLevel: roots, childrenByParent: byParent };
+  }, [steps]);
 
   if (steps.length === 0) return null;
-
-  const callIds = new Set(steps.map((s) => s.callId));
-  const childrenByParent = new Map<string, ToolStep[]>();
-  const topLevel: ToolStep[] = [];
-  for (const step of steps) {
-    if (step.parentCallId && callIds.has(step.parentCallId)) {
-      const bucket = childrenByParent.get(step.parentCallId);
-      if (bucket) bucket.push(step);
-      else childrenByParent.set(step.parentCallId, [step]);
-    } else {
-      topLevel.push(step);
-    }
-  }
 
   const activeStep = steps.findLast((s) => s.status === "running");
   const failedCount = steps.filter((s) => s.status === "failed").length;
@@ -436,4 +444,4 @@ export function ToolExecutionLedger({ steps }: { steps: ToolStep[] }) {
       </div>
     </details>
   );
-}
+});

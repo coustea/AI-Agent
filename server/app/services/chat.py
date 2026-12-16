@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
-from typing import Any
 from urllib.parse import quote
 
-from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.config import AppSettings, settings
 from app.core.database import utcnow
-from app.models import AgentRun, Conversation, RunEvent
+from app.core.redis import delete_checkpoints
+from app.models import AgentRun, Conversation
 from app.repositories import chat as repo
 from app.schemas.chat import ActiveRunBrief, ConversationResp, MessageResp, OutputFileResp
 from app.services.attachments import attachment_response
@@ -82,6 +82,7 @@ async def delete_conversation(
     conversation.deleted_at = utcnow()
     session.add(conversation)
     await session.commit()
+    await delete_checkpoints([conversation_id])
 
 
 async def rename_conversation(
@@ -115,27 +116,13 @@ async def list_messages(
     attachments = await repo.find_attachments(session, conversation_id, attachment_ids)
     by_id = {attachment.id: attachment_response(attachment) for attachment in attachments}
     answer_ids = [row.id for row in rows if row.role == repo.ROLE_ASSISTANT and row.id is not None]
-    runs = (
-        await session.exec(select(AgentRun).where(AgentRun.assistant_message_id.in_(answer_ids)))
-    ).all() if answer_ids else []
-    by_answer = {run.assistant_message_id: run for run in runs}
-    events: dict[str, list[dict[str, Any]]] = {run.id: [] for run in runs}
-    if runs:
-        for event in (await session.exec(
-            select(RunEvent)
-            .where(RunEvent.run_id.in_(events), RunEvent.name.in_(["message", "progress"]))
-            .order_by(RunEvent.id)
-        )).all():
-            if event.name == "message" or event.data.get("phase") == "tool":
-                events[event.run_id].append({"name": event.name, "data": event.data})
+    by_answer = await repo.list_runs_by_answer_ids(session, answer_ids)
     messages: list[MessageResp] = []
     for row in rows:
         run = by_answer.get(row.id)
         content = [
             {**block, "attachment": by_id[block["attachment_id"]].model_dump()}
-            if isinstance(block, dict)
-            and block.get("type") in {"image", "file"}
-            and block.get("attachment_id") in by_id
+            if repo.is_attachment_block(block) and block["attachment_id"] in by_id
             else block
             for block in row.content
         ]
@@ -145,8 +132,9 @@ async def list_messages(
             content=content,
             status=row.status,
             tokens=row.tokens,
-            events=events.get(run.id, []) if run else [],
+            events=list(run.timeline) if run and run.timeline else [],
             usage=run.usage if run else None,
+            elapsed_ms=run.elapsed_ms if run else 0,
             run_id=run.id if run else None,
             error=run.error if run else "",
             created_at=row.created_at,
@@ -163,6 +151,9 @@ async def list_outputs(
 ) -> list[OutputFileResp]:
     """校验会话归属后列出 output 目录内的全部可下载成品。"""
     await repo.assert_conversation_access(session, conversation_id, user_id)
+    entries = await asyncio.to_thread(
+        list_output_files, cfg.chat_workspace_dir, user_id, conversation_id,
+    )
     return [
         OutputFileResp(
             name=entry.name,
@@ -174,7 +165,7 @@ async def list_outputs(
                 f"/outputs/{quote(entry.path, safe='/')}"
             ),
         )
-        for entry in list_output_files(cfg.chat_workspace_dir, user_id, conversation_id)
+        for entry in entries
     ]
 
 
@@ -188,4 +179,6 @@ async def get_output_file(
 ) -> Path:
     """校验会话归属与安全路径后返回成品物理路径。"""
     await repo.assert_conversation_access(session, conversation_id, user_id)
-    return resolve_output_file(cfg.chat_workspace_dir, user_id, conversation_id, file_path)
+    return await asyncio.to_thread(
+        resolve_output_file, cfg.chat_workspace_dir, user_id, conversation_id, file_path,
+    )

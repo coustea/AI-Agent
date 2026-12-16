@@ -1,4 +1,4 @@
-"""分别保护并发文件修改和 Shell 命令，文件权限边界由 Backend 负责。"""
+"""Shell 命令安全护栏：统一词法扫描拦截高危命令、根目录搜索、工作区外 rm 与敏感路径。"""
 
 from __future__ import annotations
 
@@ -8,28 +8,26 @@ import shlex
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
-from deepagents.backends import CompositeBackend
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ToolCallRequest
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
-from app.agent.runtime.backend import await_uninterruptible, resolve_target
-from app.storage.workspace import path_lock
-
-# 按命令词匹配，避免把 echo 的普通文本或文件名中的 sudo 等子串误判为提权。
-_DANGEROUS_COMMAND = re.compile(
-    r"(?:^|[;&|\n])\s*(?:sudo|mkfs(?:\.\w+)?|shutdown|reboot|dd)(?=\s|$)",
-    re.IGNORECASE,
-)
-_ROOT_SEARCH = re.compile(
-    r"""(?:^|[;&|\n])\s*find\s+(?:-[HLP]+\s+)*(?:/|\"/\"|'/')(?=\s|[;&|]|$)"""
-)
+# 轻量 Shell 词法：识别注释、操作符与带引号/转义的词元，不执行也不展开变量。
 _SHELL_TOKEN = re.compile(
     r'''\#[^\n]*|(?P<operator>[;&|<>\n]+)|(?:[^\s;&|<>\n'"\\]|\\.|'[^']*'|"(?:\\.|[^"\\])*")+'''
 )
+# 前置环境变量赋值（如 FOO=bar cmd）需要跳过，定位真实命令名。
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# 这些包装命令后仍可能跟着真正的危险命令，定位真实执行命令时统一剥离。
 _WRAPPER_CMDS = frozenset({"command", "env", "nohup", "nice", "time"})
+# 包装命令中会消费下一个独立词元作为参数值的选项（例如 nice -n 10 / env -u FOO）。
+_WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "nice": frozenset({"-n", "--adjustment"}),
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "time": frozenset({"-f", "--format", "-o", "--output"}),
+}
+_DANGEROUS_CMDS = frozenset({"sudo", "shutdown", "reboot", "dd"})
 _GLOB_CHARS = frozenset({"*", "?", "["})
 
 
@@ -53,10 +51,11 @@ def _scan_command(command: str) -> tuple[list[list[str]], list[str], list[str]]:
     for match in _SHELL_TOKEN.finditer(command):
         raw = match.group()
         if raw.startswith("#"):
+            # 注释不参与执行，直接跳过。
             continue
         op = match.group("operator")
         if op is not None:
-            # 遇到命令分隔符（; & | \n）时收束当前命令段；遇到重定向符时标记下一个词元为重定向目标。
+            # 分隔符结束当前命令段；重定向符保留给紧随其后的目标词元。
             if any(ch in op for ch in (";", "&", "|", "\n")):
                 if current:
                     segments.append(current)
@@ -70,6 +69,7 @@ def _scan_command(command: str) -> tuple[list[list[str]], list[str], list[str]]:
         if word:
             all_tokens.append(word)
         if pending_redirect is not None:
+            # 重定向符后的第一个词元是目标路径；只记录输出重定向，输入重定向不参与写设备检查。
             if ">" in pending_redirect and word:
                 redirect_targets.append(word)
             pending_redirect = None
@@ -78,8 +78,36 @@ def _scan_command(command: str) -> tuple[list[list[str]], list[str], list[str]]:
             current.append(word)
 
     if current:
+        # 收尾最后一个命令段（命令末尾没有分隔符）。
         segments.append(current)
     return segments, redirect_targets, all_tokens
+
+
+def _unwrap_segment(words: list[str]) -> tuple[str, list[str]] | None:
+    """跳过前置环境变量赋值与 env/nohup 等包装命令，返回规范化命令基名与后续参数。"""
+    index = 0
+    while index < len(words):
+        token = words[index]
+        # 跳过前置环境变量赋值，避免把 FOO=bar 当作命令名。
+        if _ENV_ASSIGN.match(token):
+            index += 1
+            continue
+        base = Path(token).name.lower()
+        if base in _WRAPPER_CMDS:
+            index += 1
+            value_flags = _WRAPPER_VALUE_FLAGS.get(base, frozenset())
+            # 跳过包装命令自身选项及其随附参数值（如 nice -n 10 / env -u FOO），防止值被误判为命令名。
+            while index < len(words) and words[index].startswith("-"):
+                flag = words[index]
+                index += 1
+                if flag == "--":
+                    break
+                if flag in value_flags and index < len(words):
+                    index += 1
+            continue
+        # 返回规范化命令基名与后续参数，调用方无需关心绝对路径或包装层。
+        return base, words[index + 1 :]
+    return None
 
 
 def _resolve_candidate(raw: str, workspace_dir: Path | None) -> Path | None:
@@ -88,9 +116,10 @@ def _resolve_candidate(raw: str, workspace_dir: Path | None) -> Path | None:
     if not cleaned:
         return None
     if cleaned.startswith("~"):
+        # 展开家目录，防止 ~ 写法绕过绝对路径检查。
         cleaned = os.path.expanduser(cleaned)
     if any(ch in cleaned for ch in _GLOB_CHARS):
-        # 含通配符时回退至首个通配符前的静态父目录，用于判定删除范围是否越出工作区。
+        # 含通配符的路径无法直接 resolve，截取到第一个通配符前的静态父目录做边界判断。
         parts = Path(cleaned).parts
         static_parts: list[str] = []
         for part in parts:
@@ -98,39 +127,55 @@ def _resolve_candidate(raw: str, workspace_dir: Path | None) -> Path | None:
                 break
             static_parts.append(part)
         if not static_parts:
+            # 纯通配符（如 "*"）以当前工作区为基准。
             return workspace_dir if workspace_dir is not None else None
         cleaned = str(Path(*static_parts))
     candidate = Path(cleaned)
     if not candidate.is_absolute():
+        # 相对路径统一以当前会话工作区为基准，避免随服务进程 cwd 漂移。
         if workspace_dir is None:
             return None
         candidate = workspace_dir / candidate
     try:
+        # resolve 会解析符号链接与 ..，后续越界判断必须基于真实路径。
         return candidate.resolve()
     except (OSError, RuntimeError, ValueError):
         return None
 
 
-def _check_rm_segment(words: list[str], ws_root: Path | None) -> str | None:
-    """校验 rm 命令的每个删除目标：工作区内（不含根目录与只读附件）放行，工作区外拦截。"""
-    # 跳过前置环境变量赋值与 env/nohup/time 等包装命令，定位真实执行命令名。
-    index = 0
-    while index < len(words) and (_ENV_ASSIGN.match(words[index]) or words[index] in _WRAPPER_CMDS):
-        index += 1
-    if index >= len(words):
+def _check_segment(words: list[str], ws_root: Path | None) -> str | None:
+    """统一基于词法段检查高危命令、根目录 find 与工作区外 rm，阻断包装命令与绝对路径绕过。"""
+    unwrapped = _unwrap_segment(words)
+    if unwrapped is None:
         return None
-    cmd_name = words[index]
-    if cmd_name != "rm" and not cmd_name.endswith("/rm"):
+    cmd_name, args = unwrapped
+
+    # 1) 提权与破坏系统命令（含 mkfs.* 及 /usr/bin/sudo、env sudo 等形式）
+    if cmd_name in _DANGEROUS_CMDS or cmd_name == "mkfs" or cmd_name.startswith("mkfs."):
+        return "操作被拒绝：拒绝执行破坏系统或提升权限的命令"
+
+    # 2) 宿主机根目录 find 遍历
+    if cmd_name == "find":
+        for arg in args:
+            if arg.startswith("-") and set(arg[1:]) <= {"H", "L", "P"}:
+                continue
+            if arg == "/":
+                return "操作被拒绝：禁止搜索宿主机根目录，请使用 find . 或文件检索工具定位工作区文件"
+            break
+
+    # 3) rm 目标边界校验：工作区内（不含根目录与只读附件）放行，工作区外拦截
+    if cmd_name != "rm":
         return None
 
-    # 提取 rm 的目标路径参数；遇到 -- 后即使参数以 - 开头也视为路径继续校验。
     operands: list[str] = []
     after_double_dash = False
-    for value in words[index + 1 :]:
+    for value in args:
         if not after_double_dash and value == "--":
+            # -- 之后所有词元都按路径处理，即使以 - 开头。
             after_double_dash = True
             continue
         if not after_double_dash and value.startswith("-") and value != "-":
+            # 跳过 -r/-f 等选项；单独的 "-" 通常表示 stdin/stdout，保留为操作数。
             continue
         operands.append(value)
     if not operands:
@@ -138,19 +183,23 @@ def _check_rm_segment(words: list[str], ws_root: Path | None) -> str | None:
 
     attachments_root = (ws_root / "attachments").resolve() if ws_root is not None else None
     for target in operands:
+        # 显式拒绝根目录、家目录及变量展开形式，这些目标一定越界。
         if target in {"/", "/*", "~", "~/", "~/*"} or target.startswith(("$HOME", "${HOME}")):
             return "操作被拒绝：rm 仅允许删除当前会话工作区内的文件或目录"
         if ws_root is None:
+            # 没有工作区上下文时只允许相对路径，绝对路径与 .. 一律拒绝。
             if target.startswith("/") or ".." in Path(target).parts:
                 return "操作被拒绝：rm 仅允许删除当前会话工作区内的文件或目录"
             continue
-        # 若通配符紧贴工作区根（如 *.tmp），允许清理匹配文件，但不允许删除工作区根目录本身。
         has_glob = any(ch in target for ch in _GLOB_CHARS)
         resolved = _resolve_candidate(target, ws_root)
+        # 解析后的真实目标必须落在当前工作区内（通配符按其静态父目录判断）。
         if resolved is None or not resolved.is_relative_to(ws_root):
             return "操作被拒绝：rm 仅允许删除当前会话工作区内的文件或目录"
+        # 非通配符精确指向工作区根目录时禁止整目录删除。
         if resolved == ws_root and not has_glob:
             return "操作被拒绝：禁止删除当前会话工作区根目录"
+        # attachments 为只读附件挂载，即使位于工作区内也不允许删除。
         if attachments_root is not None and resolved.is_relative_to(attachments_root):
             return "操作被拒绝：禁止删除只读附件目录内容"
     return None
@@ -182,8 +231,10 @@ def _check_sensitive_paths(
             return "操作被拒绝：禁止读取或修改服务端凭据配置文件"
         for root, allowed_user in isolated_roots:
             if resolved == root:
+                # 隔离根目录本身不可枚举，必须先进入具体用户子目录。
                 return "操作被拒绝：禁止跨用户枚举隔离数据根目录"
             if resolved.is_relative_to(root):
+                # 只允许访问当前用户自己的隔离子目录，其他用户路径一律拒绝。
                 rel = resolved.relative_to(root)
                 if rel.parts and rel.parts[0] != allowed_user:
                     return "操作被拒绝：禁止访问其他用户的隔离目录"
@@ -199,9 +250,8 @@ def check_command(
     _pre_resolved: bool = False,
 ) -> str | None:
     """按黑名单检查明确高危命令、工作区外 rm 与敏感路径，其余指令一律放行。"""
-    if _ROOT_SEARCH.search(command):
-        return "操作被拒绝：禁止搜索宿主机根目录，请使用 find . 或文件检索工具定位工作区文件"
-    if _DANGEROUS_COMMAND.search(command) or ":(){" in command.replace(" ", ""):
+    # Fork 炸弹（:(){...}）直接拒绝。
+    if ":(){" in command.replace(" ", ""):
         return "操作被拒绝：拒绝执行破坏系统或提升权限的命令"
 
     segments, redirect_targets, all_tokens = _scan_command(command)
@@ -211,10 +261,12 @@ def check_command(
         if target.startswith("/dev/") and target != "/dev/null":
             return "操作被拒绝：拒绝直接写入设备文件"
 
+    # _pre_resolved 表示调用方已在装配阶段解析过路径，避免每条命令重复 resolve。
     ws_root = workspace_dir if _pre_resolved or workspace_dir is None else workspace_dir.resolve()
     for segment in segments:
-        if (rm_reason := _check_rm_segment(segment, ws_root)) is not None:
-            return rm_reason
+        # 逐段检查命令，支持 "cd x && rm y" 这类复合命令。
+        if (reason := _check_segment(segment, ws_root)) is not None:
+            return reason
 
     return _check_sensitive_paths(
         all_tokens,
@@ -222,63 +274,6 @@ def check_command(
         protected_files=protected_files if _pre_resolved else tuple(p.resolve() for p in protected_files),
         isolated_roots=isolated_roots if _pre_resolved else tuple((r.resolve(), u) for r, u in isolated_roots),
     )
-
-
-_FILE_MUTATIONS = {"write_file", "edit_file", "delete"}
-
-
-class FileMutationMiddleware(AgentMiddleware):
-    """拒绝同响应文件冲突，按文件串行提交。"""
-
-    def __init__(self, *, backend: CompositeBackend) -> None:
-        """基于共享路径锁串行提交同一物理文件的修改。"""
-        self.backend = backend
-
-    async def awrap_tool_call(
-        self,
-        request: ToolCallRequest,
-        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
-    ) -> ToolMessage | Command:
-        """拒绝同轮文件写入冲突，违规时返回配对的错误回执。"""
-        call = request.tool_call
-        path = call["args"].get("file_path")
-        if call["name"] not in _FILE_MUTATIONS or not isinstance(path, str):
-            return await handler(request)
-        try:
-            resolved = resolve_target(path, self.backend)
-        except (OSError, ValueError, RuntimeError):
-            return await handler(request)
-
-        latest = next(
-            (msg for msg in reversed(request.state.get("messages", [])) if isinstance(msg, AIMessage)),
-            None,
-        )
-        if latest and any(
-            other["id"] != call["id"]
-            and other["name"] in _FILE_MUTATIONS
-            and isinstance(other["args"].get("file_path"), str)
-            and self._same_target(other["args"]["file_path"], resolved)
-            for other in latest.tool_calls
-        ):
-            return ToolMessage(
-                content=(
-                    "File modification failed: conflicting mutations to the same file in one response. "
-                    "Read the file to confirm progress, then issue one modification per response."
-                ),
-                tool_call_id=call["id"],
-                name=call["name"],
-                status="error",
-            )
-
-        async with path_lock(resolved):
-            return await await_uninterruptible(handler(request))
-
-    def _same_target(self, path: str, target: Path) -> bool:
-        """比较原生后端解析结果，非法参数留给工具自身返回错误。"""
-        try:
-            return resolve_target(path, self.backend) == target
-        except (OSError, ValueError, RuntimeError):
-            return False
 
 
 class ShellGuardMiddleware(AgentMiddleware):
@@ -301,22 +296,27 @@ class ShellGuardMiddleware(AgentMiddleware):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
-        """拒绝明确禁止的高危命令与越界删除，其余交给原生工具自由执行。"""
+        """拦截黑名单高危命令与越界路径，其余命令交由原生 execute 工具执行。"""
         call = request.tool_call
+        # 只做 Shell 命令预检，其他工具不经过黑名单。
+        if call["name"] != "execute":
+            return await handler(request)
         command = call["args"].get("command")
-        if call["name"] == "execute" and isinstance(command, str):
-            reason = check_command(
-                command,
-                workspace_dir=self.workspace_dir,
-                protected_files=self.protected_files,
-                isolated_roots=self.isolated_roots,
-                _pre_resolved=True,
+        # 参数类型异常交给原生工具自行校验并返回错误。
+        if not isinstance(command, str):
+            return await handler(request)
+        if reason := check_command(
+            command,
+            workspace_dir=self.workspace_dir,
+            protected_files=self.protected_files,
+            isolated_roots=self.isolated_roots,
+            _pre_resolved=True,
+        ):
+            # 返回配对的错误回执，模型可据此调整命令而不是让整轮运行失败。
+            return ToolMessage(
+                content=reason,
+                tool_call_id=call["id"],
+                name=call["name"],
+                status="error",
             )
-            if reason is not None:
-                return ToolMessage(
-                    content=reason,
-                    tool_call_id=call["id"],
-                    name=call["name"],
-                    status="error",
-                )
         return await handler(request)

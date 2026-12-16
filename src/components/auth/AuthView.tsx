@@ -1,5 +1,5 @@
 import { useRef, useState, type FormEvent } from "react";
-import { AlertCircle, Eye, EyeOff, Loader2 } from "lucide-react";
+import { AlertCircle, Eye, EyeOff, Loader2, Moon, Sun } from "lucide-react";
 
 import { BrandMark } from "@/components/BrandMark";
 import { Button } from "@/components/ui/button";
@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useAuth } from "@/hooks/useAuth";
+import { useTheme } from "@/hooks/useTheme";
 
 type Mode = "login" | "register";
 
@@ -22,6 +23,7 @@ function FieldError({ id, message }: { id: string; message: string | null }) {
 
 export function AuthView() {
   const { login, register } = useAuth();
+  const { isDark, setTheme } = useTheme();
   const [mode, setMode] = useState<Mode>("login");
   const [username, setUsername] = useState("");
   const [email, setEmail] = useState("");
@@ -107,18 +109,38 @@ export function AuthView() {
   };
 
   return (
-    <main className="flex h-dvh flex-col items-center justify-center overflow-y-auto bg-background px-4 py-10 thin-scrollbar">
-      <div className="w-full max-w-[400px]">
+    <main className="relative flex h-dvh flex-col items-center justify-center overflow-y-auto bg-background px-4 py-10 thin-scrollbar">
+      <div className="absolute top-4 right-4">
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          aria-label={isDark ? "切换到浅色模式" : "切换到深色模式"}
+          title={isDark ? "切换到浅色模式" : "切换到深色模式"}
+          onClick={() => setTheme(isDark ? "light" : "dark")}
+          className="size-8 text-muted-foreground hover:text-foreground"
+        >
+          {isDark ? (
+            <Sun className="size-4" aria-hidden="true" />
+          ) : (
+            <Moon className="size-4" aria-hidden="true" />
+          )}
+        </Button>
+      </div>
+
+      <div className="w-full max-w-[404px]">
         <div className="mb-7 flex flex-col items-center text-center">
-          <BrandMark className="mb-3 size-7 text-accent" />
+          <div className="mb-3.5 flex size-10 items-center justify-center rounded-2xl bg-accent-soft text-accent ring-1 ring-accent/15">
+            <BrandMark className="size-5" />
+          </div>
           <h1
             translate="no"
-            className="font-serif text-[26px] font-medium tracking-[-0.02em] text-foreground"
+            className="font-serif text-[28px] font-medium tracking-[-0.02em] text-foreground"
           >
             Mentorly
           </h1>
           <p className="mt-1.5 text-xs text-muted-foreground">
-            AI 研习工作台 · 对话、工具轨迹与产物交付
+            私人研习工作台 · 多智能体辅导、个人知识库与工作区交付
           </p>
         </div>
 

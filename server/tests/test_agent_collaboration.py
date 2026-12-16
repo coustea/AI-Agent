@@ -5,24 +5,20 @@ from __future__ import annotations
 from unittest.mock import patch
 
 import asyncio
-import os
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-import pytest
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage, AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
-from langchain_core.tools import BaseTool, tool
-from langchain_core.tools import ToolException
+from langchain_core.tools import BaseTool, ToolException, tool
 from pydantic import Field
 
 from app.agent.roles.tutor import TutorAgent
 from app.agent.runtime.contracts import ChatPrincipal, RunOutcome, StreamEvent
-from app.storage.workspace import UnsafePathError
 from app.agent.runtime.backend import build_backend
 from app.core.config import settings
 

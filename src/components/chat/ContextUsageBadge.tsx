@@ -3,7 +3,7 @@ import {
   DropdownMenuContent,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { formatInteger } from "@/lib/files";
+import { formatInteger } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { ContextBreakdown } from "@/types/api";
 
@@ -15,8 +15,8 @@ interface ContextUsageBadgeProps {
 
 const RING_RADIUS = 5.5;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
-const TOOL_CLEAR_RATIO = 0.72;
-const SUMMARY_TRIGGER_RATIO = 0.85;
+const ELEVATED_RATIO = 0.65;
+const COMPACT_TRIGGER_RATIO = 0.80;
 
 const BREAKDOWN_META: Array<{
   key: keyof ContextBreakdown;
@@ -51,8 +51,8 @@ export function ContextUsageBadge({
   const ratio = Math.min(1, safeTokens / windowSize);
   const pct = (safeTokens / windowSize) * 100;
   const pctText = pct > 0 && pct < 0.1 ? "<0.1%" : `${pct.toFixed(1).replace(/\.0$/, "")}%`;
-  const isDanger = ratio >= SUMMARY_TRIGGER_RATIO;
-  const isElevated = ratio >= TOOL_CLEAR_RATIO && !isDanger;
+  const isDanger = ratio >= COMPACT_TRIGGER_RATIO;
+  const isElevated = ratio >= ELEVATED_RATIO && !isDanger;
 
   const rows = breakdown
     ? BREAKDOWN_META.map((item) => ({
@@ -154,12 +154,7 @@ export function ContextUsageBadge({
           )}
           <span
             aria-hidden="true"
-            style={{ left: `${TOOL_CLEAR_RATIO * 100}%` }}
-            className="pointer-events-none absolute inset-y-0 w-px bg-background/80"
-          />
-          <span
-            aria-hidden="true"
-            style={{ left: `${SUMMARY_TRIGGER_RATIO * 100}%` }}
+            style={{ left: `${COMPACT_TRIGGER_RATIO * 100}%` }}
             className="pointer-events-none absolute inset-y-0 w-px bg-destructive/70"
           />
         </div>
@@ -197,7 +192,7 @@ export function ContextUsageBadge({
         )}
 
         <div className="mt-3 space-y-0.5 border-t border-border/70 pt-2 text-[10.5px] text-muted-foreground">
-          <div>工具清理 72% · 滚动压缩 85%</div>
+          <div>接近阈值时自动压缩上下文，可在聊天中查看进度和摘要</div>
           {rows.length > 0 && safeTokens > 0 && (
             <div>总计优先取模型 usage，构成按内容估算分摊</div>
           )}

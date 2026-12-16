@@ -1,25 +1,18 @@
 import { AlertCircle, Download, Loader2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
 
 interface PreviewStatusProps {
   kind: "loading" | "error" | "empty";
   message: string;
   onDownload?: () => void;
-  className?: string;
 }
 
 /** 统一预览状态反馈（加载中 / 渲染失败 / 不支持内联预览）。 */
-export function PreviewStatus({ kind, message, onDownload, className }: PreviewStatusProps) {
+export function PreviewStatus({ kind, message, onDownload }: PreviewStatusProps) {
   if (kind === "loading") {
     return (
-      <div
-        className={cn(
-          "flex h-full min-h-[240px] items-center justify-center gap-2 text-xs text-muted-foreground",
-          className,
-        )}
-      >
+      <div className="flex h-full min-h-[240px] items-center justify-center gap-2 text-xs text-muted-foreground">
         <Loader2 className="size-4 animate-spin" aria-hidden="true" />
         <span>{message}</span>
       </div>
@@ -28,7 +21,7 @@ export function PreviewStatus({ kind, message, onDownload, className }: PreviewS
 
   if (kind === "error") {
     return (
-      <div className={cn("flex h-full min-h-[240px] items-center justify-center p-6", className)}>
+      <div className="flex h-full min-h-[240px] items-center justify-center p-6">
         <div className="flex max-w-lg flex-col items-start gap-3 rounded-xl border border-destructive/40 bg-destructive-subtle p-4 text-xs text-destructive">
           <div className="flex items-start gap-2">
             <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
@@ -52,12 +45,7 @@ export function PreviewStatus({ kind, message, onDownload, className }: PreviewS
   }
 
   return (
-    <div
-      className={cn(
-        "flex h-full min-h-[240px] flex-col items-center justify-center gap-3 p-6 text-center text-xs text-muted-foreground",
-        className,
-      )}
-    >
+    <div className="flex h-full min-h-[240px] flex-col items-center justify-center gap-3 p-6 text-center text-xs text-muted-foreground">
       <span className="max-w-md leading-relaxed">{message}</span>
       {onDownload && (
         <Button type="button" size="sm" variant="outline" onClick={onDownload} className="h-8 gap-1.5 text-xs">

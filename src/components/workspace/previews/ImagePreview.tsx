@@ -3,10 +3,11 @@ import Fullscreen from "yet-another-react-lightbox/plugins/fullscreen";
 import Inline from "yet-another-react-lightbox/plugins/inline";
 import Rotate from "yet-another-react-lightbox/plugins/rotate";
 import Zoom from "yet-another-react-lightbox/plugins/zoom";
+import "yet-another-react-lightbox/styles.css";
 
 import { cn } from "@/lib/utils";
 
-export interface ImagePreviewProps {
+interface ImagePreviewProps {
   src: string;
   alt: string;
   surface?: "default" | "light";
