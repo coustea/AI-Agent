@@ -91,10 +91,11 @@ ModelGate 与 Mentorly 共享同一份 HS256 验证密钥，密钥通过部署�
 
 ## 快速开始
 
-### 1. 获取代码
+### 1. 进入项目目录
+
+本仓库位于 `software/model-gate/`，与 Mentorly 后端 `server/` 并列：
 
 ```bash
-git clone https://gitee.com/cousteaLsj/model-gate.git
 cd model-gate
 ```
 
@@ -112,7 +113,7 @@ cp provider.example.json provider.json
 - `provider.json`：填入供应商名称、`base_url` 与 `api_key`；该文件已被 `.gitignore` 忽略。
 - `models.json`：为每个允许调用的模型配置 `provider`、`context_window`、`max_output_tokens`、`tokenizer`、`supports_vision`、`supports_tools`；`provider` 必须存在于 `provider.json`。
 
-网关从**当前工作目录**读取 `config.yaml`、`provider.json`、`models.json`，请在项目根目录启动。
+网关从**当前工作目录**读取 `config.yaml`、`provider.json`、`models.json`，请在 `model-gate/` 目录下启动。
 
 ### 3. 启动依赖
 
