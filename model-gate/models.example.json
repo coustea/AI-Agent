@@ -1,0 +1,10 @@
+{
+  "your-model-id": {
+    "provider": "provider-name-in-provider-json",
+    "context_window": 131072,
+    "max_output_tokens": 8192,
+    "tokenizer": "heuristic",
+    "supports_vision": false,
+    "supports_tools": true
+  }
+}

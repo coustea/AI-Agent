@@ -1,0 +1,13 @@
+# 构建产物
+/bin/
+/modelgate
+/main
+*.exe
+
+# 日志
+*.log
+/logs/
+
+# IDE
+.idea/
+.vscode/

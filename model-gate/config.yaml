@@ -1,0 +1,36 @@
+app:
+  server:
+    host: "127.0.0.1"
+    port: 9090
+
+  jwt:
+    secret_key: "replace-with-mentorly-jwt-secret-at-least-32-bytes"  # 与 Mentorly 共享的 HS256 验证密钥，部署前替换；可用环境变量 MODELGATE_JWT_SECRET 覆盖
+  api_key:
+    user_requests_per_minute: 60  # 每个用户每分钟的模型请求额度，同一用户所有 Key 共用
+  log:
+    level: debug
+    path: ./logs/app.log
+    max_size: 100  # 达到100MB时进行切割
+    max_backups: 10 # 最多保存10份旧日志文件
+    max_age: 30 # 旧日志保存30天
+    compress: true  # 转轮后对日志进行压缩
+
+
+database:
+  mysql:
+    username: root
+    password: "Aa123456"
+    host: "127.0.0.1"
+    port: 3306
+    database: agent
+
+    # 连接池配置
+    max_open_conns: 25  # 最大打开连接数
+    max_idle_conns: 10  # 最大空闲连接数
+    conn_max_lifetime: 300  # 连接最大生命周期
+    conn_max_idle_time: 60  # 连接最大空闲时间
+  redis:
+    host: "127.0.0.1"
+    port: 6379
+    db: 0
+    pool_size: 0
