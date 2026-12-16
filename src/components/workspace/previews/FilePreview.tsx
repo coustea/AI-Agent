@@ -2,10 +2,10 @@ import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from "
 
 import { MarkdownContent } from "@/components/chat/MarkdownContent";
 import { MermaidDiagramBlock } from "@/components/chat/DiagramBlock";
+import { HtmlSandboxFrame } from "@/components/chat/HtmlSandboxFrame";
 import { PreviewStatus } from "@/components/workspace/previews/PreviewStatus";
+import { fetchAuthenticatedBlob, fetchAuthenticatedText } from "@/lib/api";
 import {
-  fetchAuthenticatedBlob,
-  fetchAuthenticatedText,
   formatBytes,
   isPptxExtension,
   MAX_INLINE_TEXT_PREVIEW_BYTES,
@@ -21,7 +21,7 @@ const PresentationPreview = lazy(() => import("@/components/workspace/previews/P
 const MediaPreview = lazy(() => import("@/components/workspace/previews/MediaPreview"));
 const ImagePreview = lazy(() => import("@/components/workspace/previews/ImagePreview"));
 
-export type DualViewMode = "rendered" | "source";
+export type DualViewMode = "preview" | "code";
 
 interface FilePreviewProps {
   file: PreviewableFile;
@@ -162,7 +162,7 @@ export function FilePreview({
     }
 
     if (mode === "svg" && textContent !== null) {
-      return dualView === "rendered" && objectUrl ? (
+      return dualView === "preview" && objectUrl ? (
         <ImagePreview src={objectUrl} alt={file.name} surface="light" />
       ) : (
         <CodePreview code={textContent} filename={file.name} />
@@ -186,7 +186,7 @@ export function FilePreview({
     }
 
     if (mode === "markdown" && textContent !== null) {
-      return dualView === "rendered" ? (
+      return dualView === "preview" ? (
         <div className="h-full overflow-auto overscroll-contain bg-background px-6 py-8 thin-scrollbar [scrollbar-gutter:stable]">
           <div className="mx-auto max-w-[74ch]">
             <MarkdownContent content={textContent} />
@@ -198,7 +198,7 @@ export function FilePreview({
     }
 
     if (mode === "mermaid" && textContent !== null) {
-      return dualView === "rendered" ? (
+      return dualView === "preview" ? (
         <MermaidDiagramBlock
           code={textContent}
           language="mermaid"
@@ -211,14 +211,12 @@ export function FilePreview({
     }
 
     if (mode === "html" && textContent !== null) {
-      return dualView === "rendered" ? (
-        <iframe
-          srcDoc={textContent}
+      return dualView === "preview" ? (
+        <HtmlSandboxFrame
+          code={textContent}
           title={file.name}
-          sandbox="allow-scripts"
-          referrerPolicy="no-referrer"
-          style={{ colorScheme: "light" }}
-          className="h-full w-full border-0 bg-white"
+          strictCsp={false}
+          autoHeight={false}
         />
       ) : (
         <CodePreview code={textContent} filename={file.name} />

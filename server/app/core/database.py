@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
+import anyio
 from loguru import logger
 from sqlalchemy import DateTime, text
 from sqlalchemy.dialects import mysql
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.types import TypeDecorator
 from sqlmodel import SQLModel
@@ -101,19 +105,42 @@ async def check_db_ready() -> None:
         await conn.execute(text("SELECT 1"))
 
 
+@asynccontextmanager
+async def _open_session(*, commit: bool) -> AsyncGenerator[AsyncSession, None]:
+    """统一管理 AsyncSession 生命周期，并在 AnyIO 屏蔽取消域内安全清理连接。"""
+    session = AsyncSession(engine, expire_on_commit=False)
+    try:
+        yield session
+        if commit:
+            await session.commit()
+    except asyncio.CancelledError:
+        # 客户端断连或任务取消可能中断进行中的 aiomysql 查询；屏蔽取消域后销毁受损连接。
+        with anyio.CancelScope(shield=True):
+            with contextlib.suppress(DBAPIError, OSError, RuntimeError):
+                await session.invalidate()
+        raise
+    except Exception:
+        with anyio.CancelScope(shield=True):
+            with contextlib.suppress(DBAPIError, OSError, RuntimeError):
+                await session.rollback()
+        raise
+    finally:
+        with anyio.CancelScope(shield=True):
+            with contextlib.suppress(DBAPIError, OSError, RuntimeError):
+                await session.close()
+
+
 async def get_session() -> AsyncGenerator[AsyncSession, None]:
     """FastAPI 请求级依赖注入会话（expire_on_commit=False，不自动提交）。"""
-    async with AsyncSession(engine, expire_on_commit=False) as session:
+    async with _open_session(commit=False) as session:
         yield session
 
 
-@asynccontextmanager
-async def session_scope() -> AsyncGenerator[AsyncSession, None]:
-    """显式短生命周期事务会话：正常退出提交，异常回滚。"""
-    async with AsyncSession(engine, expire_on_commit=False) as session:
-        try:
-            yield session
-            await session.commit()
-        except Exception:
-            await session.rollback()
-            raise
+def session_scope() -> AbstractAsyncContextManager[AsyncSession]:
+    """显式短生命周期写事务会话：正常退出提交，异常安全回滚。"""
+    return _open_session(commit=True)
+
+
+def readonly_session() -> AbstractAsyncContextManager[AsyncSession]:
+    """显式短生命周期只读会话：不发起多余 COMMIT，取消时安全释放连接。"""
+    return _open_session(commit=False)

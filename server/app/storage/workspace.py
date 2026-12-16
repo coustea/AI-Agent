@@ -8,6 +8,7 @@ import os
 import stat
 import tempfile
 import weakref
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,6 +26,22 @@ def path_lock(path: Path) -> asyncio.Lock:
         lock = asyncio.Lock()
         _PATH_LOCKS[resolved] = lock
     return lock
+
+
+async def await_uninterruptible[T](awaitable: Awaitable[T]) -> T:
+    """屏蔽嵌套取消直至清理或写入完成，若期间收到取消则在收尾后补抛。"""
+    cancelled = False
+    task = asyncio.ensure_future(awaitable)
+    # 循环 shield 而不是一次性 await：期间每次取消都先记录，等收尾协程真正结束后再补抛，
+    # 保证进程组回收、原子落盘与状态提交不会被外层取消打断。
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+    return task.result()
 
 
 class UnsafePathError(ValueError):

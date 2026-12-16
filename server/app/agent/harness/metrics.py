@@ -1,12 +1,23 @@
 """上报模型请求估值及供应商实际用量，不参与消息准备。"""
 
-from contextvars import ContextVar
 from typing import Any
 
 from langgraph.config import get_config, get_stream_writer
 from loguru import logger
 
-FINAL_INPUT_ESTIMATE: ContextVar[tuple[dict[str, int], dict[str, int]] | None] = ContextVar("final_input_estimate", default=None)
+def extract_cached_tokens(usage: dict[str, Any] | None) -> int:
+    """从各供应商不同命名的 input_token_details 字段中统一提取缓存命中 Token 数。"""
+    if not isinstance(usage, dict):
+        return 0
+    details = usage.get("input_token_details")
+    if not isinstance(details, dict):
+        return 0
+    # 不同供应商缓存字段命名不一致，按优先级取第一个正整数值。
+    for key in ("cache_read", "cached_tokens", "cache_read_input_tokens"):
+        value = details.get(key)
+        if isinstance(value, int) and value > 0:
+            return value
+    return 0
 
 
 def publish_event(event: dict[str, Any]) -> None:
@@ -36,12 +47,13 @@ def emit_context_metrics(
         details,
     )
     metadata = get_config().get("metadata", {})
+    # 事件字段与前端进度协议对齐：attempt 与 parent_call_id 优先取调用上下文。
     payload: dict[str, Any] = {
         "type": "context",
         "agent": agent_name,
         "call_id": call_id,
         "parent_call_id": parent_call_id or metadata.get("lc_subagent_tool_call_id"),
-        "attempt": attempt if attempt is not None else metadata.get("model_attempt"),
+        "attempt": attempt,
         "estimated": True,
         "context_tokens": sum(breakdown.values()),
         "context_breakdown": breakdown,
@@ -61,8 +73,9 @@ def emit_usage_metrics(
 ) -> None:
     """原样上报供应商真实 usage；没有 usage 时不伪造实际消耗。"""
     if usage is None:
+        # 没有真实 usage 时不发送事件，流归并层据此保持累计值为“未提供”。
         return
-    logger.bind(agent=agent_name, call_id=call_id, parent_call_id=parent_call_id).info(
+    logger.bind(agent=agent_name, call_id=call_id, parent_call_id=parent_call_id).debug(
         "模型实际 usage input={} output={}",
         usage.get("input_tokens"),
         usage.get("output_tokens"),
@@ -81,7 +94,6 @@ def emit_attachment_analysis(
     attachment_ids: tuple[str, ...] | list[str],
     source: str,
     agent: str,
-    scope: str = "single",
     prompt: str = "",
     result_text: str | None = None,
     tool_call_id: str | None = None,
@@ -89,6 +101,7 @@ def emit_attachment_analysis(
     """通过 LangGraph 自定义流回传待落库的附件分析分组，由流归并层统一汇总。"""
     ids = tuple(dict.fromkeys(aid for aid in attachment_ids if isinstance(aid, str) and aid))
     if not ids:
+        # 没有有效附件 ID 时不上报，避免产生空分析记录。
         return
     publish_event({
         "type": "attachment_analysis",

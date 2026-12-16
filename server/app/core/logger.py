@@ -88,16 +88,27 @@ def error_reason(exc: BaseException) -> str:
                     label = "provider_request_id" if key == "request_id" else key
                     fields.append(f"{label}={value}")
             response = getattr(current, "response", None)
-            if response is not None:
-                url = getattr(response, "url", None)
-                if url is not None:
-                    fields.append(f"url={url}")
+            url = getattr(response, "url", None) if response is not None else None
+            if url is None:
+                # 连接或超时异常尚未收到响应对象，但 request 上可能保留目标地址；
+                # httpx2.RequestError 在未绑定请求时访问 .request 属性会抛 RuntimeError。
+                try:
+                    request = getattr(current, "request", None)
+                except RuntimeError:
+                    request = None
+                url = getattr(request, "url", None) if request is not None else None
+            if url is not None:
+                fields.append(f"url={url}")
             if fields:
                 message += " [" + " · ".join(fields) + "]"
             reasons.append(f"{type(current).__name__}: {message}")
         cause = current.__cause__
         if cause is None and not current.__suppress_context__:
             cause = current.__context__
+        # httpcore2 连接池在重抛时会执行 `raise exc from None` 清除 __cause__，
+        # 原始底层异常（如 EndOfStream / BrokenResourceError / SSLError）仍保存在 args[0]。
+        if cause is None and len(current.args) == 1 and isinstance(current.args[0], BaseException):
+            cause = current.args[0]
         if cause is not None:
             pending.append(cause)
     return "；底层原因：".join(reasons)
@@ -220,6 +231,8 @@ def setup_console_logger(level: str = "INFO") -> None:
 def setup_logger(
     logs_dir: Path,
     cfg: LoggingSettings,
+    *,
+    enqueue: bool = True,
 ) -> Path:
     """初始化终端与轮转文件日志。"""
     target_dir = logs_dir.resolve()
@@ -234,7 +247,7 @@ def setup_logger(
         rotation=cfg.rotation,
         retention=cfg.retention,
         encoding="utf-8",
-        enqueue=True,
+        enqueue=enqueue,
         diagnose=False,
     )
     return log_file

@@ -22,7 +22,7 @@ from app.core import database as db
 from app.agent.runtime.contracts import AgentOutput, ChatPrincipal, RunOutcome, STATUS_COMPLETED, StreamEvent
 from app.services.runs import RunService
 from app.core.config import settings
-from app.models import AgentRun, Attachment, Conversation, Message, RunEvent
+from app.models import AgentRun, Attachment, Conversation, Message
 from tests.conftest import make_test_client
 
 
@@ -64,7 +64,7 @@ class ImageAgent:
         find_attachments: Any = None,
         resolve_attachment: Any = None,
         search_personal_knowledge: Any = None,
-        checkpoint_interval: float | None = 0.0,
+        enable_checkpoint: bool = True,
     ) -> AsyncIterator[AgentOutput]:
         """保存输入快照并按顺序发工具及正文事件。"""
         from app.agent.harness.context.messages import build_snapshot
@@ -142,7 +142,7 @@ async def test_mysql_image_history_and_atomic_result(
                 user_id=conv.user_id,
                 conversation_id=conv_id,
                 user_message_id=user.id,
-                regenerate=True,
+                action="regenerate",
                 outcome=outcome,
             )
             raise RuntimeError("rollback")

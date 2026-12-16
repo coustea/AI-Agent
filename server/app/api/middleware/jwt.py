@@ -1,4 +1,4 @@
-"""JWT 请求认证、请求关联与完整 ASGI 响应生命周期日志。"""
+"""HTTP 请求上下文观测中间件与纯 JWT 认证中间件。"""
 
 from __future__ import annotations
 
@@ -19,15 +19,15 @@ from app.core.security import AuthError, current_user_ctx, decode_token
 _PUBLIC_PATHS = frozenset({"/healthz", "/readyz", "/api/v1/auth/register", "/api/v1/auth/login"})
 
 
-class JWTAuthMiddleware:
-    """在现有认证边界统一记录 HTTP 终态，覆盖流式响应与异常传播。"""
+class RequestLogMiddleware:
+    """为每个 HTTP 请求注入 X-Request-ID、记录终态访问日志并兜底未捕获 500。"""
 
     def __init__(self, app: ASGIApp) -> None:
         """保存下游 ASGI 应用。"""
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        """校验身份并在完整响应结束后记录一次结果，不把已发出的状态改记为 500。"""
+        """追踪完整响应生命周期（含流式 SSE 与取消），不覆写已发出状态码。"""
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
@@ -38,14 +38,13 @@ class JWTAuthMiddleware:
         started = time.monotonic()
         status = 0
         response_complete = False
-        headers_ms = None
+        headers_ms: int | None = None
         reason = ""
         error_id = ""
         cancelled = False
-        identity = None
 
         async def observed_send(message: Message) -> None:
-            """观测实际发送的响应头和结束帧，只提取标准错误信封中的安全说明。"""
+            """注入请求 ID 并记录最终状态码与错误信封说明。"""
             nonlocal status, response_complete, headers_ms, reason
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
@@ -73,30 +72,8 @@ class JWTAuthMiddleware:
         with logger.contextualize(
             request_id=request.state.request_id, http_method=request.method, http_path=request.url.path,
         ):
-            ctx_token = current_user_ctx.set(None)
             try:
-                public = (
-                    request.method == "OPTIONS" or request.url.path in _PUBLIC_PATHS
-                    or not request.url.path.startswith("/api/v1/")
-                )
-                auth_error = None
-                if not public:
-                    header = request.headers.get("Authorization", "")
-                    token = header[7:].strip() if header.startswith("Bearer ") else ""
-                    if not token:
-                        auth_error = AuthError("未登录或缺少认证凭据")
-                    else:
-                        try:
-                            identity = decode_token(token)
-                        except AuthError as exc:
-                            auth_error = exc
-                if auth_error is not None:
-                    await fail(401, str(auth_error))(scope, receive, observed_send)
-                else:
-                    request.state.user_id = identity.user_id if identity else ""
-                    current_user_ctx.set(identity)
-                    with logger.contextualize(user_id=request.state.user_id):
-                        await self.app(scope, receive, observed_send)
+                await self.app(scope, receive, observed_send)
             except asyncio.CancelledError:
                 cancelled = True
                 raise
@@ -108,10 +85,8 @@ class JWTAuthMiddleware:
                 )
                 if not status:
                     await fail(500, "服务内部错误，请稍后重试")(scope, receive, observed_send)
-                # 交由 ASGI 服务器关闭残缺响应；已记录的异常不会再次打印堆栈。
                 raise
             finally:
-                current_user_ctx.reset(ctx_token)
                 level = "ERROR" if error_id else "WARNING" if status >= 400 or cancelled else "INFO"
                 if request.url.path in {"/healthz", "/readyz"} and status < 400 and not error_id:
                     level = "DEBUG"
@@ -122,3 +97,43 @@ class JWTAuthMiddleware:
                     int((time.monotonic() - started) * 1000), reason or "-",
                     request.state.validation_fields,
                 )
+
+
+class JWTAuthMiddleware:
+    """纯 JWT Bearer 鉴权中间件：校验凭据并绑定当前请求身份上下文。"""
+
+    def __init__(self, app: ASGIApp) -> None:
+        """保存下游 ASGI 应用。"""
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """放行公开路径，对受保护 /api/v1/* 请求解码 JWT 并写入 current_user_ctx。"""
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope)
+        public = (
+            request.method == "OPTIONS"
+            or request.url.path in _PUBLIC_PATHS
+            or not request.url.path.startswith("/api/v1/")
+        )
+        ctx_token = current_user_ctx.set(None)
+        try:
+            identity = None
+            if not public:
+                header = request.headers.get("Authorization", "")
+                token = header[7:].strip() if header.startswith("Bearer ") else ""
+                if not token:
+                    await fail(401, "未登录或缺少认证凭据")(scope, receive, send)
+                    return
+                try:
+                    identity = decode_token(token)
+                except AuthError as exc:
+                    await fail(401, str(exc))(scope, receive, send)
+                    return
+            request.state.user_id = identity.user_id if identity else ""
+            current_user_ctx.set(identity)
+            with logger.contextualize(user_id=request.state.user_id):
+                await self.app(scope, receive, send)
+        finally:
+            current_user_ctx.reset(ctx_token)

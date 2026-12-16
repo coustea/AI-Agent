@@ -11,14 +11,18 @@ from langchain_core.messages import BaseMessage
 from langchain_core.tools import BaseTool
 
 from app.core.config import AppSettings
-from app.storage.knowledge import PersonalKnowledgeHit
+from app.storage.personal_kb import PersonalKnowledgeHit
 
 if TYPE_CHECKING:
     from app.agent.runtime.backend import ProcessTracker
 
-RunStatus = Literal["running", "completed", "failed", "cancelled"]
+# 本轮运行的三种终态；取消与失败分开统计，便于业务层决定是否允许重试。
+RunStatus = Literal["completed", "failed", "cancelled"]
+# review 表示视觉工具直接产出的分析，model 表示模型回答末尾结构化标注声明的分析。
 AnalysisSource = Literal["review", "model"]
+# single 表示单附件结论，multi 表示多附件联合分析。
 AnalysisScope = Literal["single", "multi"]
+# 常量集中导出，流归并层与业务层共用同一套字面量，避免拼写漂移。
 STATUS_COMPLETED: RunStatus = "completed"
 STATUS_FAILED: RunStatus = "failed"
 STATUS_CANCELLED: RunStatus = "cancelled"
@@ -151,7 +155,7 @@ class ContextSnapshot:
 
 @dataclass(frozen=True)
 class RunCheckpoint:
-    """工具批处理完成后的已配对图状态检查点，直接携带已定稿快照。"""
+    """工具步骤或上下文压缩边界的检查点，直接携带已定稿快照。"""
 
     snapshot: ContextSnapshot
 
@@ -183,6 +187,8 @@ class RunOutcome:
     @property
     def usage_complete(self) -> bool:
         """判断本轮所有模型调用是否均收到了供应商真实 usage。"""
+        # 先排除零调用场景，再比较各智能体分组的 usage_calls 之和与总调用次数；
+        # 任一物理调用缺失 usage 都会让两者不相等，避免把估算值当成真实消耗落库。
         return (
             self.model_calls > 0
             and sum(item.get("usage_calls", 0) for item in self.model_usage.values())

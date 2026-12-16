@@ -142,7 +142,7 @@ async def test_live_knowledge_answer(tmp_path: Path, temp_roots: tuple[Path, Pat
             settings.agent, vision=VisionSettings(),
             llm=replace(settings.agent.llm, timeout=60, max_output_tokens=1200),
             execution=replace(
-                settings.agent.execution, model_retries=0,
+                settings.agent.execution,
                 max_model_calls=4, subagent_max_model_calls=2,
             ),
         ),

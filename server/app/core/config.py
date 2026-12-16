@@ -4,14 +4,24 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
 
 import yaml
-from pydantic import AfterValidator, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
+from pydantic import (
+    AfterValidator,
+    AliasChoices,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
 
 # server/app/core/config.py -> parents[2] == server/
 SERVER_DIR = Path(__file__).resolve().parents[2]
@@ -41,6 +51,7 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
     merged = copy.deepcopy(raw)
     mapping = {
         "MENTORLY_DB_URL": "database.url",
+        "MENTORLY_REDIS_URL": "redis.url",
         "MENTORLY_JWT_SECRET": "jwt.secret_key",
         "MENTORLY_LLM_API_KEY": "agent.llm.api_key",
         "MENTORLY_VISION_API_KEY": "agent.vision.api_key",
@@ -58,23 +69,47 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def _get_from(root: dict[str, Any], path: str, default: Any = None) -> Any:
-    """按点号路径从指定配置字典读取值，缺失时返回默认值。"""
-    current: Any = root
-    for key in path.split("."):
-        if isinstance(current, dict) and key in current:
-            current = current[key]
-        else:
-            return default
-    return current
-
-
 PositiveInt = Annotated[int, Field(strict=True, gt=0)]
-RetryCount = Annotated[int, Field(strict=True, ge=0)]
+NonNegativeInt = Annotated[int, Field(strict=True, ge=0)]
 Seconds = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
 Ratio = Annotated[float, Field(strict=True, gt=0, lt=1)]
 Temperature = Annotated[float, Field(strict=True, ge=0, le=2, allow_inf_nan=False)]
-ModelProvider = Literal["nvidia", "deepseek", "llamacpp", "minimax", "openai"]
+TopP = Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)]
+ModelProvider = Literal[
+    "nvidia",
+    "deepseek",
+    "minimax",
+    "openai",
+    "dashscope",
+    "llamacpp",
+    "openai_compatible",
+]
+ReasoningEffort = Literal["minimal", "low", "medium", "high", "xhigh", "max"]
+
+# extra_body 禁止覆盖由 Harness 独占管理的协议字段，防止破坏消息、工具或双预算冲突。
+PROTECTED_EXTRA_BODY_KEYS = frozenset({
+    "model",
+    "messages",
+    "tools",
+    "tool_choice",
+    "stream",
+    "stream_options",
+    "max_tokens",
+    "max_completion_tokens",
+})
+
+_OPENAI_O_SERIES_RE = re.compile(r"^o[134](?:[-.]|$)")
+_OPENAI_GPT5_RE = re.compile(r"^gpt-5(?:[-.]|$)")
+
+
+def is_openai_o_series(model: str) -> bool:
+    """判断模型 ID 是否属于 OpenAI 纯推理 o 系列（o1/o3/o4）。"""
+    return _OPENAI_O_SERIES_RE.match(model.strip().lower()) is not None
+
+
+def is_openai_gpt5(model: str) -> bool:
+    """判断模型 ID 是否属于 OpenAI 混合推理 GPT-5 系列。"""
+    return _OPENAI_GPT5_RE.match(model.strip().lower()) is not None
 
 
 def validate_model_base_url(value: str) -> str:
@@ -90,17 +125,17 @@ def validate_model_base_url(value: str) -> str:
 ModelBaseUrl = Annotated[str, AfterValidator(validate_model_base_url)]
 
 
-class AgentSection:
-    """Agent 配置拒绝未声明字段，避免拼写错误静默失效。"""
+class StrictSection:
+    """严格配置段基类：拒绝未声明字段，避免拼写错误静默失效。"""
 
-    __pydantic_config__ = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    __pydantic_config__ = ConfigDict(extra="forbid", str_strip_whitespace=True, populate_by_name=True)
 
 
 @dataclass(frozen=True)
-class ModelSettings(AgentSection):
-    """主对话与辅助调用共用的模型连接和生成参数。"""
+class BaseModelEndpointSettings(StrictSection):
+    """主模型与视觉模型共用的 OpenAI 兼容端点连接与生成参数基类。"""
 
-    # 模型供应商：NVIDIA、DeepSeek、llama.cpp、MiniMax 或标准 OpenAI 兼容端点。
+    # 供应商协议方言：驱动输出上限字段、思考编码与采样兼容策略。
     provider: ModelProvider = "llamacpp"
     # OpenAI 兼容 API 基础地址，不含 /chat/completions，不允许前端覆盖。
     base_url: ModelBaseUrl = ""
@@ -108,18 +143,25 @@ class ModelSettings(AgentSection):
     api_key: str = field(default="", repr=False)
     # 服务端固定使用的模型 ID，不允许用户逐轮切换。
     model: str = ""
-    # 主模型是否支持原生图片；文本模型通过独立 review 工具处理图片。
-    image_inputs: bool = True
-    # 默认生成温度；DeepSeek 思考模式可能忽略该参数。
-    temperature: Temperature = 0.2
+    # 默认生成温度；留空时使用供应商默认值。
+    temperature: Temperature | None = None
     # 核采样概率上限；留空时使用供应商默认值。
-    top_p: Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)] | None = None
-    # llama.cpp 非 Qwen3 模板与 MiniMax 启用思考时使用的强度。
-    reasoning_effort: Annotated[str, Field(min_length=1)] = "high"
-    # 单次模型响应允许生成的最大 Token 数，主 Agent、子 Agent 和摘要共用。
+    top_p: TopP | None = None
+    # 推理思考强度；按供应商协议映射到对应字段，留空则不显式指定强度。
+    reasoning_effort: ReasoningEffort | None = None
+    # 单次模型响应允许生成的最大 Token 数，按供应商协议映射为 max_tokens 或 max_completion_tokens。
     max_output_tokens: PositiveInt = 8192
     # HTTP 各阶段与相邻流式分片的等待上限（秒），不是整次生成的总时限。
-    timeout: Seconds = 300
+    timeout: Seconds = 300.0
+    # 可选随机种子；仅显式配置时发送。
+    seed: NonNegativeInt | None = None
+    # 可选自定义网关扩展请求体；在协议编译最后一步递归深度合并，禁止覆写受保护协议字段。
+    extra_body: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def enabled(self) -> bool:
+        """判断当前模型端点是否已完整配置启用。"""
+        return bool(self.base_url and self.api_key and self.model)
 
     @property
     def source_id(self) -> str:
@@ -127,55 +169,101 @@ class ModelSettings(AgentSection):
         source = f"{self.provider}:{self.base_url.rstrip('/')}:{self.model}"
         return hashlib.sha256(source.encode("utf-8")).hexdigest()
 
+    def cache_key(self) -> str:
+        """生成包含全部连接、采样与扩展参数的规范缓存键，确保任意参数变更命中独立客户端。"""
+        payload = {
+            "provider": self.provider,
+            "base_url": self.base_url.rstrip("/"),
+            "api_key": self.api_key,
+            "model": self.model,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "reasoning_effort": self.reasoning_effort,
+            "max_output_tokens": self.max_output_tokens,
+            "timeout": self.timeout,
+            "seed": self.seed,
+            "extra_body": self.extra_body,
+        }
+        return json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
     @model_validator(mode="after")
-    def validate_model(self) -> Self:
-        """校验模型连接信息。"""
+    def validate_endpoint(self) -> Self:
+        """校验连接完整性、extra_body 边界以及跨厂商必然冲突的死配置。"""
         connection = (self.base_url, self.api_key, self.model)
         if any(connection) and not all(connection):
-            raise ValueError("主模型必须完整配置 base_url、api_key 和 model")
+            raise ValueError("模型必须完整配置 base_url、api_key 和 model")
+
+        # 拒绝在 extra_body 中覆写由 Harness 独占管理的字段，防止双预算或破坏工具协议。
+        forbidden = sorted(PROTECTED_EXTRA_BODY_KEYS.intersection(self.extra_body))
+        if forbidden:
+            raise ValueError(
+                f"extra_body 禁止覆写受保护协议字段：{', '.join(forbidden)}"
+            )
+
+        if not self.model:
+            return self
+
+        if self.provider == "openai":
+            if is_openai_o_series(self.model):
+                if self.temperature is not None or self.top_p is not None:
+                    raise ValueError(
+                        f"OpenAI o 系列推理模型（{self.model}）不支持 temperature / top_p，请移除这两个参数以避免请求 400"
+                    )
+            elif not is_openai_gpt5(self.model) and self.reasoning_effort is not None:
+                raise ValueError(
+                    f"OpenAI 非推理模型（{self.model}）不支持 reasoning_effort，请移除该参数以避免请求 400"
+                )
+
+        if self.provider == "minimax" and self.temperature is not None and self.temperature == 0:
+            raise ValueError("MiniMax 官方 API 要求 temperature 大于 0，不能配置为 0")
+
         return self
 
 
 @dataclass(frozen=True)
-class VisionSettings(AgentSection):
-    """独立 OpenAI 兼容视觉模型连接与审核限制，不参与主模型思考模式切换。"""
+class ModelSettings(BaseModelEndpointSettings):
+    """主对话、摘要与视觉审核共用的模型连接、生成与统一重试参数。"""
 
-    # 视觉模型供应商（统一走 OpenAI 兼容协议）。
-    provider: Literal["openai"] = "openai"
-    # 视觉服务 OpenAI 兼容 API 基础地址，不含 /chat/completions。
-    base_url: ModelBaseUrl = ""
-    # 视觉服务凭据，仅保存在后端。
-    api_key: str = field(default="", repr=False)
-    # 视觉模型 ID。
-    model: str = ""
+    # 模型层统一重试次数（额外重试，总尝试数 = 1 + max_retries）；主对话、摘要与视觉共用，0 表示关闭。
+    max_retries: NonNegativeInt = 8
+    # 主模型图片输入：true 强制原生多模态；false 强制纯文本；auto 读取 LangChain 模型画像，未知按纯文本。
+    image_inputs: bool | Literal["auto"] = False
+    # 主对话默认生成温度。
+    temperature: Temperature | None = 0.2
+
+
+@dataclass(frozen=True)
+class VisionSettings(BaseModelEndpointSettings):
+    """独立视觉审核模型配置，复用与主模型相同的跨厂商协议适配层。"""
+
+    # 视觉模型默认协议方言。
+    provider: ModelProvider = "openai"
+    # 视觉审核默认关闭思考，避免推理链耗尽输出上限或拖慢审图。
+    enable_thinking: bool = False
     # 视觉描述与图片审核共用的生成温度。
-    temperature: Temperature = 1.0
+    temperature: Temperature | None = 1.0
     # 核采样概率上限；留空时使用供应商默认值。
-    top_p: Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)] | None = 0.95
+    top_p: TopP | None = 0.95
     # 单次图片审核允许生成的最大 Token 数。
-    max_tokens: PositiveInt = 4096
-    # 图片分析使用的随机种子；仅显式配置时发送。
-    seed: Annotated[int, Field(strict=True, ge=0)] | None = None
-    # 思考强度；仅当确认托管端点支持并显式配置时发送。
-    reasoning_effort: Annotated[str, Field(min_length=1)] | None = None
+    max_output_tokens: PositiveInt = 4096
     # 单次视觉请求超时（秒）。
-    timeout: Seconds = 120
-    # 视觉服务临时失败后的额外重试次数。
-    max_retries: RetryCount = 2
+    timeout: Seconds = 120.0
     # 当前进程允许同时执行的视觉请求数。
     max_concurrency: PositiveInt = 3
 
     @model_validator(mode="after")
-    def validate_connection(self) -> Self:
-        """视觉模型连接信息必须全部填写或全部留空。"""
-        connection = (self.base_url, self.api_key, self.model)
-        if any(connection) and not all(connection):
-            raise ValueError("视觉模型必须完整配置 base_url、api_key 和 model")
+    def validate_vision_thinking(self) -> Self:
+        """关闭视觉思考时拒绝配置 reasoning_effort，杜绝静默失效参数。"""
+        if self.model and not self.enable_thinking and self.reasoning_effort is not None:
+            raise ValueError(
+                "agent.vision.enable_thinking 为 false 时不能配置 reasoning_effort；"
+                "如需控制视觉思考强度，请先将 enable_thinking 设为 true"
+            )
         return self
 
 
 @dataclass(frozen=True)
-class EmbeddingSettings(AgentSection):
+class EmbeddingSettings(StrictSection):
     """可选 OpenAI 兼容向量模型配置；留空时知识库自动降级为纯 FTS5 词法检索。"""
 
     # 向量服务 OpenAI 兼容基础地址，不含 /embeddings 后缀。
@@ -206,8 +294,8 @@ class EmbeddingSettings(AgentSection):
 
 
 @dataclass(frozen=True)
-class ExecutionSettings(AgentSection):
-    """Agent 执行边界：调用次数、并发、超时与统一模型重试策略。"""
+class ExecutionSettings(StrictSection):
+    """Agent 执行边界：调用次数、并发与超时。"""
 
     # 主 Agent 单轮运行允许发起的模型调用次数上限。
     max_model_calls: PositiveInt = 200
@@ -215,45 +303,30 @@ class ExecutionSettings(AgentSection):
     subagent_max_model_calls: PositiveInt = 40
     # 单轮图执行中允许同时运行的工具/子任务并发上限。
     max_concurrency: PositiveInt = 6
-    # 模型临时网络/限流失败后的额外重试次数。
-    model_retries: RetryCount = 3
     # 单次本地 Shell 命令的默认超时及 execute 可指定上限（秒）。
     shell_timeout: PositiveInt = 7200
 
 
+# 为协议封装和离线 Token 估算误差预留的内部安全比例，无需暴露到用户配置。
+CONTEXT_SAFETY_RATIO = 0.05
+
+
 @dataclass(frozen=True)
-class ContextSettings(AgentSection):
+class ContextSettings(StrictSection):
     """Tutor、Explorer、Worker 共用的上下文容量与历史压缩策略。"""
 
     # 模型单次请求的总上下文容量；属于 Agent Harness 的输入预算管理。
     context_window: PositiveInt = 65536
-    # 为协议封装和 Token 估算误差预留的上下文比例；工具 Schema 另行计入输入。
-    safety_ratio: Ratio = 0.05
-    # 官方工具输出落盘阈值，按约四字符一个 Token 判断；文件读取另有原生分页规则。
-    tool_result_tokens: PositiveInt = 4096
-    # 工具历史清理时，最近保留多少条工具结果。
+    # 输入预算达到该比例时触发上下文压缩（先清旧工具历史，仍超限则触发滚动摘要）。
+    summary_trigger_ratio: Ratio = 0.80
+    # 清理旧工具历史时，最近保留多少条工具结果。
     tool_results_keep: PositiveInt = 3
-    # 达到工作预算该比例时，开始成批清理较早的工具历史。
-    tool_clear_ratio: Ratio = 0.72
-    # 每次触发工具历史清理时至少腾出的预算比例，避免每步改动前缀破坏 KV Cache。
-    tool_clear_min_ratio: Ratio = 0.15
-    # 达到工作预算该比例时，触发滚动摘要。
-    summary_trigger_ratio: Ratio = 0.85
-    # 扣除当前系统提示词和工具 Schema 后，用剩余预算的该比例保留最近原始历史。
-    summary_target_ratio: Ratio = 0.45
-
-    @model_validator(mode="after")
-    def validate_ratios(self) -> Self:
-        """工具历史裁剪和摘要目标必须早于摘要触发阈值。"""
-        if max(self.tool_clear_ratio, self.summary_target_ratio) >= self.summary_trigger_ratio:
-            raise ValueError(
-                "tool_clear_ratio 和 summary_target_ratio 必须小于 summary_trigger_ratio"
-            )
-        return self
+    # 跨轮快照额外保留的最近历史用户图片张数；当前真实用户提问图片始终优先保留。
+    image_history_keep: NonNegativeInt = 2
 
 
 @dataclass(frozen=True)
-class AgentSettings(AgentSection):
+class AgentSettings(StrictSection):
     """Agent Harness 的统一模型、执行、上下文、视觉与向量检索配置。"""
 
     tutor_mcp_tools: tuple[str, ...] = ()
@@ -267,7 +340,7 @@ class AgentSettings(AgentSection):
     def input_budget(self) -> int:
         """计算 Tutor、Explorer、Worker 共用的实际模型输入预算。"""
         return (
-            int(self.context.context_window * (1 - self.context.safety_ratio))
+            int(self.context.context_window * (1 - CONTEXT_SAFETY_RATIO))
             - self.llm.max_output_tokens
         )
 
@@ -281,52 +354,60 @@ class AgentSettings(AgentSection):
 
 
 @dataclass(frozen=True)
-class SearchSettings:
+class SearchSettings(StrictSection):
     """联网搜索配置；当前仅使用 Tavily。"""
 
-    api_key: str  # Tavily API Key；留空时禁用联网搜索。
-    max_results: int  # 单次搜索最多返回的结果数。
+    api_key: str = field(default="", repr=False)
+    max_results: Annotated[int, Field(strict=True, ge=1, le=10)] = 5
 
 
 @dataclass(frozen=True)
-class ChatSettings:
+class ChatSettings(StrictSection):
     """Chat 附件限制。"""
 
-    max_attachment_bytes: int  # 单个附件最大字节数。
-    max_extract_chars: int  # 文档提取文本最大字符数。
-    max_attachments_per_message: int  # 单条消息允许关联的附件数量上限。
+    max_attachment_bytes: Annotated[
+        int,
+        Field(
+            strict=True,
+            ge=1024,
+            validation_alias=AliasChoices("max_attachment_bytes", "max_bytes"),
+        ),
+    ] = 10 * 1024 * 1024
+    max_extract_chars: Annotated[int, Field(strict=True, ge=1000)] = 24000
+    max_attachments_per_message: Annotated[
+        int,
+        Field(
+            strict=True,
+            ge=1,
+            validation_alias=AliasChoices("max_attachments_per_message", "max_per_message"),
+        ),
+    ] = 5
 
 
 @dataclass(frozen=True)
-class LoggingSettings:
+class LoggingSettings(StrictSection):
     """Loguru 日志级别与文件轮转配置。"""
 
-    level: str  # 日志级别。
-    rotation: str  # 日志文件轮转规则。
-    retention: str  # 日志保留周期。
+    level: Annotated[str, Field(min_length=1)] = "INFO"
+    rotation: Annotated[str, Field(min_length=1)] = "00:00"
+    retention: Annotated[str, Field(min_length=1)] = "7 days"
+
+    @model_validator(mode="after")
+    def normalize_level(self) -> Self:
+        """统一规范日志级别为大写。"""
+        object.__setattr__(self, "level", self.level.upper())
+        return self
 
 
 _DEFAULT_CORS_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173")
 
 
 @dataclass(frozen=True)
-class SecuritySettings(AgentSection):
-    """多用户接入安全、限流与用户级资源配额配置。"""
+class SecuritySettings(StrictSection):
+    """跨域访问白名单配置。"""
 
     # 允许跨域访问的浏览器源白名单；留空时自动回退到本地开发源。
     cors_origins: tuple[str, ...] = _DEFAULT_CORS_ORIGINS
-    # 业务接口单用户（未登录按 IP）每分钟最大请求数。
-    rate_limit_rpm: PositiveInt = 120
-    # 认证接口（登录/注册）单 IP 每分钟最大请求数。
-    auth_rate_limit_rpm: PositiveInt = 20
-    # 单用户同时处于运行中的对话任务上限。
-    max_concurrent_runs_per_user: PositiveInt = 3
-    # 单用户自然日（UTC）累计 Token 消耗上限。
-    daily_token_limit_per_user: Annotated[int, Field(strict=True, ge=1000)] = 2_000_000
-    # 单用户个人知识库累计文件字节上限（默认 200 MB）。
-    max_kb_bytes_per_user: Annotated[int, Field(strict=True, ge=1024 * 1024)] = 200 * 1024 * 1024
-    # 单用户个人知识库最多入库文档篇数。
-    max_kb_docs_per_user: PositiveInt = 200
 
     @model_validator(mode="after")
     def normalize_origins(self) -> Self:
@@ -340,15 +421,81 @@ class SecuritySettings(AgentSection):
 
 
 @dataclass(frozen=True)
-class MaintenanceSettings(AgentSection):
-    """后台过期事件与已软删除会话资源的定期清理策略。"""
+class RedisSettings(StrictSection):
+    """Redis 运行态事件流与工作记忆断点配置。"""
 
-    # 已终结运行的 SSE 事件流保留天数。
-    run_event_retention_days: PositiveInt = 30
+    # Redis 连接 URL；生产环境可通过 MENTORLY_REDIS_URL 覆写。
+    url: Annotated[str, Field(min_length=1)] = "redis://127.0.0.1:6379/0"
+    # 运行结束后事件流在 Redis 中的保留秒数（默认 24 小时）。
+    event_ttl_seconds: PositiveInt = 86400
+    # 运行中断点工作记忆在 Redis 中的保留秒数（默认 7 天）。
+    checkpoint_ttl_seconds: PositiveInt = 604800
+
+
+@dataclass(frozen=True)
+class MaintenanceSettings(StrictSection):
+    """后台已软删除会话资源的定期清理策略。"""
+
     # 已软删除会话及其磁盘工作区物理回收前的保留天数。
     deleted_conversation_retention_days: PositiveInt = 30
     # 后台清理协程的周期触发间隔（小时）。
     cleanup_interval_hours: PositiveInt = 6
+
+
+@dataclass(frozen=True)
+class AppSectionSettings(StrictSection):
+    """HTTP 应用基础信息与监听地址。"""
+
+    name: Annotated[str, Field(min_length=1)] = "Mentorly"
+    host: Annotated[str, Field(min_length=1)] = "127.0.0.1"
+    port: Annotated[int, Field(strict=True, ge=1, le=65535)] = 9999
+
+
+@dataclass(frozen=True)
+class DatabaseSettings(StrictSection):
+    """异步数据库连接与连接池配置。"""
+
+    url: str = ""
+    echo: bool = False
+    pool_size: PositiveInt = 20
+    max_overflow: NonNegativeInt = 30
+    pool_recycle: PositiveInt = 1800
+
+
+@dataclass(frozen=True)
+class JwtSettings(StrictSection):
+    """JWT 令牌签名与有效期配置。"""
+
+    secret_key: str = ""
+    algorithm: Annotated[str, Field(min_length=1)] = "HS256"
+    expire_days: PositiveInt = 7
+
+
+@dataclass(frozen=True)
+class PathsSettings(StrictSection):
+    """工作区、技能、日志与公共知识库根目录路径。"""
+
+    workspace: Annotated[str, Field(min_length=1)] = "workspace"
+    skills: Annotated[str, Field(min_length=1)] = ".agents/skills"
+    logs: Annotated[str, Field(min_length=1)] = "logs"
+    knowledge_base: Annotated[str, Field(min_length=1)] = "knowledge_base"
+
+
+@dataclass(frozen=True)
+class RootConfigSettings(StrictSection):
+    """config.yaml 顶层严格契约：拦截顶层及任意子段未声明字段与拼写错误。"""
+
+    app: AppSectionSettings = field(default_factory=AppSectionSettings)
+    database: DatabaseSettings = field(default_factory=DatabaseSettings)
+    redis: RedisSettings = field(default_factory=RedisSettings)
+    jwt: JwtSettings = field(default_factory=JwtSettings)
+    security: SecuritySettings = field(default_factory=SecuritySettings)
+    agent: AgentSettings = field(default_factory=AgentSettings)
+    search: SearchSettings = field(default_factory=SearchSettings)
+    paths: PathsSettings = field(default_factory=PathsSettings)
+    logging: LoggingSettings = field(default_factory=LoggingSettings)
+    attachments: ChatSettings = field(default_factory=ChatSettings)
+    maintenance: MaintenanceSettings = field(default_factory=MaintenanceSettings)
 
 
 @dataclass(frozen=True)
@@ -366,7 +513,6 @@ class AppSettings:
     jwt_secret: str
     jwt_algorithm: str
     jwt_expire_days: int
-    workspace_dir: Path
     chat_workspace_dir: Path
     memory_dir: Path
     personal_kb_dir: Path
@@ -378,16 +524,17 @@ class AppSettings:
     search: SearchSettings
     chat: ChatSettings
     security: SecuritySettings = field(default_factory=SecuritySettings)
+    redis: RedisSettings = field(default_factory=RedisSettings)
     maintenance: MaintenanceSettings = field(default_factory=MaintenanceSettings)
 
 
-def _validate_section[T](section_type: type[T], prefix: str, raw: Any) -> T:
-    """使用 Pydantic TypeAdapter 校验声明式配置段，并将字段路径格式化为易读错误。"""
+def _validate_root(raw: Any) -> RootConfigSettings:
+    """使用 Pydantic TypeAdapter 对整份 config.yaml 执行严格全量校验。"""
     try:
-        return TypeAdapter(section_type).validate_python(raw or {})
+        return TypeAdapter(RootConfigSettings).validate_python(raw or {})
     except ValidationError as exc:
         errors = [
-            f"{prefix}." + ".".join(map(str, error["loc"])) + ": " + error["msg"]
+            (".".join(map(str, error["loc"])) or "config") + ": " + error["msg"]
             for error in exc.errors(include_input=False)
         ]
         raise ValueError("；".join(errors)) from None
@@ -396,61 +543,38 @@ def _validate_section[T](section_type: type[T], prefix: str, raw: Any) -> T:
 def load_settings(raw: dict[str, Any] | None = None) -> AppSettings:
     """从 config.yaml 与环境变量构建强类型、不可变配置对象。"""
     source = _apply_env_overrides(_RAW if raw is None else raw)
-    agent = _validate_section(AgentSettings, "agent", _get_from(source, "agent", {}))
-    security = _validate_section(SecuritySettings, "security", _get_from(source, "security", {}))
-    maintenance = _validate_section(
-        MaintenanceSettings, "maintenance", _get_from(source, "maintenance", {}),
-    )
+    root = _validate_root(source)
 
-    workspace_root = (SERVER_DIR / str(_get_from(source, "paths.workspace", "workspace"))).resolve()
-    skills_dir = (SERVER_DIR / str(_get_from(source, "paths.skills", ".agents/skills"))).resolve()
-    logs_dir = (SERVER_DIR / str(_get_from(source, "paths.logs", "logs"))).resolve()
-    knowledge_base_dir = (
-        SERVER_DIR / str(_get_from(source, "paths.knowledge_base", "knowledge_base"))
-    ).resolve()
+    workspace_root = (SERVER_DIR / root.paths.workspace).resolve()
+    skills_dir = (SERVER_DIR / root.paths.skills).resolve()
+    logs_dir = (SERVER_DIR / root.paths.logs).resolve()
+    knowledge_base_dir = (SERVER_DIR / root.paths.knowledge_base).resolve()
 
     return AppSettings(
-        app_name=str(_get_from(source, "app.name", "Mentorly")),
-        host=str(_get_from(source, "app.host", "127.0.0.1")),
-        port=int(_get_from(source, "app.port", 9999)),
-        db_url=str(_get_from(source, "database.url", "")),
-        db_echo=bool(_get_from(source, "database.echo", False)),
-        db_pool_size=int(_get_from(source, "database.pool_size", 20)),
-        db_max_overflow=int(_get_from(source, "database.max_overflow", 30)),
-        db_pool_recycle=int(_get_from(source, "database.pool_recycle", 1800)),
-        jwt_secret=str(_get_from(source, "jwt.secret_key", "")),
-        jwt_algorithm=str(_get_from(source, "jwt.algorithm", "HS256")),
-        jwt_expire_days=int(_get_from(source, "jwt.expire_days", 7)),
-        workspace_dir=workspace_root,
+        app_name=root.app.name,
+        host=root.app.host,
+        port=root.app.port,
+        db_url=root.database.url,
+        db_echo=root.database.echo,
+        db_pool_size=root.database.pool_size,
+        db_max_overflow=root.database.max_overflow,
+        db_pool_recycle=root.database.pool_recycle,
+        jwt_secret=root.jwt.secret_key,
+        jwt_algorithm=root.jwt.algorithm,
+        jwt_expire_days=root.jwt.expire_days,
         chat_workspace_dir=workspace_root / "chat",
         memory_dir=workspace_root / "memory",
         personal_kb_dir=workspace_root / "knowledge",
         skills_dir=skills_dir,
         logs_dir=logs_dir,
         knowledge_base_dir=knowledge_base_dir,
-        logging=LoggingSettings(
-            level=str(_get_from(source, "logging.level", "INFO")).strip().upper() or "INFO",
-            rotation=str(_get_from(source, "logging.rotation", "00:00")).strip() or "00:00",
-            retention=str(_get_from(source, "logging.retention", "7 days")).strip() or "7 days",
-        ),
-        agent=agent,
-        search=SearchSettings(
-            api_key=str(_get_from(source, "search.api_key", "")).strip(),
-            max_results=max(1, min(10, int(_get_from(source, "search.max_results", 5)))),
-        ),
-        chat=ChatSettings(
-            max_attachment_bytes=max(
-                1024, int(_get_from(source, "attachments.max_bytes", 10 * 1024 * 1024))
-            ),
-            max_extract_chars=max(
-                1000, int(_get_from(source, "attachments.max_extract_chars", 24000))
-            ),
-            max_attachments_per_message=max(
-                1, int(_get_from(source, "attachments.max_per_message", 5))
-            ),
-        ),
-        security=security,
-        maintenance=maintenance,
+        logging=root.logging,
+        agent=root.agent,
+        search=root.search,
+        chat=root.attachments,
+        security=root.security,
+        redis=root.redis,
+        maintenance=root.maintenance,
     )
 
 

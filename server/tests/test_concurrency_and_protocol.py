@@ -193,10 +193,12 @@ async def test_cancelling_the_run_cancels_every_subtask(tmp_path: Path) -> None:
 
 
 async def test_worker_and_tutor_share_the_same_budget() -> None:
-    """检查主子 Agent 的统一输入预算扣除了输出预留与安全空间。"""
+    """检查主子 Agent 的统一输入预算扣除了输出预留与内部安全空间。"""
+    from app.core.config import CONTEXT_SAFETY_RATIO
+
     cfg = settings.agent
     assert cfg.input_budget == (
-        int(cfg.context.context_window * (1 - cfg.context.safety_ratio)) - cfg.llm.max_output_tokens
+        int(cfg.context.context_window * (1 - CONTEXT_SAFETY_RATIO)) - cfg.llm.max_output_tokens
     )
 
 
@@ -335,7 +337,7 @@ async def test_relative_and_absolute_paths_resolve_to_the_same_file(
 
     from langchain.agents.middleware.types import ToolCallRequest
 
-    from app.agent.harness.middleware.tool_guard import FileMutationMiddleware
+    from app.agent.harness.middleware.filesystem import FileMutationMiddleware
 
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     principal.workspace_dir.mkdir(parents=True)
@@ -374,14 +376,31 @@ async def test_snapshot_keeps_messages_created_after_summarization(tmp_path: Pat
             """复用既定响应。"""
             return self
 
+        def _generate(
+            self, messages: list[BaseMessage], stop: list[str] | None = None,
+            run_manager: CallbackManagerForLLMRun | None = None, **kwargs: Any,
+        ) -> ChatResult:
+            """摘要提示固定返回摘要正文，避免摘要次数变化打乱脚本响应顺序。"""
+            last = messages[-1]
+            if isinstance(last, HumanMessage) and "# 摘要任务" in str(last.content):
+                return ChatResult(
+                    generations=[ChatGeneration(message=AIMessage(content="摘要：保留最初约束"))],
+                )
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
     principal, skills = prepare(tmp_path)
     (principal.memory_dir).mkdir(parents=True, exist_ok=True)
     (principal.memory_dir / "AGENTS.md").write_text("")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
     # 工作预算压到历史长度以下，强制本轮先摘要再继续。
+    # 摘要阈值固定为本用例设计时的取值，避免部署配置变化导致摘要次数改变、打乱假模型响应顺序。
     cfg = replace(settings, skills_dir=skills, agent=replace(
         settings.agent,
-        context=replace(settings.agent.context, context_window=32768),
+        context=replace(
+            settings.agent.context,
+            context_window=32768,
+            summary_trigger_ratio=0.85,
+        ),
         llm=replace(settings.agent.llm, max_output_tokens=8192),
     ))
     history: list[BaseMessage] = [HumanMessage(content="最初约束：必须保留")]
@@ -395,7 +414,6 @@ async def test_snapshot_keeps_messages_created_after_summarization(tmp_path: Pat
         ]
     history.append(HumanMessage(content="现在写新文件"))
     model = Model(responses=[
-        AIMessage(content="摘要：保留最初约束"),
         AIMessage(content="", tool_calls=[{"id": "new", "name": "write_file", "args": {
             "file_path": "/new.md", "content": "新内容",
         }}]),

@@ -30,20 +30,19 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { PreviewStatus } from "@/components/workspace/previews/PreviewStatus";
-import { TOOLBAR_FOCUSGROUP_ATTRS, useToolbarFocus } from "@/hooks/useToolbarFocus";
-import { authHeaders } from "@/lib/api";
+import { useFullscreenHud } from "@/hooks/useFullscreenHud";
+import { authHeaders, fetchAuthenticatedBlob } from "@/lib/api";
 import {
-  fetchAuthenticatedBlob,
   fileFormatLabel,
   formatBytes,
   getExtension,
   previewModeOf,
 } from "@/lib/files";
-import { cn } from "@/lib/utils";
+import { cn, handleToolbarArrowKeyDown, isShortcutSkipTarget } from "@/lib/utils";
 import type { PreviewableFile } from "@/types/api";
 
-export const NATIVE_VIDEO_EXTS = new Set([".mp4", ".m4v", ".webm", ".mov", ".ogv"]);
-export const NATIVE_AUDIO_EXTS = new Set([".mp3", ".wav", ".m4a", ".ogg", ".aac", ".opus", ".flac"]);
+const NATIVE_VIDEO_EXTS = new Set([".mp4", ".m4v", ".webm", ".mov", ".ogv"]);
+const NATIVE_AUDIO_EXTS = new Set([".mp3", ".wav", ".m4a", ".ogg", ".aac", ".opus", ".flac"]);
 export const NATIVE_MEDIA_MAX_BYTES = 100 * 1024 * 1024;
 
 const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
@@ -63,15 +62,6 @@ export function formatMediaTime(seconds: number): string {
   const mm = String(m).padStart(2, "0");
   const ss = String(s).padStart(2, "0");
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
-}
-
-function isInteractiveShortcutSkipTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof Element)) return false;
-  return Boolean(
-    target.closest(
-      'input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="toolbar"]',
-    ),
-  );
 }
 
 /** 非常规容器（.mkv/.avi/.flv 等）、超大文件或原生解码失败时的 WASM 降级播放器。 */
@@ -153,8 +143,6 @@ function NativeMediaPlayer({
   const isAudio = previewModeOf(file.name) === "audio";
   const videoFrameRef = useRef<HTMLDivElement>(null);
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
-  const toolbarRef = useToolbarFocus<HTMLDivElement>();
-  const hideHudTimerRef = useRef<number | null>(null);
 
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -168,8 +156,8 @@ function NativeMediaPlayer({
   const [muted, setMuted] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [loop, setLoop] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
-  const [showFullscreenHud, setShowFullscreenHud] = useState(true);
+  const { isFullscreen, showFullscreenHud, bumpFullscreenHud, toggleFullscreen } =
+    useFullscreenHud(videoFrameRef, !isAudio);
 
   const pipSupported =
     !isAudio && typeof document !== "undefined" && Boolean(document.pictureInPictureEnabled);
@@ -206,36 +194,6 @@ function NativeMediaPlayer({
       if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
   }, [file.download_url]);
-
-  const bumpFullscreenHud = useCallback(() => {
-    setShowFullscreenHud(true);
-    if (hideHudTimerRef.current !== null) {
-      window.clearTimeout(hideHudTimerRef.current);
-    }
-    hideHudTimerRef.current = window.setTimeout(() => {
-      setShowFullscreenHud(false);
-    }, 3000);
-  }, []);
-
-  useEffect(() => {
-    const onFsChange = () => {
-      const active = document.fullscreenElement === videoFrameRef.current;
-      setIsFullscreen(active);
-      if (active) {
-        bumpFullscreenHud();
-      } else if (hideHudTimerRef.current !== null) {
-        window.clearTimeout(hideHudTimerRef.current);
-        hideHudTimerRef.current = null;
-      }
-    };
-    document.addEventListener("fullscreenchange", onFsChange);
-    return () => {
-      document.removeEventListener("fullscreenchange", onFsChange);
-      if (hideHudTimerRef.current !== null) {
-        window.clearTimeout(hideHudTimerRef.current);
-      }
-    };
-  }, [bumpFullscreenHud]);
 
   const togglePlay = useCallback(async () => {
     const el = mediaRef.current;
@@ -313,27 +271,12 @@ function NativeMediaPlayer({
     }
   }, []);
 
-  const toggleFullscreen = useCallback(async () => {
-    if (isAudio) return;
-    const frame = videoFrameRef.current;
-    if (!frame) return;
-    try {
-      if (document.fullscreenElement === frame) {
-        await document.exitFullscreen();
-      } else if (frame.requestFullscreen) {
-        await frame.requestFullscreen();
-      }
-    } catch {
-      // 忽略权限策略限制
-    }
-  }, [isAudio]);
-
   // 键盘快捷键
   useEffect(() => {
     if (!blobUrl) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.altKey || event.ctrlKey || event.metaKey) return;
-      if (isInteractiveShortcutSkipTarget(event.target)) return;
+      if (isShortcutSkipTarget(event.target, { skipToolbar: true })) return;
 
       switch (event.key) {
         case " ":
@@ -419,10 +362,9 @@ function NativeMediaPlayer({
 
   const controlsToolbar = (overlayDark = false) => (
     <div
-      ref={overlayDark ? undefined : toolbarRef}
       role="toolbar"
       aria-label="播放控制"
-      {...TOOLBAR_FOCUSGROUP_ATTRS}
+      onKeyDown={handleToolbarArrowKeyDown}
       className="flex flex-wrap items-center justify-between gap-2"
     >
       <div role="group" aria-label="播放与跳转" className="flex items-center gap-1">
@@ -633,6 +575,24 @@ function NativeMediaPlayer({
     </div>
   );
 
+  const sharedMediaProps = {
+    ref: (node: HTMLVideoElement | HTMLAudioElement | null) => {
+      mediaRef.current = node;
+    },
+    src: blobUrl ?? undefined,
+    preload: "auto" as const,
+    onLoadedMetadata: (e: SyntheticEvent<HTMLMediaElement>) => {
+      setDuration(e.currentTarget.duration || 0);
+      setReady(true);
+    },
+    onTimeUpdate: (e: SyntheticEvent<HTMLMediaElement>) => setCurrentTime(e.currentTarget.currentTime),
+    onProgress: handleMediaProgress,
+    onPlay: () => setPlaying(true),
+    onPause: () => setPlaying(false),
+    onEnded: () => setPlaying(false),
+    onError: onCodecUnsupported,
+  };
+
   // 音频工作台卡片模式
   if (isAudio) {
     return (
@@ -663,26 +623,7 @@ function NativeMediaPlayer({
             </div>
           </div>
 
-          {blobUrl && (
-            <audio
-              ref={(node) => {
-                mediaRef.current = node;
-              }}
-              src={blobUrl}
-              preload="auto"
-              onLoadedMetadata={(e) => {
-                setDuration(e.currentTarget.duration || 0);
-                setReady(true);
-              }}
-              onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-              onProgress={handleMediaProgress}
-              onPlay={() => setPlaying(true)}
-              onPause={() => setPlaying(false)}
-              onEnded={() => setPlaying(false)}
-              onError={onCodecUnsupported}
-              className="hidden"
-            />
-          )}
+          {blobUrl && <audio {...sharedMediaProps} className="hidden" />}
 
           <div className="mt-5 space-y-2.5">
             {loadingBlob ? (
@@ -719,24 +660,10 @@ function NativeMediaPlayer({
           >
             {blobUrl && (
               <video
-                ref={(node) => {
-                  mediaRef.current = node;
-                }}
-                src={blobUrl}
-                preload="auto"
+                {...sharedMediaProps}
                 playsInline
                 onClick={() => void togglePlay()}
                 onDoubleClick={() => void toggleFullscreen()}
-                onLoadedMetadata={(e) => {
-                  setDuration(e.currentTarget.duration || 0);
-                  setReady(true);
-                }}
-                onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-                onProgress={handleMediaProgress}
-                onPlay={() => setPlaying(true)}
-                onPause={() => setPlaying(false)}
-                onEnded={() => setPlaying(false)}
-                onError={onCodecUnsupported}
                 className="block max-h-full max-w-full cursor-pointer object-contain"
               />
             )}

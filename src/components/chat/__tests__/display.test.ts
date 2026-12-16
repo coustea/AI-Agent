@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { ContextUsageBadge } from "@/components/chat/ContextUsageBadge";
 import { Composer } from "@/components/chat/Composer";
+import { CompactionCard } from "@/components/chat/CompactionCard";
 import { MarkdownContent } from "@/components/chat/MarkdownContent";
 import { MessageList } from "@/components/chat/MessageList";
 import { ToolExecutionLedger } from "@/components/chat/ToolExecutionLedger";
@@ -14,35 +15,97 @@ import {
   EMPTY_SESSION,
   getDraftSession,
   type ConversationSession,
-} from "@/hooks/useChat";
+} from "@/lib/chatSession";
 import {
   buildInputContentBlocks,
   buildOptimisticUserContent,
   createEmptyDraftBlocks,
   insertAttachmentIntoDraft,
-  blocksFromApiMessage,
   moveDraftBlock,
   removeDraftBlock,
   updateDraftTextBlock,
-} from "@/lib/messageBlocks";
+} from "@/lib/draftBlocks";
+import { blocksFromApiMessage } from "@/lib/messageTimeline";
 import type { Attachment, ChatMessageItem, ComposerDraftBlock, ToolStep } from "@/types/api";
 
 describe("display components SSR rendering", () => {
-  it.each(["cancelled", "interrupted", "failed"] as const)("offers one explicit retry for an empty %s response", (status) => {
+  it("shows compaction progress with retries and the completed expandable summary", () => {
+    const progress = { type: "progress" as const, phase: "summary" as const, agent: "tutor",
+      call_id: "c1", name: "自动压缩上下文", state: "running" as const,
+      attempt: 2, attempts: 9, elapsed_ms: 1000, before_tokens: 28000 };
+    const running = renderToStaticMarkup(createElement(CompactionCard, { progress }));
+    expect(running).toContain("正在压缩上下文");
+    expect(running).toContain("第 2/9 次尝试");
+    expect(running).not.toContain("查看摘要");
+    const done = renderToStaticMarkup(createElement(CompactionCard, {
+      progress: { ...progress, state: "completed", after_tokens: 12000, summary: "当前目标已经确认" },
+    }));
+    expect(done).toContain("上下文已压缩");
+    expect(done).toContain("查看摘要");
+    expect(done).toContain("当前目标已经确认");
+    expect(done).toContain("估算");
+  });
+
+  it("keeps the draft editable while compaction replaces the send action with stop", () => {
+    const html = renderToStaticMarkup(createElement(Composer, {
+      conversationId: "c1", blocks: [{ id: "draft", type: "text", text: "保留的草稿" }],
+      onChangeBlocks: vi.fn(), onInsertAttachment: () => "", streaming: true, compacting: true,
+      enableThinking: false, onToggleThinking: vi.fn(), ensureConversationId: async () => "c1",
+      onSend: async () => true, onStop: vi.fn(),
+    }));
+    expect(html).toContain("正在压缩上下文，可继续编辑草稿");
+    expect(html).toContain("保留的草稿");
+    expect(html).toContain('aria-label="停止生成"');
+    expect(html).not.toContain('type="submit"');
+    expect(html.match(/<textarea[^>]*>/)?.[0]).not.toContain("disabled");
+  });
+
+  it.each(["cancelled", "interrupted", "failed"] as const)("offers resume and regenerate actions for an empty %s response", (status) => {
     const messages: ChatMessageItem[] = [
       { id: 1, clientId: "u", role: "user", status: "completed", created_at: "", content: "问题" },
       {
         id: 2, clientId: "a", role: "assistant", status, created_at: "", content: "",
         errorMessage: status === "cancelled" ? undefined : "运行未完成",
-        retryable: status !== "cancelled",
       },
     ];
     const html = renderToStaticMarkup(createElement(MessageList, {
       messages, loading: false, streaming: false, onRetry: vi.fn(), onPreviewAttachment: vi.fn(),
     }));
-    expect(html).toContain(status === "cancelled" ? "重新生成" : "重试");
-    expect(html).not.toContain(status === "cancelled" ? "重试" : "重新生成");
+    expect(html).toContain("继续执行");
+    expect(html).toContain("重新生成");
     expect(html).not.toContain("复制回答");
+  });
+
+  it("renders backend-pushed progress detail in StreamingStatusPill", () => {
+    const messages: ChatMessageItem[] = [
+      { id: 1, clientId: "u", role: "user", status: "completed", created_at: "", content: "写文档" },
+      {
+        id: 2,
+        clientId: "a",
+        role: "assistant",
+        status: "streaming",
+        created_at: "",
+        content: "",
+        blocks: [{ type: "text", text: "准备中" }],
+        progress: {
+          "tutor::m1": {
+            type: "progress",
+            agent: "tutor",
+            call_id: "m1",
+            phase: "model",
+            name: "model",
+            state: "running",
+            elapsed_ms: 4200,
+            detail: "正在生成工具参数或后续内容",
+          },
+        },
+      },
+    ];
+    const html = renderToStaticMarkup(createElement(MessageList, {
+      messages, loading: false, streaming: true, onRetry: vi.fn(), onPreviewAttachment: vi.fn(),
+    }));
+    expect(html).toContain("正在生成工具参数或后续内容");
+    expect(html).toContain("4.2 s");
   });
 
   it.each(["image", "text"])("allows a %s attachment without a text question", (kind) => {
@@ -59,8 +122,8 @@ describe("display components SSR rendering", () => {
       blocks,
       onChangeBlocks: () => undefined,
       onInsertAttachment: () => "",
-      streaming: false, enableThinking: false, onToggleThinking: () => undefined,
-      workspaceCount: 0, onOpenWorkspace: () => undefined,
+      streaming: false,
+      compacting: false, enableThinking: false, onToggleThinking: () => undefined,
       ensureConversationId: async () => "c1", onSend: async () => true, onStop: () => undefined,
     }));
     const sendButton = html.match(/<button[^>]*type="submit"[^>]*>/)?.[0];
@@ -169,6 +232,33 @@ describe("display components SSR rendering", () => {
     expect(html).toContain("二分查找 · 使用条件");
     expect(html).toContain(`href="${url}"`);
     expect(html).toContain("MIT");
+
+    const personalHtml = renderToStaticMarkup(
+      createElement(ToolExecutionLedger, {
+        steps: [
+          {
+            callId: "pk1",
+            agent: "tutor",
+            name: "search_knowledge",
+            args: { query: "虚拟内存" },
+            status: "completed",
+            result: "命中 1 条个人资料",
+            sources: [
+              {
+                title: "os-notes.pdf",
+                heading: "分页机制",
+                url: "",
+                license: "个人资料",
+                source_type: "personal",
+                collection_name: "操作系统 408",
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(personalHtml).toContain("个人知识库 · 操作系统 408");
+    expect(personalHtml).toContain("os-notes.pdf · 分页机制");
   });
 
   it("nests subagent tool steps under parentCallId with agent badges and extended tool verbs", () => {
@@ -240,7 +330,7 @@ describe("display components SSR rendering", () => {
     expect(html).not.toContain('disabled=""');
   });
 
-  it("renders GFM callouts and SVG diagram states cleanly", () => {
+  it("renders GFM callouts and unified preview/code diagram blocks cleanly", () => {
     const calloutHtml = renderToStaticMarkup(
       createElement(MarkdownContent, {
         content: "> [!WARNING]\n> 注意边界条件。",
@@ -257,6 +347,8 @@ describe("display components SSR rendering", () => {
       }),
     );
     expect(streamingSvgHtml).toContain("正在绘制矢量图解");
+    expect(streamingSvgHtml).toContain("预览");
+    expect(streamingSvgHtml).toContain("代码");
 
     const completeSvgHtml = renderToStaticMarkup(
       createElement(MarkdownContent, {
@@ -266,6 +358,7 @@ describe("display components SSR rendering", () => {
     expect(completeSvgHtml).toContain('aria-label="SVG 图解"');
     expect(completeSvgHtml).toContain("aspect-ratio:200 / 100");
     expect(completeSvgHtml).toContain("复制 SVG 源码");
+    expect(completeSvgHtml).toContain('aria-label="切换预览与代码"');
 
     const streamingMermaidHtml = renderToStaticMarkup(
       createElement(MarkdownContent, {
@@ -282,6 +375,37 @@ describe("display components SSR rendering", () => {
       }),
     );
     expect(completeMermaidHtml).toContain('aria-label="Mermaid 图解"');
+    expect(completeMermaidHtml).toContain('aria-label="切换预览与代码"');
+
+    // 带 <style> 的标准 html 代码块：流式阶段展示骨架而不挂载 iframe，闭合后默认预览态渲染隔离沙箱
+    const streamingVisualHtml = renderToStaticMarkup(
+      createElement(MarkdownContent, {
+        streaming: true,
+        content: "```html\n<style>.box{display:grid}</style><div class='box'>A",
+      }),
+    );
+    expect(streamingVisualHtml).toContain("正在构建交互式图解");
+    expect(streamingVisualHtml).not.toContain("<iframe");
+
+    const completeVisualHtml = renderToStaticMarkup(
+      createElement(MarkdownContent, {
+        content: "```html\n<style>.box{display:grid}</style><div class='box'>A</div>\n```",
+      }),
+    );
+    expect(completeVisualHtml).toContain('aria-label="HTML 图解"');
+    expect(completeVisualHtml).toContain('sandbox="allow-scripts"');
+    expect(completeVisualHtml).toContain("HTML 图解");
+    expect(completeVisualHtml).toContain('aria-label="切换预览与代码"');
+
+    // 纯标签 HTML 教学片段：默认代码态，不自动挂载 iframe，但保留右上角「预览 | 代码」切换
+    const snippetHtml = renderToStaticMarkup(
+      createElement(MarkdownContent, {
+        content: "```html\n<form><input type=\"text\" /><button>提交</button></form>\n```",
+      }),
+    );
+    expect(snippetHtml).toContain('aria-label="切换预览与代码"');
+    expect(snippetHtml).not.toContain("<iframe");
+    expect(snippetHtml).toContain("&lt;form&gt;");
 
     const streamingListHtml = renderToStaticMarkup(
       createElement(MarkdownContent, {

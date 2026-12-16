@@ -43,7 +43,7 @@ Mentorly 是一个面向高校与自主深度学习场景的全栈 AI 学习辅�
 - **有序多模态输入与跨轮附件记忆**：前后端统一维护有序内容块（纯文字、纯图片、纯文件及混排）；通过 `message_attachments` 位置索引与 `attachment_analyses` / `attachment_analysis_items` 分组持久化附件分析结论，并通过实读记录校验防止未读附件伪造归档。
 - **预算感知的上下文治理**：组合工具结果转存（DeepAgents `FilesystemMiddleware`）、旧工具历史清理（`ToolHistoryMiddleware`）、保护本轮用户图文与工具配对的滚动摘要（`BudgetedSummary`）以及结构指纹 Token 估算缓存；会话快照全程不存 Base64，原图仅在模型请求副本中按需编码。
 - **一站式产物生成与在线预览**：内置 16 项 Agent Skills（Office 文档、PPT、PDF、信息图与流程图、Kokoro 本地离线中文 TTS、HyperFrames 教学视频）及 AntV MCP 图表服务；成品统一输出至会话 `output/` 目录，前端支持 Markdown / KaTeX / Mermaid、代码、PDF、Office（DOCX/PPTX/XLSX）、图片与音视频在线预览。
-- **高可靠运行与流式机制**：显式 `RunService` 运行生命周期支持后台执行、任务取消与 SSE 断线按游标续读；流式客户端具备 `finish_reason` 与工具参数完整性校验、失败正文撤回与指数退避重试；前台 Shell 命令按独立 POSIX 进程组跟踪与回收，配合词法级命令预检和 `path_lock` 原子文件写入。
+- **高可靠运行与流式机制**：显式 `RunService` 运行生命周期支持后台执行、任务取消与 SSE 断线按游标续读；流式客户端具备 `finish_reason` 与工具参数完整性校验、失败正文撤回，以及由 `agent.llm.max_retries` 统一控制的模型层指数退避重试（覆盖响应头返回后的首包前断连）；前台 Shell 命令按独立 POSIX 进程组跟踪与回收，配合词法级命令预检和 `path_lock` 原子文件写入。
 - **计算机专业本地知识库管线**：提供 `server/knowledge_base/` 声明式语料同步与清洗脚本，覆盖数据结构与算法、OS/计网/计组、数据库与系统设计、编程语言与工具、AI/ML 及学习路线 6 大知识域。
 
 ---
@@ -285,38 +285,36 @@ jwt:
 agent:
   tutor_mcp_tools: []
   llm:
-    provider: openai            # 具体支持枚举见 server/app/core/config.py::ModelProvider
+    provider: nvidia            # 支持 nvidia / deepseek / minimax / openai / dashscope / llamacpp / openai_compatible
     base_url: https://api.example.com/v1
     api_key: <your-llm-api-key>
     model: <your-model-id>
-    image_inputs: true          # false 时仅传文本入口，由主模型按需调用 review 工具
+    image_inputs: true          # true 原生多模态；false 纯文本；auto 读取模型画像，未知按 false
     temperature: 0.2
+    top_p: 0.95
+    reasoning_effort: high      # 可选：minimal / low / medium / high / xhigh / max，按厂商协议自动映射
     max_output_tokens: 8192
-    timeout: 300
+    timeout: 300.0
+    max_retries: 8              # 模型层统一重试次数（总尝试数 = 1 + max_retries，0 表示关闭）；主对话、摘要与视觉共用
   vision:                       # 独立视觉审核模型（可选；填则三项必填，不填则全留空）
-    provider: openai
+    provider: nvidia            # 与 llm 共用跨厂商协议适配层
     base_url: https://api.example.com/v1
     api_key: <your-vision-api-key>
     model: <your-vision-model-id>
-    max_tokens: 4096
-    timeout: 120
-    max_retries: 2
+    enable_thinking: false      # 默认关闭思考，避免耗尽视觉输出上限
+    max_output_tokens: 4096
+    timeout: 120.0
     max_concurrency: 3
   execution:
     max_model_calls: 200
     subagent_max_model_calls: 40
     max_concurrency: 6
-    model_retries: 3
     shell_timeout: 7200
   context:
-    context_window: 65536
-    safety_ratio: 0.05
-    tool_result_tokens: 4096
+    context_window: 204800
+    summary_trigger_ratio: 0.80
     tool_results_keep: 3
-    tool_clear_ratio: 0.72
-    tool_clear_min_ratio: 0.15
-    summary_trigger_ratio: 0.85
-    summary_target_ratio: 0.45
+    image_history_keep: 2      # 跨轮额外保留的最近历史用户图片数量；当前提问图片优先保留
 
 search:
   api_key: ""                   # Tavily API Key，留空则禁用联网检索
@@ -339,7 +337,7 @@ logging:
   retention: 7 days
 ```
 
-> **上下文输入预算公式**：`input_budget = int(context_window * (1 - safety_ratio)) - agent.llm.max_output_tokens`，且要求 `max(tool_clear_ratio, summary_target_ratio) < summary_trigger_ratio`。
+> **上下文输入预算公式**：`input_budget = int(context_window * 0.95) - agent.llm.max_output_tokens`（内置 5% 协议与估算误差缓冲）。达到 `summary_trigger_ratio` 时先清空除最近 `tool_results_keep` 条外的旧工具结果，若仍超限则触发滚动摘要并自动保留 `summary_trigger_ratio * 0.5` 的近期可用历史。
 
 ### MCP 与前端代理配置
 

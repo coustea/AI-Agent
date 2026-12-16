@@ -1,4 +1,4 @@
-"""准备模型输入及校验模型响应，观测中间件只读取最终请求。"""
+"""模型响应校验、结构化附件分析尾注提取与最终流式对账中间件。"""
 
 from __future__ import annotations
 
@@ -7,27 +7,13 @@ import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from deepagents.backends import CompositeBackend
-from deepagents.middleware.unsupported_content import UnsupportedContentMiddleware
-from langchain.agents.middleware.types import (
-    AgentMiddleware,
-    AgentState,
-    ExtendedModelResponse,
-    ModelRequest,
-    ModelResponse,
-)
-from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage
-from langgraph.runtime import Runtime
+from langchain.agents.middleware.types import AgentMiddleware, ModelRequest, ModelResponse
+from langchain_core.messages import AIMessage
 from loguru import logger
 
 from app.agent.harness.context.images import (
-    CONTENT_REFERENCE,
     TURN_ATTACHMENT_STATE,
-    attachment_reference,
     current_agent_scope,
-    encode_model_messages,
-    materialize_model_text,
     resolve_attachment_cached,
 )
 from app.agent.harness.context.messages import (
@@ -35,137 +21,34 @@ from app.agent.harness.context.messages import (
     ANALYSIS_OPEN_TAG,
     extract_message_text,
     extract_reasoning_text,
-    project_reasoning,
     strip_reasoning,
 )
-from app.agent.harness.context.tokens import (
-    estimate_context,
-    estimate_message_tokens,
-    reconcile_message,
-    replace_message,
-)
-from app.agent.harness.metrics import (
-    FINAL_INPUT_ESTIMATE,
-    emit_attachment_analysis,
-    emit_model_response,
-)
+from app.agent.harness.context.tokens import estimate_message_tokens, replace_message
+from app.agent.harness.metrics import emit_attachment_analysis, emit_model_response
 from app.agent.runtime.contracts import AttachmentResolver
-from app.agent.runtime.model import validate_model_response
+from app.agent.runtime.model import attach_usage, validate_model_response
 from app.core.logger import CURRENT_CALL_ID
 
+# 匹配回答末尾的结构化附件分析标注块（含前置换行），仅从末尾锚定避免误删正文中的同名文本。
 _ANALYSIS_FOOTER_RE = re.compile(
     rf"\n?{re.escape(ANALYSIS_OPEN_TAG)}([\s\S]*?){re.escape(ANALYSIS_CLOSE_TAG)}\s*$"
 )
 
 
-class ContextInputMiddleware(UnsupportedContentMiddleware):
-    """进入图时确定推理范围，每次预算判断前过滤不支持内容并定稿图片身份文本。"""
-
-    def __init__(
-        self,
-        *,
-        allow_images: bool,
-        source_id: str,
-        resolve_attachment: AttachmentResolver | None = None,
-    ) -> None:
-        """保存当前模型配置的图片输入能力及会话附件解析器。"""
-        self.allow_images = allow_images
-        self.source_id = source_id
-        self.resolve_attachment = resolve_attachment
-
-    @property
-    def name(self) -> str:
-        """显式占用框架过滤器位置，防止子智能体在末尾重复追加。"""
-        return "UnsupportedContentMiddleware"
-
-    def _is_supported(
-        self, block: dict[str, Any], *, model: BaseChatModel, in_tool_message: bool,
-    ) -> bool:
-        """同时遵守应用的图片开关和模型的内容能力。"""
-        if block.get("type") == "image" and not self.allow_images:
-            return False
-        return super()._is_supported(block, model=model, in_tool_message=in_tool_message)
-
-    def _replace(self, block: dict[str, Any], message: BaseMessage) -> dict[str, Any]:
-        """不支持的附件保留可供工具读取的原件引用，结构与 snapshot_messages 保持一致。"""
-        ref = block.get("extras")
-        if isinstance(ref, dict) and ref.get("stored"):
-            clean_ref = {**ref, "content_state": CONTENT_REFERENCE}
-            return {"type": "text", "text": attachment_reference(ref), "extras": clean_ref}
-        return super()._replace(block, message)
-
-    async def abefore_agent(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
-        """在进入图时一次性清理继承历史中的跨轮或异源推理。"""
-        original = state.get("messages", [])
-        messages = project_reasoning(original, self.source_id)
-        changed = [new for old, new in zip(original, messages, strict=True) if new is not old]
-        return {"messages": changed} if changed else None
-
-    def _filter_message(self, message: BaseMessage, *, model: BaseChatModel) -> BaseMessage:
-        """纯文本直接复用，框架替换附件时只校正这条消息的估值。"""
-        if isinstance(message.content, str):
-            return message
-        filtered = super()._filter_message(message, model=model)
-        return reconcile_message(filtered, message)
-
-    async def awrap_model_call(
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    ) -> ModelResponse | ExtendedModelResponse:
-        """在预算与摘要判断前过滤不支持块，并在请求副本中定稿图片身份说明文本。"""
-        filtered = self._filter_request(request)
-        if self.allow_images:
-            finalized = await materialize_model_text(
-                filtered.messages,
-                resolve_attachment=self.resolve_attachment,
-            )
-            if finalized is not filtered.messages:
-                filtered = filtered.override(messages=finalized)
-        return await handler(filtered)
-
-
-class ModelInputMiddleware(AgentMiddleware):
-    """在重试外完成最终文本定稿、单次估值与图片编码。"""
-
-    def __init__(
-        self,
-        name: str,
-        backend: CompositeBackend,
-        *,
-        resolve_attachment: AttachmentResolver | None = None,
-    ) -> None:
-        """绑定当前角色可读的文件挂载与会话附件解析器。"""
-        self.name_label = name
-        self.backend = backend
-        self.resolve_attachment = resolve_attachment
-
-    async def awrap_model_call(
-        self, request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse | ExtendedModelResponse]],
-    ) -> ModelResponse | ExtendedModelResponse:
-        """先定稿实际发送文本再做单次估值，随后仅在请求副本中编码图片，不修改图状态。"""
-        semantic = await materialize_model_text(
-            request.messages,
-            resolve_attachment=self.resolve_attachment,
-        )
-        details: dict[str, int] = {}
-        breakdown = estimate_context(
-            semantic, system_message=request.system_message, tools=request.tools, details=details,
-        )
-        messages = await encode_model_messages(
-            semantic,
-            self.backend,
-            agent_name=self.name_label,
-            resolve_attachment=self.resolve_attachment,
-            materialize=False,
-        )
-        token = FINAL_INPUT_ESTIMATE.set((breakdown, details))
-        try:
-            prepared = request if messages is request.messages else request.override(messages=messages)
-            return await handler(prepared)
-        finally:
-            FINAL_INPUT_ESTIMATE.reset(token)
+def _parse_analysis_payload(raw_json: str) -> list[Any]:
+    """解析结构化附件分析 JSON 列表，保留原始声明组数以便判断多组规则。"""
+    try:
+        parsed = json.loads(raw_json.strip())
+    except json.JSONDecodeError:
+        # 标注无法解析时只忽略分析结论，不中断本轮回答提交。
+        logger.warning("模型返回的结构化附件分析 JSON 无法解析，已忽略")
+        return []
+    # 单组允许对象简写，多组必须显式数组；原始组数保留给后续“是否允许全文归属”判断。
+    if isinstance(parsed, dict):
+        return [parsed]
+    if isinstance(parsed, list):
+        return parsed
+    return []
 
 
 def _extract_analysis_footer(
@@ -176,9 +59,11 @@ def _extract_analysis_footer(
         match = _ANALYSIS_FOOTER_RE.search(content)
         if match is None:
             return content, None
+        # 去掉标注块及其前置空白，剩余正文才是展示给用户的最终回答。
         cleaned = content[:match.start()].rstrip()
         return cleaned, _parse_analysis_payload(match.group(1))
     if isinstance(content, list):
+        # 多块内容只检查最后一个非空文本块，标注必须位于回答末尾。
         for index in range(len(content) - 1, -1, -1):
             block = content[index]
             text: str | None = None
@@ -192,6 +77,7 @@ def _extract_analysis_footer(
             if match is None:
                 return content, None
             cleaned_text = text[:match.start()].rstrip()
+            # 仅复制命中的文本块，其余内容块保持原引用。
             updated = list(content)
             if isinstance(block, str):
                 updated[index] = cleaned_text
@@ -201,23 +87,10 @@ def _extract_analysis_footer(
     return content, None
 
 
-def _parse_analysis_payload(raw_json: str) -> list[Any]:
-    """解析结构化附件分析 JSON 列表，保留原始声明组数以便判断多组规则。"""
-    try:
-        parsed = json.loads(raw_json.strip())
-    except json.JSONDecodeError:
-        logger.warning("模型返回的结构化附件分析 JSON 无法解析，已忽略")
-        return []
-    if isinstance(parsed, dict):
-        return [parsed]
-    if isinstance(parsed, list):
-        return parsed
-    return []
-
-
 def _parse_declared_attachment_ids(entry: dict[str, Any]) -> tuple[str, ...] | None:
     """严格解析单组分析声明的完整来源附件集合；任一元素非法或为空即拒绝整组。"""
     if "attachment_ids" in entry:
+        # 优先按复数字段解析：兼容单字符串简写与非空列表两种输入。
         raw_ids = entry.get("attachment_ids")
         if isinstance(raw_ids, str):
             raw_list: list[Any] = [raw_ids]
@@ -226,6 +99,7 @@ def _parse_declared_attachment_ids(entry: dict[str, Any]) -> tuple[str, ...] | N
         else:
             return None
     elif "attachment_id" in entry:
+        # 兼容旧式单数字段 attachment_id。
         single_id = entry.get("attachment_id")
         if not isinstance(single_id, str):
             return None
@@ -235,12 +109,14 @@ def _parse_declared_attachment_ids(entry: dict[str, Any]) -> tuple[str, ...] | N
 
     cleaned: list[str] = []
     for candidate in raw_list:
+        # 任一声明元素非法或为空白都会拒绝整组，防止部分归属造成误归档。
         if not isinstance(candidate, str):
             return None
         aid = candidate.strip()
         if not aid:
             return None
         cleaned.append(aid)
+    # 去重但保留声明顺序。
     return tuple(dict.fromkeys(cleaned))
 
 
@@ -272,6 +148,7 @@ class ModelResponseMiddleware(AgentMiddleware):
             return
         accessed = state.accessed_for(current_agent_scope(self.agent_name))
         if not accessed:
+            # 本轮该作用域没有实际读取过任何附件，模型不能凭空声明分析结论。
             return
         # 按本次回答原始声明组数判定是否允许引用全文；其他组无效或被丢弃绝不把剩余组升级为全文归属。
         allow_full_reply = len(items) == 1
@@ -288,6 +165,7 @@ class ModelResponseMiddleware(AgentMiddleware):
                 if aid not in accessed:
                     all_verified = False
                     break
+                # 有解析器时再验证 ID 确实属于当前会话，防止模型伪造或跨会话引用。
                 if (
                     self.resolve_attachment is not None
                     and await resolve_attachment_cached(aid, self.resolve_attachment, state) != aid
@@ -297,24 +175,24 @@ class ModelResponseMiddleware(AgentMiddleware):
             if not all_verified:
                 continue
 
-            scope = "multi" if len(declared_ids) > 1 else "single"
             focus = str(entry.get("focus") or entry.get("prompt") or "").strip()
             raw_result = entry.get("result")
             explicit_result = (
                 raw_result.strip() if isinstance(raw_result, str) and raw_result.strip() else None
             )
             if explicit_result is not None:
+                # 模型给出了独立结论文本，直接作为该组分析结果。
                 result_text: str | None = explicit_result
             elif allow_full_reply:
                 # 仅单组分析允许省略 result：Tutor 关联整条回答（None），Worker/子代理保存自身独立回执。
                 result_text = None if self.agent_name == "tutor" else clean_text
             else:
+                # 多组分析中某组未给 result，无法判定结论归属，跳过该组。
                 continue
             emit_attachment_analysis(
                 attachment_ids=declared_ids,
                 source="model",
                 agent=self.agent_name,
-                scope=scope,
                 prompt=focus,
                 result_text=result_text,
                 tool_call_id=call_id,
@@ -333,16 +211,16 @@ class ModelResponseMiddleware(AgentMiddleware):
                 try:
                     validate_model_response(message)
                 except Exception as exc:
-                    try:
-                        exc.usage_metadata = message.usage_metadata
-                    except (AttributeError, TypeError):
-                        pass
+                    # 校验失败时附带已收到的 usage 再上抛，计费统计不因响应协议错误而丢失。
+                    attach_usage(exc, message.usage_metadata)
                     raise
                 # 在清理最终回复的思考字段前提取文本，保证非流式对账事件能拿到完整思考内容。
                 reasoning_text = extract_reasoning_text(message)
+                # 只有当前轮同源工具续写消息保留思考；最终回答与其他历史消息直接剥离。
                 if not message.tool_calls or message.response_metadata.get("model_source") != self.source_id:
                     message = strip_reasoning(message)
                 if not message.tool_calls:
+                    # 最终回答可能带结构化附件分析标注：剥离后作为普通正文提交，同时回传分析分组。
                     stripped_content, parsed_items = _extract_analysis_footer(message.content)
                     if parsed_items is not None:
                         message = replace_message(message, content=stripped_content)
@@ -352,8 +230,10 @@ class ModelResponseMiddleware(AgentMiddleware):
                 response.result[index] = message
                 last_ai = message
                 last_reasoning = reasoning_text
+            # 主动为响应消息建立文本估值缓存，后续预算统计与落库快照可直接复用。
             estimate_message_tokens(message)
         if self.emit_response and last_ai is not None and (call_id := CURRENT_CALL_ID.get()):
+            # 仅根智能体开启对账事件，非流式调用可据此校正前端已展示的流式文本。
             emit_model_response(
                 call_id=call_id,
                 text=extract_message_text(last_ai.content),

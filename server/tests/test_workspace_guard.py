@@ -9,9 +9,7 @@ from typing import Literal
 
 import pytest
 from deepagents.backends import CompositeBackend, FilesystemBackend, LocalShellBackend
-from langchain_core.messages import AIMessage
 
-from app.agent.harness.middleware.tool_guard import check_command
 from app.agent.runtime.contracts import ChatPrincipal
 from app.storage.workspace import (
     UnsafePathError,
@@ -216,14 +214,6 @@ async def test_shell_cancellation_terminates_process_group_without_delayed_write
 def test_standard_mime(filename: str, kind: str) -> None:
     """下载响应使用正确的标准 MIME。"""
     assert guess_mime(filename) == kind
-
-
-@pytest.mark.parametrize("command,denied", [("sudo ls", True), ("find / -name x", True),
-                                            ("rm -rf /", True), ("echo sudo", False),
-                                            ("find . -name x", False), ("rm -rf build", False)])
-def test_toolguard(command: str, denied: bool) -> None:
-    """预检保留必要危险命令拦截且不自称 Shell 沙箱。"""
-    assert (check_command(command) is not None) == denied
 
 
 @pytest.mark.parametrize("kind", ["symlink", "hardlink", "hidden", "traversal", "other_user"])

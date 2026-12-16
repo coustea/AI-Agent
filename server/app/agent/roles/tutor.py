@@ -14,7 +14,6 @@ from langchain.agents.middleware import (
     AgentMiddleware,
     ModelCallLimitMiddleware,
     ModelRefusalMiddleware,
-    ModelRetryMiddleware,
     TodoListMiddleware,
     ToolErrorMiddleware,
 )
@@ -23,17 +22,22 @@ from langchain_core.messages import BaseMessage
 from langchain_core.tools import BaseTool
 from langgraph.graph.state import CompiledStateGraph
 
-from app.agent.harness.context.images import TURN_ATTACHMENT_STATE, TurnAttachmentState
-from app.agent.harness.middleware.context import ToolHistoryMiddleware
-from app.agent.harness.middleware.filesystem import WorkspaceFilesystemMiddleware
-from app.agent.harness.middleware.media import ToolMediaMiddleware
-from app.agent.harness.middleware.model_input import (
-    ContextInputMiddleware,
-    ModelInputMiddleware,
-    ModelResponseMiddleware,
+from app.agent.harness.context.images import (
+    CONTENT_READABLE_STATES,
+    TURN_ATTACHMENT_STATE,
+    TurnAttachmentState,
+    mark_current_attachment_accessed,
 )
+from deepagents.middleware.unsupported_content import UnsupportedContentMiddleware
+from app.agent.harness.middleware.context import ToolHistoryMiddleware
+from app.agent.harness.middleware.filesystem import (
+    FileMutationMiddleware,
+    WorkspaceFilesystemMiddleware,
+)
+from app.agent.harness.middleware.media import ToolMediaMiddleware
+from app.agent.harness.middleware.response import ModelResponseMiddleware
 from app.agent.harness.middleware.summary import build_summary_middleware
-from app.agent.harness.middleware.tool_guard import FileMutationMiddleware, ShellGuardMiddleware
+from app.agent.harness.middleware.tool_guard import ShellGuardMiddleware
 from app.agent.harness.middleware.trace import ModelTraceMiddleware, ToolTraceMiddleware
 from app.agent.prompts.loader import build_workspace_prompt, join_blocks, load_prompt
 from app.agent.roles.explorer import build_explorer_agent
@@ -48,7 +52,8 @@ from app.agent.runtime.contracts import (
     PersonalKnowledgeFinder,
 )
 from app.agent.runtime.errors import format_tool_error
-from app.agent.runtime.model import RETRY_ERRORS, build_chat_model, configure_model_thinking
+from app.agent.runtime.model import configure_model_profile
+from app.agent.runtime.model import build_chat_model, configure_model_thinking
 from app.agent.runtime.stream import stream_graph
 from app.agent.tools.attachments import (
     build_find_attachments_tool,
@@ -66,6 +71,8 @@ def build_tutor_agent(
 ) -> CompiledStateGraph[Any, Any]:
     """使用同一本轮模型装配 Tutor、Explorer 与 Worker。"""
     cfg = run_ctx.cfg
+    model = configure_model_profile(model, cfg.agent.llm)
+    image_inputs = (getattr(model, "profile", None) or {}).get("image_inputs") is not False
     execution = cfg.agent.execution
     context = cfg.agent.context
     budget = cfg.agent.input_budget
@@ -74,6 +81,7 @@ def build_tutor_agent(
         shell_timeout=execution.shell_timeout, role="tutor",
         process_tracker=run_ctx.process_tracker,
     )
+    # MCP 工具由启动期加载后传入，本轮不重复启动子进程。
     mcp_tools = run_ctx.mcp_tools
 
     prompt = load_prompt("agents/tutor")
@@ -82,10 +90,11 @@ def build_tutor_agent(
         raise ValueError("Todo 提示词缺少 tool_description")
 
     # MCP 默认只授予 Worker；若配置显式声明白名单则允许 Tutor 直接调用。
+    # 知识库检索始终可用；联网搜索与视觉审核分别依赖各自配置密钥/模型是否启用。
     tools: list[BaseTool] = [build_search_knowledge_tool(run_ctx.search_personal_knowledge)]
     if cfg.search.api_key:
         tools.append(web_search)
-    if cfg.agent.vision.model:
+    if cfg.agent.vision.enabled:
         tools.append(build_review_tool(
             backend, agent_name="tutor", resolve_attachment=run_ctx.resolve_attachment,
         ))
@@ -96,9 +105,12 @@ def build_tutor_agent(
         ))
     tools.extend(tool for tool in mcp_tools if tool.name in cfg.agent.tutor_mcp_tools)
 
+    # 子智能体复用同一模型与运行上下文，各自装配独立后端与中间件。
     explorer = build_explorer_agent(model, run_ctx)
     worker = build_worker_agent(model, run_ctx)
 
+    # 中间件顺序决定包裹层次：靠前者更外层，观测器必须包住错误转换与媒体落盘，
+    # 模型输入定稿必须先于重试与观测，摘要则位于历史裁剪之后、最终输入准备之前。
     middleware: list[AgentMiddleware] = [
         TodoListMiddleware(
             system_prompt=todo_prompt.body,
@@ -123,32 +135,20 @@ def build_tutor_agent(
         ToolTraceMiddleware("tutor", principal=run_ctx.principal),
         ToolErrorMiddleware(on_error=format_tool_error),
         ToolMediaMiddleware(run_ctx.principal.workspace_dir),
+        ToolHistoryMiddleware(
+            trigger=max(1, int(budget * context.summary_trigger_ratio)),
+            keep=context.tool_results_keep,
+            image_inputs=image_inputs,
+        ),
+        build_summary_middleware(model, name="tutor", backend=backend, cfg=cfg),
         WorkspaceFilesystemMiddleware(
             backend=backend,
             role="tutor",
             max_execute_timeout=execution.shell_timeout,
-            tool_token_limit_before_evict=context.tool_result_tokens,
             resolve_attachment=run_ctx.resolve_attachment,
         ),
-        ContextInputMiddleware(
-            allow_images=cfg.agent.llm.image_inputs,
-            source_id=cfg.agent.llm.source_id,
-            resolve_attachment=run_ctx.resolve_attachment,
-        ),
-        ToolHistoryMiddleware(
-            trigger=max(1, int(budget * context.tool_clear_ratio)),
-            clear_at_least=max(1, int(budget * context.tool_clear_min_ratio)),
-            keep=context.tool_results_keep,
-        ),
-        build_summary_middleware(model, name="tutor", backend=backend, cfg=cfg),
-        ModelInputMiddleware("tutor", backend, resolve_attachment=run_ctx.resolve_attachment),
-        ModelRetryMiddleware(
-            max_retries=execution.model_retries,
-            retry_on=RETRY_ERRORS,
-            initial_delay=5.0,
-            on_failure="error",
-        ),
-        ModelTraceMiddleware("tutor", principal=run_ctx.principal),
+        UnsupportedContentMiddleware(),
+        ModelTraceMiddleware("tutor", principal=run_ctx.principal, input_budget=budget),
         ModelResponseMiddleware(
             agent_name="tutor",
             source_id=cfg.agent.llm.source_id,
@@ -174,6 +174,7 @@ def build_tutor_agent(
         *(item.state_schema for item in middleware)
     )
 
+    # 子智能体中间件排在最外层，task 工具调用由它分发给 Explorer/Worker。
     return create_agent(
         model=model,
         tools=tools,
@@ -190,6 +191,7 @@ def build_tutor_agent(
             *middleware,
         ],
         name=prompt.name,
+        # 系统提示词由角色正文、记忆使用说明与工作区路径规范三段拼接。
         system_prompt=join_blocks(
             prompt.body,
             load_prompt("middleware/memory").body,
@@ -228,7 +230,7 @@ class TutorAgent:
         find_attachments: AttachmentFinder | None = None,
         resolve_attachment: AttachmentResolver | None = None,
         search_personal_knowledge: PersonalKnowledgeFinder | None = None,
-        checkpoint_interval: float | None = 0.0,
+        enable_checkpoint: bool = True,
     ) -> AsyncIterator[AgentOutput]:
         """创建当前会话的独立 Graph，并通过单一输出流返回事件、检查点与终态。"""
         cfg = self.cfg
@@ -238,12 +240,30 @@ class TutorAgent:
         # 按当前请求切换思考模式，不重新创建底层模型客户端。
         model = configure_model_thinking(
             self.model,
-            cfg,
             enable_thinking=enable_thinking,
         )
+        # 单轮状态保存图片编码/附件解析缓存与已读集合，结束即释放，不跨会话共享。
         turn_state = TurnAttachmentState()
         process_tracker = ProcessTracker()
         state_token = TURN_ATTACHMENT_STATE.set(turn_state)
+        image_supported = (getattr(model, "profile", None) or {}).get("image_inputs") is not False
+        for message in messages:
+            content = message.content
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                extras = block.get("extras")
+                if not isinstance(extras, dict):
+                    continue
+                attachment_id = extras.get("attachment_id")
+                if not isinstance(attachment_id, str) or not attachment_id:
+                    continue
+                if block.get("type") == "image" and image_supported:
+                    mark_current_attachment_accessed("tutor", attachment_id)
+                elif block.get("type") == "text" and extras.get("kind") != "image" and extras.get("content_state") in CONTENT_READABLE_STATES:
+                    mark_current_attachment_accessed("tutor", attachment_id)
 
         try:
             run_ctx = AgentRunContext(
@@ -255,6 +275,7 @@ class TutorAgent:
                 search_personal_knowledge=search_personal_knowledge,
                 process_tracker=process_tracker,
             )
+            # 每轮重新装配图：不同会话的工作区、记忆目录与角色挂载互不相同。
             graph = build_tutor_agent(model, run_ctx)
 
             # 显式关闭内层 stream_graph，保证消费端中断时先停止图与工具，再回收本轮进程组。
@@ -263,7 +284,7 @@ class TutorAgent:
                 messages,
                 principal=principal,
                 cfg=cfg,
-                checkpoint_interval=checkpoint_interval,
+                enable_checkpoint=enable_checkpoint,
                 root_agent=graph.name or "tutor",
             )) as outputs:
                 async for output in outputs:
@@ -274,5 +295,6 @@ class TutorAgent:
                 # 在返回给 RunService 释放会话占用前，确保本轮全部前台命令进程组已终止并回收。
                 await process_tracker.terminate_all()
             finally:
+                # 即使进程回收异常也要清空缓存并恢复 ContextVar，防止状态泄露到下一个请求。
                 turn_state.clear()
                 TURN_ATTACHMENT_STATE.reset(state_token)

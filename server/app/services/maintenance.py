@@ -1,4 +1,4 @@
-"""后台周期维护任务：清理过期 RunEvent 与超期软删除会话资源。"""
+"""后台周期维护任务：物理回收超期软删除会话、运行记录、工作区与对应 Redis 键。"""
 
 from __future__ import annotations
 
@@ -16,38 +16,21 @@ from sqlmodel import col, select
 from app.core.config import AppSettings, settings
 from app.core.database import session_scope, utcnow
 from app.core.logger import error_reason, log_exception
-from app.models import AgentRun, Conversation, RunEvent
+from app.core.redis import delete_checkpoints, delete_run_streams
+from app.models import AgentRun, Conversation
+from app.repositories import chat as repo
 from app.storage.workspace import safe_join
 
 
 async def cleanup_expired_data(cfg: AppSettings = settings) -> dict[str, int]:
-    """清理超期已终结运行的事件流，并物理回收超期软删除会话及其工作区。"""
+    """物理回收超期软删除会话、关联运行记录、磁盘工作区与 Redis 事件流/断点。"""
     now = utcnow()
-    event_cutoff = now - timedelta(days=cfg.maintenance.run_event_retention_days)
     conv_cutoff = now - timedelta(days=cfg.maintenance.deleted_conversation_retention_days)
-    removed_events = 0
     removed_conversations = 0
     workspace_targets: list[tuple[str, str]] = []
+    purged_run_ids: list[str] = []
 
     async with session_scope() as session:
-        # 仅回收已终结（active_key 为空）且超出保留期的运行事件，不影响历史对话正文。
-        expired_run_ids = list(
-            (
-                await session.exec(
-                    select(AgentRun.id).where(
-                        col(AgentRun.active_key).is_(None),
-                        col(AgentRun.finished_at).is_not(None),
-                        col(AgentRun.finished_at) < event_cutoff,
-                    )
-                )
-            ).all()
-        )
-        if expired_run_ids:
-            result = await session.exec(
-                delete(RunEvent).where(col(RunEvent.run_id).in_(expired_run_ids))
-            )
-            removed_events = int(result.rowcount or 0)
-
         expired_convs = list(
             (
                 await session.exec(
@@ -59,23 +42,31 @@ async def cleanup_expired_data(cfg: AppSettings = settings) -> dict[str, int]:
             ).all()
         )
         if expired_convs:
-            # 批量识别仍存在活跃运行的会话，避免在循环内逐条查询产生 N+1。
             expired_ids = [conv.id for conv in expired_convs]
-            active_conv_ids = set(
-                (
-                    await session.exec(
-                        select(AgentRun.active_key).where(col(AgentRun.active_key).in_(expired_ids))
-                    )
-                ).all()
-            )
-            for conv in expired_convs:
-                if conv.id in active_conv_ids:
-                    continue
+            active_conv_ids = await repo.find_active_conversation_ids(session, expired_ids)
+            purge_convs = [conv for conv in expired_convs if conv.id not in active_conv_ids]
+            purge_conv_ids = [conv.id for conv in purge_convs]
+            if purge_conv_ids:
+                purged_run_ids = list(
+                    (
+                        await session.exec(
+                            select(AgentRun.id).where(col(AgentRun.conversation_id).in_(purge_conv_ids))
+                        )
+                    ).all()
+                )
+                await session.exec(
+                    delete(AgentRun).where(col(AgentRun.conversation_id).in_(purge_conv_ids))
+                )
+            for conv in purge_convs:
                 workspace_targets.append((conv.user_id, conv.id))
                 await session.delete(conv)
                 removed_conversations += 1
 
-    # 物理目录清理放在数据库事务提交之后，防止磁盘 I/O 占用连接池或因删除失败回滚主事务。
+    # 物理目录与 Redis 清理放在数据库事务提交之后，避免外部 I/O 占用连接池或回滚主事务。
+    if workspace_targets:
+        await delete_checkpoints([conv_id for _, conv_id in workspace_targets])
+    if purged_run_ids:
+        await delete_run_streams(purged_run_ids)
     for user_id, conv_id in workspace_targets:
         try:
             target = safe_join(cfg.chat_workspace_dir, user_id, conv_id)
@@ -84,16 +75,9 @@ async def cleanup_expired_data(cfg: AppSettings = settings) -> dict[str, int]:
         except Exception as exc:
             logger.warning("清理过期会话工作区失败 conv_id={}；原因：{}", conv_id, error_reason(exc))
 
-    if removed_events or removed_conversations:
-        logger.info(
-            "后台维护清理完成 expired_run_events={} purged_conversations={}",
-            removed_events,
-            removed_conversations,
-        )
-    return {
-        "run_events": removed_events,
-        "conversations": removed_conversations,
-    }
+    if removed_conversations:
+        logger.info("后台维护清理完成 purged_conversations={}", removed_conversations)
+    return {"conversations": removed_conversations}
 
 
 @asynccontextmanager
@@ -102,7 +86,7 @@ async def maintenance_loop(cfg: AppSettings = settings) -> AsyncIterator[None]:
     interval = max(60, cfg.maintenance.cleanup_interval_hours * 3600)
 
     async def _loop() -> None:
-        """定时触发过期事件与已软删除会话回收，单次异常仅记告警不中断主服务。"""
+        """定时回收超期软删除会话与对应 Redis/磁盘资源，单次异常仅记告警不中断主服务。"""
         while True:
             await asyncio.sleep(interval)
             try:

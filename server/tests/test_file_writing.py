@@ -21,7 +21,8 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from app.agent.roles.tutor import TutorAgent
 from app.agent.harness.context.messages import dump_messages, load_messages
 from app.agent.harness.middleware.filesystem import WorkspaceFilesystemMiddleware
-from app.agent.harness.middleware.tool_guard import FileMutationMiddleware, check_command
+from app.agent.harness.middleware.filesystem import FileMutationMiddleware
+from app.agent.harness.middleware.tool_guard import check_command
 from langchain.agents.middleware import ToolErrorMiddleware
 from app.agent.runtime.errors import format_tool_error
 from app.agent.runtime.contracts import ChatPrincipal, RunOutcome
@@ -265,36 +266,3 @@ def test_main_uses_app_instance_without_file_watching(monkeypatch: pytest.Monkey
     assert captured["app"] is app and captured["workers"] == 1 and captured["reload"] is False
 
 
-async def test_native_binary_archive_rehydrates_model_input(backend: CompositeBackend) -> None:
-    """读图结果保存原件路径，供应商请求临时编码且不重复生成 blob。"""
-    import base64
-    import json
-    from PIL import Image
-    from langchain.agents.middleware import AgentMiddleware
-    from langchain.agents.middleware.types import ModelRequest, ModelResponse
-    from app.agent.harness.context.images import encode_model_messages
-    from app.core.config import settings
-    captured: list[ModelRequest] = []
-
-    class CaptureInput(AgentMiddleware):
-        """仅记录经过原生重建后的模型请求。"""
-
-        async def awrap_model_call(self, request: ModelRequest, handler: Any) -> ModelResponse:
-            """捕获生产请求边界实际展开后的图片块。"""
-            prepared = request.override(messages=await encode_model_messages(
-                request.messages, backend,
-            ))
-            captured.append(prepared)
-            return await handler(prepared)
-
-    Image.new("RGB", (16, 16), "red").save(backend.default.cwd / "attachments/image.png")
-    graph = create_agent(FileModel(responses=[call("read_file", {"file_path": "/attachments/image.png"}),
-                                             AIMessage(content="已读取")]),
-                         middleware=[filesystem(backend), CaptureInput()])
-    result = await graph.ainvoke({"messages": [HumanMessage(content="读取图片")]})
-    snapshot = json.dumps(dump_messages(result["messages"]))
-    encoded = base64.b64encode((backend.default.cwd / "attachments/image.png").read_bytes()).decode()
-    assert encoded not in snapshot
-    assert not (backend.default.cwd / "blobs").exists()
-    assert "attachments/image.png" in snapshot
-    assert encoded in str(captured[-1].messages)

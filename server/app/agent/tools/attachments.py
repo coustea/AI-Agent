@@ -20,7 +20,7 @@ from app.storage.documents import read_document_excerpt
 def build_find_attachments_tool(find_attachments: AttachmentFinder) -> BaseTool:
     """构建绑定当前会话与可见边界的历史附件只读查询工具。"""
 
-    @tool
+    @tool("find_attachments")
     async def find_attachments_tool(
         query: str = "",
         kind: Literal["all", "image", "document", "pdf", "docx", "doc", "text"] = "all",
@@ -46,6 +46,7 @@ def build_find_attachments_tool(find_attachments: AttachmentFinder) -> BaseTool:
         Returns:
             包含发送顺序、块位置、附件身份、可读路径及可选历史分析的 JSON 文本。
         """
+        # 对模型传入的条数做硬边界限制，防止一次查询拉回过多附件撑爆上下文。
         result = await find_attachments(
             query=query,
             kind=kind,
@@ -58,7 +59,6 @@ def build_find_attachments_tool(find_attachments: AttachmentFinder) -> BaseTool:
         )
         return json.dumps(asdict(result), ensure_ascii=False)
 
-    find_attachments_tool.name = "find_attachments"
     return find_attachments_tool
 
 
@@ -89,15 +89,19 @@ def build_search_document_tool(
         Raises:
             ToolException: 附件不存在、未随本会话消息发送或提取文本不可读取。
         """
+        # 先确认附件属于当前会话，再决定后续解析路径；越权或不存在统一抛 ToolException。
         found = await find_attachments(attachment_id=attachment_id, limit=1)
         if not found.items:
             raise ToolException(f"当前会话已发送消息中不存在附件：{attachment_id}")
         item = found.items[0]
         if item.kind == "image":
+            # 图片没有提取全文，需要走视觉工具或 read_file 查看原图。
             raise ToolException(f"附件 {item.filename} 是图片，请使用 read_file 或 review 读取原图。")
         if item.extract_error:
+            # 提取有告警时把告警与原件路径一并返回，模型可尝试读取原件。
             return f"文档《{item.filename}》提取存在告警：{item.extract_error}；原件路径：{item.path}"
         if not item.extracted_path:
+            # 扫描件等未提取出文本的文档，引导模型改用原件路径或其他工具。
             return f"文档《{item.filename}》没有可检索的提取正文（例如扫描件），原件路径：{item.path}"
         try:
             path = resolve_target(item.extracted_path, backend)
@@ -105,6 +109,7 @@ def build_search_document_tool(
             raise ToolException(f"无法定位文档提取文件：{exc}") from exc
         if not path.is_file():
             raise ToolException(f"文档提取文件缺失：{item.extracted_path}")
+        # 返回片段长度受模型请求与全局提取上限双重约束，防止单次检索塞入整本书。
         budget = min(max(500, max_chars), settings.chat.max_extract_chars)
         excerpt = await asyncio.to_thread(read_document_excerpt, path, query, budget)
         if not excerpt.strip():

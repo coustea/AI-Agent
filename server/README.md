@@ -365,18 +365,18 @@ uv run python reset_chat.py --apply
 
 在 macOS 上，每个后台对话任务通过系统自带的 `/usr/bin/caffeinate -i` 临时阻止空闲系统休眠，覆盖附件准备、推理、工具执行、重试和结果保存。屏幕仍可自动熄灭。任务收尾后释放自己的电源断言，后端进程意外退出也会释放。合盖、手动睡眠或关机仍可中断任务。排查长时间停流时，可用 `pmset -g log` 对照休眠、唤醒和模型超时的时间。
 
-各角色中间件在 `agent/roles/tutor.py`、`explorer.py`、`worker.py` 内显式装配。就消息处理而言，顺序是：动态技能提示 → 文件中间件 → 内容能力过滤 → 工具历史清理 → 官方摘要（保护本轮用户图文） → 估算定稿文本、临时编码本轮选中图片 → 模型重试 → 回复校验 → 模型客户端协议转换。Explorer 不装技能发现和写入工具。
+各角色中间件在 `agent/roles/tutor.py`、`explorer.py`、`worker.py` 内显式装配。就消息处理而言，顺序是：动态技能提示 → 文件中间件 → 内容能力过滤 → 工具历史清理 → 官方摘要（保护本轮用户图文） → 估算定稿文本、临时编码本轮选中图片 → 回复校验 → 模型客户端协议转换。Explorer 不装技能发现和写入工具。
 
-`agent.llm.timeout` 同时控制 HTTP 各阶段和相邻流式数据块的等待上限，默认 300 秒；只要持续收到数据，生成总时长可以超过该值。SSE 心跳不算模型数据块，连续停流达到上限时关闭本次请求。SDK 异常直接使用 LangChain 的分类，模型层仅补充分片计时器的超时分类和协议完整性校验；日志记录已接收分片数、是否收到结束帧及底层错误链。
+`agent.llm.timeout` 同时控制 HTTP 各阶段和相邻流式数据块的等待上限，默认 300 秒；只要持续收到数据，生成总时长可以超过该值。SSE 心跳不算模型数据块，连续停流达到上限时关闭本次请求。SDK 异常直接沿用 LangChain 的分类，模型层统一负责重试、分片计时器的超时分类与协议完整性校验；日志记录已接收分片数、是否收到结束帧、重试次数及底层错误链。
 
-流式响应以合法 `finish_reason` 和完整工具参数作为完成边界。结束帧和用量帧到齐后主动关闭流，不再等待 HTTP 响应体排空。结束帧之前的断流或 TLS 建连失败必须重试；结束帧之后仅收尾连接失败时保留完整响应并记录警告，未收到的用量保持未知，不伪造统计。输出长度截断、工具参数残缺、鉴权失败仍明确报错。
+流式响应以合法 `finish_reason` 和完整工具参数作为完成边界。结束帧和用量帧到齐后主动关闭流，不再等待 HTTP 响应体排空。响应头返回前以及响应头已返回但尚未产出任何思考、正文、工具参数、usage 或结束帧时的连接中断、超时、限流与 5xx 会由模型层自动重放；一旦产出有效分片，断流由流完整性校验明确报错并保留断点，残缺工具参数不执行，正文与思考按失败事件撤回。结束帧之后仅收尾连接失败时保留完整响应并记录警告，未收到的用量保持未知，不伪造统计。输出长度截断、工具参数残缺、鉴权失败仍明确报错。
 
-主、子 Agent 与摘要共用该配置，重试次数由 `agent.execution.model_retries` 控制，默认额外重试 3 次（最多 4 次请求），按约 5/10/20 秒指数退避并加随机抖动；客户端关闭 SDK 内部重试，避免叠加重试。重试只重新请求失败的模型步骤，不从头运行整轮任务：残缺工具参数不执行，每次失败立即撤回该次正文与思考（包括最后一次失败），已完成的文件操作不重放。上游持续断连时仍会明确失败，保留已提交的有效上下文及工作区文件供续轮使用。修改配置或提示词后重启后端生效。
+主、子 Agent、摘要与视觉审核共用同一个 `ReasoningChatOpenAI` 重试策略，重试次数只在 `agent.llm.max_retries` 配置一次（总尝试数 = 1 + max_retries，0 表示关闭）；SDK 自带重试强制关闭，避免重复计数。模型层统一采用约 0.5→8 秒指数退避与向下抖动，并遵守 429/5xx 的 `Retry-After`（单次等待上限 30 秒）；连接中断、超时、限流、408/409 与 5xx 可重试，鉴权、400、上下文溢出与协议错误不重试。流式首包前重放不会向用户展示重复正文；已产出有效分片后的断流保留已提交有效上下文及工作区文件，供续轮或“继续执行”恢复，已完成文件操作不重放。非流式调用（如视觉审核）传输失败自动重试。修改配置或提示词后重启后端生效。
 
 1. **单次大工具结果转存**由 DeepAgents `FilesystemMiddleware` 负责，将适用工具的长输出保存到会话 `large_tool_results/`，返回文件路径和预览。`ls/glob/grep/read_file/edit_file/write_file/delete` 不经过这条通用转存路径，另有原生结果限制、分页等处理。
 2. **旧工具清理**由 `ToolHistoryMiddleware` 按完整请求的文本估值触发。达到阈值后，从旧到新处理可清理的工具结果，保留最近 `tool_results_keep` 条。正文变成 `[cleared]`、artifact 清空；工具名、调用 ID、调用/返回配对、状态以及短参数仍保留。没有按工具名称豁免，`read_file` 的旧结果也可清理。
 3. 旧工具清理按预算替换有效工作上下文中的工具结果与长参数；定稿输入层将替换提交到 Graph 并随快照保存，下一轮复用清理结果。用户可见历史由 Message 与 RunEvent 保存。
-4. **滚动摘要**沿用 DeepAgents 的分区、工具配对、归档和溢出恢复。被摘要前缀归档到 `conversation_history/<session_id>.md`，有效请求变成“摘要 HumanMessage + 保留的最近历史”。摘要消息带 `lc_source=summarization`；摘要模型固定关闭思考，使用同一轮模型客户端及配置的重试策略。
+4. **滚动摘要**沿用 DeepAgents 的分区、工具配对、归档和溢出恢复。被摘要前缀归档到 `conversation_history/<session_id>.md`，有效请求变成“摘要 HumanMessage + 保留的最近历史”。摘要消息带 `lc_source=summarization`；摘要模型固定关闭思考，使用同一轮模型客户端并由模型层统一重试策略处理传输层故障。
 5. 框架把 `cutoff_index`、`cutoff_message_id`、`summary_message` 等记录到 `_summarization_event`。`stream_graph` 直接调用官方事件投影函数获得有效快照，不自行猜测摘要覆盖了多少消息。原始 Graph 状态仍保留，跨轮只存投影后的消息；下一轮恢复的列表已含摘要，无需再次加载事件并重复追加摘要。
 6. `stream_graph` 消费工具开始事件记录调用，按调用 ID 用 Tutor 校验通过的回复对齐流式正文。完整回复事件只在图内传递。仅在根图消息通过工具配对校验后更新工作快照；工具批次完整归并后才发 `checkpoint`。Service 最多每两秒保存一次中间检查点，最终回答与最终快照一起提交。子代理状态不会写进 Tutor 的上下文；Tutor 只收到 `task` 的返回，子代理的工具进度进入运行事件，供界面回放。
 
@@ -385,27 +385,23 @@ uv run python reset_chat.py --apply
 ### `agent.context` 参数
 
 ```text
-input_budget = int(context_window × (1 - safety_ratio)) - agent.llm.max_output_tokens
+input_budget = int(context_window × 0.95) - agent.llm.max_output_tokens
 ```
 
-该预算在 Tutor、Explorer、Worker 中共用；计数包括动态系统提示词、完整工具 Schema 和有效历史。Token 是中英文混合文本的本地估算，图片块和 Base64 不参与估算。每条消息的正文与协议文本成本随内部上下文快照保存，内容变化时才重新估算；裁剪按消息成本差更新。供应商实际消耗单独读取响应 usage。请求事件包含本次系统提示、工具定义和发送前消息；会话快照只统计保存的有效历史，包含本次已完成的回复。请求估值另外保存在运行记录的 `usage.request_estimate`，供应商 usage 保持独立。
+该预算在 Tutor、Explorer、Worker 中共用（内置 5% 协议封装与离线估算安全余量）；计数包括动态系统提示词、实际披露的工具 Schema 和有效历史。Token 是本地保守估算：文本按中英文混合估算，图片块按固定 1024 Token 计入，不读取图片内容；纯文本模型过滤图片后不计视觉成本，Base64 正文始终不按文本统计。每条消息的正文成本随内部上下文快照保存，媒体增删或折叠为引用时失效缓存。供应商实际消耗单独读取响应 usage；请求估值另外保存在运行记录的 `usage.request_estimate`，二者保持独立。
 
-文本估算在 `app/agent/harness/context/tokens.py`，观测事件在 `app/agent/harness/metrics.py`；序列化不计数。消息修改统一通过 `replace_message` 使对应成本失效，禁止原地修改已缓存的消息。框架生成的浅拷贝在摘要和输入边界通过 `reconcile_message` 识别字段替换，不重新哈希历史正文。裁剪结果通过模型输入层的状态更新提交到 Graph，并随有效上下文保存。
+文本估算在 `app/agent/harness/context/tokens.py`，观测事件在 `app/agent/harness/metrics.py`；序列化不计数。消息修改统一通过 `replace_message` 使对应成本失效。摘要、工具历史裁剪与运行追踪共用同一能力感知估值入口；裁剪结果通过中间件 `Command` 回写到 Graph 并随有效上下文保存。
 
-未来图片估算统一扩展 `estimate_image_tokens(block)`；当前返回 0，不访问图片路径、URL 或 Base64。主模型与视觉工具共用此入口，不增加额外配置或估算框架。
+`estimate_image_tokens()` 固定返回 1024，是工程保守估值而非供应商精确值或硬上限；不访问图片路径、URL 或 Base64。
 
 | 参数 | 语义 |
 |---|---|
 | `context_window` | 模型单次请求的总窗口，需要同时容纳输入与最大输出 |
-| `safety_ratio` | 从总窗口预留给协议封装和估算误差的比例 |
-| `tool_result_tokens` | 官方单次工具输出转存阈值，约按 `4 × 参数值` 个字符判断，不是精确分词结果 |
-| `tool_results_keep` | 工具历史清理时至少保留的最近工具返回条数，不是对话轮数 |
-| `tool_clear_ratio` | 完整有效请求超过 `input_budget × 比例` 后开始清理旧工具正文和长参数 |
-| `tool_clear_min_ratio` | 一批清理争取释放的最少 Token，约为 `input_budget × 比例`；可清理结果不足时不保证达到 |
-| `summary_trigger_ratio` | 完整有效请求达到 `input_budget × 比例` 后触发摘要；硬预算溢出也可触发官方恢复 |
-| `summary_target_ratio` | `input_budget` 扣除当前系统及工具开销后，保留最近原始历史所用的比例；**不包含新摘要长度，也不是摘要后总输入的上限** |
+| `summary_trigger_ratio` | 完整有效请求达到 `input_budget × 比例` 时启动压缩：先一次性清理除最近 `tool_results_keep` 条外的旧工具结果；若仍达到阈值则触发滚动摘要（自动保留 `summary_trigger_ratio × 0.5` 的可用近期历史）；硬预算溢出也可触发官方恢复 |
+| `tool_results_keep` | 工具历史清理时保留的最近工具返回条数，不是对话轮数 |
+| `image_history_keep` | 跨轮快照额外保留的最近历史用户图片张数；当前真实用户提问图片优先保留，工具历史图片转文件引用 |
 
-例如总窗口 262144、安全比例 0.05、最大输出 131072 时，输入预算为 117964。清理比例 0.55 对应约 64880，批量清理比例 0.15 对应约 17694，摘要触发比例 0.85 对应约 100269。固定提示词和工具定义本身超过预算时，摘要无法解决，直接报错；不会删除用户当前问题来伪装成功。
+单条工具输出自动落盘阈值（4096 Token，约 16KB 文本）、5% 协议安全缓冲与摘要保留系数（触发比例的 50%）均为内部工程不变量，不暴露到用户配置。例如总窗口 204800、最大输出 32768 时，输入预算为 161792，触发比例 0.80 对应约 129433（摘要自动保留约 40% 可用近期历史）。固定提示词和工具定义本身超过预算时，摘要无法解决，直接报错；不会删除用户当前问题来伪装成功。
 
 ### 多模态与文档附件
 
@@ -421,8 +417,8 @@ workspace/chat/{user_id}/{conversation_id}/
 - 数据库只保存会话内相对路径、文件名、MIME、大小、SHA-256、提取字数和错误。图片原件、文档全文不存数据库；所有快照均不保存 Base64。
 - 上传时校验并原子保存原件，文档同时提取全文到 `.extracted.md`；DOC 外部转换的临时文件也在当前会话 `.temp/`。提取失败保留原件，并在上传响应中返回 extract_error。
 - 提问时不再提取或写文件：小文档直接加入消息，大文档使用现有 BM25 选择有界片段。`chat.max_extract_chars` 是本轮文档共享的预览字符预算，图片不占文档份额。
-- 内部模型消息使用标准 text/image 内容块，图片块携带原件路径、块位置及 `attachment_id`，文档块显式标注 `content_state`（`full`/`excerpt`/`reference`/`unavailable`）。`agent.llm.image_inputs` 默认 true；`ContextInputMiddleware` 与 `ModelInputMiddleware` 先在请求副本中定稿包含图片身份标签在内的全部实际发送文本，随后预算判断与最终观测统一按该定稿文本估算，再仅在请求副本中编码原图。当前轮工具续写可重复发送本轮图；检查点节流在 `build_snapshot` 前完成，检查点与最终终态共享同一不可变 `ContextSnapshot`，Service 持久化时直接落库不重复计数。
+- 内部模型消息使用规范 LangChain 内容块：每张用户图片前附带稳定附件说明文本（`attachment_id`、文件名与虚拟原件路径），图片块携带 `deepagents_blob` 等 Blob 引用元数据，文档块显式标注 `content_state`（`full`/`excerpt`/`reference`/`unavailable`）。Harness 在进入 Agent Graph 前把图片持久化到对话工作区 `/blobs/<sha256>`，框架 `FilesystemMiddleware(offload_binary_content=True)` 在模型请求前自动恢复为标准多模态图片输入；初始与后续检查点、MySQL/Redis 快照均不含 Base64。`agent.llm.image_inputs` 支持 `true`/`false`/`auto`（显式配置优先，`auto` 读取 LangChain 模型画像，未知按纯文本）；框架原生 `UnsupportedContentMiddleware` 按最终 `model.profile` 过滤本次请求。快照保持模型无关：当前真实用户图片与最近 `image_history_keep` 张历史用户图片保留可恢复引用，更早图片与工具生成图片折叠为附件引用，重复快照幂等。
 - 无论首轮还是多轮，触发滚动摘要时都完整保护当前轮用户消息的图文顺序与工具配对；首轮长工具链可分段压缩旧工具调用对，尾部超大工具输出走官方卸载，本轮文档正文超预算时先收敛为全文引用，仍超限则明确报错。工具返回的内联媒体先保存到 `.temp/tool-media/`，原生读图直接引用原件，不生成重复 blob。
-- `image_inputs=false` 时只发送文字与文件入口，主模型按需调用 `review`。`review` 使用全局 `agent.vision` 配置，`max_concurrency` 控制并发；系统不探测图片能力或静默切换模型。
+- 主模型为原生多模态时，用户图文按原始顺序直接发送给主模型；纯文本模型自动过滤图片块，仅保留文字与附件引用并按需调用 `review`。`review` 工具与 `agent.vision` 配置始终保留，不受主模型能力影响；系统不探测图片能力、不按模型名称猜测、也不自动切换主模型。
 - `review` 只接受当前角色挂载中的虚拟路径或 HTTP/HTTPS 图片地址，调用成功且定位到本会话已发送附件时自动回传独立分析；Tutor 与 Worker 对图片或文档的直接分析通过统一的末尾结构化标注 `<attachment_analyses>` 回传（由 `ModelResponseMiddleware` 校验本轮读取记录、剥离标注后随回答在同一收尾事务落库），不增加额外模型轮次。
 - 摘要固定关闭思考，不依赖摘要记忆附件列表或最近数量上限；跨多次摘要和服务重启后，通过 `find_attachments` 与 `search_document` 按发送顺序和索引精准定位原件、历史分析分组及文档章节。

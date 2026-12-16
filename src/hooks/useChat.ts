@@ -1,28 +1,31 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
+import { useRunCoordinator } from "@/hooks/useRunCoordinator";
 import { api, ApiError } from "@/lib/api";
 import {
-  appendText,
-  appendThinking,
-  blocksFromApiMessage,
+  applySessionUpdate,
+  createEmptySession,
+  DRAFT_KEY,
+  EMPTY_SESSION,
+  getDraftSession,
+  INITIAL_EMPTY_DRAFT_BLOCKS,
+  nextClientId,
+  resetAssistantMessageForRun,
+  toClientMessages,
+  type ConversationSession,
+} from "@/lib/chatSession";
+import {
   buildInputContentBlocks,
   buildOptimisticUserContent,
-  clearModelProgress,
-  closeOpenThinking,
   createDraftFromText,
   createEmptyDraftBlocks,
   draftBlocksFromUserContent,
-  extractCopyText,
-  extractUserCopyText,
-  finalizeBlocks,
   hasDraftContent,
   insertAttachmentIntoDraft,
-  updateProgress,
-  updateTool,
   type DraftCursorTarget,
-} from "@/lib/messageBlocks";
-import { streamRun, streamUserRunEvents } from "@/lib/sse";
+} from "@/lib/draftBlocks";
+import { extractCopyText, isIncompleteStatus } from "@/lib/messageTimeline";
 import type {
   ActiveRunBrief,
   Attachment,
@@ -30,40 +33,10 @@ import type {
   ComposerDraftBlock,
   ContextEventData,
   Conversation,
-  Message,
-  MessageEventData,
-  ThinkingEventData,
-  UserRunSnapshotEvent,
-  UserRunStatusEvent,
-  WorkspaceFile,
+  RunAction,
 } from "@/types/api";
 
-export const DRAFT_KEY = "__draft__";
 const THINKING_STORAGE_KEY = "mentorly_enable_thinking";
-
-let clientIdSeq = 0;
-function nextClientId(prefix: string): string {
-  clientIdSeq += 1;
-  return `${prefix}-${Date.now()}-${clientIdSeq}`;
-}
-
-function toClientMessages(rows: Message[]): ChatMessageItem[] {
-  return rows.map((m) => {
-    const { content, events: _events, ...rest } = m;
-    return {
-      ...rest,
-      content: extractUserCopyText(content),
-      contentBlocks: content,
-      attachments: content.flatMap((b) => (b.type === "text" || !b.attachment ? [] : [b.attachment])),
-      clientId: `msg-${m.id}`,
-      blocks: blocksFromApiMessage(m),
-      cachedTokens: m.usage?.cached_tokens ?? undefined,
-      modelCalls: m.usage?.model_calls ?? undefined,
-      errorMessage: m.status === "cancelled" ? undefined : m.error || undefined,
-      retryable: m.role === "assistant" && (m.status === "failed" || m.status === "interrupted"),
-    };
-  });
-}
 
 function readInitialThinking(): boolean {
   try {
@@ -73,81 +46,8 @@ function readInitialThinking(): boolean {
   }
 }
 
-function isActiveStatus(status: string): status is "queued" | "running" {
-  return status === "queued" || status === "running";
-}
-
-interface ActiveRunState {
-  id: string | null;
-  action: "send" | "regenerate";
-  status: "queued" | "running";
-  assistantClientId: string;
-  userClientId?: string;
-  lastCursor: number;
-  doneReceived: boolean;
-  cancelRequested: boolean;
-  restoreOnError?: ChatMessageItem;
-}
-
-export interface ConversationSession {
-  messages: ChatMessageItem[];
-  loaded: boolean;
-  loadingMessages: boolean;
-  activeRun: ActiveRunState | null;
-  needsReload: boolean;
-  outputs: WorkspaceFile[];
-  loadingOutputs: boolean;
-  outputsLoaded: boolean;
-  newOutputPaths: Set<string>;
-  outputError: string | null;
-  draftBlocks: ComposerDraftBlock[];
-}
-
-const INITIAL_EMPTY_TEXT_BLOCK: ComposerDraftBlock = Object.freeze({
-  id: "text-initial",
-  type: "text",
-  text: "",
-});
-const INITIAL_EMPTY_DRAFT_BLOCKS: ComposerDraftBlock[] = [INITIAL_EMPTY_TEXT_BLOCK];
-Object.freeze(INITIAL_EMPTY_DRAFT_BLOCKS);
-
-/** 创建使用统一不可变空草稿块的初始会话状态，确保首次渲染与首次更新操作同一块 ID。 */
-export function createEmptySession(): ConversationSession {
-  return {
-    messages: [],
-    loaded: false,
-    loadingMessages: false,
-    activeRun: null,
-    needsReload: false,
-    outputs: [],
-    loadingOutputs: false,
-    outputsLoaded: false,
-    newOutputPaths: new Set(),
-    outputError: null,
-    draftBlocks: INITIAL_EMPTY_DRAFT_BLOCKS,
-  };
-}
-
-export const EMPTY_SESSION: ConversationSession = createEmptySession();
-
-/** 读取当前激活会话或未建会话草稿桶，未初始化时统一回退到 EMPTY_SESSION。 */
-export function getDraftSession(
-  sessions: Record<string, ConversationSession>,
-  activeId: string | null,
-): ConversationSession {
-  return sessions[activeId ?? DRAFT_KEY] ?? EMPTY_SESSION;
-}
-
-/** 不可变地更新指定会话分片，未初始化时基于与首次渲染一致的空草稿初始化，并保持会话间隔离。 */
-export function applySessionUpdate(
-  sessions: Record<string, ConversationSession>,
-  key: string,
-  updater: (prev: ConversationSession) => ConversationSession,
-): Record<string, ConversationSession> {
-  const base = sessions[key] ?? createEmptySession();
-  const next = updater(base);
-  if (next === base) return sessions;
-  return { ...sessions, [key]: next };
+function makePendingRunBrief(action: RunAction, createdAt: string): ActiveRunBrief {
+  return { id: "", status: "queued", action, created_at: createdAt };
 }
 
 export function useChat() {
@@ -161,10 +61,9 @@ export function useChat() {
   const activeIdRef = useRef<string | null>(null);
   const conversationsRef = useRef<Conversation[]>([]);
   const enableThinkingRef = useRef<boolean>(enableThinking);
-
-  const detailAbortRef = useRef<{ convId: string; runId: string; ctrl: AbortController } | null>(null);
   const loadAbortRef = useRef<AbortController | null>(null);
   const outputsAbortRef = useRef<AbortController | null>(null);
+  const creatingConvRef = useRef<Promise<string | null> | null>(null);
 
   activeIdRef.current = activeId;
   conversationsRef.current = conversations;
@@ -180,9 +79,21 @@ export function useChat() {
     [],
   );
 
+  const updateConversations = useCallback(
+    (updater: Conversation[] | ((prev: Conversation[]) => Conversation[])) => {
+      setConversations((prev) => {
+        const next = typeof updater === "function" ? updater(prev) : updater;
+        if (next === prev) return prev;
+        conversationsRef.current = next;
+        return next;
+      });
+    },
+    [],
+  );
+
   const setConversationActiveRun = useCallback(
     (convId: string, activeRun: ActiveRunBrief | null, title?: string) => {
-      setConversations((prev) => {
+      updateConversations((prev) => {
         let changed = false;
         const next = prev.map((c) => {
           if (c.id !== convId) return c;
@@ -198,12 +109,28 @@ export function useChat() {
           changed = true;
           return { ...c, active_run: activeRun, title: nextTitle };
         });
-        if (!changed) return prev;
-        conversationsRef.current = next;
-        return next;
+        return changed ? next : prev;
       });
     },
-    [],
+    [updateConversations],
+  );
+
+  const patchConversationContext = useCallback(
+    (convId: string, data: ContextEventData) => {
+      updateConversations((prev) =>
+        prev.map((c) =>
+          c.id === convId
+            ? {
+                ...c,
+                context_tokens: data.context_tokens,
+                context_window: data.context_window || c.context_window,
+                context_breakdown: data.context_breakdown ?? c.context_breakdown,
+              }
+            : c,
+        ),
+      );
+    },
+    [updateConversations],
   );
 
   const setEnableThinking = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
@@ -216,11 +143,6 @@ export function useChat() {
       }
       return resolved;
     });
-  }, []);
-
-  const abortDetailStream = useCallback(() => {
-    detailAbortRef.current?.ctrl.abort();
-    detailAbortRef.current = null;
   }, []);
 
   const refreshOutputs = useCallback(
@@ -269,113 +191,27 @@ export function useChat() {
     [updateSession],
   );
 
-  const loadConversations = useCallback(async (selectFirstIfEmpty = false) => {
-    try {
-      const list = (await api.listConversations(50)) ?? [];
-      conversationsRef.current = list;
-      setConversations(list);
-      return list;
-    } catch (err) {
-      if (selectFirstIfEmpty) {
-        toast.error(err instanceof Error ? err.message : "加载会话列表失败");
-      }
-      return null;
-    } finally {
-      setLoadingConversations(false);
-    }
-  }, []);
-
-  const attachDetailStreamRef = useRef<(convId: string, runId: string) => Promise<void>>(
-    async () => undefined,
-  );
-
-  const prepareAndAttachRemoteRun = useCallback(
-    (convId: string, brief: ActiveRunBrief) => {
-      const existing = sessionsRef.current[convId]?.activeRun;
-      if (existing) {
-        if (existing.id === null || existing.id === brief.id) {
-          updateSession(convId, (s) =>
-            s.activeRun
-              ? { ...s, activeRun: { ...s.activeRun, id: brief.id, status: brief.status } }
-              : s,
-          );
-          if (activeIdRef.current === convId) {
-            void attachDetailStreamRef.current(convId, brief.id);
-          }
+  const loadConversations = useCallback(
+    async (showErrorToast = false) => {
+      try {
+        const list = (await api.listConversations(50)) ?? [];
+        updateConversations(list);
+        return list;
+      } catch (err) {
+        if (showErrorToast) {
+          toast.error(err instanceof Error ? err.message : "加载会话列表失败");
         }
-        return;
-      }
-
-      updateSession(convId, (s) => {
-        const last = s.messages[s.messages.length - 1];
-        if (brief.action === "regenerate" && last?.role === "assistant") {
-          const updatedMessages = s.messages.map((m, idx) =>
-            idx === s.messages.length - 1
-              ? {
-                  ...m,
-                  id: 0,
-                  content: "",
-                  status: "streaming" as const,
-                  blocks: [],
-                  run_id: brief.id,
-                  errorMessage: undefined,
-                  retryable: undefined,
-                  elapsedMs: undefined,
-                  progress: undefined,
-                }
-              : m,
-          );
-          return {
-            ...s,
-            messages: updatedMessages,
-            activeRun: {
-              id: brief.id,
-              action: "regenerate",
-              status: brief.status,
-              assistantClientId: last.clientId,
-              lastCursor: 0,
-              doneReceived: false,
-              cancelRequested: false,
-              restoreOnError: last,
-            },
-          };
-        }
-
-        const clientId = nextClientId("resumed");
-        const placeholder: ChatMessageItem = {
-          id: 0,
-          clientId,
-          role: "assistant",
-          content: "",
-          status: "streaming",
-          blocks: [],
-          run_id: brief.id,
-          created_at: brief.created_at,
-        };
-        return {
-          ...s,
-          messages: [...s.messages, placeholder],
-          activeRun: {
-            id: brief.id,
-            action: brief.action,
-            status: brief.status,
-            assistantClientId: clientId,
-            lastCursor: 0,
-            doneReceived: false,
-            cancelRequested: false,
-          },
-        };
-      });
-
-      if (activeIdRef.current === convId) {
-        void attachDetailStreamRef.current(convId, brief.id);
+        return null;
+      } finally {
+        setLoadingConversations(false);
       }
     },
-    [updateSession],
+    [updateConversations],
   );
 
+  // loadMessages 仅负责拉取历史并合并；若需挂接远端运行由调用方统一协调。
   const loadMessages = useCallback(
-    async (conversationId: string) => {
+    async (conversationId: string): Promise<void> => {
       loadAbortRef.current?.abort();
       const ctrl = new AbortController();
       loadAbortRef.current = ctrl;
@@ -385,19 +221,11 @@ export function useChat() {
         if (ctrl.signal.aborted) return;
         updateSession(conversationId, (s) => ({
           ...s,
-          messages: toClientMessages(rows),
+          messages: toClientMessages(rows, s.messages),
           loaded: true,
           loadingMessages: false,
           needsReload: false,
         }));
-        const remoteRun = conversationsRef.current.find((c) => c.id === conversationId)?.active_run;
-        if (
-          activeIdRef.current === conversationId &&
-          remoteRun &&
-          !sessionsRef.current[conversationId]?.activeRun
-        ) {
-          prepareAndAttachRemoteRun(conversationId, remoteRun);
-        }
       } catch (err) {
         if ((err as Error).name === "AbortError") return;
         toast.error(err instanceof Error ? err.message : "加载消息失败");
@@ -411,273 +239,45 @@ export function useChat() {
         }
       }
     },
-    [prepareAndAttachRemoteRun, updateSession],
+    [updateSession],
   );
 
-  const attachDetailStream = useCallback(
-    async (convId: string, runId: string): Promise<void> => {
-      const currentRun = sessionsRef.current[convId]?.activeRun;
-      if (!currentRun || currentRun.id !== runId || currentRun.doneReceived) return;
-      if (activeIdRef.current !== convId) return;
-      if (detailAbortRef.current?.convId === convId && detailAbortRef.current?.runId === runId) {
-        return;
-      }
+  const coordinator = useRunCoordinator({
+    sessionsRef,
+    activeIdRef,
+    conversationsRef,
+    updateSession,
+    updateConversations,
+    patchConversationContext,
+    setConversationActiveRun,
+    loadMessages,
+    loadConversations,
+    refreshOutputs,
+  });
+  const {
+    attachDetailStream,
+    abortDetailStream,
+    prepareAndAttachRemoteRun,
+    finalizeStartedRun,
+    stopGeneration,
+    startUserStatusStream,
+  } = coordinator;
 
-      abortDetailStream();
-      const ctrl = new AbortController();
-      detailAbortRef.current = { convId, runId, ctrl };
-
-      const assistantClientId = currentRun.assistantClientId;
-      let receivedDone: boolean = currentRun.doneReceived;
-      let streamError = "生成流提前结束，结果尚未确认保存";
-
-      const updateAssistant = (
-        updater: (msg: ChatMessageItem) => ChatMessageItem,
-        allowAfterAbort = false,
-      ) => {
-        if (ctrl.signal.aborted && !allowAfterAbort) return;
-        updateSession(convId, (s) => ({
-          ...s,
-          messages: s.messages.map((m) => (m.clientId === assistantClientId ? updater(m) : m)),
-        }));
-      };
-
-      const patchConversationContext = (data: ContextEventData) => {
-        setConversations((prev) => {
-          const next = prev.map((c) =>
-            c.id === convId
-              ? {
-                  ...c,
-                  context_tokens: data.context_tokens,
-                  context_window: data.context_window || c.context_window,
-                  context_breakdown: data.context_breakdown ?? c.context_breakdown,
-                }
-              : c,
-          );
-          conversationsRef.current = next;
-          return next;
-        });
-      };
-
-      type StreamChunk =
-        | { kind: "thinking"; data: ThinkingEventData }
-        | { kind: "message"; data: MessageEventData };
-      let pendingChunks: StreamChunk[] = [];
-      let rafId: number | null = null;
-
-      const clearPendingChunks = () => {
-        if (rafId !== null && typeof cancelAnimationFrame === "function") {
-          cancelAnimationFrame(rafId);
-        }
-        rafId = null;
-        pendingChunks = [];
-      };
-
-      const flushChunks = (allowAfterAbort = false) => {
-        if (rafId !== null && typeof cancelAnimationFrame === "function") {
-          cancelAnimationFrame(rafId);
-        }
-        rafId = null;
-        if (pendingChunks.length === 0) return;
-        const batch = pendingChunks;
-        pendingChunks = [];
-        updateAssistant((m) => {
-          let blocks = m.blocks ?? [];
-          let progress = m.progress;
-          let hasText = false;
-          for (const chunk of batch) {
-            if (chunk.data.text) {
-              progress = clearModelProgress(progress, chunk.data.call_id);
-            }
-            if (chunk.kind === "thinking") {
-              blocks = appendThinking(blocks, chunk.data);
-            } else {
-              blocks = appendText(blocks, chunk.data);
-              hasText = true;
-            }
-          }
-          return hasText
-            ? { ...m, blocks, progress, content: extractCopyText(blocks) }
-            : { ...m, blocks, progress };
-        }, allowAfterAbort);
-      };
-
-      const scheduleChunk = (chunk: StreamChunk) => {
-        if (chunk.data.reset) {
-          flushChunks();
-          updateAssistant((m) => {
-            const blocks =
-              chunk.kind === "thinking"
-                ? appendThinking(m.blocks ?? [], chunk.data)
-                : appendText(m.blocks ?? [], chunk.data);
-            const progress = chunk.data.text
-              ? clearModelProgress(m.progress, chunk.data.call_id)
-              : m.progress;
-            return chunk.kind === "message"
-              ? { ...m, blocks, progress, content: extractCopyText(blocks) }
-              : { ...m, blocks, progress };
-          });
-          return;
-        }
-        pendingChunks.push(chunk);
-        if (typeof requestAnimationFrame !== "function") {
-          flushChunks();
-          return;
-        }
-        if (rafId === null) {
-          rafId = requestAnimationFrame(() => flushChunks());
-        }
-      };
-
-      try {
-        await streamRun(
-          runId,
-          {
-            onOpen(openedId) {
-              const latest = sessionsRef.current[convId]?.activeRun;
-              if (latest?.cancelRequested) {
-                void api.cancelRun(openedId).catch((err: unknown) => {
-                  toast.error(err instanceof Error ? err.message : "停止任务失败");
-                });
-              }
-              updateAssistant((m) => ({ ...m, run_id: openedId, localOnly: false }));
-            },
-            onProgress(data) {
-              flushChunks();
-              updateAssistant((m) => ({
-                ...m,
-                progress: updateProgress(m.progress, data),
-                blocks: updateTool(m.blocks ?? [], data),
-              }));
-            },
-            onThinking(data) {
-              scheduleChunk({ kind: "thinking", data });
-            },
-            onMessage(data) {
-              scheduleChunk({ kind: "message", data });
-            },
-            onUsage(data) {
-              updateAssistant((m) => ({ ...m, usage: data.cumulative_usage }));
-            },
-            onContext(data) {
-              patchConversationContext(data);
-            },
-            onError(data) {
-              flushChunks();
-              streamError = data.message;
-              updateAssistant((m) => ({
-                ...m,
-                blocks: closeOpenThinking(m.blocks ?? []),
-                errorMessage: data.message,
-                retryable: data.retryable,
-                progress: undefined,
-              }));
-            },
-            onEnd(data) {
-              flushChunks();
-              if (data.status === "cancelled" || data.message_id != null) receivedDone = true;
-            },
-            onDone(data) {
-              flushChunks();
-              receivedDone = true;
-              const activeRun = sessionsRef.current[convId]?.activeRun;
-              if (activeRun && activeRun.id === runId) activeRun.doneReceived = true;
-              patchConversationContext(data);
-              setConversationActiveRun(convId, null);
-              updateAssistant((m) => {
-                const blocks = finalizeBlocks(m.blocks ?? [], Date.now(), {
-                  thinkingMs: data.thinking_ms,
-                  status: data.status,
-                });
-                return {
-                  ...m,
-                  id: data.message_id || m.id,
-                  status: data.status || "completed",
-                  elapsedMs: data.elapsed_ms,
-                  cachedTokens: data.cached_tokens,
-                  modelCalls: data.model_calls,
-                  usage: {
-                    input_tokens: data.input_tokens ?? null,
-                    output_tokens: data.output_tokens ?? null,
-                    total_tokens: data.total_tokens ?? null,
-                    complete: data.usage_complete,
-                  },
-                  localOnly: false,
-                  progress: undefined,
-                  blocks,
-                  content: extractCopyText(blocks, m.content),
-                };
-              });
-            },
-          },
-          ctrl.signal,
-          {
-            after: currentRun.lastCursor,
-            saved: currentRun.doneReceived,
-            onCursor(cursor) {
-              const activeRun = sessionsRef.current[convId]?.activeRun;
-              if (activeRun && activeRun.id === runId) activeRun.lastCursor = cursor;
-            },
-          },
-        );
-
-        if (ctrl.signal.aborted) return;
-        if (!receivedDone) throw new Error(streamError);
-
-        setConversationActiveRun(convId, null);
-        updateSession(convId, (s) => ({
-          ...s,
-          activeRun: null,
-          needsReload: activeIdRef.current !== convId,
-        }));
-        if (activeIdRef.current === convId) {
-          await Promise.all([
-            loadMessages(convId),
-            loadConversations(),
-            refreshOutputs(convId, true),
-          ]);
-        }
-      } catch (err) {
-        if (ctrl.signal.aborted) return;
-
-        // 丢弃本轮失败前尚未刷入的待渲染分片，防止 finally 覆盖 restoreOnError 或已终结状态。
-        clearPendingChunks();
-        const errMsg = err instanceof Error ? err.message : "流式生成失败";
-        const restore = sessionsRef.current[convId]?.activeRun?.restoreOnError;
-        setConversationActiveRun(convId, null);
-        updateSession(convId, (s) => ({
-          ...s,
-          activeRun: null,
-          messages: s.messages.map((m) => {
-            if (m.clientId !== assistantClientId) return m;
-            if (restore) return restore;
-            return {
-              ...m,
-              status: "failed",
-              progress: undefined,
-              blocks: finalizeBlocks(m.blocks ?? [], Date.now(), { status: "failed" }),
-              errorMessage: errMsg,
-              retryable: true,
-            };
-          }),
-        }));
-        toast.error(errMsg);
-        if (activeIdRef.current === convId) void refreshOutputs(convId, true);
-      } finally {
-        // 切换会话中止订阅时，把已越过游标但未到 rAF 的分片刷回原会话，避免切回后丢失正文。
-        flushChunks(ctrl.signal.aborted);
-        if (!ctrl.signal.aborted) {
-          updateAssistant((m) => ({ ...m, progress: undefined }));
-        }
-        if (detailAbortRef.current?.ctrl === ctrl) {
-          detailAbortRef.current = null;
-        }
+  const loadAndAttachIfNeeded = useCallback(
+    async (conversationId: string) => {
+      await loadMessages(conversationId);
+      const remoteRun = conversationsRef.current.find((c) => c.id === conversationId)?.active_run;
+      if (
+        activeIdRef.current === conversationId &&
+        remoteRun &&
+        remoteRun.id &&
+        !sessionsRef.current[conversationId]?.activeRun
+      ) {
+        prepareAndAttachRemoteRun(conversationId, remoteRun);
       }
     },
-    [abortDetailStream, loadConversations, loadMessages, refreshOutputs, setConversationActiveRun, updateSession],
+    [loadMessages, prepareAndAttachRemoteRun],
   );
-
-  attachDetailStreamRef.current = attachDetailStream;
 
   const activateConversation = useCallback(
     (id: string | null) => {
@@ -703,20 +303,25 @@ export function useChat() {
       }
 
       if (!s || !s.loaded || s.needsReload) {
-        void loadMessages(id);
+        void loadAndAttachIfNeeded(id);
         void refreshOutputs(id, Boolean(s?.needsReload));
         return;
       }
 
-      if (remoteRun) {
+      if (remoteRun && remoteRun.id) {
         prepareAndAttachRemoteRun(id, remoteRun);
       }
       if (!s.outputsLoaded) void refreshOutputs(id, false);
     },
-    [abortDetailStream, attachDetailStream, loadMessages, prepareAndAttachRemoteRun, refreshOutputs],
+    [
+      abortDetailStream,
+      attachDetailStream,
+      loadAndAttachIfNeeded,
+      prepareAndAttachRemoteRun,
+      refreshOutputs,
+    ],
   );
 
-  // 初始化会话列表，并开启单条全局状态 SSE（所有后台会话实时同步）
   useEffect(() => {
     let active = true;
     void loadConversations(true).then((list) => {
@@ -727,141 +332,7 @@ export function useChat() {
     });
 
     const statusCtrl = new AbortController();
-
-    const handleSnapshot = (data: UserRunSnapshotEvent) => {
-      const byConv = new Map(data.runs.map((r) => [r.conversation_id, r]));
-      setConversations((prev) => {
-        const next = prev.map((c) => {
-          const snap = byConv.get(c.id);
-          if (snap && isActiveStatus(snap.status)) {
-            return {
-              ...c,
-              active_run: {
-                id: snap.run_id,
-                status: snap.status,
-                action: snap.action,
-                created_at: snap.created_at,
-              },
-            };
-          }
-          const localPending = sessionsRef.current[c.id]?.activeRun?.id === null;
-          return localPending ? c : { ...c, active_run: null };
-        });
-        conversationsRef.current = next;
-        return next;
-      });
-
-      for (const [convId, s] of Object.entries(sessionsRef.current)) {
-        if (convId === DRAFT_KEY || !s.activeRun || s.activeRun.id === null) continue;
-        if (byConv.has(convId)) continue;
-        if (
-          detailAbortRef.current?.convId === convId &&
-          detailAbortRef.current?.runId === s.activeRun.id
-        ) {
-          continue;
-        }
-        updateSession(convId, (prev) => ({
-          ...prev,
-          activeRun: null,
-          needsReload: true,
-        }));
-        if (activeIdRef.current === convId) {
-          void loadMessages(convId);
-          void refreshOutputs(convId, true);
-        }
-      }
-
-      const currentId = activeIdRef.current;
-      if (currentId) {
-        const snap = byConv.get(currentId);
-        const s = sessionsRef.current[currentId];
-        if (snap && isActiveStatus(snap.status) && s?.loaded && !s.loadingMessages) {
-          prepareAndAttachRemoteRun(currentId, {
-            id: snap.run_id,
-            status: snap.status,
-            action: snap.action,
-            created_at: snap.created_at,
-          });
-        }
-      }
-    };
-
-    const handleStatus = (event: UserRunStatusEvent) => {
-      const convId = event.conversation_id;
-      if (isActiveStatus(event.status)) {
-        const brief: ActiveRunBrief = {
-          id: event.run_id,
-          status: event.status,
-          action: event.action,
-          created_at: event.created_at,
-        };
-        setConversationActiveRun(convId, brief, event.title);
-
-        const existing = sessionsRef.current[convId]?.activeRun;
-        if (existing) {
-          if (existing.id === null || existing.id === event.run_id) {
-            updateSession(convId, (s) =>
-              s.activeRun
-                ? { ...s, activeRun: { ...s.activeRun, id: event.run_id, status: brief.status } }
-                : s,
-            );
-            if (activeIdRef.current === convId) {
-              void attachDetailStream(convId, event.run_id);
-            }
-          }
-          return;
-        }
-
-        const session = sessionsRef.current[convId];
-        if (activeIdRef.current === convId && session?.loaded && !session.loadingMessages) {
-          prepareAndAttachRemoteRun(convId, brief);
-        }
-        return;
-      }
-
-      // 终态：若当前正好挂着同一 run 的详情流，交给详情流自身完成收尾；否则清理后台会话态
-      setConversationActiveRun(convId, null);
-      if (
-        detailAbortRef.current?.convId === convId &&
-        detailAbortRef.current?.runId === event.run_id
-      ) {
-        return;
-      }
-
-      const session = sessionsRef.current[convId];
-      if (session?.activeRun && (session.activeRun.id === null || session.activeRun.id === event.run_id)) {
-        updateSession(convId, (s) => ({
-          ...s,
-          activeRun: null,
-          needsReload: true,
-        }));
-      } else if (session?.loaded) {
-        updateSession(convId, (s) => ({ ...s, needsReload: true }));
-      }
-
-      if (activeIdRef.current === convId) {
-        void Promise.all([
-          loadMessages(convId),
-          loadConversations(),
-          refreshOutputs(convId, true),
-        ]);
-      } else {
-        if (event.status === "failed") {
-          const title = conversationsRef.current.find((c) => c.id === convId)?.title || "会话";
-          toast.error(`「${title}」生成失败：${event.error || "未知错误"}`);
-        }
-        void loadConversations();
-      }
-    };
-
-    void streamUserRunEvents(
-      { onSnapshot: handleSnapshot, onStatus: handleStatus },
-      statusCtrl.signal,
-    ).catch((err: unknown) => {
-      if (!statusCtrl.signal.aborted) {
-        console.error("用户状态流异常终止", err);
-      }
-    });
+    startUserStatusStream(statusCtrl.signal);
 
     return () => {
       active = false;
@@ -870,17 +341,7 @@ export function useChat() {
       outputsAbortRef.current?.abort();
       abortDetailStream();
     };
-  }, [
-    abortDetailStream,
-    activateConversation,
-    attachDetailStream,
-    loadConversations,
-    loadMessages,
-    prepareAndAttachRemoteRun,
-    refreshOutputs,
-    setConversationActiveRun,
-    updateSession,
-  ]);
+  }, [abortDetailStream, activateConversation, loadConversations, startUserStatusStream]);
 
   const selectConversation = useCallback(
     (id: string) => {
@@ -894,11 +355,7 @@ export function useChat() {
     async (preserveDraft = false): Promise<Conversation | null> => {
       try {
         const conv = await api.createConversation();
-        setConversations((prev) => {
-          const next = [conv, ...prev.filter((c) => c.id !== conv.id)];
-          conversationsRef.current = next;
-          return next;
-        });
+        updateConversations((prev) => [conv, ...prev.filter((c) => c.id !== conv.id)]);
         const draftBucket = sessionsRef.current[DRAFT_KEY];
         const shouldAdoptDraft = Boolean(preserveDraft && draftBucket);
         const hasPendingDraft = Boolean(draftBucket && hasDraftContent(draftBucket.draftBlocks));
@@ -922,34 +379,49 @@ export function useChat() {
         return null;
       }
     },
-    [activateConversation, updateSession],
+    [activateConversation, updateConversations, updateSession],
   );
 
-  const renameConversation = useCallback(async (id: string, title: string): Promise<boolean> => {
-    const trimmed = title.trim();
-    if (!trimmed) return false;
-    try {
-      await api.renameConversation(id, trimmed);
-      setConversations((prev) => {
-        const next = prev.map((c) => (c.id === id ? { ...c, title: trimmed } : c));
-        conversationsRef.current = next;
-        return next;
+  /** 单飞锁确保上传附件与发送消息并发时不会重复创建两个空会话。 */
+  const ensureConversationId = useCallback(async (): Promise<string | null> => {
+    if (activeIdRef.current) return activeIdRef.current;
+    if (creatingConvRef.current) return creatingConvRef.current;
+    const pending = createConversation(true)
+      .then((created) => created?.id ?? null)
+      .finally(() => {
+        if (creatingConvRef.current === pending) {
+          creatingConvRef.current = null;
+        }
       });
-      toast.success("已更新会话标题");
-      return true;
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "重命名会话失败");
-      return false;
-    }
-  }, []);
+    creatingConvRef.current = pending;
+    return pending;
+  }, [createConversation]);
+
+  const renameConversation = useCallback(
+    async (id: string, title: string): Promise<boolean> => {
+      const trimmed = title.trim();
+      if (!trimmed) return false;
+      try {
+        await api.renameConversation(id, trimmed);
+        updateConversations((prev) =>
+          prev.map((c) => (c.id === id ? { ...c, title: trimmed } : c)),
+        );
+        toast.success("已更新会话标题");
+        return true;
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "重命名会话失败");
+        return false;
+      }
+    },
+    [updateConversations],
+  );
 
   const deleteConversation = useCallback(
     async (id: string) => {
       try {
         await api.deleteConversation(id);
         const nextList = conversationsRef.current.filter((c) => c.id !== id);
-        conversationsRef.current = nextList;
-        setConversations(nextList);
+        updateConversations(nextList);
 
         if (sessionsRef.current[id]) {
           const copy = { ...sessionsRef.current };
@@ -970,52 +442,29 @@ export function useChat() {
         toast.error(err instanceof Error ? err.message : "删除会话失败");
       }
     },
-    [activateConversation],
+    [activateConversation, updateConversations],
   );
-
-  const stopGeneration = useCallback(() => {
-    const convId = activeIdRef.current;
-    if (!convId) return;
-    const activeRun = sessionsRef.current[convId]?.activeRun;
-    if (!activeRun) return;
-    activeRun.cancelRequested = true;
-    if (activeRun.id) {
-      void api.cancelRun(activeRun.id).catch((err: unknown) => {
-        toast.error(err instanceof Error ? err.message : "停止任务失败");
-      });
-    }
-  }, []);
 
   const sendMessage = useCallback(
     async (blocksToSend: ComposerDraftBlock[]): Promise<boolean> => {
       const input = buildInputContentBlocks(blocksToSend);
       if (input.length === 0) return false;
 
-      let convId = activeIdRef.current;
-      if (!convId) {
-        const created = await createConversation(true);
-        if (!created) return false;
-        convId = created.id;
-      }
-
-      if (sessionsRef.current[convId]?.activeRun) return false;
+      const convId = await ensureConversationId();
+      if (!convId || sessionsRef.current[convId]?.activeRun) return false;
 
       const now = new Date().toISOString();
       const userClientId = nextClientId("user");
       const assistantClientId = nextClientId("assistant");
       const optimisticContent = buildOptimisticUserContent(blocksToSend);
-      const optimisticAttachments = optimisticContent.flatMap((b) =>
-        b.type === "text" ? [] : [b.attachment],
-      );
 
       const optimisticUser: ChatMessageItem = {
         id: 0,
         clientId: userClientId,
         role: "user",
-        content: extractUserCopyText(optimisticContent),
+        content: extractCopyText(optimisticContent),
         contentBlocks: optimisticContent,
         status: "completed",
-        attachments: optimisticAttachments.length > 0 ? optimisticAttachments : undefined,
         localOnly: true,
         created_at: now,
       };
@@ -1046,7 +495,7 @@ export function useChat() {
           cancelRequested: false,
         },
       }));
-      setConversationActiveRun(convId, { id: "", status: "queued", action: "send", created_at: now });
+      setConversationActiveRun(convId, makePendingRunBrief("send", now));
 
       try {
         const run = await api.startRun(convId, {
@@ -1054,45 +503,7 @@ export function useChat() {
           content: input,
           enable_thinking: enableThinkingRef.current,
         });
-
-        const existingRun = sessionsRef.current[convId]?.activeRun;
-        const cancelRequested = Boolean(existingRun?.cancelRequested);
-        updateSession(convId, (s) => ({
-          ...s,
-          messages: s.messages.map((m) =>
-            m.clientId === userClientId || m.clientId === assistantClientId
-              ? {
-                  ...m,
-                  localOnly: false,
-                  run_id: m.clientId === assistantClientId ? run.id : m.run_id,
-                }
-              : m,
-          ),
-          activeRun: s.activeRun
-            ? {
-                ...s.activeRun,
-                id: run.id,
-                status: run.status === "running" ? "running" : "queued",
-              }
-            : null,
-        }));
-        if (existingRun) {
-          setConversationActiveRun(convId, {
-            id: run.id,
-            status: run.status === "running" ? "running" : "queued",
-            action: "send",
-            created_at: run.created_at,
-          });
-        }
-
-        if (cancelRequested) {
-          void api.cancelRun(run.id).catch((err: unknown) => {
-            toast.error(err instanceof Error ? err.message : "停止任务失败");
-          });
-        }
-        if (existingRun && activeIdRef.current === convId) {
-          void attachDetailStream(convId, run.id);
-        }
+        finalizeStartedRun(convId, run, "send", assistantClientId, userClientId);
         return true;
       } catch (err) {
         setConversationActiveRun(convId, null);
@@ -1108,11 +519,11 @@ export function useChat() {
         return false;
       }
     },
-    [attachDetailStream, createConversation, setConversationActiveRun, updateSession],
+    [ensureConversationId, finalizeStartedRun, setConversationActiveRun, updateSession],
   );
 
   const retryMessage = useCallback(
-    async (assistantClientId: string) => {
+    async (assistantClientId: string, mode?: "resume" | "regenerate") => {
       const convId = activeIdRef.current;
       if (!convId) return;
       const session = sessionsRef.current[convId];
@@ -1136,80 +547,35 @@ export function useChat() {
         return;
       }
 
+      const action: "resume" | "regenerate" =
+        mode ?? (isIncompleteStatus(targetMsg.status) ? "resume" : "regenerate");
+
       const now = new Date().toISOString();
       updateSession(convId, (s) => ({
         ...s,
         messages: s.messages.map((m) =>
-          m.clientId === assistantClientId
-            ? {
-                ...m,
-                id: 0,
-                content: "",
-                status: "streaming",
-                blocks: [],
-                errorMessage: undefined,
-                retryable: undefined,
-                elapsedMs: undefined,
-                progress: undefined,
-                localOnly: false,
-              }
-            : m,
+          m.clientId === assistantClientId ? resetAssistantMessageForRun(m) : m,
         ),
         activeRun: {
           id: null,
-          action: "regenerate",
+          action,
           status: "queued",
           assistantClientId,
           lastCursor: 0,
           doneReceived: false,
           cancelRequested: false,
+          // 续跑与重生成均保留原回答用于失败回滚，避免中途断连丢失既有半截内容。
           restoreOnError: targetMsg,
         },
       }));
-      setConversationActiveRun(convId, {
-        id: "",
-        status: "queued",
-        action: "regenerate",
-        created_at: now,
-      });
+      setConversationActiveRun(convId, makePendingRunBrief(action, now));
 
       try {
         const run = await api.startRun(convId, {
-          action: "regenerate",
+          action,
           enable_thinking: enableThinkingRef.current,
         });
-        const existingRun = sessionsRef.current[convId]?.activeRun;
-        const cancelRequested = Boolean(existingRun?.cancelRequested);
-        updateSession(convId, (s) => ({
-          ...s,
-          messages: s.messages.map((m) =>
-            m.clientId === assistantClientId ? { ...m, run_id: run.id } : m,
-          ),
-          activeRun: s.activeRun
-            ? {
-                ...s.activeRun,
-                id: run.id,
-                status: run.status === "running" ? "running" : "queued",
-              }
-            : null,
-        }));
-        if (existingRun) {
-          setConversationActiveRun(convId, {
-            id: run.id,
-            status: run.status === "running" ? "running" : "queued",
-            action: "regenerate",
-            created_at: run.created_at,
-          });
-        }
-
-        if (cancelRequested) {
-          void api.cancelRun(run.id).catch((err: unknown) => {
-            toast.error(err instanceof Error ? err.message : "停止任务失败");
-          });
-        }
-        if (existingRun && activeIdRef.current === convId) {
-          void attachDetailStream(convId, run.id);
-        }
+        finalizeStartedRun(convId, run, action, assistantClientId);
       } catch (err) {
         setConversationActiveRun(convId, null);
         updateSession(convId, (s) => ({
@@ -1217,10 +583,12 @@ export function useChat() {
           activeRun: null,
           messages: s.messages.map((m) => (m.clientId === assistantClientId ? targetMsg : m)),
         }));
-        toast.error(err instanceof Error ? err.message : "重新生成失败");
+        toast.error(
+          err instanceof Error ? err.message : action === "resume" ? "继续执行失败" : "重新生成失败",
+        );
       }
     },
-    [attachDetailStream, sendMessage, setConversationActiveRun, updateSession],
+    [finalizeStartedRun, sendMessage, setConversationActiveRun, updateSession],
   );
 
   const clearOutputNewFlag = useCallback(
@@ -1255,7 +623,6 @@ export function useChat() {
         if (!s.draftBlocks.some((b) => b.type !== "text")) {
           return { ...s, draftBlocks: createDraftFromText(text) };
         }
-        // 已上传附件时点击引导问题，保留附件并将引导文本填入末尾文本块。
         const next = [...s.draftBlocks];
         const lastIdx = next.length - 1;
         if (lastIdx >= 0 && next[lastIdx].type === "text") {
@@ -1289,6 +656,9 @@ export function useChat() {
   const activeSession = activeId ? (sessions[activeId] ?? EMPTY_SESSION) : EMPTY_SESSION;
   const draftSession = getDraftSession(sessions, activeId);
   const activeConversation = conversations.find((c) => c.id === activeId) ?? null;
+  const activeAssistant = activeSession.activeRun
+    ? activeSession.messages.find((message) => message.clientId === activeSession.activeRun?.assistantClientId)
+    : undefined;
 
   return {
     conversations,
@@ -1298,6 +668,9 @@ export function useChat() {
     messages: activeSession.messages,
     loadingMessages: activeSession.loadingMessages,
     streaming: Boolean(activeSession.activeRun),
+    compacting: activeAssistant?.blocks?.some((block) =>
+      block.type === "compaction" && block.progress.state === "running",
+    ) ?? false,
     outputs: activeSession.outputs,
     loadingOutputs: activeSession.loadingOutputs,
     outputError: activeSession.outputError,
@@ -1308,6 +681,7 @@ export function useChat() {
     setDraftBlocks,
     setDraftText,
     insertAttachment,
+    ensureConversationId,
     enableThinking,
     setEnableThinking,
     selectConversation,

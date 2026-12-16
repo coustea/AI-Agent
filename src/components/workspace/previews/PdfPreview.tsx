@@ -3,7 +3,7 @@ import { PDFViewer } from "@embedpdf/viewer-react";
 
 import { useDocumentDarkMode } from "@/hooks/useTheme";
 
-export interface PdfPreviewProps {
+interface PdfPreviewProps {
   file: File;
 }
 

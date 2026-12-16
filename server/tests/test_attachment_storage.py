@@ -19,7 +19,8 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.repositories import chat as repo
 from app.storage import files as storage_mod
 from app.services.inputs import build_user_message
-from app.storage.files import InvalidUploadError, get_attachment_path
+from app.storage.files import InvalidUploadError
+from app.storage.workspace import safe_join
 from app.services import attachments as attachments_service
 from app.models import Attachment
 from app.core.config import settings
@@ -97,7 +98,7 @@ async def test_dedup_restore_and_parse_cache(
     conv_id = conv.id
     first = await upload(cfg, db_session, "u", conv_id)
     att = await db_session.get(Attachment, first.id)
-    original = get_attachment_path(att, ws / "u" / conv_id)
+    original = safe_join(ws / "u" / conv_id, att.stored)
     assert original.relative_to(ws).as_posix() == f"u/{conv_id}/attachments/{first.id}.md"
     extracted = ws / "u" / conv_id / att.extracted_path
     extracted.write_text("已解析缓存")
@@ -250,7 +251,7 @@ async def test_doc_converter_timeout_preserves_original_and_warning(
                             data=data, sha256=hashlib.sha256(data).hexdigest())
     attachment = await db_session.get(Attachment, response.id)
     workspace = temp_roots[0] / "u" / conv.id
-    assert response.extract_error and get_attachment_path(attachment, workspace).read_bytes() == data
+    assert response.extract_error and safe_join(workspace, attachment.stored).read_bytes() == data
     assert response.text_length == 0
     message = await build_user_message(
         [{"type": "file", "attachment_id": attachment.id}], attachments={attachment.id: attachment},
@@ -269,7 +270,9 @@ async def test_commit_failure_only_removes_candidate(
     conv = await repo.create_conversation(db_session, "u")
     conv_id = conv.id
     first = await upload(cfg, db_session, "u", conv_id)
-    existing = get_attachment_path(await db_session.get(Attachment, first.id), ws / "u" / conv_id)
+    first_att = await db_session.get(Attachment, first.id)
+    assert first_att is not None
+    existing = safe_join(ws / "u" / conv_id, first_att.stored)
     commit = db_session.commit
     calls = 0
 
@@ -380,42 +383,6 @@ async def test_http_lookup_upload_and_history_download(
         ] == []
 
 
-async def test_top_level_output_http_downloads(
-    test_engine: Any, temp_roots: tuple[Path, Path]
-) -> None:
-    """只列举并按路径下载 output 顶层中文成品；嵌套工程、隐藏项、.temp、草稿和附件不会混入。"""
-    async with make_test_client(
-        agent=ScriptAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1]
-    ) as client:
-        headers = await login(client)
-        created = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]
-        conv = created["id"]
-        async with AsyncSession(test_engine, expire_on_commit=False) as session:
-            row = await session.get(repo.Conversation, conv)
-            directory = temp_roots[0] / row.user_id / conv
-        for name in [
-            "output/学习报告.md",
-            "output/课程讲义.md",
-            "output/工程/index.html",
-            "output/.hidden/raw.md",
-            ".temp/video/index.html",
-            "attachments/原件.md",
-            "script.cjs",
-        ]:
-            path = directory / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(name)
-        files = (await client.get(f"/api/v1/conversations/{conv}/outputs", headers=headers)).json()[
-            "data"
-        ]
-        assert {item["path"] for item in files} == {"学习报告.md", "课程讲义.md"}
-        assert len({item["download_url"] for item in files}) == 2
-        for item in files:
-            response = await client.get(item["download_url"], headers=headers)
-            assert response.text == f"output/{item['path']}"
-            assert "filename*=utf-8''" in response.headers["content-disposition"].lower()
-
-
 async def test_cancelled_upload_waits_for_disk_then_cleans_candidate(
     db_session: AsyncSession,
     temp_roots: tuple[Path, Path],
@@ -424,10 +391,10 @@ async def test_cancelled_upload_waits_for_disk_then_cleans_candidate(
     """取消上传先等待实际磁盘写入，再回滚清理，防止后台线程留下孤儿文件。"""
     import threading
 
-    from app.storage import files as storage
+    from app.services import attachments as attachments_mod
 
     started, release = threading.Event(), threading.Event()
-    write = storage.write_atomic
+    write = attachments_mod.write_atomic
 
     def slow_write(path: Path, data: bytes) -> None:
         """在磁盘写入前等待测试释放。"""
@@ -435,7 +402,7 @@ async def test_cancelled_upload_waits_for_disk_then_cleans_candidate(
         assert release.wait(2)
         write(path, data)
 
-    monkeypatch.setattr(storage, "write_atomic", slow_write)
+    monkeypatch.setattr(attachments_mod, "write_atomic", slow_write)
     cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
     conv = await repo.create_conversation(db_session, "u")
     task = asyncio.create_task(upload(cfg, db_session, "u", conv.id))
@@ -462,7 +429,7 @@ async def test_restore_replace_failure_preserves_original(
     conv = await repo.create_conversation(db_session, "u")
     response = await upload(cfg, db_session, "u", conv.id)
     att = await db_session.get(Attachment, response.id)
-    original = get_attachment_path(att, temp_roots[0] / "u" / conv.id)
+    original = safe_join(temp_roots[0] / "u" / conv.id, att.stored)
     original.write_bytes(b"damaged")
 
     def fail_replace(source: Path, target: Path) -> None:

@@ -1,9 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MessageList } from "@/components/chat/MessageList";
-import { dispatchSseFrame, extractSseFrames } from "@/lib/sse";
-import { clearModelProgress, updateProgress, updateTool } from "@/lib/messageBlocks";
+import { dispatchSseFrame, extractSseFrames, streamRun, streamUserRunEvents } from "@/lib/sse";
+import { clearModelProgress, updateProgress, updateTimelineProgress } from "@/lib/messageTimeline";
 import type { ProgressEventData } from "@/types/api";
 
 describe("SSE frame parser and dispatcher", () => {
@@ -20,7 +20,6 @@ describe("SSE frame parser and dispatcher", () => {
   it.each([
     ["model", "model", 60_000, "等待模型响应", "60.0 s", undefined],
     ["prepare", "正在检索历史记忆", 1200, "正在检索历史记忆", "1.2 s", undefined],
-    ["summary", "summary", 3500, "正在整理上下文", "3.5 s", undefined],
     ["model", "model", 2000, "等待模型响应", "第 2 次重试", 2],
   ] as const)(
     "shows non-tool call progress after existing text: %s",
@@ -40,7 +39,7 @@ describe("SSE frame parser and dispatcher", () => {
           {
             id: 0,
             clientId: "a1",
-            role: "assistant",
+            role: "assistant" as const,
             content: "先处理文件",
             status: "streaming" as const,
             created_at: "",
@@ -87,11 +86,11 @@ describe("SSE frame parser and dispatcher", () => {
           {
             id: 0,
             clientId: "a1",
-            role: "assistant",
+            role: "assistant" as const,
             content: "",
             status: "streaming",
             created_at: "",
-            blocks: updateTool([], toolEvent, 1000),
+            blocks: updateTimelineProgress([], toolEvent, 1000),
             progress,
           },
         ],
@@ -122,31 +121,25 @@ describe("SSE frame parser and dispatcher", () => {
     const tutorModel: ProgressEventData = {
       type: "progress", agent: "tutor", call_id: "m1", phase: "model", name: "model", state: "running", elapsed_ms: 0,
     };
-    const tutorSummary: ProgressEventData = {
-      type: "progress", agent: "tutor", call_id: "s1", phase: "summary", name: "summary", state: "running", elapsed_ms: 0,
-    };
     const workerModel: ProgressEventData = {
       type: "progress", agent: "worker", parent_call_id: "t1", call_id: "m2", phase: "model", name: "model", state: "running", elapsed_ms: 0,
     };
     let calls = updateProgress(undefined, tutorModel, 100);
-    calls = updateProgress(calls, tutorSummary, 100);
     calls = updateProgress(calls, workerModel, 100);
 
-    // 收到其他调用 ID 的分片或摘要进度时，不应清除对应等待状态
-    expect(Object.keys(clearModelProgress(calls, "other") ?? {})).toHaveLength(3);
-    expect(Object.keys(clearModelProgress(calls, "s1") ?? {})).toHaveLength(3);
+    // 其他调用的分片不会清除当前模型等待状态。
+    expect(Object.keys(clearModelProgress(calls, "other") ?? {})).toHaveLength(2);
 
     const afterChunk = clearModelProgress(calls, "m1");
     expect(afterChunk?.["tutor::m1"]).toBeUndefined();
-    expect(afterChunk?.["tutor::s1"]).toBeDefined();
     expect(afterChunk?.["worker:t1:m2"]).toBeDefined();
   });
 
   it("keeps repeated tool IDs in different subagent invocations separate", () => {
     const first: ProgressEventData = { type: "progress", agent: "worker", parent_call_id: "task1", call_id: "call1", phase: "tool", name: "execute", state: "running", elapsed_ms: 0 };
     const second = { ...first, parent_call_id: "task2" };
-    let blocks = updateTool(updateTool([], first, 100), second, 200);
-    blocks = updateTool(blocks, { ...first, state: "completed", elapsed_ms: 50, result: "ok" }, 300);
+    let blocks = updateTimelineProgress(updateTimelineProgress([], first, 100), second, 200);
+    blocks = updateTimelineProgress(blocks, { ...first, state: "completed", elapsed_ms: 50, result: "ok" }, 300);
     expect(blocks[0]).toMatchObject({
       type: "tools",
       steps: [
@@ -180,7 +173,6 @@ describe("SSE frame parser and dispatcher", () => {
     const onThinking = vi.fn();
     const onMessage = vi.fn();
     const onProgress = vi.fn();
-    
     const onContext = vi.fn();
     const onError = vi.fn();
     const onDone = vi.fn();
@@ -257,59 +249,48 @@ describe("SSE frame parser and dispatcher", () => {
 });
 
 describe("persistent run transport", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
   it("delivers a saved failed answer before its terminal end event", async () => {
-    const { streamRun } = await import("@/lib/sse");
     const observed: string[] = [];
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response([
       'event: error\ndata: {"cursor":1,"message":"模型调用失败"}\n\n',
       'event: done\ndata: {"cursor":2,"message_id":5,"status":"failed"}\n\n',
       'event: end\ndata: {"cursor":2,"status":"failed","message":"模型调用失败"}\n\n',
     ].join(""))));
-    try {
-      await streamRun("r1", {
-        onError: () => observed.push("error"),
-        onDone: () => observed.push("done"),
-        onEnd: () => observed.push("end"),
-      });
-      expect(observed).toEqual(["error", "done", "end"]);
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    await streamRun("r1", {
+      onError: () => observed.push("error"),
+      onDone: () => observed.push("done"),
+      onEnd: () => observed.push("end"),
+    });
+    expect(observed).toEqual(["error", "done", "end"]);
   });
 
   it.each(["interrupted", "failed"])("accepts a saved %s answer on reconnect without fabricating done", async (status) => {
-    const { streamRun } = await import("@/lib/sse");
     const onDone = vi.fn();
     const onEnd = vi.fn();
     const data = { cursor: 7, message_id: 23, status, message: "请检查工作区" };
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(`event: end\ndata: ${JSON.stringify(data)}\n\n`)));
-    try {
-      await streamRun("r1", { onDone, onEnd });
-      expect(onDone).not.toHaveBeenCalled();
-      expect(onEnd).toHaveBeenCalledWith(data);
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    await streamRun("r1", { onDone, onEnd });
+    expect(onDone).not.toHaveBeenCalled();
+    expect(onEnd).toHaveBeenCalledWith(data);
   });
 
   it("rejects failed regeneration without claiming that a replacement answer was saved", async () => {
-    const { streamRun } = await import("@/lib/sse");
     const onDone = vi.fn();
     const onEnd = vi.fn();
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(
       'event: end\ndata: {"cursor":0,"status":"failed","message":"重生成失败"}\n\n',
     )));
-    try {
-      await expect(streamRun("regenerate", { onDone, onEnd })).rejects.toThrow("重生成失败");
-      expect(onDone).not.toHaveBeenCalled();
-      expect(onEnd).toHaveBeenCalledWith({ cursor: 0, status: "failed", message: "重生成失败" });
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    await expect(streamRun("regenerate", { onDone, onEnd })).rejects.toThrow("重生成失败");
+    expect(onDone).not.toHaveBeenCalled();
+    expect(onEnd).toHaveBeenCalledWith({ cursor: 0, status: "failed", message: "重生成失败" });
   });
 
   it("reconnects with the last cursor, ignores duplicates, and reports updated cursor", async () => {
-    const { streamRun } = await import("@/lib/sse");
     vi.useFakeTimers();
     const frame = (event: string, data: object) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     const first = frame("message", { cursor: 1, text: "第一段" });
@@ -319,23 +300,17 @@ describe("persistent run transport", () => {
     const onMessage = vi.fn();
     const onDone = vi.fn();
     const onCursor = vi.fn();
-    try {
-      const running = streamRun("r1", { onMessage, onDone }, undefined, { after: 0, onCursor });
-      await vi.advanceTimersByTimeAsync(1100);
-      await running;
-      expect(fetcher).toHaveBeenCalledTimes(2);
-      expect(fetcher.mock.calls[1][0]).toContain("after=1");
-      expect(onMessage.mock.calls.map(([data]) => data.text)).toEqual(["第一段", "第二段"]);
-      expect(onDone).toHaveBeenCalledTimes(1);
-      expect(onCursor).toHaveBeenLastCalledWith(3);
-    } finally {
-      vi.unstubAllGlobals();
-      vi.useRealTimers();
-    }
+    const running = streamRun("r1", { onMessage, onDone }, undefined, { after: 0, onCursor });
+    await vi.advanceTimersByTimeAsync(1500);
+    await running;
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher.mock.calls[1][0]).toContain("after=1");
+    expect(onMessage.mock.calls.map(([data]) => data.text)).toEqual(["第一段", "第二段"]);
+    expect(onDone).toHaveBeenCalledTimes(1);
+    expect(onCursor).toHaveBeenLastCalledWith(3);
   });
 
   it("dispatches user run snapshot and run_status updates", async () => {
-    const { streamUserRunEvents } = await import("@/lib/sse");
     const ctrl = new AbortController();
     const onSnapshot = vi.fn();
     const onStatus = vi.fn(() => ctrl.abort());
@@ -344,40 +319,26 @@ describe("persistent run transport", () => {
       'event: run_status\ndata: {"conversation_id":"c1","run_id":"r1","status":"completed","action":"send","created_at":"2026-01-01T00:00:00Z","error":""}\n\n',
     ].join("");
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body)));
-    try {
-      await streamUserRunEvents({ onSnapshot, onStatus }, ctrl.signal);
-      expect(onSnapshot).toHaveBeenCalledTimes(1);
-      expect(onStatus).toHaveBeenCalledWith(expect.objectContaining({ conversation_id: "c1", status: "completed" }));
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    await streamUserRunEvents({ onSnapshot, onStatus }, ctrl.signal);
+    expect(onSnapshot).toHaveBeenCalledTimes(1);
+    expect(onStatus).toHaveBeenCalledWith(expect.objectContaining({ conversation_id: "c1", status: "completed" }));
   });
 
   it("aborts only the event subscription without calling the cancel endpoint", async () => {
-    const { streamRun } = await import("@/lib/sse");
     const ctrl = new AbortController();
     ctrl.abort();
     const fetcher = vi.fn();
     vi.stubGlobal("fetch", fetcher);
-    try {
-      await expect(streamRun("r1", {}, ctrl.signal)).rejects.toMatchObject({ name: "AbortError" });
-      expect(fetcher).not.toHaveBeenCalled();
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    await expect(streamRun("r1", {}, ctrl.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetcher).not.toHaveBeenCalled();
   });
-});
 
-it("handles cancellation before an assistant response without fabricating a saved answer", async () => {
-  const { streamRun } = await import("@/lib/sse");
-  const onDone = vi.fn();
-  const onEnd = vi.fn();
-  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response('event: end\ndata: {"cursor":0,"status":"cancelled","message":"任务已停止"}\n\n')));
-  try {
+  it("handles cancellation before an assistant response without fabricating a saved answer", async () => {
+    const onDone = vi.fn();
+    const onEnd = vi.fn();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response('event: end\ndata: {"cursor":0,"status":"cancelled","message":"任务已停止"}\n\n')));
     await streamRun("queued", { onDone, onEnd });
     expect(onDone).not.toHaveBeenCalled();
     expect(onEnd).toHaveBeenCalledWith({ cursor: 0, status: "cancelled", message: "任务已停止" });
-  } finally {
-    vi.unstubAllGlobals();
-  }
+  });
 });

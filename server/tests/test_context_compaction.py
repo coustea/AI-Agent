@@ -13,7 +13,6 @@ import pytest
 from tests.conftest import workspace_backend
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import (
-    BaseMessage,
     AIMessage,
     BaseMessage,
     HumanMessage,
@@ -206,6 +205,101 @@ async def test_official_summary_snapshot_roundtrips_across_runs(
         history = [*snapshot, HumanMessage(content="更多上下文" * 200)]
     assert list((principal.workspace_dir / "conversation_history").rglob("*"))
     assert not (principal.workspace_dir / "workspace").exists()
+
+
+async def test_compaction_budget_failure_closes_engine_progress(tmp_path: Path) -> None:
+    """摘要生成后仍超预算时引擎直接报告压缩失败，保留原断点且不调用主模型。"""
+    from langchain.agents import create_agent
+
+    from app.agent.harness.middleware.summary import build_summary_middleware
+    from app.agent.runtime.contracts import StreamEvent
+
+    cfg = replace(settings, agent=replace(
+        settings.agent,
+        context=replace(settings.agent.context, context_window=4096),
+        llm=replace(settings.agent.llm, max_output_tokens=256),
+    ))
+    principal = ChatPrincipal("u", "c", tmp_path, tmp_path / "memory")
+    model = BoundModel(responses=[AIMessage(content="超出预算的摘要" * 4000)])
+    history = [
+        HumanMessage(id="old-user", content="历史约束" * 2500),
+        AIMessage(id="old-answer", content="已确认"),
+        HumanMessage(id="current-user", content="继续完成任务"),
+    ]
+    graph = create_agent(model, middleware=[build_summary_middleware(
+        model, name="tutor", backend=workspace_backend(tmp_path), cfg=cfg,
+    )])
+
+    items = [item async for item in stream_graph(graph, history, principal=principal, cfg=cfg)]
+    outcome = items[-1]
+    assert isinstance(outcome, RunOutcome) and outcome.status == "failed"
+    progress = [item.data for item in items if isinstance(item, StreamEvent)
+                and item.name == "progress" and item.data["phase"] == "summary"]
+    assert [event["state"] for event in progress] == ["running", "failed"]
+    assert "summary" not in progress[-1]
+    assert outcome.snapshot is not None
+    assert [message.content for message in outcome.snapshot.messages] == [message.content for message in history]
+    assert not any(isinstance(item, StreamEvent) and item.name == "message" for item in items)
+    assert any("上下文压缩未完成" in note for note in outcome.exception.__notes__)
+
+
+async def test_compaction_commits_once_during_provider_overflow_recovery(tmp_path: Path) -> None:
+    """压缩完成后主模型溢出只缩减文档再请求，不重复提交摘要或覆盖已完成状态。"""
+    from langchain.agents import create_agent
+    from langchain_core.exceptions import ContextOverflowError
+    from langchain_core.outputs import ChatResult
+
+    from app.agent.harness.context.images import CONTENT_FULL, CONTENT_REFERENCE
+    from app.agent.harness.middleware.summary import build_summary_middleware
+    from app.agent.runtime.contracts import StreamEvent
+
+    class OverflowOnceModel(BoundModel):
+        """在摘要之后的首个主模型请求上模拟供应商判定溢出。"""
+
+        calls: int = 0
+
+        def _generate(
+            self, messages: list[BaseMessage], stop: list[str] | None = None,
+            run_manager: Any = None, **kwargs: Any,
+        ) -> ChatResult:
+            """第一次生成摘要、第二次报溢出、第三次返回主回答。"""
+            self.calls += 1
+            if self.calls == 2:
+                raise ContextOverflowError("context length exceeded")
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    cfg = replace(settings, agent=replace(
+        settings.agent,
+        context=replace(settings.agent.context, context_window=4096),
+        llm=replace(settings.agent.llm, max_output_tokens=256),
+    ))
+    principal = ChatPrincipal("u", "c", tmp_path, tmp_path / "memory")
+    model = OverflowOnceModel(responses=[AIMessage(content="任务摘要"), AIMessage(content="任务完成")])
+    history = [
+        HumanMessage(content="历史约束" * 2500),
+        AIMessage(content="已确认"),
+        HumanMessage(id="current-user", content=[
+            {"type": "text", "text": "继续分析文档"},
+            {"type": "text", "text": "完整文档摘录" * 80, "extras": {
+                "attachment_id": "doc-1", "filename": "notes.md", "kind": "text",
+                "stored": "attachments/doc-1.md", "extracted_path": "attachments/doc-1.extracted.md",
+                "content_state": CONTENT_FULL,
+            }},
+        ]),
+    ]
+    graph = create_agent(model, middleware=[build_summary_middleware(
+        model, name="tutor", backend=workspace_backend(tmp_path), cfg=cfg,
+    )])
+    items = [item async for item in stream_graph(graph, history, principal=principal, cfg=cfg)]
+    outcome = items[-1]
+    assert isinstance(outcome, RunOutcome) and outcome.status == "completed"
+    assert model.calls == 3 and outcome.final_message.content == "任务完成"
+    progress = [item.data for item in items if isinstance(item, StreamEvent)
+                and item.name == "progress" and item.data["phase"] == "summary"]
+    assert [event["state"] for event in progress] == ["running", "completed"]
+    assert progress[-1]["summary"] == "任务摘要"
+    current_user = next(message for message in outcome.snapshot.messages if message.id == "current-user")
+    assert current_user.content[1]["extras"]["content_state"] == CONTENT_REFERENCE
 
 
 async def test_large_tool_result_is_saved_at_real_workspace_path(tmp_path: Path) -> None:
@@ -450,9 +544,7 @@ async def test_tool_history_edit_changes_request_only_and_keeps_protocol() -> No
         captured.extend(request.messages)
         return ModelResponse(result=[AIMessage(content="完成")])
 
-    middleware = ToolHistoryMiddleware(
-        trigger=1, clear_at_least=1000, keep=1,
-    )
+    middleware = ToolHistoryMiddleware(trigger=1, keep=1)
     await middleware.awrap_model_call(
         ModelRequest(model=BoundModel(responses=[]), messages=history, state={"messages": history}, runtime=None),
         handle,
@@ -540,34 +632,3 @@ async def test_summary_preserves_attachment_index_without_base64_or_vision_calls
     vision_spy.assert_not_called()
 
 
-async def test_cleared_context_persists_and_restored_costs_are_reused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """真实 Graph 提交裁剪结果，恢复后不重新估算未变正文且与独立全算一致。"""
-    from langchain.agents import create_agent
-    from app.agent.harness.middleware.context import ToolHistoryMiddleware
-    from app.agent.harness.middleware.model_input import ContextInputMiddleware, ModelInputMiddleware, ModelResponseMiddleware
-    from app.agent.harness.context import tokens
-
-    principal = ChatPrincipal("u", "c", tmp_path, tmp_path / "memory")
-    graph = create_agent(BoundModel(responses=[AIMessage(content="完成")]), middleware=[
-        ContextInputMiddleware(allow_images=False, source_id="test"),
-        ToolHistoryMiddleware(trigger=1, clear_at_least=1, keep=0),
-        ModelInputMiddleware("tutor", workspace_backend(principal.workspace_dir)),
-        ModelResponseMiddleware(source_id="test"),
-    ])
-    state = await graph.ainvoke({"messages": [
-        HumanMessage(content="问题", id="q"),
-        AIMessage(content="", id="a", tool_calls=[{"id": "read", "name": "read_file", "args": {"file_path": "/a"}}]),
-        ToolMessage(content="原始工具结果" * 200, id="t", tool_call_id="read"),
-    ]})
-    assert state["messages"][2].content == "[cleared]"
-    saved = dump_messages(state["messages"])
-    restored = load_messages(saved)
-    expected = tokens.estimate_context(restored)
-    def unexpected(text: str) -> int:
-        """任何旧正文重算都应使测试失败。"""
-        raise AssertionError("不应重新估算: " + text[:30])
-    with monkeypatch.context() as scoped:
-        scoped.setattr(tokens, "estimate_text_tokens", unexpected)
-        assert tokens.estimate_context(restored) == expected
-    fresh = [message.model_copy(update={"response_metadata": {}}) for message in restored]
-    assert tokens.estimate_context(fresh) == expected

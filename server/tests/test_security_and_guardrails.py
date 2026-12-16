@@ -1,4 +1,4 @@
-"""验证配置环境变量覆写、强 JWT 校验、Shell 护栏边界、限流、配额与后台维护清理。"""
+"""验证配置环境变量覆写、强 JWT 校验、Shell 护栏边界与后台维护清理。"""
 
 from __future__ import annotations
 
@@ -6,24 +6,19 @@ from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
-from langchain_core.messages import AIMessage
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.agent.harness.middleware.tool_guard import check_command
-from app.agent.roles.tutor import TutorAgent
 from app.agent.runtime.backend import sanitize_shell_env
 from app.core import config as config_mod
 from app.core.database import utcnow
+from app.core.redis import get_redis, run_checkpoint_key
 from app.core.security import validate_jwt_secret
-from app.models import AgentRun, Conversation, RunEvent, UserDailyUsage
+from app.models import AgentRun, Conversation
 from app.services.maintenance import cleanup_expired_data
-from app.services.quota import QuotaExceededError, check_run_quota, record_token_usage, utc_today
-from tests.conftest import make_test_client
-from tests.test_chat_api_sse import login
 
 
 def test_env_overrides_and_jwt_validation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -132,93 +127,21 @@ def test_shell_guard_sensitive_paths_and_normal_tools(tmp_path: Path) -> None:
         f"ls {mem_root / 'u2'}",
         f"ls {chat_root}",
         "sudo ls",
+        "env sudo ls",
+        "env -u PATH sudo ls",
+        "nice -n 10 sudo ls",
+        "env -C /tmp rm -rf /",
+        "/usr/bin/sudo ls",
+        "env find /",
     ):
         assert check_command(bad_cmd, **guard_kwargs) is not None, bad_cmd
-
-
-def test_rate_limit_buckets_remain_bounded_under_ip_flood(monkeypatch: pytest.MonkeyPatch) -> None:
-    """即便大量不同源 IP 在窗口内同时访问，限流桶表也必须严格受限于上限防止内存泄漏。"""
-    from app.api.middleware import rate_limit as rl_mod
-
-    monkeypatch.setattr(rl_mod, "_MAX_BUCKETS", 4)
-    mw = rl_mod.RateLimitMiddleware(app=None, security=config_mod.SecuritySettings())  # type: ignore[arg-type]
-    for idx in range(12):
-        assert mw._consume(f"auth:10.0.0.{idx}", limit=5, now=100.0) is None
-    assert len(mw._buckets) <= 4
-
-
-@pytest.mark.usefixtures("test_engine")
-async def test_rate_limit_middleware_blocks_burst_auth(
-    tmp_path: Path, temp_roots: tuple[Path, Path],
-) -> None:
-    """超过每分钟认证限流阈值时返回 429 标准错误与 Retry-After 响应头。"""
-    cfg = replace(
-        config_mod.settings,
-        skills_dir=tmp_path / "skills",
-        security=replace(config_mod.settings.security, auth_rate_limit_rpm=2),
-    )
-    cfg.skills_dir.mkdir()
-    with patch("app.agent.roles.tutor.build_chat_model", return_value=None):
-        agent = TutorAgent(cfg=cfg)
-    async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
-        for _ in range(2):
-            resp = await client.post("/api/v1/auth/login", json={"email": "nobody@test.dev", "password": "wrong"})
-            assert resp.status_code == 401
-        limited = await client.post("/api/v1/auth/login", json={"email": "nobody@test.dev", "password": "wrong"})
-        assert limited.status_code == 429
-        assert "Retry-After" in limited.headers
-        assert limited.json()["code"] == 42900
-
-
-@pytest.mark.usefixtures("test_engine")
-async def test_run_quota_and_token_ledger(db_session: AsyncSession) -> None:
-    """校验跨会话并发运行数上限、当日 Token 限额及原子累加账本。"""
-    cfg = replace(
-        config_mod.settings,
-        security=replace(
-            config_mod.settings.security,
-            max_concurrent_runs_per_user=1,
-            daily_token_limit_per_user=5000,
-        ),
-    )
-    await check_run_quota(db_session, "u-quota", cfg=cfg)
-
-    db_session.add(AgentRun(user_id="u-quota", conversation_id="c-1", active_key="c-1", status="running"))
-    await db_session.commit()
-    with pytest.raises(QuotaExceededError, match="同时进行的对话任务已达上限"):
-        await check_run_quota(db_session, "u-quota", cfg=cfg)
-
-    # 释放活跃运行后测试日 Token 上限
-    run = (await db_session.exec(select(AgentRun).where(AgentRun.user_id == "u-quota"))).one()
-    run.active_key = None
-    db_session.add(run)
-    await db_session.commit()
-
-    await record_token_usage(db_session, "u-quota", total_tokens=3000, cached_tokens=500)
-    await record_token_usage(db_session, "u-quota", total_tokens=2500, cached_tokens=200)
-    await db_session.commit()
-
-    usage = (
-        await db_session.exec(
-            select(UserDailyUsage).where(
-                UserDailyUsage.user_id == "u-quota",
-                UserDailyUsage.usage_date == utc_today(),
-            )
-        )
-    ).one()
-    assert usage.run_count == 2
-    assert usage.total_tokens == 5500
-    assert usage.cached_tokens == 700
-
-    with pytest.raises(QuotaExceededError, match="今日 Token"):
-        await check_run_quota(db_session, "u-quota", cfg=cfg)
 
 
 @pytest.mark.usefixtures("test_engine")
 async def test_maintenance_cleanup_purges_expired_records(
     db_session: AsyncSession, tmp_path: Path,
 ) -> None:
-    """后台维护清理应删除超期事件与超期软删除会话及工作区，保留未过期数据。"""
+    """后台维护清理应删除超期软删除会话、其孤儿运行记录、工作区与 Redis 断点，保留未过期数据。"""
     now = utcnow()
     old_time = now - timedelta(days=40)
     ws_root = tmp_path / "chat"
@@ -229,24 +152,27 @@ async def test_maintenance_cleanup_purges_expired_records(
 
     db_session.add(Conversation(id="conv-old", user_id="u1", title="旧", deleted_at=old_time))
     db_session.add(Conversation(id="conv-keep", user_id="u1", title="新", deleted_at=now - timedelta(days=2)))
-    db_session.add(AgentRun(id="run-old", user_id="u1", conversation_id="conv-keep", status="completed", finished_at=old_time))
-    db_session.add(AgentRun(id="run-new", user_id="u1", conversation_id="conv-keep", status="completed", finished_at=now))
-    db_session.add(RunEvent(run_id="run-old", name="message", data={"text": "old"}))
-    db_session.add(RunEvent(run_id="run-new", name="message", data={"text": "new"}))
+    db_session.add(AgentRun(id="run-old", user_id="u1", conversation_id="conv-old", status="completed", finished_at=old_time))
+    db_session.add(AgentRun(id="run-keep", user_id="u1", conversation_id="conv-keep", status="completed", finished_at=now))
     await db_session.commit()
+
+    redis = get_redis()
+    await redis.set(run_checkpoint_key("conv-old"), '{"user_message_id": 1, "messages": [1]}')
+    await redis.set(run_checkpoint_key("conv-keep"), '{"user_message_id": 2, "messages": [2]}')
 
     cfg = replace(
         config_mod.settings,
         chat_workspace_dir=ws_root,
         maintenance=replace(
             config_mod.settings.maintenance,
-            run_event_retention_days=30,
             deleted_conversation_retention_days=30,
         ),
     )
     stats = await cleanup_expired_data(cfg)
-    assert stats == {"run_events": 1, "conversations": 1}
+    assert stats == {"conversations": 1}
     assert not old_ws.exists()
     assert keep_ws.exists()
-    remaining_events = (await db_session.exec(select(RunEvent))).all()
-    assert [e.run_id for e in remaining_events] == ["run-new"]
+    remaining_runs = (await db_session.exec(select(AgentRun))).all()
+    assert [r.id for r in remaining_runs] == ["run-keep"]
+    assert await redis.get(run_checkpoint_key("conv-old")) is None
+    assert await redis.get(run_checkpoint_key("conv-keep")) is not None

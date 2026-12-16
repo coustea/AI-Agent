@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { memo, useMemo, useState, type FormEvent } from "react";
 import {
   BookOpen,
   Brain,
@@ -109,7 +109,7 @@ function groupConversations(items: Conversation[]): ConversationGroup[] {
   ].filter((g) => g.items.length > 0);
 }
 
-export function ConversationSidebar({
+export const ConversationSidebar = memo(function ConversationSidebar({
   user,
   conversations,
   loading,
@@ -209,25 +209,35 @@ export function ConversationSidebar({
         )}
       </div>
 
-      {/* 新建会话 + 搜索会话 */}
-      <div className="shrink-0 space-y-2 px-3 pb-2.5 pt-0.5">
+      {/* 新建会话 + 核心功能导航 + 搜索会话 */}
+      <div className="shrink-0 space-y-2 px-3 pt-0.5 pb-2.5">
         <button
           type="button"
           onClick={onCreate}
-          className="flex h-9 w-full items-center gap-2 rounded-xl px-2.5 text-[13px] font-medium text-foreground transition-colors hover:bg-muted"
+          className="interactive-press flex h-9 w-full items-center gap-2 rounded-xl border border-border/80 bg-card/80 px-2.5 text-[13px] font-medium text-foreground shadow-2xs transition-colors hover:border-accent/35 hover:bg-card"
         >
           <SquarePen className="size-4 shrink-0 text-accent" aria-hidden="true" />
           <span>新建对话</span>
         </button>
 
-        <button
-          type="button"
-          onClick={onOpenKnowledge}
-          className="flex h-8 w-full items-center gap-2 rounded-xl px-2.5 text-[12.5px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-        >
-          <BookOpen className="size-3.5 shrink-0 text-accent" aria-hidden="true" />
-          <span>个人知识库</span>
-        </button>
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={onOpenKnowledge}
+            className="flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            <BookOpen className="size-3.5 shrink-0 text-accent" aria-hidden="true" />
+            <span className="truncate">个人知识库</span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenProfile}
+            className="flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            <Brain className="size-3.5 shrink-0 text-accent" aria-hidden="true" />
+            <span className="truncate">学习画像</span>
+          </button>
+        </div>
 
         {conversations.length > 0 && (
           <div className="relative">
@@ -300,12 +310,17 @@ export function ConversationSidebar({
                             )}
                           >
                             <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                              {conv.active_run && (
+                              {conv.active_run ? (
                                 <Loader2
                                   className="size-3.5 shrink-0 animate-spin text-accent"
                                   aria-label="正在生成"
                                 />
-                              )}
+                              ) : isActive ? (
+                                <span
+                                  aria-hidden="true"
+                                  className="size-1.5 shrink-0 rounded-full bg-accent"
+                                />
+                              ) : null}
                               <span className="min-w-0 flex-1 truncate">
                                 {conv.title || "新会话"}
                               </span>
@@ -372,15 +387,6 @@ export function ConversationSidebar({
           </DropdownMenuTrigger>
 
           <DropdownMenuContent side="top" align="start" className="w-56">
-            <DropdownMenuItem onSelect={onOpenProfile}>
-              <Brain className="mr-2 size-3.5" aria-hidden="true" />
-              学习画像与记忆
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={onOpenKnowledge}>
-              <BookOpen className="mr-2 size-3.5" aria-hidden="true" />
-              个人知识库
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
             <DropdownMenuLabel>外观主题</DropdownMenuLabel>
             <DropdownMenuRadioGroup
               value={theme}
@@ -472,4 +478,4 @@ export function ConversationSidebar({
       </AlertDialog>
     </aside>
   );
-}
+});

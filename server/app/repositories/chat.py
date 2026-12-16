@@ -26,14 +26,21 @@ ROLE_USER = "user"
 ROLE_ASSISTANT = "assistant"
 
 
+def is_attachment_block(block: Any) -> bool:
+    """判断单个消息内容块是否为合法的附件引用块（image 或 file 且含字符串 attachment_id）。"""
+    return (
+        isinstance(block, dict)
+        and block.get("type") in {"image", "file"}
+        and isinstance(block.get("attachment_id"), str)
+    )
+
+
 def extract_attachment_ids(content: Sequence[dict[str, Any]]) -> list[str]:
     """按首次出现顺序提取消息内容块中的附件 ID。"""
     return list(dict.fromkeys(
         block["attachment_id"]
         for block in content
-        if isinstance(block, dict)
-        and block.get("type") in {"image", "file"}
-        and isinstance(block.get("attachment_id"), str)
+        if is_attachment_block(block)
     ))
 
 
@@ -142,6 +149,53 @@ async def list_active_runs(session: AsyncSession, user_id: str) -> list[AgentRun
     return list((await session.exec(statement)).all())
 
 
+async def find_active_conversation_ids(
+    session: AsyncSession,
+    conversation_ids: Sequence[str],
+) -> set[str]:
+    """批量查询给定会话集合中仍存在活跃运行的会话 ID。"""
+    unique_ids = list(dict.fromkeys(cid for cid in conversation_ids if cid))
+    if not unique_ids:
+        return set()
+    statement = select(AgentRun.active_key).where(col(AgentRun.active_key).in_(unique_ids))
+    return {str(cid) for cid in (await session.exec(statement)).all() if cid is not None}
+
+
+async def list_runs_by_answer_ids(
+    session: AsyncSession,
+    answer_ids: Sequence[int],
+) -> dict[int, AgentRun]:
+    """按助手消息主键批量查询对应的 AgentRun 映射，供历史消息装配使用。"""
+    unique_ids = list(dict.fromkeys(answer_ids))
+    if not unique_ids:
+        return {}
+    statement = select(AgentRun).where(col(AgentRun.assistant_message_id).in_(unique_ids))
+    return {
+        run.assistant_message_id: run
+        for run in (await session.exec(statement)).all()
+        if run.assistant_message_id is not None
+    }
+
+
+async def get_last_assistant_after(
+    session: AsyncSession,
+    conversation_id: str,
+    after_user_message_id: int,
+) -> Message | None:
+    """查询指定用户消息之后的最后一条助手消息，用于判断续跑前置条件。"""
+    statement = (
+        select(Message)
+        .where(
+            Message.conversation_id == conversation_id,
+            Message.role == ROLE_ASSISTANT,
+            col(Message.id) > after_user_message_id,
+        )
+        .order_by(col(Message.id).desc())
+        .limit(1)
+    )
+    return (await session.exec(statement)).first()
+
+
 async def save_user_turn(
     session: AsyncSession,
     conversation: Conversation,
@@ -157,6 +211,7 @@ async def save_user_turn(
         created_at=now,
     )
     conversation.input_context = conversation.context_messages
+    conversation.checkpoint_user_message_id = None
     conversation.updated_at = now
     if auto_title:
         conversation.title = auto_title[:200]
@@ -167,9 +222,7 @@ async def save_user_turn(
     attachment_blocks = [
         (block_index, block["attachment_id"])
         for block_index, block in enumerate(content, start=1)
-        if isinstance(block, dict)
-        and block.get("type") in {"image", "file"}
-        and isinstance(block.get("attachment_id"), str)
+        if is_attachment_block(block)
     ]
     if attachment_blocks and message.id is not None:
         # 仅在含附件的消息上写入不可变位置投影，纯文本聊天零额外查询。
@@ -471,6 +524,127 @@ async def list_analysis_item_ids(
     for analysis_id, attachment_id in (await session.exec(statement)).all():
         grouped.setdefault(int(analysis_id), []).append(str(attachment_id))
     return grouped
+
+
+async def list_messages_by_ids(
+    session: AsyncSession,
+    message_ids: Sequence[int],
+) -> list[Message]:
+    """按主键集合批量读取消息记录，避免服务层直写内联 SQL。"""
+    unique_ids = list(dict.fromkeys(message_ids))
+    if not unique_ids:
+        return []
+    statement = select(Message).where(col(Message.id).in_(unique_ids))
+    return list((await session.exec(statement)).all())
+
+
+def _escape_like(value: str) -> str:
+    """转义 SQL LIKE 通配符，避免用户输入 % 或 _ 触发非预期模糊匹配。"""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+async def get_attachment_mention_totals(
+    session: AsyncSession,
+    conversation_id: str,
+    max_user_message_id: int,
+) -> tuple[int, int]:
+    """统计截至指定提问的会话附件总发送次数与去重附件数。"""
+    row = (
+        await session.exec(
+            select(
+                func.count(col(MessageAttachment.id)),
+                func.count(func.distinct(MessageAttachment.attachment_id)),
+            ).where(
+                MessageAttachment.conversation_id == conversation_id,
+                col(MessageAttachment.message_id) <= max_user_message_id,
+            )
+        )
+    ).one()
+    return int(row[0]), int(row[1])
+
+
+async def query_attachment_mentions(
+    session: AsyncSession,
+    *,
+    conversation_id: str,
+    max_user_message_id: int,
+    target_message_id: int | None = None,
+    attachment_id: str = "",
+    kind: str = "all",
+    query: str = "",
+    position: int | None = None,
+    limit: int = 10,
+) -> tuple[int, list[tuple[MessageAttachment, Attachment]]]:
+    """按条件分页或按位置查询截至指定提问的已发送附件明细，返回 (命中总数, 结果行)。"""
+    filters: list[Any] = [
+        MessageAttachment.conversation_id == conversation_id,
+        col(MessageAttachment.message_id) <= max_user_message_id,
+    ]
+    if target_message_id is not None:
+        filters.append(MessageAttachment.message_id == target_message_id)
+    if attachment_id:
+        filters.append(MessageAttachment.attachment_id == attachment_id)
+    if kind == "document":
+        filters.append(MessageAttachment.attachment_kind != "image")
+    elif kind not in {"", "all"}:
+        filters.append(MessageAttachment.attachment_kind == kind)
+    if query:
+        pattern = f"%{_escape_like(query)}%"
+        filters.append(or_(
+            col(Attachment.filename).ilike(pattern, escape="\\"),
+            col(MessageAttachment.message_excerpt).ilike(pattern, escape="\\"),
+        ))
+
+    count_stmt = (
+        select(func.count(col(MessageAttachment.id)))
+        .join(Attachment, Attachment.id == MessageAttachment.attachment_id)
+        .where(*filters)
+    )
+    matched_count = int((await session.exec(count_stmt)).one())
+    if matched_count == 0:
+        return 0, []
+
+    rows_stmt = (
+        select(MessageAttachment, Attachment)
+        .join(Attachment, Attachment.id == MessageAttachment.attachment_id)
+        .where(*filters)
+    )
+    if position is not None and position != 0:
+        if (position > 0 and position > matched_count) or (position < 0 and -position > matched_count):
+            return 0, []
+        order_col = col(MessageAttachment.send_seq).asc() if position > 0 else col(MessageAttachment.send_seq).desc()
+        offset = position - 1 if position > 0 else (-position) - 1
+        rows = list((await session.exec(rows_stmt.order_by(order_col).offset(offset).limit(1))).all())
+        return len(rows), rows
+    rows = list((await session.exec(rows_stmt.order_by(col(MessageAttachment.send_seq).asc()).limit(limit))).all())
+    return matched_count, rows
+
+
+async def count_attachment_sends(
+    session: AsyncSession,
+    conversation_id: str,
+    max_user_message_id: int,
+    attachment_ids: Sequence[str],
+) -> dict[str, int]:
+    """统计指定附件集合在截至当前提问前的各自发送次数。"""
+    unique_ids = list(dict.fromkeys(attachment_ids))
+    if not unique_ids:
+        return {}
+    rows = (
+        await session.exec(
+            select(
+                MessageAttachment.attachment_id,
+                func.count(col(MessageAttachment.id)),
+            )
+            .where(
+                MessageAttachment.conversation_id == conversation_id,
+                col(MessageAttachment.message_id) <= max_user_message_id,
+                col(MessageAttachment.attachment_id).in_(unique_ids),
+            )
+            .group_by(MessageAttachment.attachment_id)
+        )
+    ).all()
+    return {str(aid): int(cnt) for aid, cnt in rows}
 
 
 async def delete_analyses_after(

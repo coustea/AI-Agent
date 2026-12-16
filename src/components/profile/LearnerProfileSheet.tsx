@@ -5,10 +5,10 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
+import { Sheet, SheetClose, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
-import { formatShortTime } from "@/lib/files";
+import { formatShortTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { LearnerProfileUpdatePayload, LearningStyle, ProficiencyLevel } from "@/types/api";
 
@@ -172,16 +172,24 @@ export function LearnerProfileSheet({ open, onOpenChange }: LearnerProfileSheetP
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-[460px]">
-        <div className="flex h-12 shrink-0 items-center justify-between border-b border-border/70 px-4">
-          <div className="flex items-center gap-2">
-            <Brain className="size-4 text-accent" aria-hidden="true" />
-            <SheetTitle className="font-serif text-[15px] font-semibold">学习画像与长期记忆</SheetTitle>
+        <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border/70 px-4">
+          <div className="flex min-w-0 items-center gap-2">
+            <Brain className="size-4 shrink-0 text-accent" aria-hidden="true" />
+            <SheetTitle className="truncate font-serif text-[15px] font-semibold">学习画像与长期记忆</SheetTitle>
           </div>
-          {formatShortTime(updatedAt) && (
-            <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-              {formatShortTime(updatedAt)} 同步
-            </span>
-          )}
+          <div className="flex shrink-0 items-center gap-2">
+            {formatShortTime(updatedAt) && (
+              <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                {formatShortTime(updatedAt)} 同步
+              </span>
+            )}
+            <SheetClose
+              aria-label="关闭学习画像"
+              className="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <X className="size-4" aria-hidden="true" />
+            </SheetClose>
+          </div>
         </div>
 
         {loading ? (

@@ -5,13 +5,12 @@ from __future__ import annotations
 from fastapi import APIRouter, File, Form, UploadFile
 from fastapi.responses import JSONResponse
 
-from app.api.deps import CurrentUser, DbSession, RunServiceDep
-from app.api.response import fail, ok
+from app.api.deps import CurrentUser, DbSession, SettingsDep
+from app.api.response import ok
 from app.schemas.knowledge import (
     CreateKnowledgeCollectionReq,
     KnowledgeCollectionResp,
     KnowledgeDocumentResp,
-    KnowledgeOverviewResp,
     KnowledgeSearchHitResp,
     KnowledgeSearchReq,
 )
@@ -24,18 +23,9 @@ router = APIRouter()
 async def list_knowledge_bases(
     identity: CurrentUser,
     session: DbSession,
-    runs: RunServiceDep,
 ) -> JSONResponse:
-    """列出当前用户的个人知识库集合与容量配额。"""
-    collections = await knowledge_service.list_collections(session, identity.user_id)
-    total_docs, total_bytes = await knowledge_service.get_user_kb_usage(session, identity.user_id)
-    overview = KnowledgeOverviewResp(
-        collections=[KnowledgeCollectionResp.model_validate(item) for item in collections],
-        total_docs=total_docs,
-        total_bytes=total_bytes,
-        max_docs=runs.cfg.security.max_kb_docs_per_user,
-        max_bytes=runs.cfg.security.max_kb_bytes_per_user,
-    )
+    """列出当前用户的个人知识库集合与文档统计。"""
+    overview = await knowledge_service.get_overview(session, identity.user_id)
     return ok(overview)
 
 
@@ -46,12 +36,9 @@ async def create_knowledge_base(
     session: DbSession,
 ) -> JSONResponse:
     """创建新的个人知识库集合。"""
-    try:
-        collection = await knowledge_service.create_collection(
-            session, identity.user_id, payload.name, payload.description,
-        )
-    except ValueError as exc:
-        return fail(400, str(exc))
+    collection = await knowledge_service.create_collection(
+        session, identity.user_id, payload.name, payload.description,
+    )
     return ok(KnowledgeCollectionResp.model_validate(collection))
 
 
@@ -60,11 +47,11 @@ async def delete_knowledge_base(
     collection_id: str,
     identity: CurrentUser,
     session: DbSession,
-    runs: RunServiceDep,
+    cfg: SettingsDep,
 ) -> JSONResponse:
     """删除个人知识库集合及其全部文档与混合索引。"""
     await knowledge_service.delete_collection(
-        session, identity.user_id, collection_id, cfg=runs.cfg,
+        session, identity.user_id, collection_id, cfg=cfg,
     )
     return ok({"ok": True})
 
@@ -85,12 +72,12 @@ async def upload_knowledge_document(
     collection_id: str,
     identity: CurrentUser,
     session: DbSession,
-    runs: RunServiceDep,
+    cfg: SettingsDep,
     file: UploadFile = File(...),
     sha256: str = Form(default=""),
 ) -> JSONResponse:
     """上传文档至个人知识库并构建 FTS5 / 向量混合索引。"""
-    data = await file.read(runs.cfg.chat.max_attachment_bytes + 1)
+    data = await file.read(cfg.chat.max_attachment_bytes + 1)
     doc = await knowledge_service.upload_document(
         session,
         user_id=identity.user_id,
@@ -98,7 +85,7 @@ async def upload_knowledge_document(
         filename=file.filename or "document",
         data=data,
         sha256=sha256,
-        cfg=runs.cfg,
+        cfg=cfg,
     )
     return ok(KnowledgeDocumentResp.model_validate(doc))
 
@@ -109,11 +96,11 @@ async def delete_knowledge_document(
     document_id: str,
     identity: CurrentUser,
     session: DbSession,
-    runs: RunServiceDep,
+    cfg: SettingsDep,
 ) -> JSONResponse:
     """删除指定个人知识库文档并清理对应索引分块。"""
     await knowledge_service.delete_document(
-        session, identity.user_id, collection_id, document_id, cfg=runs.cfg,
+        session, identity.user_id, collection_id, document_id, cfg=cfg,
     )
     return ok({"ok": True})
 
@@ -122,7 +109,7 @@ async def delete_knowledge_document(
 async def search_knowledge_bases(
     payload: KnowledgeSearchReq,
     identity: CurrentUser,
-    runs: RunServiceDep,
+    cfg: SettingsDep,
 ) -> JSONResponse:
     """在当前用户个人知识库中即时预览混合检索结果。"""
     hits = await knowledge_service.search_personal_knowledge(
@@ -130,6 +117,6 @@ async def search_knowledge_bases(
         query=payload.query,
         collection_id=payload.collection_id,
         limit=payload.limit,
-        cfg=runs.cfg,
+        cfg=cfg,
     )
     return ok([KnowledgeSearchHitResp.model_validate(hit) for hit in hits])

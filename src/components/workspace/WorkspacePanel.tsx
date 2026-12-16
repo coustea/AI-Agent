@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { FolderOpen, RefreshCw, X } from "lucide-react";
+import { memo, useMemo, useState } from "react";
+import { FolderOpen, PanelRightClose, RefreshCw, X } from "lucide-react";
 import { toast } from "sonner";
 
 import { FileCard } from "@/components/files/FileCard";
@@ -8,10 +8,10 @@ import { Skeleton } from "@/components/ui/skeleton";
 import {
   classifyFile,
   downloadAuthenticatedFile,
-  formatShortDateTime,
   previewModeOf,
   type FileCategory,
 } from "@/lib/files";
+import { formatShortDateTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { WorkspaceFile } from "@/types/api";
 
@@ -23,6 +23,7 @@ interface WorkspacePanelProps {
   newPaths: Set<string>;
   onRefresh: () => void;
   onPreview: (file: WorkspaceFile) => void;
+  onCollapseDesktop?: () => void;
   onCloseMobile?: () => void;
 }
 
@@ -36,7 +37,7 @@ const FILTER_OPTIONS: { key: "all" | FileCategory; label: string }[] = [
   { key: "video", label: "音视频" },
 ];
 
-export function WorkspacePanel({
+export const WorkspacePanel = memo(function WorkspacePanel({
   hasConversation,
   files,
   loading,
@@ -44,12 +45,33 @@ export function WorkspacePanel({
   newPaths,
   onRefresh,
   onPreview,
+  onCollapseDesktop,
   onCloseMobile,
 }: WorkspacePanelProps) {
   const [filter, setFilter] = useState<"all" | FileCategory>("all");
   const [downloading, setDownloading] = useState<string | null>(null);
-  const visibleFiles =
-    filter === "all" ? files : files.filter((f) => classifyFile(f.name) === filter);
+
+  const counts = useMemo(() => {
+    const map: Partial<Record<FileCategory, number>> = {};
+    for (const file of files) {
+      const cat = classifyFile(file.name);
+      map[cat] = (map[cat] ?? 0) + 1;
+    }
+    return map;
+  }, [files]);
+
+  const filterTabs = useMemo(
+    () =>
+      FILTER_OPTIONS.filter(
+        (opt) => opt.key === "all" || opt.key === filter || (counts[opt.key] ?? 0) > 0,
+      ),
+    [counts, filter],
+  );
+
+  const visibleFiles = useMemo(
+    () => (filter === "all" ? files : files.filter((f) => classifyFile(f.name) === filter)),
+    [files, filter],
+  );
 
   const handleDownload = async (file: WorkspaceFile) => {
     setDownloading(file.path);
@@ -87,6 +109,18 @@ export function WorkspacePanel({
           >
             <RefreshCw className={cn("size-3.5", loading && "animate-spin")} aria-hidden="true" />
           </Button>
+          {onCollapseDesktop && (
+            <Button
+              type="button"
+              size="icon"
+              variant="ghost"
+              aria-label="收起工作区产物面板"
+              onClick={onCollapseDesktop}
+              className="hidden size-7 text-muted-foreground hover:text-foreground xl:inline-flex"
+            >
+              <PanelRightClose className="size-4" aria-hidden="true" />
+            </Button>
+          )}
           {onCloseMobile && (
             <Button
               type="button"
@@ -105,25 +139,31 @@ export function WorkspacePanel({
       <div
         role="tablist"
         aria-label="产物分类筛选"
-        className="flex shrink-0 gap-1 overflow-x-auto border-b border-border/60 px-3 py-2"
+        className="flex shrink-0 gap-1 overflow-x-auto border-b border-border/60 px-3 py-2 thin-scrollbar"
       >
-        {FILTER_OPTIONS.map((opt) => (
-          <button
-            key={opt.key}
-            type="button"
-            role="tab"
-            aria-selected={filter === opt.key}
-            onClick={() => setFilter(opt.key)}
-            className={cn(
-              "shrink-0 rounded-full px-2.5 py-1 text-xs transition-colors",
-              filter === opt.key
-                ? "bg-foreground font-medium text-background"
-                : "text-muted-foreground hover:bg-muted hover:text-foreground",
-            )}
-          >
-            {opt.label}
-          </button>
-        ))}
+        {filterTabs.map((opt) => {
+          const count = opt.key === "all" ? files.length : (counts[opt.key] ?? 0);
+          return (
+            <button
+              key={opt.key}
+              type="button"
+              role="tab"
+              aria-selected={filter === opt.key}
+              onClick={() => setFilter(opt.key)}
+              className={cn(
+                "inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-xs transition-colors",
+                filter === opt.key
+                  ? "bg-foreground font-medium text-background"
+                  : "text-muted-foreground hover:bg-muted hover:text-foreground",
+              )}
+            >
+              <span>{opt.label}</span>
+              {count > 0 && opt.key !== "all" && (
+                <span className="font-mono text-[10px] opacity-75 tabular-nums">{count}</span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain thin-scrollbar">
@@ -180,4 +220,4 @@ export function WorkspacePanel({
       </div>
     </aside>
   );
-}
+});

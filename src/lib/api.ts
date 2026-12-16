@@ -23,7 +23,12 @@ export class ApiError extends Error {
   code: number;
   requestId: string | null;
 
-  constructor(status: number, code: number, message: string, requestId: string | null) {
+  constructor(
+    status: number,
+    code: number,
+    message: string,
+    requestId: string | null,
+  ) {
     super(requestId ? `${message}（请求编号：${requestId}）` : message);
     this.name = "ApiError";
     this.status = status;
@@ -114,6 +119,26 @@ async function requestJson<T>(
     throw new ApiError(res.status, env.code, env.message || "业务处理失败", res.headers.get("X-Request-ID"));
   }
   return env.data as T;
+}
+
+/** 统一携带鉴权头并处理 401 自动登出通知的二进制/文本下载请求。 */
+async function fetchAuthenticated(url: string, signal?: AbortSignal): Promise<Response> {
+  const res = await fetch(url, { headers: authHeaders(), signal });
+  if (res.status === 401) {
+    onUnauthorizedCallback?.();
+  }
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+  return res;
+}
+
+export async function fetchAuthenticatedBlob(url: string, signal?: AbortSignal): Promise<Blob> {
+  return (await fetchAuthenticated(url, signal)).blob();
+}
+
+export async function fetchAuthenticatedText(url: string, signal?: AbortSignal): Promise<string> {
+  return (await fetchAuthenticated(url, signal)).text();
 }
 
 /** 在浏览器支持 Web Crypto 时计算文件 SHA-256 十六进制摘要，供上传去重与完整性校验共用。 */

@@ -35,6 +35,36 @@ export default defineConfig({
       "@": path.resolve(__dirname, "./src"),
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        // 将稳定基础库拆分为独立长效缓存分包（锚定 node_modules/ 避免误伤子目录），不合并 Shiki / Mermaid 等按需语言包。
+        manualChunks(id) {
+          if (id.includes("vite/preload-helper")) {
+            return "vendor-react";
+          }
+          if (!id.includes("node_modules/")) return undefined;
+          if (
+            id.includes("node_modules/react/") ||
+            id.includes("node_modules/react-dom/") ||
+            id.includes("node_modules/scheduler/")
+          ) {
+            return "vendor-react";
+          }
+          if (id.includes("node_modules/@radix-ui/")) {
+            return "vendor-radix";
+          }
+          if (id.includes("node_modules/katex/")) {
+            return "vendor-katex";
+          }
+          if (id.includes("node_modules/lucide-react/")) {
+            return "vendor-icons";
+          }
+          return undefined;
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     proxy: {

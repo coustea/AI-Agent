@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useRef,
   useState,
@@ -13,10 +14,10 @@ import {
   ChevronDown,
   ChevronUp,
   CopyPlus,
-  FolderOpen,
   Loader2,
   Paperclip,
   Square,
+  Upload,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -35,7 +36,7 @@ import {
   removeDraftBlock,
   updateDraftTextBlock,
   type DraftCursorTarget,
-} from "@/lib/messageBlocks";
+} from "@/lib/draftBlocks";
 import { cn } from "@/lib/utils";
 import type { Attachment, ComposerDraftBlock } from "@/types/api";
 
@@ -53,27 +54,25 @@ interface ComposerProps {
     target?: DraftCursorTarget | null,
   ) => string;
   streaming: boolean;
+  compacting: boolean;
   centered?: boolean;
   enableThinking: boolean;
   onToggleThinking: () => void;
-  workspaceCount: number;
-  onOpenWorkspace: () => void;
   ensureConversationId: () => Promise<string | null>;
   onSend: (blocks: ComposerDraftBlock[]) => Promise<boolean>;
   onStop: () => void;
 }
 
-export function Composer({
+export const Composer = memo(function Composer({
   conversationId,
   blocks,
   onChangeBlocks,
   onInsertAttachment,
   streaming,
+  compacting,
   centered = false,
   enableThinking,
   onToggleThinking,
-  workspaceCount,
-  onOpenWorkspace,
   ensureConversationId,
   onSend,
   onStop,
@@ -110,13 +109,19 @@ export function Composer({
 
   useEffect(() => {
     const maxHeight = hasAttachments ? 160 : centered ? 220 : 200;
+    const textEls: HTMLTextAreaElement[] = [];
     for (const block of blocks) {
       if (block.type !== "text") continue;
       const el = textareaRefs.current.get(block.id);
-      if (!el) continue;
-      el.style.height = "auto";
-      el.style.height = `${Math.min(el.scrollHeight, maxHeight)}px`;
+      if (el) textEls.push(el);
     }
+    // 分阶段批处理：先统一重置高度、再统一读取 scrollHeight、最后统一回写，消除循环内交替读写引发的重排抖动。
+    for (const el of textEls) el.style.height = "auto";
+    const heights = textEls.map((el) => Math.min(el.scrollHeight, maxHeight));
+    textEls.forEach((el, i) => {
+      el.style.height = `${heights[i]}px`;
+    });
+
     const focusId = pendingFocusIdRef.current;
     if (focusId) {
       const target = textareaRefs.current.get(focusId);
@@ -305,12 +310,19 @@ export function Composer({
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
         className={cn(
-          "composer-surface relative mx-auto w-full max-w-[768px] rounded-[24px] border bg-elevated transition-colors",
+          "composer-surface relative mx-auto w-full max-w-[768px] overflow-hidden rounded-[24px] border bg-elevated transition-colors",
           dragging
-            ? "border-accent bg-sidebar"
+            ? "border-dashed border-accent bg-accent-soft/45"
             : "border-border/90 focus-within:border-foreground/30 focus-within:ring-2 focus-within:ring-ring/15",
         )}
       >
+        {dragging && (
+          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 bg-elevated/88 text-xs font-medium text-accent backdrop-blur-[2px]">
+            <Upload className="size-4 shrink-0" aria-hidden="true" />
+            <span>释放文件以上传到当前对话（支持文档、代码与图片，单文件 ≤ 10 MB）</span>
+          </div>
+        )}
+
         <div
           data-testid="composer-blocks"
           className={cn(
@@ -323,13 +335,11 @@ export function Composer({
               const inputId = idx === 0 ? "chat-composer" : `chat-composer-${block.id}`;
               const isOnlyBlock = blocks.length === 1;
               const isLastBlock = idx === blocks.length - 1;
-              const placeholder = dragging
-                ? "释放文件以上传到当前对话（支持文档 .doc/.docx/.pdf/.md 与图片 .png/.jpg/.webp）"
-                : isOnlyBlock
-                  ? "向 Mentorly 提问、粘贴截图或代码，或拖拽学习文档到这里…"
-                  : isLastBlock
-                    ? "继续输入后续文字，或再次添加附件（按当前顺序发送）…"
-                    : "输入说明文字…";
+              const placeholder = isOnlyBlock
+                ? "向 Mentorly 提问、粘贴截图或代码，或拖拽学习文档到这里…"
+                : isLastBlock
+                  ? "继续输入后续文字，或再次添加附件（按当前顺序发送）…"
+                  : "输入说明文字…";
               return (
                 <div key={block.id} data-block-type="text" data-block-index={idx}>
                   <label htmlFor={inputId} className="sr-only">
@@ -479,23 +489,12 @@ export function Composer({
               <Brain className="size-3.5" aria-hidden="true" />
               <span>深度思考</span>
             </button>
-
-            <button
-              type="button"
-              title="切换工作区产物面板"
-              onClick={onOpenWorkspace}
-              className="hidden h-8 items-center gap-1.5 rounded-full px-3 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground sm:inline-flex"
-            >
-              <FolderOpen className="size-3.5" aria-hidden="true" />
-              <span>工作区</span>
-              {workspaceCount > 0 && (
-                <span className="tabular-nums text-foreground">({workspaceCount})</span>
-              )}
-            </button>
           </div>
 
           <div className="flex items-center gap-2.5">
-            {totalChars > 200 ? (
+            {compacting ? (
+              <span className="text-[11px] text-muted-foreground">正在压缩上下文，可继续编辑草稿</span>
+            ) : totalChars > 200 ? (
               <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
                 {totalChars} / {MAX_TEXT_CHARS}
               </span>
@@ -530,4 +529,4 @@ export function Composer({
       </form>
     </div>
   );
-}
+});

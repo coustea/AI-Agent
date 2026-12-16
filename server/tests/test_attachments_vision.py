@@ -72,11 +72,14 @@ async def test_native_message_keeps_original_text_and_image_paths(
         attachments={row.id: row for row in rows}, workspace_dir=ws / "u" / conv.id, text_budget=4000,
     )
     assert message.content[0] == {"type": "text", "text": "<user>原始问题</user>"}
-    assert message.content[1]["type"] == "image" and message.content[1]["url"] == "/" + rows[0].stored
-    assert "mutex condition" in message.content[2]["text"]
+    assert message.content[1]["type"] == "text" and rows[0].id in message.content[1]["text"]
+    assert message.content[2]["type"] == "image" and message.content[2]["deepagents_blob"]
+    assert message.content[2]["extras"]["stored"] == rows[0].stored
+    assert "mutex condition" in message.content[3]["text"]
     assert "base64" not in json.dumps(dump_messages([message]))
     assert "text" not in rows[0].model_dump()
-    assert set((ws / "u" / conv.id).rglob("*")) == before
+    added = set((ws / "u" / conv.id).rglob("*")) - before
+    assert added and all("blobs" in path.parts for path in added)
     loader.assert_not_called()
 
 
@@ -165,88 +168,6 @@ async def test_review_accepts_local_files_and_image_urls(
         TURN_ATTACHMENT_STATE.reset(token)
 
 
-async def test_turn_image_cache_reuses_encoding_for_each_review(
-    review: BaseTool,
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """同一轮任务内复用原图编码，每次 review 均调用模型，改图后重新编码。"""
-    from app.agent.harness.context import images as att_storage
-    from app.agent.harness.context.images import (
-        TURN_ATTACHMENT_STATE,
-        TurnAttachmentState,
-        encode_model_messages,
-    )
-
-    ws = tmp_path
-    img = ws / "slide.png"
-    raw = _make_png_bytes()
-    img.write_bytes(raw)
-    sha = hashlib.sha256(raw).hexdigest()
-
-    encode_calls = 0
-    orig_b64 = att_storage.base64.b64encode
-
-    def spy_b64(data: bytes) -> bytes:
-        nonlocal encode_calls
-        encode_calls += 1
-        return orig_b64(data)
-
-    monkeypatch.setattr(att_storage.base64, "b64encode", spy_b64)
-
-    class _FakeModel:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        async def ainvoke(self, messages: Any, **kwargs: Any) -> AIMessage:
-            self.calls += 1
-            return AIMessage(content=f"审核结论-{self.calls}")
-
-    vision_cfg = replace(settings.agent.vision, model="m", base_url="https://api.example.test/v1", api_key="k")
-    monkeypatch.setattr("app.agent.tools.vision.settings", replace(
-        settings, agent=replace(settings.agent, vision=vision_cfg),
-    ))
-    fake_model = _FakeModel()
-    monkeypatch.setattr("app.agent.tools.vision.get_vision_client", Mock(
-        return_value=(fake_model, asyncio.Semaphore(3)),
-    ))
-
-    state = TurnAttachmentState()
-    token = TURN_ATTACHMENT_STATE.set(state)
-    try:
-        # 1) 同轮次 encode_model_messages 多次调用只编码一次
-        msgs = [HumanMessage(content=[{"type": "text", "text": "分析"}, {
-            "type": "image", "url": "/slide.png", "mime_type": "image/png", "extras": {
-                "attachment_id": "a1", "filename": "slide.png", "stored": "slide.png",
-                "kind": "image", "mime": "image/png", "sha256": sha,
-            },
-        }])]
-        await encode_model_messages(msgs, workspace_backend(ws))
-        await encode_model_messages(msgs, workspace_backend(ws))
-        assert encode_calls == 1
-        with pytest.raises(ValueError, match="SHA-256"):
-            att_storage.encode_image(img, sha256="0" * 64, cache=state)
-        assert encode_calls == 1
-
-        # 2) 同图重复分析复用编码，每次调用模型
-        r1 = await review.ainvoke({"image_url": "slide.png", "prompt": "审核配色"})
-        r2 = await review.ainvoke({"image_url": "slide.png", "prompt": "审核配色"})
-        assert r1 == "审核结论-1" and r2 == "审核结论-2"
-        assert fake_model.calls == 2 and encode_calls == 1
-
-        # 3) 更换问题继续调用模型
-        r3 = await review.ainvoke({"image_url": "slide.png", "prompt": "识别公式"})
-        assert r3 == "审核结论-3"
-        assert fake_model.calls == 3 and encode_calls == 1
-
-        # 4) 修改图片内容后重新读取编码
-        img.write_bytes(raw + b"\x00")
-        r4 = await review.ainvoke({"image_url": "slide.png", "prompt": "审核配色"})
-        assert r4 == "审核结论-4"
-        assert fake_model.calls == 4 and encode_calls == 2
-    finally:
-        state.encoded.clear()
-        TURN_ATTACHMENT_STATE.reset(token)
-        assert not state.encoded
 
 
 async def test_pure_text_turn_skips_image_encoding_and_vision_calls(
@@ -311,7 +232,7 @@ async def test_analysis_groups_isolated_and_unified_image_doc_lifecycle(
     from sqlmodel import select
     from sqlmodel.ext.asyncio.session import AsyncSession
     from app.agent.roles.tutor import TutorAgent
-    from app.models import AttachmentAnalysis, AttachmentAnalysisItem, Conversation, Message, RunEvent
+    from app.models import AgentRun, AttachmentAnalysis, AttachmentAnalysisItem, Conversation, Message
     from app.services import attachments as attachments_service
     from tests.conftest import make_test_client, run_to_end
     from tests.test_chat_api_sse import login
@@ -618,13 +539,13 @@ async def test_analysis_groups_isolated_and_unified_image_doc_lifecycle(
             # 零 Base64 落库检查（覆盖全部核心表）
             conv_row = await session.get(Conversation, conv)
             rows_all = (await session.exec(select(Message).where(Message.conversation_id == conv))).all()
-            events_all = (await session.exec(select(RunEvent))).all()
+            runs_all = (await session.exec(select(AgentRun))).all()
             analyses_all = (await session.exec(select(AttachmentAnalysis))).all()
             dumped = json.dumps(
                 [
                     conv_row.model_dump(mode="json") if conv_row else {},
                     *[m.model_dump(mode="json") for m in rows_all],
-                    *[e.model_dump(mode="json") for e in events_all],
+                    *[r.model_dump(mode="json") for r in runs_all],
                     *[a.model_dump(mode="json") for a in analyses_all],
                 ],
                 ensure_ascii=False,
@@ -897,279 +818,6 @@ async def test_long_conversation_sql_avoids_full_message_scan_and_unrequested_an
         event.remove(test_engine.sync_engine, "before_cursor_execute", capture_sql)
 
 
-async def test_joint_analysis_complete_sources_and_independent_group_results(
-    test_engine: Any, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """回归 4 & 5：联合分析禁止缩小来源集合，多组独立分析必须各自带结果且 Worker 归属自身回执。"""
-    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-    from langchain_core.messages import AIMessageChunk
-    from langchain_core.outputs import ChatGenerationChunk
-    from sqlmodel import select
-    from sqlmodel.ext.asyncio.session import AsyncSession
-    from app.agent.runtime.contracts import AttachmentAnalysisDraft
-    from app.agent.roles.tutor import TutorAgent
-    from app.models import Message
-    from app.services import attachments as attachments_service
-    from tests.conftest import make_test_client, run_to_end
-    from tests.test_chat_api_sse import login
-
-    tutor_queue: list[AIMessage] = []
-    worker_queue: list[AIMessage] = []
-
-    class DualRoleModel(GenericFakeChatModel):
-        """按系统提示词区分 Tutor 与 Worker 返回确定脚本。"""
-
-        def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
-            return self
-
-        async def _astream(self, messages: list[Any], stop: Any = None, **kwargs: Any) -> Any:
-            sys_text = str(messages[0].content) if messages else ""
-            reply = worker_queue.pop(0) if "你是任务执行智能体" in sys_text else tutor_queue.pop(0)
-            yield ChatGenerationChunk(
-                message=AIMessageChunk(
-                    content=reply.content,
-                    tool_call_chunks=[
-                        {"name": tc["name"], "args": json.dumps(tc["args"]), "id": tc["id"], "index": i}
-                        for i, tc in enumerate(reply.tool_calls)
-                    ] if reply.tool_calls else [],
-                ),
-                generation_info={"finish_reason": "tool_calls" if reply.tool_calls else "stop"},
-            )
-
-    cfg = replace(
-        settings,
-        chat_workspace_dir=temp_roots[0],
-        memory_dir=temp_roots[1],
-        agent=replace(settings.agent, llm=replace(settings.agent.llm, image_inputs=True)),
-    )
-    monkeypatch.setattr("app.agent.roles.tutor.build_chat_model", lambda _cfg: DualRoleModel(messages=iter([])))
-    agent = TutorAgent(cfg=cfg)
-
-    async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
-        headers = await login(client)
-        user_id = (await client.get("/api/v1/profile", headers=headers)).json()["data"]["id"]
-        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
-
-        async def upload(name: str, raw: bytes) -> dict[str, Any]:
-            resp = await client.post(
-                "/api/v1/attachments",
-                headers=headers,
-                data={"conversation_id": conv, "sha256": hashlib.sha256(raw).hexdigest()},
-                files={"file": (name, raw)},
-            )
-            assert resp.status_code == 200
-            return resp.json()["data"]
-
-        img_a = await upload("a.png", _make_png_bytes((200, 10, 10)))
-        img_b = await upload("b.png", _make_png_bytes((10, 200, 10)))
-        img_c = await upload("c.png", _make_png_bytes((10, 10, 200)))
-
-        # Turn 1：先发送 A、B、C（纯回复无分析标注），让三张图均进入会话已发送边界。
-        tutor_queue.append(AIMessage(content="已收到三张图片。"))
-        await run_to_end(client, f"/api/v1/conversations/{conv}/runs", headers=headers, json={
-            "action": "send",
-            "content": [
-                {"type": "text", "text": "先存三张图"},
-                {"type": "image", "attachment_id": img_a["id"]},
-                {"type": "image", "attachment_id": img_b["id"]},
-                {"type": "image", "attachment_id": img_c["id"]},
-            ],
-        })
-
-        # Turn 2（回归 4）：只读 A，却声明比较 [A, B] -> 整组拒绝，不得缩集合存到 A 名下。
-        tutor_queue.append(AIMessage(content=(
-            "A 与 B 比较结果：A 更清晰。\n"
-            f"<attachment_analyses>[{{\"attachment_ids\":[\"{img_a['id']}\",\"{img_b['id']}\"],\"focus\":\"仅读A宣称比AB\",\"result\":\"不该落库\"}}]</attachment_analyses>"
-        )))
-        await run_to_end(client, f"/api/v1/conversations/{conv}/runs", headers=headers, json={
-            "action": "send",
-            "content": [{"type": "text", "text": "对比 A 和 B"}, {"type": "image", "attachment_id": img_a["id"]}],
-        })
-
-        # Turn 3（回归 4）：完整读取 A 和 B -> 联合分析完整落库（scope=multi，关联 A、B）。
-        tutor_queue.append(AIMessage(content=(
-            "完整对比结果：A 偏红，B 偏绿。\n"
-            f"<attachment_analyses>[{{\"attachment_ids\":[\"{img_a['id']}\",\"{img_b['id']}\"],\"focus\":\"完整对比AB\"}}]</attachment_analyses>"
-        )))
-        await run_to_end(client, f"/api/v1/conversations/{conv}/runs", headers=headers, json={
-            "action": "send",
-            "content": [
-                {"type": "text", "text": "完整对比 A 和 B"},
-                {"type": "image", "attachment_id": img_a["id"]},
-                {"type": "image", "attachment_id": img_b["id"]},
-            ],
-        })
-
-        # Turn 4（回归 4）：只读 A 和 C（未读 B），声明一组无效 [A, B] 与另一组有效 [C] -> 无效组拒存、C 正常存。
-        tutor_queue.append(AIMessage(content=(
-            "处理了两组。\n"
-            "<attachment_analyses>["
-            f"{{\"attachment_ids\":[\"{img_a['id']}\",\"{img_b['id']}\"],\"focus\":\"无效对比\",\"result\":\"绝不入库\"}},"
-            f"{{\"attachment_ids\":[\"{img_c['id']}\"],\"focus\":\"C有效分析\",\"result\":\"C独立有效结论\"}}"
-            "]</attachment_analyses>"
-        )))
-        await run_to_end(client, f"/api/v1/conversations/{conv}/runs", headers=headers, json={
-            "action": "send",
-            "content": [
-                {"type": "text", "text": "分析 A 和 C"},
-                {"type": "image", "attachment_id": img_a["id"]},
-                {"type": "image", "attachment_id": img_c["id"]},
-            ],
-        })
-
-        # Turn 5（回归 5）：多组均带独立 result -> 查询 A 只得 A 结论，查询 B 只得 B 结论。
-        tutor_queue.append(AIMessage(content=(
-            "汇总：A 是柱状图，B 是折线图。\n"
-            "<attachment_analyses>["
-            f"{{\"attachment_ids\":[\"{img_a['id']}\"],\"focus\":\"独立看A\",\"result\":\"仅属于A的结论\"}},"
-            f"{{\"attachment_ids\":[\"{img_b['id']}\"],\"focus\":\"独立看B\",\"result\":\"仅属于B的结论\"}}"
-            "]</attachment_analyses>"
-        )))
-        await run_to_end(client, f"/api/v1/conversations/{conv}/runs", headers=headers, json={
-            "action": "send",
-            "content": [
-                {"type": "text", "text": "分别总结 A 和 B"},
-                {"type": "image", "attachment_id": img_a["id"]},
-                {"type": "image", "attachment_id": img_b["id"]},
-            ],
-        })
-
-        # Turn 6（回归 5）：多组仅一组缺 result（A 缺 result，B 带 result）-> A 丢弃、B 保留。
-        tutor_queue.append(AIMessage(content=(
-            "本轮混合正文：包含 A 杂项与 B 杂项。\n"
-            "<attachment_analyses>["
-            f"{{\"attachment_ids\":[\"{img_a['id']}\"],\"focus\":\"缺结果A\"}},"
-            f"{{\"attachment_ids\":[\"{img_b['id']}\"],\"focus\":\"有结果B\",\"result\":\"B第二轮独立结果\"}}"
-            "]</attachment_analyses>"
-        )))
-        await run_to_end(client, f"/api/v1/conversations/{conv}/runs", headers=headers, json={
-            "action": "send",
-            "content": [
-                {"type": "text", "text": "再分别看 A 和 B"},
-                {"type": "image", "attachment_id": img_a["id"]},
-                {"type": "image", "attachment_id": img_b["id"]},
-            ],
-        })
-
-        # Turn 7（回归 5）：一组缺 result（A），另一组无效（未读 B）-> 不得因另一组被丢弃而把 A 升级为引用全文。
-        tutor_queue.append(AIMessage(content=(
-            "不应被 A 继承的混合全文。\n"
-            "<attachment_analyses>["
-            f"{{\"attachment_ids\":[\"{img_a['id']}\"],\"focus\":\"不应升级A\"}},"
-            f"{{\"attachment_ids\":[\"{img_b['id']}\"],\"focus\":\"未读B\",\"result\":\"无效\"}}"
-            "]</attachment_analyses>"
-        )))
-        await run_to_end(client, f"/api/v1/conversations/{conv}/runs", headers=headers, json={
-            "action": "send",
-            "content": [{"type": "text", "text": "仅看 A"}, {"type": "image", "attachment_id": img_a["id"]}],
-        })
-
-        # Turn 8（回归 5）：Worker 独立结论（单组归属 Worker 回执，多组缺 result 丢弃）且用户可见消息不含标注。
-        tutor_queue.extend([
-            AIMessage(content="", tool_calls=[{
-                "id": "w-single", "name": "task",
-                "args": {"subagent_type": "worker", "description": f"读取 /attachments/{img_c['id']}.png 并给出独立结论"},
-            }]),
-            AIMessage(content="", tool_calls=[{
-                "id": "w-multi", "name": "task",
-                "args": {"subagent_type": "worker", "description": f"分别读取 /attachments/{img_a['id']}.png 和 /attachments/{img_b['id']}.png"},
-            }]),
-            AIMessage(content="Tutor 最终总结：已整合 Worker 结果。"),
-        ])
-        worker_queue.extend([
-            # Worker 1：单组省略 result -> 保存 Worker 自身回执（而非 Tutor 最终总结）
-            AIMessage(content="", tool_calls=[{
-                "id": "rf-c", "name": "read_file", "args": {"file_path": f"/attachments/{img_c['id']}.png"},
-            }]),
-            AIMessage(content=(
-                "Worker对C的独立回执正文\n"
-                f"<attachment_analyses>[{{\"attachment_ids\":[\"{img_c['id']}\"],\"focus\":\"Worker单组C\"}}]</attachment_analyses>"
-            )),
-            # Worker 2：多组中 A 有 result、B 缺 result -> 仅保存 Worker-A，B 丢弃
-            AIMessage(content="", tool_calls=[
-                {"id": "rf-a", "name": "read_file", "args": {"file_path": f"/attachments/{img_a['id']}.png"}},
-                {"id": "rf-b", "name": "read_file", "args": {"file_path": f"/attachments/{img_b['id']}.png"}},
-            ]),
-            AIMessage(content=(
-                "Worker 多组汇总正文\n"
-                "<attachment_analyses>["
-                f"{{\"attachment_ids\":[\"{img_a['id']}\"],\"focus\":\"Worker多组A\",\"result\":\"Worker-A独立结论\"}},"
-                f"{{\"attachment_ids\":[\"{img_b['id']}\"],\"focus\":\"Worker多组缺结果B\"}}"
-                "]</attachment_analyses>"
-            )),
-        ])
-        await run_to_end(client, f"/api/v1/conversations/{conv}/runs", headers=headers, json={
-            "action": "send",
-            "content": [{"type": "text", "text": "委派 Worker 检查附件"}],
-        })
-
-        # 确认展示消息不含任何 <attachment_analyses> 内部标注
-        ui_msgs = (await client.get(f"/api/v1/conversations/{conv}/messages", headers=headers)).json()["data"]
-        assert all("<attachment_analyses>" not in json.dumps(m["content"], ensure_ascii=False) for m in ui_msgs)
-
-        async with AsyncSession(test_engine, expire_on_commit=False) as session:
-            all_msgs = (await session.exec(select(Message).where(Message.conversation_id == conv).order_by(Message.id))).all()
-            boundary = (all_msgs[-1].id or 0) + 100
-            qa = (await attachments_service.query_conversation_attachments(
-                session, user_id=user_id, conversation_id=conv, max_user_message_id=boundary,
-                attachment_id=img_a["id"], include_analyses=True, analyses_limit=20,
-            )).items[0].analyses
-            qb = (await attachments_service.query_conversation_attachments(
-                session, user_id=user_id, conversation_id=conv, max_user_message_id=boundary,
-                attachment_id=img_b["id"], include_analyses=True, analyses_limit=20,
-            )).items[0].analyses
-            qc = (await attachments_service.query_conversation_attachments(
-                session, user_id=user_id, conversation_id=conv, max_user_message_id=boundary,
-                attachment_id=img_c["id"], include_analyses=True, analyses_limit=20,
-            )).items[0].analyses
-
-            # A 应仅有 3 条有效记录：Turn 3 完整 (A, B)、Turn 5 独立 A、Turn 8 Worker-A
-            assert [(r.scope, r.related_attachment_ids, r.agent, r.result) for r in qa] == [
-                ("multi", (img_a["id"], img_b["id"]), "tutor", "完整对比结果：A 偏红，B 偏绿。"),
-                ("single", (img_a["id"],), "tutor", "仅属于A的结论"),
-                ("single", (img_a["id"],), "worker", "Worker-A独立结论"),
-            ]
-            # B 应仅有 3 条有效记录：Turn 3 完整 (A, B)、Turn 5 独立 B、Turn 6 有结果 B（Turn 8 Worker 缺结果 B 被拒）
-            assert [(r.scope, r.related_attachment_ids, r.agent, r.result) for r in qb] == [
-                ("multi", (img_a["id"], img_b["id"]), "tutor", "完整对比结果：A 偏红，B 偏绿。"),
-                ("single", (img_b["id"],), "tutor", "仅属于B的结论"),
-                ("single", (img_b["id"],), "tutor", "B第二轮独立结果"),
-            ]
-            # C 应有 2 条有效记录：Turn 4 独立 C、Turn 8 Worker 单组回执（非 Tutor 正文）
-            assert [(r.scope, r.related_attachment_ids, r.agent, r.result) for r in qc] == [
-                ("single", (img_c["id"],), "tutor", "C独立有效结论"),
-                ("single", (img_c["id"],), "worker", "Worker对C的独立回执正文"),
-            ]
-
-            # Service 持久化边界直接验证：联合草稿含非法附件时拒绝整组，绝不缩集合存单附件。
-            saved_direct = await attachments_service.save_attachment_analyses(
-                session,
-                conversation_id=conv,
-                user_message_id=all_msgs[-2].id or 0,
-                assistant_message_id=all_msgs[-1].id or 0,
-                run_id="direct-boundary-check",
-                drafts=(
-                    AttachmentAnalysisDraft(
-                        attachment_ids=(img_a["id"], "not-in-conv"),
-                        source="model",
-                        agent="tutor",
-                        scope="multi",
-                        prompt="非法联合",
-                        result_text="不应保存",
-                    ),
-                    AttachmentAnalysisDraft(
-                        attachment_ids=(img_c["id"],),
-                        source="model",
-                        agent="tutor",
-                        scope="single",
-                        prompt="合法单组",
-                        result_text="允许保存",
-                    ),
-                ),
-                allowed_attachment_ids=frozenset({img_a["id"], img_c["id"]}),
-            )
-            assert len(saved_direct) == 1
-            assert saved_direct[0].scope == "single" and saved_direct[0].result_text == "允许保存"
 
 
 async def test_unavailable_documents_not_marked_read_until_tool_evidence(

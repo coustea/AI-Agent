@@ -30,3 +30,6 @@ docs
 knowledge_base/corpus/
 knowledge_base/index/
 knowledge_base/manifest.json
+
+# Generated eval report
+scripts/eval_report.json

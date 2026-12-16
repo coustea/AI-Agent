@@ -7,8 +7,10 @@ import json
 import logging
 import re
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from langchain_core.tools import BaseTool
@@ -18,6 +20,20 @@ from loguru import logger
 from app.core.config import LoggingSettings, settings
 from app.core.logger import error_reason, redact_log, setup_logger
 from app.main import create_app
+
+
+def _make_test_app(tmp_path: Path) -> Any:
+    """使用临时目录和无状态 Agent 替身装配测试 FastAPI 应用。"""
+    agent = _DisabledAgent()
+    cfg = replace(
+        settings,
+        chat_workspace_dir=tmp_path / "chat",
+        memory_dir=tmp_path / "memory",
+        personal_kb_dir=tmp_path / "knowledge",
+    )
+    agent.cfg = cfg
+    with patch("app.main.settings", cfg), patch("app.main.TutorAgent", return_value=agent):
+        return create_app()
 
 
 @pytest.fixture(autouse=True)
@@ -78,12 +94,7 @@ async def test_unhandled_exception_logged_without_leaking_details(tmp_path: Path
     cfg = LoggingSettings(level="INFO", rotation="00:00", retention="7 days")
     log_file = setup_logger(tmp_path, cfg, enqueue=False)
 
-    application = create_app(
-        agent=_DisabledAgent(),  # type: ignore[arg-type]
-        workspace_root=tmp_path / "chat",
-        memory_root=tmp_path / "memory",
-        init_database=False,
-    )
+    application = _make_test_app(tmp_path)
 
     @application.get("/boom-test")
     async def _boom() -> dict[str, Any]:
@@ -119,6 +130,31 @@ def test_error_reason_keeps_causes_and_empty_messages(grouped: bool) -> None:
     assert "password=private" in reason
     if grouped:
         assert "TimeoutError: 底层未提供详细消息" in reason
+
+
+def test_error_reason_unwraps_httpcore_args_and_request_url() -> None:
+    """连接失败无 response 时保留 request.url，并解包 httpcore2 抹掉 __cause__ 后留在 args[0] 的根因。"""
+    import anyio
+    import httpcore2
+    import httpx2
+    import openai
+
+    request = httpx2.Request("POST", "https://integrate.api.nvidia.com/v1/chat/completions")
+    try:
+        try:
+            # 模拟 httpcore2 连接池 `raise exc from None` 后仅在 args[0] 保留 EndOfStream。
+            pool_err = httpcore2.ConnectError(anyio.EndOfStream())
+            raise pool_err from None
+        except httpcore2.ConnectError as core_err:
+            try:
+                raise httpx2.ConnectError(str(core_err)) from core_err
+            except httpx2.ConnectError as httpx_err:
+                raise openai.APIConnectionError(request=request) from httpx_err
+    except openai.APIConnectionError as exc:
+        reason = error_reason(exc)
+
+    assert "url=https://integrate.api.nvidia.com/v1/chat/completions" in reason
+    assert "EndOfStream" in reason
 
 
 def test_agent_layout_and_full_traceback(
@@ -178,6 +214,7 @@ async def test_concurrent_trace_logs_keep_session_identity(
     from langchain.agents.middleware.types import ToolCallRequest
     from langchain_core.messages import ToolMessage
 
+    from app.agent.harness import metrics as metrics_module
     from app.agent.harness.middleware import trace as module
     from app.agent.runtime.contracts import ChatPrincipal
 
@@ -186,7 +223,7 @@ async def test_concurrent_trace_logs_keep_session_identity(
     )
     frames: list[dict[str, Any]] = []
     records: list[dict[str, Any]] = []
-    monkeypatch.setattr(module, "get_stream_writer", lambda: frames.append)
+    monkeypatch.setattr(metrics_module, "get_stream_writer", lambda: frames.append)
     monkeypatch.setattr(module, "get_config", lambda: {"metadata": {}})
 
     def capture(message: Any) -> None:
@@ -246,10 +283,10 @@ async def test_concurrent_trace_logs_keep_session_identity(
             if record["extra"]["conversation_id"] == conv
             and record["extra"]["action"].startswith("完成")
         )
-        assert terminal.startswith("execute 完成，耗时")
+        assert terminal.startswith("execute 完成 ")
         assert f"echo {conv} password=[redacted]" in start_record
         assert "argument_keys=" not in start_record and "output_chars=" not in terminal
-        assert end["result"] in terminal and module.duration(end["elapsed_ms"]).replace(" ", "") in terminal
+        assert end["result"] in terminal and module.duration(end["elapsed_ms"]) in terminal
         assert ("c2" if conv == "c1" else "c1") not in terminal
 
 
@@ -269,15 +306,16 @@ async def test_tool_console_layout_and_file_identity(
     from langchain.agents.middleware.types import ToolCallRequest
     from langchain_core.messages import ToolMessage
 
+    from app.agent.harness import metrics as metrics_module
     from app.agent.harness.middleware import trace as module
     from app.agent.runtime.contracts import ChatPrincipal
 
     path = setup_logger(tmp_path, settings.logging, enqueue=False)
     frames: list[dict[str, Any]] = []
     clock = [1.0]
-    monkeypatch.setattr(module, "get_stream_writer", lambda: frames.append)
+    monkeypatch.setattr(metrics_module, "get_stream_writer", lambda: frames.append)
     monkeypatch.setattr(module, "get_config", lambda: {"metadata": {"lc_subagent_tool_call_id": "parent-full"}})
-    monkeypatch.setattr(module.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
     trace = module.ToolTraceMiddleware(
         "tutor", principal=ChatPrincipal("user-full", "conv-full", tmp_path, tmp_path),
     )
@@ -301,18 +339,17 @@ async def test_tool_console_layout_and_file_identity(
     short_call = call_id.removeprefix("call_")[:8]
     prefix = f"[40745fb2][tutor][{short_call}]"
     assert re.match(r"\d{2}:\d{2}:\d{2} INFO ", lines[0])
-    assert f"{prefix} {name} 开始 args=" in lines[0]
+    assert f"{prefix} {name} 开始 · args=" in lines[0]
     assert json.loads(lines[0].split("args=", 1)[1]) == args
-    assert f"{prefix} {name} {'失败' if failed else '完成'}，耗时10ms" in lines[1]
+    assert f"{prefix} {name} {'失败' if failed else '完成'} 10 ms · " in lines[1]
     assert "args=" not in lines[1]
     if failed:
         assert " WARN " in lines[1] and "exit_code=1" in lines[1]
-        assert "原因：检查失败 password=[redacted]" in lines[2]
-    assert "password=private" not in terminal
-    if failed:
+        assert "检查失败 password=[redacted]" in lines[1]
         assert "成功正文不进入日志" not in terminal
     else:
-        assert "结果：成功正文不进入日志" in terminal
+        assert "成功正文不进入日志" in lines[1]
+    assert "password=private" not in terminal
     assert "user_id=" not in terminal and "output_chars=" not in terminal
     file_text = path.read_text()
     assert "run_id=40745fb2-full" in file_text and f"call_id={call_id}" in file_text
@@ -381,12 +418,13 @@ async def test_trace_keeps_long_failure_and_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """单次调用日志完整保留长错误尾部、调用 ID 和源码堆栈，进度文案仍有界。"""
+    from app.agent.harness import metrics as metrics_module
     from app.agent.harness.middleware import trace as module
     from app.agent.runtime.contracts import ChatPrincipal
 
     path = setup_logger(tmp_path, settings.logging, enqueue=False)
     frames: list[dict[str, Any]] = []
-    monkeypatch.setattr(module, "get_stream_writer", lambda: frames.append)
+    monkeypatch.setattr(metrics_module, "get_stream_writer", lambda: frames.append)
     monkeypatch.setattr(module, "get_config", lambda: {"metadata": {}})
     emitter = module._TraceEmitter(
         "worker", principal=ChatPrincipal("full-user-id", "full-conversation-id", tmp_path, tmp_path),
@@ -414,8 +452,7 @@ async def test_http_failure_identity_validation_and_concurrency(tmp_path: Path) 
     from fastapi import Body
 
     path = setup_logger(tmp_path, settings.logging, enqueue=False)
-    application = create_app(agent=_DisabledAgent(), workspace_root=tmp_path / "work",
-                             memory_root=tmp_path / "memory", init_database=False)
+    application = _make_test_app(tmp_path)
 
     @application.post("/check/{tag}")
     async def check(tag: str, value: int = Body()) -> dict[str, Any]:
@@ -445,7 +482,7 @@ async def test_background_run_inherits_log_identity(
     """实际后台任务的附件与线程日志继承启动请求、会话和运行标识。"""
     import asyncio
 
-    from app.agent import service as module
+    from app.services import runs as module
 
     from tests.conftest import make_test_client
     from tests.test_chat_api_sse import ScriptAgent, login
@@ -531,8 +568,7 @@ async def test_real_http_logs_once_and_keeps_stream_status(tmp_path: Path) -> No
     from collections.abc import AsyncIterator
 
     path = setup_logger(tmp_path, settings.logging, enqueue=False)
-    application = create_app(agent=_DisabledAgent(), workspace_root=tmp_path / "work",
-                             memory_root=tmp_path / "memory", init_database=False)
+    application = _make_test_app(tmp_path)
 
     @application.get("/audit-handled")
     async def handled() -> None:
@@ -566,9 +602,9 @@ async def test_real_http_logs_once_and_keeps_stream_status(tmp_path: Path) -> No
                 await asyncio.sleep(.01)
         async with AsyncClient(base_url=f"http://127.0.0.1:{sock.getsockname()[1]}") as client:
             invalid = await client.get("/audit-handled")
-            boom_response = await client.get("/audit-boom", headers={"Origin": "http://frontend.test"})
+            boom_response = await client.get("/audit-boom", headers={"Origin": "http://localhost:5173"})
             assert invalid.status_code == 400 and boom_response.status_code == 500
-            assert boom_response.headers["access-control-expose-headers"] == "X-Request-ID"
+            assert "X-Request-ID" in boom_response.headers["access-control-expose-headers"]
             try:
                 async with client.stream("GET", "/audit-stream") as response:
                     assert response.status_code == 200
@@ -639,11 +675,10 @@ async def test_vision_usage_shares_call_id_with_lifecycle(
     from langchain_core.messages import AIMessage
     from app.core.logger import CURRENT_CALL_ID
 
-    path = setup_logger(tmp_path, settings.logging)
-    vision_cfg = replace(settings.agent.vision, max_retries=0)
-    monkeypatch.setattr("app.agent.tools.vision.settings", replace(
-        settings, agent=replace(settings.agent, vision=vision_cfg),
-    ))
+    path = setup_logger(
+        tmp_path, LoggingSettings(level="DEBUG", rotation="00:00", retention="7 days"), enqueue=False,
+    )
+    monkeypatch.setattr("app.agent.tools.vision.settings", settings)
     model = FakeMessagesListChatModel(
         responses=[AIMessage(content="private vision result", usage_metadata={"input_tokens": 4, "output_tokens": 2, "total_tokens": 6})],
     )
@@ -662,6 +697,8 @@ async def test_vision_usage_shares_call_id_with_lifecycle(
     assert len(call_ids) == 1
     assert all("parent_call_id=parent-tool" in line for line in lines)
     assert "private" not in path.read_text()
+
+
 
 
 def test_configuration_failure_uses_redacted_bootstrap_log() -> None:

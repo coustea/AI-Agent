@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 import fitz
-from langchain_core.messages import BaseMessage, AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from loguru import logger
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -31,7 +31,7 @@ from app.services import chat as chat_service
 from app.services.runs import ConversationBusyError, RunService
 from app.agent.runtime.backend import build_backend
 from app.core.config import settings
-from app.models import AgentRun, Conversation, Message, RunEvent
+from app.models import AgentRun, Conversation, Message
 from tests.conftest import make_test_client, run_to_end
 
 
@@ -58,7 +58,7 @@ class ScriptAgent:
         find_attachments: Any = None,
         resolve_attachment: Any = None,
         search_personal_knowledge: Any = None,
-        checkpoint_interval: float | None = 0.0,
+        enable_checkpoint: bool = True,
     ) -> AsyncIterator[AgentOutput]:
         """生成真实工具轨迹和完整回答，失败前保留已执行文件副作用。"""
         from app.agent.harness.context.messages import build_snapshot
@@ -163,22 +163,24 @@ async def test_conversation_list_validates_limit_at_route(
 async def test_tool_history_reads_events_for_linked_answer(
     db_session: AsyncSession, temp_roots: tuple[Path, Path],
 ) -> None:
-    """历史以运行外键关联有序事件，不依赖隐藏消息邻接关系。"""
+    """历史直接从关联运行的 timeline JSON 读取有序事件，无需额外事件表查询。"""
     conv = await repo.create_conversation(db_session, "u")
     answer = Message(conversation_id=conv.id, role="assistant", content=[{"type": "text", "text": "结束"}])
     db_session.add(answer)
     await db_session.flush()
-    run = AgentRun(user_id="u", conversation_id=conv.id, assistant_message_id=answer.id, status="completed")
-    db_session.add(run)
-    await db_session.flush()
     event = {"type": "progress", "phase": "tool", "agent": "worker", "parent_call_id": "p1",
              "name": "read_file", "call_id": "shared", "state": "completed", "result": "结果"}
-    db_session.add_all([
-        RunEvent(run_id=run.id, name="message", data={"text": "结束", "call_id": "m1"}),
-        RunEvent(run_id=run.id, name="progress", data=event),
-        RunEvent(run_id=run.id, name="thinking", data={"text": "不回放思考"}),
-        RunEvent(run_id=run.id, name="progress", data={"phase": "prepare"}),
-    ])
+    run = AgentRun(
+        user_id="u",
+        conversation_id=conv.id,
+        assistant_message_id=answer.id,
+        status="completed",
+        timeline=[
+            {"name": "message", "data": {"text": "结束", "call_id": "m1"}},
+            {"name": "progress", "data": event},
+        ],
+    )
+    db_session.add(run)
     await db_session.flush()
     rows = await chat_service.list_messages(db_session, conv.id, "u")
     assert rows[0].run_id == run.id
@@ -257,7 +259,7 @@ async def test_video_and_document_live_outputs_and_download(test_engine: Any, te
             find_attachments: Any = None,
             resolve_attachment: Any = None,
             search_personal_knowledge: Any = None,
-            checkpoint_interval: float | None = 0.0,
+            enable_checkpoint: bool = True,
         ) -> AsyncIterator[AgentOutput]:
             """生成实际可解析文件，经过同一个显式发布工具后再完成回答。"""
             from app.agent.harness.context.messages import build_snapshot
@@ -425,7 +427,7 @@ async def test_profile_sync_failure_does_not_reclassify_committed_answer(
             find_attachments: Any = None,
             resolve_attachment: Any = None,
             search_personal_knowledge: Any = None,
-            checkpoint_interval: float | None = 0.0,
+            enable_checkpoint: bool = True,
         ) -> AsyncIterator[AgentOutput]:
             """更新文件后执行原有脚本响应。"""
             (principal.memory_dir / "AGENTS.md").write_text("修改后的记忆")
@@ -435,7 +437,7 @@ async def test_profile_sync_failure_does_not_reclassify_committed_answer(
                 enable_thinking=enable_thinking,
                 find_attachments=find_attachments,
                 resolve_attachment=resolve_attachment,
-                checkpoint_interval=checkpoint_interval,
+                enable_checkpoint=enable_checkpoint,
             ):
                 yield event
 
@@ -517,7 +519,7 @@ async def test_preparation_failure_keeps_existing_context_metrics(
         user_id="u",
         conversation_id=conv.id,
         user_message_id=question.id,
-        regenerate=False,
+        action="send",
         outcome=outcome,
         run_id=run.id,
     )

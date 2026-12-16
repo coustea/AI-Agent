@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,6 @@ from langchain_core.exceptions import ModelRateLimitError
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import ToolException
 
-from app.agent.roles.tutor import TutorAgent
 from app.services import inputs as pipeline
 from app.storage import files as storage
 from app.agent.tools.vision import get_vision_client
@@ -86,7 +86,7 @@ def fake_vision(monkeypatch: pytest.MonkeyPatch) -> type[FakeVisionClient]:
 
     FakeVisionClient.calls = 0
     FakeVisionClient.failures = 0
-    monkeypatch.setattr("app.agent.tools.vision.ChatOpenAI", FakeVisionClient)
+    monkeypatch.setattr("app.agent.runtime.model.ReasoningChatOpenAI", FakeVisionClient)
     return FakeVisionClient
 
 
@@ -110,19 +110,24 @@ def test_review_registration_binds_workspace_without_loading_client(
     assert get_vision_client.cache_info().currsize == 0
 
 
-async def test_vision_retry_budget_is_given_to_sdk_and_failure_is_tool_error(
+async def test_vision_retry_budget_comes_from_llm_and_failure_is_tool_error(
     review: BaseTool,
     fake_vision: type[FakeVisionClient], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """全局重试次数交给 SDK，工具不叠加重试并以工具错误报告失败。"""
-    vision_cfg = replace(settings.agent.vision, max_retries=2)
-    cfg = replace(settings, agent=replace(settings.agent, vision=vision_cfg))
+    """视觉重试次数只读取 llm.max_retries，工具不叠加重试并以工具错误报告失败。"""
+    cfg = replace(
+        settings,
+        agent=replace(
+            settings.agent,
+            llm=replace(settings.agent.llm, max_retries=2),
+        ),
+    )
     monkeypatch.setattr("app.agent.tools.vision.settings", cfg)
     fake_vision.failures = 99
     with pytest.raises(ToolException, match="视觉模型暂时不可用") as raised:
         await review.ainvoke({"image_url": "https://example.test/image.png", "prompt": "检查版式"})
     assert fake_vision.calls == 1
-    assert fake_vision.options["max_retries"] == 2
+    assert fake_vision.options["retry_limit"] == 2
     assert isinstance(raised.value.__cause__, ModelRateLimitError)
 
 
@@ -133,7 +138,7 @@ async def test_vision_concurrency_is_bounded(
     concurrency: int,
 ) -> None:
     """附件准备不调用视觉模型，并发图片分析遵守配置的闸门。"""
-    vision_cfg = replace(settings.agent.vision, max_concurrency=concurrency, max_retries=0)
+    vision_cfg = replace(settings.agent.vision, max_concurrency=concurrency)
     cfg = replace(settings, agent=replace(
         settings.agent, vision=vision_cfg,
     ))
@@ -158,7 +163,7 @@ async def test_vision_concurrency_is_bounded(
     path.write_bytes(b"image")
     attachment = Attachment(
         conversation_id="c", filename="image.png", ext=".png",
-        kind=storage.KIND_IMAGE, mime="image/png", sha256="test",
+        kind=storage.KIND_IMAGE, mime="image/png", sha256=hashlib.sha256(b"image").hexdigest(),
         stored="attachments/image.png",
     )
     prepared, *_ = await asyncio.gather(
@@ -171,7 +176,8 @@ async def test_vision_concurrency_is_bounded(
             for i in range(6)
         ],
     )
-    assert prepared.content[0]["type"] == "image" and fake_vision.calls == 6
+    image_blocks = [block for block in prepared.content if isinstance(block, dict) and block.get("type") == "image"]
+    assert image_blocks and image_blocks[0].get("deepagents_blob") and fake_vision.calls == 6
     assert peak == concurrency
 
 

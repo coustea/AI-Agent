@@ -29,13 +29,11 @@ class KnowledgeCollectionResp(BaseModel):
 
 
 class KnowledgeOverviewResp(BaseModel):
-    """个人知识库列表及容量配额概览 DTO。"""
+    """个人知识库列表与文档统计概览 DTO。"""
 
     collections: list[KnowledgeCollectionResp]
     total_docs: int
     total_bytes: int
-    max_docs: int
-    max_bytes: int
 
 
 class KnowledgeDocumentResp(BaseModel):

@@ -11,13 +11,13 @@ import numpy as np
 import pytest
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from app.agent.roles.tutor import TutorAgent
 from app.core.config import EmbeddingSettings, settings
-from app.storage.knowledge import (
-    extract_knowledge_chunks,
+from app.storage.documents import extract_knowledge_chunks
+from app.storage.personal_kb import (
     search_personal_knowledge_index,
     upsert_personal_document,
 )
@@ -82,15 +82,14 @@ def test_personal_knowledge_hybrid_rrf_recalls_semantic_match(tmp_path: Path) ->
 
 
 @pytest.mark.usefixtures("test_engine")
-async def test_personal_knowledge_api_crud_isolation_and_quota(
+async def test_personal_knowledge_api_crud_and_isolation(
     tmp_path: Path, temp_roots: tuple[Path, Path],
 ) -> None:
-    """验证个人知识库 REST CRUD、图片拒收、文档数配额与多用户严格数据隔离。"""
+    """验证个人知识库 REST CRUD、多篇自由入库与多用户严格数据隔离。"""
     cfg = replace(
         settings,
         skills_dir=tmp_path / "skills",
         agent=replace(settings.agent, embedding=EmbeddingSettings()),
-        security=replace(settings.security, max_kb_docs_per_user=1),
     )
     cfg.skills_dir.mkdir()
     with patch("app.agent.roles.tutor.build_chat_model", return_value=None):
@@ -119,13 +118,15 @@ async def test_personal_knowledge_api_crud_isolation_and_quota(
         doc = uploaded.json()["data"]
         assert doc["status"] == "ready" and doc["chunk_count"] >= 1
 
-        # 超出单用户文档数配额（max=1）返回 429
+        # 连续上传多篇文档不受人工文档数配额拦截，且概览准确反映总数
         second = await client.post(
             f"/api/v1/knowledge-bases/{cid}/documents",
             headers=headers_a,
             files={"file": ("second.md", b"# Second\n\ncontent\n", "text/markdown")},
         )
-        assert second.status_code == 429
+        assert second.status_code == 200
+        overview = (await client.get("/api/v1/knowledge-bases", headers=headers_a)).json()["data"]
+        assert overview["total_docs"] == 2
 
         # 用户 A 检索命中；用户 B 访问集合返回 404 且检索为空
         hits_a = (await client.post(
@@ -237,3 +238,21 @@ async def test_tutor_searches_personal_kb_across_conversations(
         assert tool_done and tool_done[0]["sources"][0]["source_type"] == "personal"
         assert tool_done[0]["sources"][0]["title"] == "raft-notes.md"
         assert tool_done[0]["sources"][0]["collection_name"] == "分布式系统"
+
+
+def test_personal_kb_single_char_cjk_search(tmp_path: Path) -> None:
+    """个人知识库单字中文查询（如“锁”“树”）可正常命中且只读检索不报错。"""
+    index_path = tmp_path / "single_cjk.sqlite3"
+    chunks = extract_knowledge_chunks("# 并发基础\n\n互斥锁与红黑树是高频基础概念。\n")
+    upsert_personal_document(
+        index_path,
+        collection_id="c1",
+        collection_name="并发笔记",
+        document_id="d1",
+        filename="notes.md",
+        chunks=chunks,
+    )
+    hits_lock = search_personal_knowledge_index(index_path, "锁", limit=3)
+    hits_tree = search_personal_knowledge_index(index_path, "树", limit=3)
+    assert hits_lock and "互斥锁" in hits_lock[0].body
+    assert hits_tree and "红黑树" in hits_tree[0].body

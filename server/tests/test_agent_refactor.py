@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
-
 import asyncio
 import hashlib
 import json
-import os
 import shlex
 import shutil
 import sys
@@ -15,7 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from langchain.agents.middleware import ClearToolUsesEdit
@@ -25,9 +22,8 @@ from langchain_core.messages import BaseMessage, AIMessage, HumanMessage, ToolMe
 from app.agent.roles.tutor import TutorAgent
 from app.agent.harness.context.messages import validate_messages
 from app.agent.harness.context.tokens import count_context_tokens
-from app.agent.runtime.contracts import AgentOutput, ChatPrincipal, RunCheckpoint, RunOutcome, StreamEvent
+from app.agent.runtime.contracts import AgentOutput, ChatPrincipal, RunCheckpoint, RunOutcome
 from app.agent.tools import vision as vision_tools
-from app.agent.runtime.contracts import ChatPrincipal
 from app.agent.runtime.backend import build_backend
 from app.core.config import VisionSettings, settings
 from tests.test_context_compaction import BoundModel
@@ -149,7 +145,7 @@ async def test_failure_keeps_known_usage_and_complete_tool_checkpoint(tmp_path: 
     skills.mkdir()
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
-    cfg = replace(settings, skills_dir=skills, agent=replace(settings.agent, execution=replace(settings.agent.execution, model_retries=0)))
+    cfg = replace(settings, skills_dir=skills)
     with patch("app.agent.roles.tutor.build_chat_model", return_value=Model(messages=responses())):
         agent = TutorAgent(cfg=cfg)
     outcome: RunOutcome | None = None
@@ -173,7 +169,7 @@ async def test_irreducible_current_user_is_rejected_without_truncation(tmp_path:
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
     cfg = replace(settings, skills_dir=skills, agent=replace(
         settings.agent,
-        context=replace(settings.agent.context, context_window=16000, summary_trigger_ratio=0.7, summary_target_ratio=0.3),
+        context=replace(settings.agent.context, context_window=16000, summary_trigger_ratio=0.7),
         llm=replace(settings.agent.llm, max_output_tokens=512),
     ))
     current = HumanMessage(content="不可删除的用户条件" * 10000)
@@ -279,7 +275,7 @@ async def test_failed_run_persists_known_usage_in_sse_and_message_history(
             find_attachments: Any = None,
             resolve_attachment: Any = None,
             search_personal_knowledge: Any = None,
-            checkpoint_interval: float | None = 0.0,
+            enable_checkpoint: bool = True,
         ) -> AsyncIterator[AgentOutput]:
             """保留真实 Service 持久化，只隔离模型外呼。"""
             from app.agent.harness.context.messages import build_snapshot
@@ -290,7 +286,7 @@ async def test_failed_run_persists_known_usage_in_sse_and_message_history(
                     enable_thinking=enable_thinking,
                     find_attachments=find_attachments,
                     resolve_attachment=resolve_attachment,
-                    checkpoint_interval=checkpoint_interval,
+                    enable_checkpoint=enable_checkpoint,
                 ):
                     if isinstance(item, RunOutcome):
                         yield replace(
@@ -373,16 +369,18 @@ async def test_summary_usage_is_counted_with_main_usage(tmp_path: Path) -> None:
 async def test_service_saves_completed_checkpoint_before_next_model_finishes(
     test_engine: Any, temp_roots: tuple[Path, Path],
 ) -> None:
-    """工具执行完成后，数据库已保存上一阶段完整工具消息组，支持进程中断恢复。"""
+    """工具执行完成后，Redis 热断点已保存上一阶段完整工具消息组（零 MySQL 中间写入），取消后落盘 MySQL。"""
+    import json
     from collections.abc import AsyncIterator
     from sqlmodel.ext.asyncio.session import AsyncSession
     from app.agent.harness.context.messages import build_snapshot, load_messages
+    from app.core.redis import get_redis, run_checkpoint_key
     from app.models import Conversation
     from tests.conftest import make_test_client
     from tests.test_chat_api_sse import ScriptAgent, login
 
     class PausedAgent(ScriptAgent):
-        """只隔离模型等待，保留后台运行与数据库提交链路。"""
+        """只隔离模型等待，保留后台运行与 Redis 断点提交链路。"""
 
         async def stream_run(
             self,
@@ -393,7 +391,7 @@ async def test_service_saves_completed_checkpoint_before_next_model_finishes(
             find_attachments: Any = None,
             resolve_attachment: Any = None,
             search_personal_knowledge: Any = None,
-            checkpoint_interval: float | None = 0.0,
+            enable_checkpoint: bool = True,
         ) -> AsyncIterator[AgentOutput]:
             """发布新模型边界后暂停，让测试读取尚未完成运行的检查点。"""
             ctx = [
@@ -412,8 +410,16 @@ async def test_service_saves_completed_checkpoint_before_next_model_finishes(
         run = (await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers,
                                  json={'action': 'send', 'content': [{'type': 'text', 'text': "检查恢复"}]})).json()["data"]["id"]
         await asyncio.wait_for(agent.started.wait(), 2)
+        await asyncio.sleep(0.05)
+        raw_ckpt = await get_redis().get(run_checkpoint_key(conv))
+        assert raw_ckpt is not None
+        ckpt_messages = load_messages(json.loads(raw_ckpt)["messages"])
+        assert isinstance(ckpt_messages[-1], ToolMessage) and ckpt_messages[-1].tool_call_id == "done"
+        async with AsyncSession(test_engine) as session:
+            current = await session.get(Conversation, conv)
+            assert current is not None and current.context_messages == []
+        await client.post(f"/api/v1/runs/{run}/cancel", headers=headers)
         async with AsyncSession(test_engine) as session:
             current = await session.get(Conversation, conv)
             messages = load_messages(current.context_messages)
             assert isinstance(messages[-1], ToolMessage) and messages[-1].tool_call_id == "done"
-        await client.post(f"/api/v1/runs/{run}/cancel", headers=headers)

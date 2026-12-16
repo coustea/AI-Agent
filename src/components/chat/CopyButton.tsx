@@ -7,14 +7,12 @@ interface CopyButtonProps {
   text: string;
   label?: string;
   iconOnly?: boolean;
-  className?: string;
 }
 
 export function CopyButton({
   text,
   label = "复制",
   iconOnly = false,
-  className,
 }: CopyButtonProps) {
   const [status, setStatus] = useState<"idle" | "copied" | "error">("idle");
   const [announceSeq, setAnnounceSeq] = useState(0);
@@ -68,7 +66,6 @@ export function CopyButton({
           "inline-flex items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
           iconOnly ? "size-7" : "h-7 gap-1 px-2 text-xs",
           status === "error" && "text-destructive hover:text-destructive",
-          className,
         )}
       >
         {status === "copied" ? (

@@ -1882,7 +1882,7 @@ async def _run_single_case(
 async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None = None) -> dict[str, Any]:
     """在真实触发上下文裁剪与摘要的预算下执行全部 20 条端到端评测并保存报告。"""
     # 预算校准：Tutor 固定系统提示+工具约 12,400 Token；input_budget = 24,404
-    # -> tool_clear_trigger ≈ 14,154，summary_trigger ≈ 19,035，确保 seeded 历史+本轮真实触发两级压缩。
+    # -> 统一压缩阈值 summary_trigger ≈ 19,035，确保 seeded 历史+本轮真实触发两级压缩。
     eval_cfg = replace(
         settings,
         agent=replace(
@@ -1891,12 +1891,8 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
             context=replace(
                 settings.agent.context,
                 context_window=30000,
-                safety_ratio=0.05,
-                tool_results_keep=2,
-                tool_clear_ratio=0.58,
-                tool_clear_min_ratio=0.12,
                 summary_trigger_ratio=0.78,
-                summary_target_ratio=0.40,
+                tool_results_keep=2,
             ),
             execution=replace(
                 settings.agent.execution,
@@ -1911,7 +1907,6 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
         raise RuntimeError("当前 config.yaml 未配置有效的主对话模型，无法执行端到端评测")
     judge_model = configure_model_thinking(
         base_model.model_copy(update={"temperature": 0.0, "max_tokens": 2048}),
-        settings,
         enable_thinking=False,
     )
 
@@ -1977,9 +1972,8 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
                 "context_window": eval_cfg.agent.context.context_window,
                 "max_output_tokens": eval_cfg.agent.llm.max_output_tokens,
                 "input_budget": eval_cfg.agent.input_budget,
-                "tool_clear_ratio": eval_cfg.agent.context.tool_clear_ratio,
                 "summary_trigger_ratio": eval_cfg.agent.context.summary_trigger_ratio,
-                "summary_target_ratio": eval_cfg.agent.context.summary_target_ratio,
+                "tool_results_keep": eval_cfg.agent.context.tool_results_keep,
             },
             "concurrency": concurrency,
             "total_elapsed_sec": total_elapsed,

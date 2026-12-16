@@ -497,7 +497,7 @@ async def run_benchmark() -> dict[str, Any]:
 
         # 配置贴合长会话压力的合理输入预算，确保先触发 ToolHistoryMiddleware 再触发 BudgetedSummary
         # 当前 12 轮消息约 6~7 万估算 Token，设置 input_budget 约 32,000（context_window=38000, max_output_tokens=4096）
-        # -> tool_clear_ratio=0.55 (trigger≈17,602), summary_trigger_ratio=0.85 (trigger≈27,203), summary_target_ratio=0.45 (keep≈14,300)
+        # -> 统一触发 summary_trigger_ratio=0.85 (trigger≈27,203)，摘要保留系数自动推导为 0.425 (keep≈13,600)
         bench_cfg = replace(
             settings,
             skills_dir=skills_dir,
@@ -507,12 +507,8 @@ async def run_benchmark() -> dict[str, Any]:
                 context=replace(
                     settings.agent.context,
                     context_window=38000,
-                    safety_ratio=0.05,
-                    tool_results_keep=3,
-                    tool_clear_ratio=0.55,
-                    tool_clear_min_ratio=0.15,
                     summary_trigger_ratio=0.85,
-                    summary_target_ratio=0.45,
+                    tool_results_keep=3,
                 ),
             ),
         )
@@ -522,8 +518,7 @@ async def run_benchmark() -> dict[str, Any]:
             raise RuntimeError("当前 config.yaml 未配置有效的主对话 LLM，无法运行真实摘要基准")
 
         tool_history_mw = ToolHistoryMiddleware(
-            trigger=max(1, int(budget * bench_cfg.agent.context.tool_clear_ratio)),
-            clear_at_least=max(1, int(budget * bench_cfg.agent.context.tool_clear_min_ratio)),
+            trigger=max(1, int(budget * bench_cfg.agent.context.summary_trigger_ratio)),
             keep=bench_cfg.agent.context.tool_results_keep,
         )
         summary_mw = build_summary_middleware(
