@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/spf13/viper"
@@ -13,9 +14,11 @@ type ServerConfig struct {
 	Port int    `mapstructure:"port"`
 }
 type APIKeyConfig struct {
-	Secret            string `mapstructure:"secret"`
-	AdminKey          string `mapstructure:"admin_key"`
-	RequestsPerMinute int    `mapstructure:"requests_per_minute"`
+	UserRequestsPerMinute int `mapstructure:"user_requests_per_minute"`
+}
+
+type JWTConfig struct {
+	SecretKey string `mapstructure:"secret_key"`
 }
 type LoggerConfig struct {
 	Level      string `mapstructure:"level"`
@@ -24,6 +27,18 @@ type LoggerConfig struct {
 	MaxBackups int    `mapstructure:"max_backups"`
 	MaxAge     int    `mapstructure:"max_age"`
 	Compress   bool   `mapstructure:"compress"`
+}
+
+type MysqlConfig struct {
+	Username        string `mapstructure:"username"`
+	Password        string `mapstructure:"password"`
+	Host            string `mapstructure:"host"`
+	Port            int    `mapstructure:"port"`
+	Database        string `mapstructure:"database"`
+	MaxOpenConns    int    `mapstructure:"max_open_conns"`
+	MaxIdleConns    int    `mapstructure:"max_idle_conns"`
+	ConnMaxLifetime int    `mapstructure:"conn_max_lifetime"`
+	ConnMaxIdleTime int    `mapstructure:"conn_max_idle_time"`
 }
 
 type RedisConfig struct {
@@ -36,10 +51,12 @@ type RedisConfig struct {
 type AppConfig struct {
 	Server ServerConfig `mapstructure:"server"`
 	Logger LoggerConfig `mapstructure:"log"`
+	JWT    JWTConfig    `mapstructure:"jwt"`
 	APIKey APIKeyConfig `mapstructure:"api_key"`
 }
 
 type DatabaseConfig struct {
+	Mysql MysqlConfig `mapstructure:"mysql"`
 	Redis RedisConfig `mapstructure:"redis"`
 }
 
@@ -55,7 +72,7 @@ func Load(path string) (*Config, error) {
 	// 每次加载使用独立实例，避免其他配置加载过程污染当前配置状态。
 	v := viper.New()
 	v.SetConfigFile(path)
-	v.SetDefault("app.api_key.requests_per_minute", 60)
+	v.SetDefault("app.api_key.user_requests_per_minute", 60)
 
 	if err := v.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
@@ -80,17 +97,18 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("server port must be between 1 and 65535")
 	}
 
+	jwtCfg := &cfg.JWT
+	if secret := strings.TrimSpace(os.Getenv("MODELGATE_JWT_SECRET")); secret != "" {
+		jwtCfg.SecretKey = secret
+	}
+	jwtCfg.SecretKey = strings.TrimSpace(jwtCfg.SecretKey)
+	if len(jwtCfg.SecretKey) < 32 {
+		return nil, fmt.Errorf("jwt secret_key must be at least 32 bytes")
+	}
+
 	apiKeyCfg := &cfg.APIKey
-	apiKeyCfg.Secret = strings.TrimSpace(apiKeyCfg.Secret)
-	if apiKeyCfg.Secret == "" {
-		return nil, fmt.Errorf("api key secret is required")
-	}
-	apiKeyCfg.AdminKey = strings.TrimSpace(apiKeyCfg.AdminKey)
-	if len(strings.Fields(apiKeyCfg.AdminKey)) != 1 {
-		return nil, fmt.Errorf("api key admin_key must be a non-empty token without whitespace")
-	}
-	if apiKeyCfg.RequestsPerMinute <= 0 {
-		return nil, fmt.Errorf("api key requests_per_minute must be greater than zero")
+	if apiKeyCfg.UserRequestsPerMinute <= 0 {
+		return nil, fmt.Errorf("api key user_requests_per_minute must be greater than zero")
 	}
 
 	// 这里检查日志配置的必填值；日志级别名称是否合法由日志初始化时解析。

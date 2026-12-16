@@ -1,120 +1,183 @@
-// apikey.go 负责生成、保存、领取与校验当前共享的网关 API Key。
-
+// apikey.go 管理用户级 API Key 的创建、查询、撤销与校验，明文不落库。
 package service
 
 import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/coustea/ModelGate/internal/database"
 	"github.com/coustea/ModelGate/internal/logger"
-	"github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
 const (
-	apiKeyRedisKey = "apikey:current"
-	apiKeyPrefix   = "sk-"
+	apiKeyPrefix          = "mg_"
+	apiKeyRandomBytes     = 32
+	apiKeyPrefixRandomLen = 8
+	maxAPIKeyNameRunes    = 100
+	maxExpirationSeconds  = math.MaxInt64 / int64(time.Second)
 )
 
-var (
-	// ErrAPIKeySecretRequired 表示初始化时缺少签发密钥材料。
-	ErrAPIKeySecretRequired = errors.New("api key secret is required")
-	// ErrInvalidExpiration 表示传入的过期时间为负数。
-	ErrInvalidExpiration = errors.New("invalid expiration")
-	// ErrAPIKeyUnavailable 表示当前没有可领取的有效 Key，需由管理员签发。
-	ErrAPIKeyUnavailable = errors.New("api key is not available")
-)
-
-// APIKeyService 管理网关共享 Key，签发材料只在初始化时传入。
+// APIKeyService 以 MySQL 为 API Key 的唯一持久化数据源。
 type APIKeyService struct {
-	rdb    *redis.Client
-	secret string
-	log    *zap.Logger
+	db  *gorm.DB
+	log *zap.Logger
 }
 
-// NewAPIKeyService 在启动时检查 Redis 客户端和签发材料。
-func NewAPIKeyService(rdb *redis.Client, secret string, baseLog *zap.Logger) (*APIKeyService, error) {
-	if rdb == nil {
-		return nil, errors.New("redis client is required")
-	}
-	if secret == "" {
-		return nil, ErrAPIKeySecretRequired
+func NewAPIKeyService(db *gorm.DB, baseLog *zap.Logger) (*APIKeyService, error) {
+	if db == nil {
+		return nil, errors.New("database is required")
 	}
 	return &APIKeyService{
-		rdb:    rdb,
-		secret: secret,
-		log:    logger.Default(baseLog).With(zap.String("service", "api_key")),
+		db:  db,
+		log: logger.Default(baseLog).With(zap.String("service", "api_key")),
 	}, nil
 }
 
-// Generate 使用签发材料和随机字节生成新 Key，替换当前共享 Key。
-func (a *APIKeyService) Generate(ctx context.Context, expiration time.Duration) (string, error) {
-	reqID := logger.RequestIDField(ctx)
-	if expiration < 0 {
-		a.log.Warn("generate api key rejected: invalid expiration", reqID, zap.Duration("expiration", expiration))
-		return "", ErrInvalidExpiration
+// Create 生成随机 API Key，数据库只保存 SHA-256 摘要，明文仅通过返回值交付一次。
+func (s *APIKeyService) Create(ctx context.Context, userID, name string, expiresIn int64) (string, *database.APIKey, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || utf8.RuneCountInString(name) > maxAPIKeyNameRunes {
+		return "", nil, ErrInvalidAPIKeyName
+	}
+	if expiresIn < 0 || expiresIn > maxExpirationSeconds {
+		return "", nil, ErrInvalidAPIKeyExpires
 	}
 
-	// 每次签发都加入新的随机字节，同一份签发材料也能轮换 Key。
-	data := make([]byte, 32)
-	if _, err := rand.Read(data); err != nil {
-		a.log.Error("generate api key random bytes failed", reqID, zap.Error(err))
-		return "", fmt.Errorf("generate random bytes: %w", err)
+	raw := make([]byte, apiKeyRandomBytes)
+	if _, err := rand.Read(raw); err != nil {
+		return "", nil, fmt.Errorf("generate random bytes: %w", err)
+	}
+	plain := apiKeyPrefix + base64.RawURLEncoding.EncodeToString(raw)
+	digest := sha256.Sum256([]byte(plain))
+	now := time.Now().UTC()
+
+	record := &database.APIKey{
+		UserID:    userID,
+		Name:      name,
+		KeyPrefix: plain[:len(apiKeyPrefix)+apiKeyPrefixRandomLen],
+		KeyHash:   hex.EncodeToString(digest[:]),
+		Status:    database.APIKeyStatusActive,
+		CreatedAt: now,
+	}
+	if expiresIn > 0 {
+		expiresAt := now.Add(time.Duration(expiresIn) * time.Second)
+		record.ExpiresAt = &expiresAt
 	}
 
-	hash := sha256.New()
-	hash.Write([]byte(a.secret))
-	hash.Write(data)
-	apiKey := apiKeyPrefix + base64.RawURLEncoding.EncodeToString(hash.Sum(nil))
-
-	// 一次 SET 覆盖旧 Key 和有效期，避免先删除再写入造成认证空窗。
-	if err := a.rdb.Set(ctx, apiKeyRedisKey, apiKey, expiration).Err(); err != nil {
-		a.log.Error("save api key to redis failed", reqID, zap.Duration("expiration", expiration), zap.Error(err))
-		return "", fmt.Errorf("save api key: %w", err)
+	if err := s.db.WithContext(ctx).Create(record).Error; err != nil {
+		return "", nil, fmt.Errorf("create api key: %w", err)
 	}
-
-	a.log.Info("api key generated", reqID, zap.Duration("expiration", expiration))
-
-	return apiKey, nil
+	s.log.Info("api key created",
+		logger.RequestIDField(ctx),
+		zap.String("user_id", userID),
+		zap.Int64("api_key_id", record.ID),
+		zap.String("key_prefix", record.KeyPrefix),
+	)
+	return plain, record, nil
 }
 
-// Current 只读取当前共享 Key，不刷新有效期。
-func (a *APIKeyService) Current(ctx context.Context) (string, error) {
-	reqID := logger.RequestIDField(ctx)
-	key, err := a.rdb.Get(ctx, apiKeyRedisKey).Result()
-	if errors.Is(err, redis.Nil) {
-		a.log.Debug("api key not found or expired", reqID)
-		return "", ErrAPIKeyUnavailable
-	}
+func (s *APIKeyService) List(ctx context.Context, userID string) ([]database.APIKey, error) {
+	var keys []database.APIKey
+	err := s.db.WithContext(ctx).
+		Where("user_id = ?", userID).
+		Order("id DESC").
+		Find(&keys).Error
 	if err != nil {
-		a.log.Error("query api key from redis failed", reqID, zap.Error(err))
-		return "", fmt.Errorf("query api key: %w", err)
+		return nil, fmt.Errorf("list api keys: %w", err)
 	}
-	// 旧版哈希不能还原成 Key，与缺失数据一样等待管理员重新签发。
-	if len(key) != len(apiKeyPrefix)+base64.RawURLEncoding.EncodedLen(sha256.Size) || !strings.HasPrefix(key, apiKeyPrefix) {
-		return "", ErrAPIKeyUnavailable
-	}
-	return key, nil
+	return keys, nil
 }
 
-// Validate 校验请求凭据，缺失或过期算认证失败，Redis 故障单独返回。
-func (a *APIKeyService) Validate(ctx context.Context, key string) (bool, error) {
-	if !strings.HasPrefix(key, apiKeyPrefix) {
-		return false, nil
-	}
-	current, err := a.Current(ctx)
-	if errors.Is(err, ErrAPIKeyUnavailable) {
-		return false, nil
+func (s *APIKeyService) Get(ctx context.Context, userID string, id int64) (*database.APIKey, error) {
+	var key database.APIKey
+	err := s.db.WithContext(ctx).
+		Where("id = ? AND user_id = ?", id, userID).
+		First(&key).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrAPIKeyNotFound
 	}
 	if err != nil {
-		return false, err
+		return nil, fmt.Errorf("get api key: %w", err)
 	}
-	return subtle.ConstantTimeCompare([]byte(current), []byte(key)) == 1, nil
+	return &key, nil
+}
+
+// Revoke 将归属当前用户的 Key 标记为已撤销，重复撤销保持幂等。
+func (s *APIKeyService) Revoke(ctx context.Context, userID string, id int64) error {
+	result := s.db.WithContext(ctx).
+		Model(&database.APIKey{}).
+		Where("id = ? AND user_id = ?", id, userID).
+		Update("status", database.APIKeyStatusRevoked)
+	if result.Error != nil {
+		return fmt.Errorf("revoke api key: %w", result.Error)
+	}
+	if result.RowsAffected > 0 {
+		s.log.Info("api key revoked",
+			logger.RequestIDField(ctx),
+			zap.String("user_id", userID),
+			zap.Int64("api_key_id", id),
+		)
+		return nil
+	}
+
+	var count int64
+	if err := s.db.WithContext(ctx).
+		Model(&database.APIKey{}).
+		Where("id = ? AND user_id = ?", id, userID).
+		Count(&count).Error; err != nil {
+		return fmt.Errorf("check api key ownership: %w", err)
+	}
+	if count == 0 {
+		return ErrAPIKeyNotFound
+	}
+	return nil
+}
+
+// Validate 校验 API Key 格式、状态、有效期和归属用户状态。
+func (s *APIKeyService) Validate(ctx context.Context, plainKey string) (Identity, error) {
+	if !strings.HasPrefix(plainKey, apiKeyPrefix) ||
+		len(plainKey) != len(apiKeyPrefix)+base64.RawURLEncoding.EncodedLen(apiKeyRandomBytes) {
+		return Identity{}, ErrInvalidAPIKey
+	}
+	digest := sha256.Sum256([]byte(plainKey))
+
+	var key database.APIKey
+	err := s.db.WithContext(ctx).
+		Where("key_hash = ? AND status = ?", hex.EncodeToString(digest[:]), database.APIKeyStatusActive).
+		First(&key).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return Identity{}, ErrInvalidAPIKey
+	}
+	if err != nil {
+		return Identity{}, fmt.Errorf("query api key: %w", err)
+	}
+	if key.ExpiresAt != nil && !key.ExpiresAt.After(time.Now().UTC()) {
+		return Identity{}, ErrInvalidAPIKey
+	}
+
+	var user database.User
+	err = s.db.WithContext(ctx).
+		Select("id", "username", "status").
+		First(&user, "id = ?", key.UserID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return Identity{}, ErrInvalidAPIKey
+	}
+	if err != nil {
+		return Identity{}, fmt.Errorf("query user: %w", err)
+	}
+	if user.Status != database.UserStatusActive {
+		return Identity{}, ErrInvalidAPIKey
+	}
+	return Identity{UserID: user.ID, Username: user.Username, APIKeyID: key.ID}, nil
 }

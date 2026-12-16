@@ -12,10 +12,10 @@ import (
 func CORS() gin.HandlerFunc {
 	cfg := cors.DefaultConfig()
 	cfg.AllowAllOrigins = true
-	cfg.AllowMethods = []string{http.MethodGet, http.MethodPost, http.MethodOptions}
+	cfg.AllowMethods = []string{http.MethodGet, http.MethodPost, http.MethodDelete, http.MethodOptions}
 
-	// 默认已允许 Content-Type，额外放行网关认证和选择供应商所需的请求头。
-	cfg.AddAllowHeaders("Authorization", "X-Provider")
+	// 默认已允许 Content-Type，额外放行网关认证所需的请求头。
+	cfg.AddAllowHeaders("Authorization")
 
 	// 允许浏览器读取请求 ID 和限流后的重试时间。
 	cfg.ExposeHeaders = []string{"X-Request-ID", "Retry-After"}

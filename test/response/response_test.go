@@ -1,7 +1,9 @@
-package response
+package response_test
 
 import (
 	"net/http"
+
+	"github.com/coustea/ModelGate/internal/response"
 	"net/http/httptest"
 	"testing"
 
@@ -11,7 +13,7 @@ import (
 func TestSuccessReturnsInternalErrorWhenEncodingFails(t *testing.T) {
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
-	Success(c, http.StatusOK, make(chan int))
+	response.Success(c, http.StatusOK, make(chan int))
 
 	const want = `{"code":500,"message":"internal server error","data":null}`
 	if rec.Code != http.StatusInternalServerError || rec.Body.String() != want {

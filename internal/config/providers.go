@@ -22,7 +22,7 @@ func LoadProviders(path string) (map[string]Provider, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read provider config: %w", err)
 	}
-	// JSON 顶层键作为 X-Provider 的匹配名称，值保存对应的上游地址与密钥。
+	// JSON 顶层键作为 models.json 引用的供应商名称，值保存对应的上游地址与密钥。
 	var providers map[string]Provider
 	if err := json.Unmarshal(data, &providers); err != nil {
 		return nil, fmt.Errorf("decode provider config: %w", err)
@@ -32,7 +32,7 @@ func LoadProviders(path string) (map[string]Provider, error) {
 		return nil, fmt.Errorf("no providers configured")
 	}
 	for name := range providers {
-		// 请求头会去掉首尾空格，配置名必须能被原样匹配。
+		// 模型规格按名称精确引用供应商，名称不能包含首尾空白。
 		if name == "" || name != strings.TrimSpace(name) {
 			return nil, fmt.Errorf("invalid provider name: %q", name)
 		}

@@ -1,0 +1,18 @@
+{
+  "nvidia/nemotron-3.5-super-vl-120b-a12b": {
+    "provider": "nvidia",
+    "context_window": 204800,
+    "max_output_tokens": 32768,
+    "tokenizer": "heuristic",
+    "supports_vision": true,
+    "supports_tools": true
+  },
+  "minimaxai/minimax-m3.1-flash": {
+    "provider": "nvidia",
+    "context_window": 1000000,
+    "max_output_tokens": 4096,
+    "tokenizer": "heuristic",
+    "supports_vision": true,
+    "supports_tools": true
+  }
+}

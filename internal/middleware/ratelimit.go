@@ -1,4 +1,4 @@
-// ratelimit.go 使用 Redis 固定时间窗口限制整个网关的模型请求总数。
+// ratelimit.go 使用 Redis 固定时间窗口按用户限制模型请求总数。
 package middleware
 
 import (
@@ -13,7 +13,7 @@ import (
 	"go.uber.org/zap"
 )
 
-const rateLimitRedisKey = "ratelimit:count"
+const rateLimitKeyPrefix = "ratelimit:user:"
 
 // Redis 原子执行判断和计数。返回 0 表示放行，正数表示需要等待的毫秒数。
 var fixedWindow = redis.NewScript(`
@@ -38,7 +38,7 @@ redis.call("INCR", KEYS[1])
 return 0
 `)
 
-// RateLimit 在 APIKeyAuth 之后执行，所有通过认证的请求共用同一份额度。
+// RateLimit 在 APIKeyAuth 之后执行，同一用户的所有 API Key 共用同一份额度。
 func RateLimit(rdb *redis.Client, limit int, window time.Duration, baseLog *zap.Logger) gin.HandlerFunc {
 	if rdb == nil {
 		panic("middleware: redis client is required")
@@ -52,11 +52,17 @@ func RateLimit(rdb *redis.Client, limit int, window time.Duration, baseLog *zap.
 	}
 	log := logger.Default(baseLog)
 
-	// 所有网关实例使用同一个计数器，轮换 API Key 不会重置窗口。
-	counter := []string{rateLimitRedisKey}
-
 	return func(c *gin.Context) {
 		ctx := c.Request.Context()
+		identity, ok := Identity(c)
+		if !ok {
+			c.Abort()
+			log.Error("rate limit identity missing", logger.RequestIDField(ctx))
+			response.Error(c, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		// 使用稳定的用户 UUID 而非可重名的 username 作为计数标识。
+		counter := []string{rateLimitKeyPrefix + identity.UserID}
 		// 由 Redis 原子完成额度检查和计数，防止并发请求超额放行。
 		waitMS, err := fixedWindow.Run(ctx, rdb, counter, limit, windowMS).Int64()
 		if err != nil {

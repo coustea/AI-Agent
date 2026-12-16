@@ -3,7 +3,6 @@ package middleware
 
 import (
 	"crypto/rand"
-	"strings"
 	"time"
 
 	"github.com/coustea/ModelGate/internal/logger"
@@ -35,14 +34,22 @@ func Logger(log *zap.Logger) gin.HandlerFunc {
 
 // logRequest 只记录请求路径和必要字段，避免将查询参数或认证头写入访问日志。
 func logRequest(c *gin.Context, log *zap.Logger, start time.Time) {
-	log.Info("http request",
+	provider := Provider(c)
+	fields := []zap.Field{
 		logger.RequestIDField(c.Request.Context()),
 		zap.String("method", c.Request.Method),
 		zap.String("path", c.Request.URL.Path),
 		zap.Int("status", c.Writer.Status()),
 		zap.Duration("latency", time.Since(start)),
 		zap.String("client_ip", c.ClientIP()),
-		zap.String("provider", strings.TrimSpace(c.GetHeader("X-Provider"))),
+		zap.String("provider", provider),
 		zap.Bool("response_interrupted", c.GetBool(responseInterruptedKey)),
-	)
+	}
+	if identity, ok := Identity(c); ok {
+		fields = append(fields, zap.String("user_id", identity.UserID), zap.String("username", identity.Username))
+		if identity.APIKeyID > 0 {
+			fields = append(fields, zap.Int64("api_key_id", identity.APIKeyID))
+		}
+	}
+	log.Info("http request", fields...)
 }

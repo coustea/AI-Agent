@@ -1,6 +1,6 @@
 // logger_test.go 验证应用、Gin 和标准库日志统一输出，以及请求 Context 日志字段组合行为。
 
-package logger
+package logger_test
 
 import (
 	"context"
@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/coustea/ModelGate/internal/config"
+	applogger "github.com/coustea/ModelGate/internal/logger"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -34,7 +35,7 @@ func TestNewLogger(t *testing.T) {
 	cfg := config.Config{AppConfig: config.AppConfig{
 		Logger: config.LoggerConfig{Level: "info", Path: path, MaxSize: 1},
 	}}
-	log, err := New(&cfg)
+	log, err := applogger.New(&cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,19 +79,19 @@ func TestNewLogger(t *testing.T) {
 	}
 }
 
-// TestRequestIDField 验证 RequestIDField 在有/无请求 ID 及 nil Context 下的日志字段行为。
+// TestRequestIDField 验证 applogger.RequestIDField 在有/无请求 ID 及 nil Context 下的日志字段行为。
 func TestRequestIDField(t *testing.T) {
-	if Default(nil) == nil {
-		t.Fatal("Default(nil) must return a non-nil logger")
+	if applogger.Default(nil) == nil {
+		t.Fatal("applogger.Default(nil) must return a non-nil logger")
 	}
 
 	core, logs := observer.New(zap.DebugLevel)
 	log := zap.New(core).With(zap.String("provider", "demo"))
 
-	ctx := WithRequestID(context.Background(), "req-123")
-	log.Info("with request id", RequestIDField(ctx))
-	log.Info("without request id", RequestIDField(context.Background()))
-	log.Info("nil context", RequestIDField(nil))
+	ctx := applogger.WithRequestID(context.Background(), "req-123")
+	log.Info("with request id", applogger.RequestIDField(ctx))
+	log.Info("without request id", applogger.RequestIDField(context.Background()))
+	log.Info("nil context", applogger.RequestIDField(nil))
 
 	entries := logs.All()
 	if len(entries) != 3 {

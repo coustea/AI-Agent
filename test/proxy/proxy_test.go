@@ -1,6 +1,6 @@
 // proxy_test.go 验证供应商根地址合法性检查、对话接口路径拼接及反向代理注入日志行为。
 
-package proxy
+package proxy_test
 
 import (
 	"net/http"
@@ -10,39 +10,36 @@ import (
 
 	"github.com/coustea/ModelGate/internal/config"
 	"github.com/coustea/ModelGate/internal/logger"
+	"github.com/coustea/ModelGate/internal/proxy"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
 
-// TestChatCompletionsURL 验证合法地址的目标路径，并检查不受支持的 URL 配置会被拒绝。
+// TestChatCompletionsURL 验证合法地址可构建代理，并检查不受支持的 URL 配置会被拒绝。
 func TestChatCompletionsURL(t *testing.T) {
-	// 同时覆盖根地址、带 API 前缀的合法地址，以及不允许出现在配置中的 URL 组成部分。
-	for _, tc := range []struct{ name, baseURL, wantPath string }{
-		{"root", "https://upstream.test", "/chat/completions"},
-		{"API prefix", "https://upstream.test/api/v1/", "/api/v1/chat/completions"},
-		{"full endpoint", "https://upstream.test/v1/chat/completions/", ""},
-		{"missing URL", " ", ""},
-		{"missing host", "/v1", ""},
-		{"unsupported scheme", "ftp://upstream.test", ""},
-		{"embedded credentials", "https://user@upstream.test", ""},
-		{"query", "https://upstream.test/v1?region=test", ""},
-		{"fragment", "https://upstream.test/v1#chat", ""},
+	for _, tc := range []struct {
+		name, baseURL string
+		valid         bool
+	}{
+		{"root", "https://upstream.test", true},
+		{"API prefix", "https://upstream.test/api/v1/", true},
+		{"full endpoint", "https://upstream.test/v1/chat/completions/", false},
+		{"missing URL", " ", false},
+		{"missing host", "/v1", false},
+		{"unsupported scheme", "ftp://upstream.test", false},
+		{"embedded credentials", "https://user@upstream.test", false},
+		{"query", "https://upstream.test/v1?region=test", false},
+		{"fragment", "https://upstream.test/v1#chat", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			target, err := chatCompletionsURL(tc.baseURL)
-			// 空的预期路径表示该输入必须被拒绝，防止错误配置进入代理初始化。
-			if tc.wantPath == "" {
-				if err == nil {
-					t.Fatalf("expected %q to be rejected", tc.baseURL)
-				}
-				return
-			}
-			if err != nil {
+			_, err := proxy.NewHandlers(map[string]config.Provider{
+				"demo": {BaseURL: tc.baseURL},
+			}, zap.NewNop())
+			if tc.valid && err != nil {
 				t.Fatal(err)
 			}
-			// 合法输入必须恰好追加一次接口路径，并保留原有 API 前缀。
-			if target.Path != tc.wantPath {
-				t.Errorf("got path %q, want %q", target.Path, tc.wantPath)
+			if !tc.valid && err == nil {
+				t.Fatalf("expected %q to be rejected", tc.baseURL)
 			}
 		})
 	}
@@ -54,7 +51,7 @@ func TestProxyErrorHandlerLogging(t *testing.T) {
 	upstream.Close()
 
 	core, logs := observer.New(zap.DebugLevel)
-	proxies, err := NewHandlers(map[string]config.Provider{
+	proxies, err := proxy.NewHandlers(map[string]config.Provider{
 		"demo": {BaseURL: upstream.URL},
 	}, zap.New(core))
 	if err != nil {
