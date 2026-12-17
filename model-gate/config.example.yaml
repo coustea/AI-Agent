@@ -1,0 +1,39 @@
+# ModelGate 示例配置：复制为 config.yaml 后按部署环境修改。
+# config.yaml 已被 .gitignore 忽略，真实密钥和数据库凭据不得提交。
+# 带 ${VAR} 的值在启动时从环境变量读取；缺失或为空会直接阻止启动。
+app:
+  server:
+    host: 127.0.0.1
+    port: 9090
+  jwt:
+    # 必须是与签发方共享的随机 HS256 密钥（至少 32 字节）；不要使用示例或默认值。
+    secret_key: "${MODELGATE_JWT_SECRET}"
+  api_key:
+    user_requests_per_minute: 60
+  token:
+    safety_ratio: 0.05
+  usage:
+    write_timeout_seconds: 5
+  log:
+    level: info
+    path: ./logs/app.log
+    max_size: 100
+    max_backups: 10
+    max_age: 30
+    compress: true
+database:
+  mysql:
+    username: "${MODELGATE_MYSQL_USER}"
+    password: "${MODELGATE_MYSQL_PASSWORD}"
+    host: 127.0.0.1
+    port: 3306
+    database: modelgate
+    max_open_conns: 25
+    max_idle_conns: 10
+    conn_max_lifetime: 300
+    conn_max_idle_time: 60
+  redis:
+    host: 127.0.0.1
+    port: 6379
+    db: 0
+    pool_size: 0

@@ -13,11 +13,11 @@ import urllib.request
 from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing, asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import timezone
-from typing import Any, Literal
+from typing import Any
+from uuid import uuid4
 
-import anyio
 import httpx2
 import openai
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
@@ -39,12 +39,8 @@ from app.agent.harness.context.messages import (
     extract_message_text,
     extract_reasoning_text,
 )
-from app.agent.runtime.providers import (
-    WireProtocol,
-    compile_wire_payload,
-    describe_endpoint_protocol,
-    resolve_protocol,
-)
+from app.agent.runtime.model_gate import ACTIVE_MODEL_CALL_ID, ACTIVE_RUN_ID, ModelSpec
+from app.core.async_utils import await_uninterruptible
 from app.core.config import AppSettings, BaseModelEndpointSettings, ModelSettings
 from app.core.logger import error_reason, logger
 
@@ -143,14 +139,33 @@ def _proxy_snapshot() -> tuple[tuple[str, str], ...]:
 
 
 def _build_async_http_client(base_url: str, timeout: httpx2.Timeout) -> httpx2.AsyncClient:
-    """按最新系统/环境代理与分段超时构造独立异步 HTTP 客户端，绕开框架全局静态缓存。"""
+    """构造不重试的独立异步 HTTP 客户端，并挂载 ModelGate 响应关联头校验钩子。"""
     return httpx2.AsyncClient(
         base_url=base_url,
         timeout=timeout,
         limits=openai.DEFAULT_CONNECTION_LIMITS,
         follow_redirects=True,
         trust_env=True,
+        # httpx 默认不重试；模型层统一控制重试次数，每次重试生成新的 X-Call-ID。
+        event_hooks={"response": [_verify_model_gate_response_headers]},
     )
+
+
+async def _verify_model_gate_response_headers(response: httpx2.Response) -> None:
+    """校验 ModelGate 回显的 X-Run-ID/X-Call-ID 与请求一致，缺失或不一致立即终止。"""
+    for header in ("X-Run-ID", "X-Call-ID"):
+        sent = response.request.headers.get(header)
+        echoed = response.headers.get(header)
+        if sent == echoed:
+            continue
+        logger.bind(phase="model").error(
+            "ModelGate 响应关联头不一致 header={} sent={} echoed={}", header, sent, echoed,
+        )
+        if sent is None:
+            raise ModelProtocolError(f"ModelGate 响应头 {header} 未在请求中携带")
+        if echoed is None:
+            raise ModelProtocolError(f"ModelGate 响应缺少 {header}")
+        raise ModelProtocolError(f"ModelGate 响应头 {header} 与请求不一致")
 
 
 @dataclass
@@ -204,9 +219,8 @@ class _AsyncTransportManager:
         """在取消屏蔽作用域内静默关闭已退役客户端，避免泄漏套接字或打断上层取消。"""
         if client.is_closed:
             return
-        with anyio.CancelScope(shield=True):
-            with contextlib.suppress(Exception):
-                await client.aclose()
+        with contextlib.suppress(Exception):
+            await await_uninterruptible(client.aclose())
 
     async def acquire(self, root_async_client: Any) -> _TransportLease:
         """发起请求前检查代理配置是否变化，必要时先轮换连接池再登记在途借用。"""
@@ -319,7 +333,6 @@ class _StreamAttempt:
     chunks: int = 0
     meaningful: bool = False
     finished: bool = False
-    usage: dict[str, Any] | None = None
     arguments: dict[int, list[str]] = field(default_factory=dict)
 
 
@@ -329,11 +342,10 @@ def _has_meaningful_output(
     thinking_len: int,
     text_len: int,
     tool_chunks: int,
-    has_usage: bool,
     finish_reason: str | None,
 ) -> bool:
-    """判断分片是否包含思考、正文、工具、用量、结束帧或供应商附加内容。"""
-    if thinking_len or text_len or tool_chunks or has_usage or finish_reason is not None:
+    """判断分片是否包含思考、正文、工具、结束帧或供应商附加内容。"""
+    if thinking_len or text_len or tool_chunks or finish_reason is not None:
         return True
     # 非文本内容块与旧式 function_call、refusal、audio 等供应商扩展字段同样不可安全重放。
     if isinstance(message.content, list) and message.content:
@@ -374,12 +386,12 @@ def validate_model_response(message: AIMessage) -> None:
                 raise ModelProtocolError(str(exc)) from exc
 
 
-def attach_usage(exc: Exception, usage: dict[str, Any] | None) -> None:
-    """安全附加已收到的用量统计到异常对象，避免 __slots__ 异常掩盖原错。"""
-    if usage is None:
+def attach_call_id(exc: BaseException, call_id: str | None) -> None:
+    """把本次物理模型请求的 call_id 附加到异常，供上层 Usage 事件精确关联。"""
+    if not call_id:
         return
     try:
-        exc.usage_metadata = usage
+        exc.call_id = call_id
     except (AttributeError, TypeError):
         pass
 
@@ -389,9 +401,11 @@ class ReasoningChatOpenAI(ChatOpenAI):
 
     model_source: str = Field(default="", exclude=True)
     endpoint_config: BaseModelEndpointSettings | None = Field(default=None, exclude=True)
-    wire_protocol: WireProtocol | None = Field(default=None, exclude=True)
     transport_manager: _AsyncTransportManager | None = Field(default=None, exclude=True)
     enable_thinking: bool = Field(default=False, exclude=True)
+    # 是否支持 thinking 由 ModelGate ModelSpec 决定；不支持时不能向前端协议发送
+    # reasoning_effort，包括表示关闭的 "none"（网关会严格拒绝不支持的参数）。
+    supports_thinking: bool = Field(default=True, exclude=True)
     retry_limit: int = Field(default=0, ge=0, exclude=True)
     max_retries: int | None = Field(default=0, exclude=True)
 
@@ -423,27 +437,38 @@ class ReasoningChatOpenAI(ChatOpenAI):
         run_manager: AsyncCallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> ChatResult:
-        """以统一重试策略执行非流式调用，传输层失败时轮换连接池后安全重放。"""
+        """以统一重试策略执行非流式调用；每次物理请求生成独立 X-Call-ID。"""
         policy = ModelRetryPolicy(self.retry_limit)
         for attempt_no in range(1, policy.attempts + 1):
             retry_error: Exception | None = None
-            async with self._use_transport() as lease:
-                try:
-                    return await super()._agenerate(
-                        messages, stop=stop, run_manager=run_manager, **kwargs,
-                    )
-                except Exception as exc:
-                    error = exc if not isinstance(exc, TimeoutError) else ModelTimeoutError(str(exc))
-                    if not policy.should_retry(error) or attempt_no >= policy.attempts:
-                        policy.annotate(error, attempt_no)
-                        if error is exc:
-                            raise
-                        raise error from exc
-                    if lease is not None and self.transport_manager is not None:
-                        self.transport_manager.rotate_on_failure(
-                            lease, error, self.root_async_client,
+            call_id = uuid4().hex
+            call_token = ACTIVE_MODEL_CALL_ID.set(call_id)
+            try:
+                async with self._use_transport() as lease:
+                    try:
+                        result = await super()._agenerate(
+                            messages, stop=stop, run_manager=run_manager, **kwargs,
                         )
-                    retry_error = error
+                    except Exception as exc:
+                        error = exc if not isinstance(exc, TimeoutError) else ModelTimeoutError(str(exc))
+                        attach_call_id(error, call_id)
+                        if not policy.should_retry(error) or attempt_no >= policy.attempts:
+                            policy.annotate(error, attempt_no)
+                            if error is exc:
+                                raise
+                            raise error from exc
+                        if lease is not None and self.transport_manager is not None:
+                            self.transport_manager.rotate_on_failure(
+                                lease, error, self.root_async_client,
+                            )
+                        retry_error = error
+                    else:
+                        # 非流式结果在路径外统一标注本次物理请求 call_id，供 Usage 事件关联。
+                        for generation in result.generations:
+                            generation.message.response_metadata["call_id"] = call_id
+                        return result
+            finally:
+                ACTIVE_MODEL_CALL_ID.reset(call_token)
             await policy.wait(retry=attempt_no, error=retry_error, model=self.model_name)
         raise AssertionError("模型重试循环意外结束")
 
@@ -471,35 +496,43 @@ class ReasoningChatOpenAI(ChatOpenAI):
         for attempt_no in range(1, policy.attempts + 1):
             attempt = _StreamAttempt()
             retry_error: Exception | None = None
-            async with self._use_transport() as lease:
-                try:
-                    async with aclosing(
-                        self._stream_once(
-                            messages,
-                            attempt,
-                            stream_state,
-                            stop=stop,
-                            run_manager=run_manager,
-                            **kwargs,
-                        )
-                    ) as stream:
-                        async for chunk in stream:
-                            yield chunk
-                    return
-                except Exception as exc:
-                    # 已产出任何有效分片后禁止重放，避免撤回正文或重复工具副作用。
-                    if (
-                        attempt.meaningful
-                        or not policy.should_retry(exc)
-                        or attempt_no >= policy.attempts
-                    ):
-                        policy.annotate(exc, attempt_no)
-                        raise
-                    if lease is not None and self.transport_manager is not None:
-                        self.transport_manager.rotate_on_failure(
-                            lease, exc, self.root_async_client,
-                        )
-                    retry_error = exc
+            # 每次实际重新发起流式请求都生成新的物理 call_id，重试不得复用。
+            call_id = uuid4().hex
+            call_token = ACTIVE_MODEL_CALL_ID.set(call_id)
+            try:
+                async with self._use_transport() as lease:
+                    try:
+                        async with aclosing(
+                            self._stream_once(
+                                messages,
+                                attempt,
+                                stream_state,
+                                call_id=call_id,
+                                stop=stop,
+                                run_manager=run_manager,
+                                **kwargs,
+                            )
+                        ) as stream:
+                            async for chunk in stream:
+                                yield chunk
+                        return
+                    except Exception as exc:
+                        # 已产出任何有效分片后禁止重放，避免撤回正文或重复工具副作用。
+                        attach_call_id(exc, call_id)
+                        if (
+                            attempt.meaningful
+                            or not policy.should_retry(exc)
+                            or attempt_no >= policy.attempts
+                        ):
+                            policy.annotate(exc, attempt_no)
+                            raise
+                        if lease is not None and self.transport_manager is not None:
+                            self.transport_manager.rotate_on_failure(
+                                lease, exc, self.root_async_client,
+                            )
+                        retry_error = exc
+            finally:
+                ACTIVE_MODEL_CALL_ID.reset(call_token)
             if stream_state is not None:
                 stream_state.record_retry(time.monotonic())
             await policy.wait(retry=attempt_no, error=retry_error, model=self.model_name)
@@ -509,16 +542,19 @@ class ReasoningChatOpenAI(ChatOpenAI):
         messages: list[BaseMessage],
         attempt: _StreamAttempt,
         stream_state: ModelStreamState | None,
+        *,
+        call_id: str,
         stop: list[str] | None = None,
         run_manager: AsyncCallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[ChatGenerationChunk]:
-        """执行单次流式请求并更新本次尝试的完整性状态。
+        """执行单次流式请求并更新本次尝试的完整性状态与物理 call_id。
 
         Args:
             messages: 本次请求的完整消息。
             attempt: 本次尝试独占的产出与工具参数状态。
             stream_state: trace 中间件注入的共享流式进度状态。
+            call_id: 本次物理 HTTP 请求的唯一标识。
             stop: 传给供应商的停止词。
             run_manager: 框架的流式回调管理器。
             **kwargs: 框架传入的模型调用参数。
@@ -549,21 +585,19 @@ class ReasoningChatOpenAI(ChatOpenAI):
                         index = call.get("index")
                         if index is not None:
                             attempt.arguments.setdefault(index, []).append(call.get("args") or "")
-                    # usage 可能只出现在最后一个分片，持续覆盖以保留最新完整值。
-                    if message.usage_metadata is not None:
-                        attempt.usage = dict(message.usage_metadata)
                     finish_reason = (chunk.generation_info or {}).get("finish_reason")
-                    # 任何可见内容、工具参数、用量、结束帧或供应商扩展内容都视为有效产出，此后失败不得重放。
+                    # 任何可见内容、工具参数、结束帧或供应商扩展内容都视为有效产出，此后失败不得重放。
                     if _has_meaningful_output(
                         message,
                         thinking_len=thinking_len,
                         text_len=text_len,
                         tool_chunks=tool_chunks,
-                        has_usage=attempt.usage is not None,
                         finish_reason=finish_reason,
                     ):
                         attempt.meaningful = True
                     if finish_reason in _FINISH_REASONS:
+                        # 仅在结束分片标注物理 call_id，避免分片合并时 response_metadata 字符串重复拼接。
+                        message.response_metadata["call_id"] = call_id
                         # 输出因 length 截断时交由上层识别为 ModelOutputTruncatedError，不误判为协议错误。
                         if finish_reason != "length":
                             # 结束帧到达意味着参数流已闭合，此时逐组拼接并确认是可解析的 JSON 对象。
@@ -579,11 +613,8 @@ class ReasoningChatOpenAI(ChatOpenAI):
                                     raise ModelProtocolError("模型工具参数必须是 JSON 对象")
                         attempt.finished = True
                     # 分片先原样交给上层，保证思考与正文的实时性；完整性校验只影响是否提交工具调用。
+                    # Usage 由 ModelGate 落库，这里不再读取 usage 分片，按流协议读取到自然结束。
                     yield chunk
-                    # usage 通常在 finish_reason 之后单独发送；两者到齐即完成，
-                    # 不再等待 SDK 为复用 HTTP/1.1 连接而排空剩余响应体。
-                    if attempt.finished and attempt.usage is not None:
-                        break
             if not attempt.finished:
                 raise ModelConnectionError(f"模型流未收到结束标记: {self.model_name}")
         except Exception as exc:
@@ -617,9 +648,9 @@ class ReasoningChatOpenAI(ChatOpenAI):
             # 统一转换为 ModelTimeoutError。
             if isinstance(exc, TimeoutError):
                 error = ModelTimeoutError(str(exc))
-                attach_usage(error, attempt.usage)
+                attach_call_id(error, call_id)
                 raise error from exc
-            attach_usage(exc, attempt.usage)
+            attach_call_id(exc, call_id)
             raise
 
     def _stamp_provider_fields(self, message: BaseMessage, raw_fields: dict[str, Any]) -> None:
@@ -636,7 +667,7 @@ class ReasoningChatOpenAI(ChatOpenAI):
         default_chunk_class: type[Any],
         base_generation_info: dict[str, Any] | None,
     ) -> ChatGenerationChunk | None:
-        """保留同轮思考字段并标记模型来源标识。"""
+        """保留同轮思考字段与模型来源标识；Usage 由 ModelGate 负责，不在客户端解析。"""
         gen = super()._convert_chunk_to_generation_chunk(
             chunk, default_chunk_class, base_generation_info
         )
@@ -674,44 +705,36 @@ class ReasoningChatOpenAI(ChatOpenAI):
         # 推理范围由输入层确定，SDK 只负责图片、工具结果和正文的标准编码。
         payload = super()._get_request_payload(messages, stop=stop, **kwargs)
         # 父类序列化会丢弃私有推理字段，且会对所有 ^o\d 模型名强制改写 system->developer。
-        allow_developer = (
-            self.wire_protocol.allow_developer_role if self.wire_protocol is not None else True
-        )
         for raw, msg in zip(payload["messages"], messages, strict=True):
-            if not allow_developer and msg.type == "system" and raw.get("role") == "developer":
+            if msg.type == "system" and raw.get("role") == "developer":
                 raw["role"] = "system"
             if isinstance(msg, AIMessage):
                 for key in REASONING_FIELDS:
                     if key in msg.additional_kwargs:
                         raw[key] = msg.additional_kwargs[key]
-        if self.endpoint_config is not None and self.wire_protocol is not None:
-            payload = compile_wire_payload(
-                payload,
-                config=self.endpoint_config,
-                protocol=self.wire_protocol,
-                enable_thinking=self.enable_thinking,
-            )
+        if self.endpoint_config is not None:
+            config = self.endpoint_config
+            payload["extra_body"] = {**config.extra_body, **(payload.get("extra_body") or {})}
+            for key in ("temperature", "top_p"):
+                value = getattr(config, key)
+                if value is not None:
+                    payload.setdefault(key, value)
+            if self.supports_thinking:
+                # 思考开关统一映射为 reasoning_effort：关闭显式发 none，开启沿用配置强度。
+                if not self.enable_thinking:
+                    payload["reasoning_effort"] = "none"
+                elif config.reasoning_effort is not None:
+                    payload.setdefault("reasoning_effort", config.reasoning_effort)
+            else:
+                # 不支持思考的模型不能收到 reasoning_effort（包括 none）。
+                payload.pop("reasoning_effort", None)
+        # 真实 HTTP Header：X-Run-ID 关联整轮运行，X-Call-ID 唯一标识本次物理模型请求。
+        headers = dict(payload.get("extra_headers") or {})
+        if run_id := ACTIVE_RUN_ID.get():
+            headers["X-Run-ID"] = run_id
+        headers["X-Call-ID"] = ACTIVE_MODEL_CALL_ID.get() or uuid4().hex
+        payload["extra_headers"] = headers
         return payload
-
-    def effective_request_summary(self) -> str:
-        """返回当前实例生效的脱敏 Wire 参数摘要，供运行期 DEBUG 日志核对。"""
-        if self.endpoint_config is None:
-            return f"model={self.model_name} thinking={'on' if self.enable_thinking else 'off'}"
-        overrides = {
-            key: value
-            for key, value in (
-                ("temperature", self.temperature),
-                ("top_p", self.top_p),
-                ("max_tokens", self.max_tokens),
-                ("seed", self.seed),
-            )
-            if value is not None
-        }
-        return describe_endpoint_protocol(
-            self.endpoint_config,
-            enable_thinking=self.enable_thinking,
-            overrides=overrides,
-        )
 
 
 _CLIENT_CACHE: dict[tuple[str, bool, bool, int], ReasoningChatOpenAI] = {}
@@ -748,33 +771,32 @@ def configure_model_thinking(
     return model.model_copy(update={"enable_thinking": enable_thinking})
 
 
-def resolve_image_inputs(
-    configured: bool | Literal["auto"], model: BaseChatModel,
-) -> tuple[bool, Literal["config", "profile", "default"]]:
-    """解析模型是否支持原生图片输入：显式配置优先，其次模型画像，未知按纯文本。"""
-    if isinstance(configured, bool):
-        return configured, "config"
-    supports = (model.profile or {}).get("image_inputs")
-    if isinstance(supports, bool):
-        return supports, "profile"
-    return False, "default"
-
-
-def configure_model_profile(model: BaseChatModel, config: ModelSettings) -> BaseChatModel:
-    """把解析后的图片能力写入模型画像，并为未声明的工具图片能力采用保守默认值。"""
-    supported, _ = resolve_image_inputs(config.image_inputs, model)
-    profile = dict(model.profile or {})
-    updated = {**profile, "image_inputs": supported}
-    updated.setdefault("image_tool_message", False)
-    if updated == profile:
+def configure_model_spec(model: BaseChatModel, spec: ModelSpec) -> BaseChatModel:
+    """把 ModelGate 规格写入模型画像，供框架多模态适配与上下文判断复用。"""
+    if not isinstance(model, ReasoningChatOpenAI):
         return model
-    model.profile = updated
-    return model
+    profile = dict(model.profile or {})
+    updated = {
+        **profile,
+        "image_inputs": spec.supports_vision,
+        "context_window": spec.context_window,
+    }
+    updated.setdefault("image_tool_message", False)
+    updates: dict[str, Any] = {}
+    if updated != profile:
+        updates["profile"] = updated
+    if model.supports_thinking != spec.thinking_supported:
+        updates["supports_thinking"] = spec.thinking_supported
+    if not updates:
+        return model
+    # 最大输出 Token 由 ModelGate 统一改写请求，客户端不重复注入 max_tokens。
+    return model.model_copy(update=updates)
 
 
 def _build_endpoint_client(
     config: BaseModelEndpointSettings,
     *,
+    connection: ModelSettings,
     retry_limit: int,
     streaming: bool,
     enable_thinking: bool,
@@ -783,12 +805,12 @@ def _build_endpoint_client(
     if not config.model:
         return None
 
-    cache_id = (config.cache_key(), streaming, enable_thinking, retry_limit)
+    cache_id = (json.dumps([connection.base_url, connection.api_key, asdict(config)], sort_keys=True),
+                streaming, enable_thinking, retry_limit)
     if (cached := _CLIENT_CACHE.get(cache_id)) is not None:
         return cached
 
-    protocol = resolve_protocol(config)
-    base_url = config.base_url.rstrip("/")
+    base_url = connection.base_url.rstrip("/")
     http_timeout = _build_http_timeout(config.timeout)
     http_async_client = _build_async_http_client(base_url, http_timeout)
     transport_manager = _AsyncTransportManager(
@@ -801,7 +823,7 @@ def _build_endpoint_client(
     # 及自定义 transport 对代理自动检测的遮蔽，由 transport_manager 统一管理代理变化与故障轮换。
     client = ReasoningChatOpenAI(
         model=config.model,
-        api_key=config.api_key,
+        api_key=connection.api_key,
         base_url=base_url,
         temperature=config.temperature,
         top_p=config.top_p,
@@ -811,29 +833,15 @@ def _build_endpoint_client(
         http_socket_options=(),
         stream_chunk_timeout=None,
         use_responses_api=False,
-        max_tokens=config.max_output_tokens,
         streaming=streaming,
-        stream_usage=True if streaming else None,
-        model_source=config.source_id,
+        # stream_options.include_usage 由 ModelGate 按模型协议统一注入，客户端不重复设置。
+        model_source=connection.source_id,
         endpoint_config=config,
-        wire_protocol=protocol,
         transport_manager=transport_manager,
         enable_thinking=enable_thinking,
         retry_limit=retry_limit,
     )
     _CLIENT_CACHE[cache_id] = client
-    if isinstance(config, ModelSettings):
-        supported, source = resolve_image_inputs(config.image_inputs, client)
-        profile = dict(client.profile or {})
-        profile["image_inputs"] = supported
-        profile.setdefault("image_tool_message", False)
-        client.profile = profile
-        logger.bind(phase="model").info(
-            "Model initialized model={} image_inputs={} capability_source={}",
-            config.model,
-            str(supported).lower(),
-            source,
-        )
     return client
 
 
@@ -841,7 +849,20 @@ def build_chat_model(cfg: AppSettings) -> ReasoningChatOpenAI | None:
     """构造主对话与摘要共享的流式模型客户端（默认关闭思考，按轮次浅拷贝切换）。"""
     return _build_endpoint_client(
         cfg.agent.llm,
+        connection=cfg.agent.llm,
         retry_limit=cfg.agent.llm.max_retries,
+        streaming=True,
+        enable_thinking=False,
+    )
+
+
+def build_chat_model_for(cfg: AppSettings, model: str) -> ReasoningChatOpenAI | None:
+    """为 /api/v1/models/select 的当前模型构造独立客户端，不改变全局默认配置。"""
+    endpoint = replace(cfg.agent.llm, model=model)
+    return _build_endpoint_client(
+        endpoint,
+        connection=endpoint,
+        retry_limit=endpoint.max_retries,
         streaming=True,
         enable_thinking=False,
     )
@@ -852,6 +873,7 @@ def build_vision_model(cfg: AppSettings) -> ReasoningChatOpenAI | None:
     vision = cfg.agent.vision
     return _build_endpoint_client(
         vision,
+        connection=cfg.agent.llm,
         retry_limit=cfg.agent.llm.max_retries,
         streaming=False,
         enable_thinking=vision.enable_thinking,

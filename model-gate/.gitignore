@@ -3,11 +3,25 @@
 /modelgate
 /main
 *.exe
+*.out
+*.test
 
-# 日志
+# 日志与临时文件
 *.log
 /logs/
+*.tmp
+*.swp
+*~
+.DS_Store
 
 # IDE
 .idea/
 .vscode/
+
+# 本地私有配置。仓库只保留无密钥的 *.example 文件。
+/config.yaml
+/provider.json
+*.local
+.env
+.env.*
+!.env.example

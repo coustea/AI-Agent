@@ -64,7 +64,7 @@ StartRunReq = Annotated[SendRunReq | RegenerateRunReq | ResumeRunReq, Field(disc
 
 
 class ContextBreakdownResp(BaseModel):
-    """对话上下文各组成部分 Token 估算明细。"""
+    """对话上下文的网关计量快照构成（非调用 Usage 统计）。"""
 
     system: int = 0
     tools: int = 0
@@ -84,7 +84,10 @@ class ActiveRunBrief(BaseModel):
 
 
 class RunResp(BaseModel):
-    """对外暴露的 Agent 运行状态响应，隐藏内部锁键等数据库字段。"""
+    """对外暴露的 Agent 运行状态响应，隐藏内部锁键等数据库字段。
+
+    usage 为整轮 Run 的累计 Usage（来自 ModelGate 按 run_id 查询，Mentorly 不本地累计或持久化）。
+    """
 
     id: str
     conversation_id: str
@@ -94,6 +97,8 @@ class RunResp(BaseModel):
     action: str
     enable_thinking: bool = False
     error: str = ""
+    # ModelGate RunUsage 聚合：model_calls/pending_calls/unknown_calls/input|output|total_tokens/
+    # cached_tokens/complete/usage_source；网关不可用时为 None。
     usage: dict[str, Any] | None = None
     elapsed_ms: int = 0
     thinking_ms: int = 0
@@ -136,14 +141,18 @@ class AttachmentLookupReq(BaseModel):
 
 
 class MessageResp(BaseModel):
-    """面向前端渲染的可见历史问答消息项。"""
+    """面向前端渲染的可见历史问答消息项。
+
+    usage 表示所属 Run 的累计 Usage（ModelGate RunUsage），仅填充
+    message.id == run.assistant_message_id 的唯一最终助手消息；用户与中间消息为空。
+    """
 
     id: int
     role: str
     content: list[dict[str, Any]]
     status: str
-    tokens: int = 0
     events: list[dict[str, Any]] = Field(default_factory=list)
+    # 所属 Run 累计 Usage，仅最终助手消息唯一填充一次；来自 ModelGate 查询而非本地持久化。
     usage: dict[str, Any] | None = None
     elapsed_ms: int = 0
     run_id: str | None = None

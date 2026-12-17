@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
 from collections.abc import AsyncIterator
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from typing import Any
 
 from deepagents.middleware._state import private_state_field_names
@@ -52,17 +54,27 @@ from app.agent.runtime.contracts import (
     PersonalKnowledgeFinder,
 )
 from app.agent.runtime.errors import format_tool_error
-from app.agent.runtime.model import configure_model_profile
-from app.agent.runtime.model import build_chat_model, configure_model_thinking
+from app.agent.runtime.model import (
+    build_chat_model,
+    build_chat_model_for,
+    configure_model_spec,
+    configure_model_thinking,
+)
+from app.agent.runtime.model_gate import (
+    ModelRuntime,
+    get_default_model_runtime,
+    load_model_runtime,
+    set_default_model_runtime,
+)
 from app.agent.runtime.stream import stream_graph
 from app.agent.tools.attachments import (
     build_find_attachments_tool,
     build_search_document_tool,
 )
-from app.agent.tools.mcp import DEFAULT_MCP_CONFIG
+from app.agent.tools.mcp import DEFAULT_MCP_CONFIG, load_mcp_tools
 from app.agent.tools.search import build_search_knowledge_tool, web_search
 from app.agent.tools.vision import build_review_tool
-from app.core.config import CONFIG_FILE, AppSettings, settings
+from app.core.config import CONFIG_FILE, SERVER_DIR, AppSettings, settings
 
 
 def build_tutor_agent(
@@ -71,17 +83,17 @@ def build_tutor_agent(
 ) -> CompiledStateGraph[Any, Any]:
     """使用同一本轮模型装配 Tutor、Explorer 与 Worker。"""
     cfg = run_ctx.cfg
-    model = configure_model_profile(model, cfg.agent.llm)
-    image_inputs = (getattr(model, "profile", None) or {}).get("image_inputs") is not False
+    runtime = run_ctx.runtime or get_default_model_runtime()
+    model = configure_model_spec(model, runtime.spec)
     execution = cfg.agent.execution
     context = cfg.agent.context
-    budget = cfg.agent.input_budget
+    budget = runtime.input_budget
     backend = build_backend(
         run_ctx.principal, skills_dir=cfg.skills_dir,
         shell_timeout=execution.shell_timeout, role="tutor",
         process_tracker=run_ctx.process_tracker,
     )
-    # MCP 工具由启动期加载后传入，本轮不重复启动子进程。
+    # MCP 工具由每轮运行按当前会话工作区加载，或由测试显式注入覆盖。
     mcp_tools = run_ctx.mcp_tools
 
     prompt = load_prompt("agents/tutor")
@@ -138,17 +150,24 @@ def build_tutor_agent(
         ToolHistoryMiddleware(
             trigger=max(1, int(budget * context.summary_trigger_ratio)),
             keep=context.tool_results_keep,
-            image_inputs=image_inputs,
+            runtime=runtime,
         ),
-        build_summary_middleware(model, name="tutor", backend=backend, cfg=cfg),
+        build_summary_middleware(model, name="tutor", backend=backend, cfg=cfg, runtime=runtime),
         WorkspaceFilesystemMiddleware(
             backend=backend,
             role="tutor",
             max_execute_timeout=execution.shell_timeout,
+            allowed_roots=(
+                run_ctx.principal.workspace_dir,
+                cfg.skills_dir,
+                run_ctx.principal.memory_dir,
+            ),
             resolve_attachment=run_ctx.resolve_attachment,
         ),
         UnsupportedContentMiddleware(),
-        ModelTraceMiddleware("tutor", principal=run_ctx.principal, input_budget=budget),
+        ModelTraceMiddleware(
+            "tutor", principal=run_ctx.principal, runtime=runtime,
+        ),
         ModelResponseMiddleware(
             agent_name="tutor",
             source_id=cfg.agent.llm.source_id,
@@ -156,7 +175,7 @@ def build_tutor_agent(
             emit_response=True,
         ),
         ModelRefusalMiddleware(),
-        # 黑名单护栏：仅拦截高危系统命令、工作区外 rm、服务端凭据配置与跨用户目录，其余指令放行。
+        # 最小护栏：仅拦截明确越界路径与宿主机高危操作，工作区内正常命令放行。
         ShellGuardMiddleware(
             workspace_dir=run_ctx.principal.workspace_dir,
             protected_files=(CONFIG_FILE, DEFAULT_MCP_CONFIG),
@@ -165,6 +184,8 @@ def build_tutor_agent(
                 (cfg.memory_dir, run_ctx.principal.user_id),
                 (cfg.personal_kb_dir, run_ctx.principal.user_id),
             ),
+            readonly_roots=(cfg.skills_dir,),
+            server_root=SERVER_DIR,
         ),
         FileMutationMiddleware(backend=backend),
     ]
@@ -212,14 +233,46 @@ class TutorAgent:
         """初始化共享模型客户端并准备 MCP 工具槽位。"""
         self.cfg = cfg or settings
         self.model = build_chat_model(self.cfg)
-
-        # 由应用启动阶段填充，避免每轮重复启动 MCP Server。
-        self.mcp_tools: list[BaseTool] = []
+        self._runtime: ModelRuntime | None = None
+        self._select_lock = asyncio.Lock()
+        # 显式注入时可覆盖按会话工作区加载的 MCP 工具；默认 None 表示每轮按需加载。
+        self.mcp_tools: list[BaseTool] | None = None
 
     @property
     def enabled(self) -> bool:
         """判断对话模型是否已配置。"""
         return self.model is not None
+
+    async def ensure_runtime(self) -> ModelRuntime:
+        """查询并缓存 ModelGate 模型规格，同时注册为进程默认模型运行时。"""
+        if self._runtime is None:
+            self._runtime = await load_model_runtime(self.cfg)
+        set_default_model_runtime(self._runtime)
+        return self._runtime
+
+    async def select_model(self, model: str) -> ModelRuntime:
+        """切换当前进程的后续运行模型，并同步更新模型客户端与默认运行时。
+
+        模型列表/规格仍由 ModelGate 唯一提供；这里只接受网关能够解析的模型，
+        并复用原 ModelGateClient，切换失败时保持旧模型不变。
+        """
+        model = model.strip()
+        async with self._select_lock:
+            current = await self.ensure_runtime()
+            if current.spec.model == model:
+                return current
+            # ModelGateClient.spec 会验证模型目录并在未知模型时抛 ModelGateError。
+            spec = await current.client.spec(model)
+            if spec.model != model:
+                raise ValueError("ModelGate 返回了不一致的模型标识")
+            selected_model = build_chat_model_for(self.cfg, spec.model)
+            if selected_model is None:
+                raise ValueError("当前模型客户端未启用")
+            selected_runtime = ModelRuntime(spec, current.client)
+            self.model = selected_model
+            self._runtime = selected_runtime
+            set_default_model_runtime(selected_runtime)
+            return selected_runtime
 
     async def stream_run(
         self,
@@ -233,20 +286,34 @@ class TutorAgent:
         enable_checkpoint: bool = True,
     ) -> AsyncIterator[AgentOutput]:
         """创建当前会话的独立 Graph，并通过单一输出流返回事件、检查点与终态。"""
-        cfg = self.cfg
         if self.model is None:
             raise RuntimeError("对话能力未启用")
+        runtime = await self.ensure_runtime()
+        # Agent 的 source_id / 推理历史归属仍由实际选择的模型决定；替换浅拷贝
+        # 配置，不修改进程级原始配置对象。
+        cfg = (
+            replace(
+                self.cfg,
+                agent=replace(
+                    self.cfg.agent,
+                    llm=replace(self.cfg.agent.llm, model=runtime.spec.model),
+                ),
+            )
+            if runtime.spec.model != self.cfg.agent.llm.model
+            else self.cfg
+        )
 
         # 按当前请求切换思考模式，不重新创建底层模型客户端。
         model = configure_model_thinking(
             self.model,
             enable_thinking=enable_thinking,
         )
+        model = configure_model_spec(model, runtime.spec)
         # 单轮状态保存图片编码/附件解析缓存与已读集合，结束即释放，不跨会话共享。
         turn_state = TurnAttachmentState()
         process_tracker = ProcessTracker()
         state_token = TURN_ATTACHMENT_STATE.set(turn_state)
-        image_supported = (getattr(model, "profile", None) or {}).get("image_inputs") is not False
+        image_supported = runtime.spec.supports_vision
         for message in messages:
             content = message.content
             if not isinstance(content, list):
@@ -266,29 +333,38 @@ class TutorAgent:
                     mark_current_attachment_accessed("tutor", attachment_id)
 
         try:
-            run_ctx = AgentRunContext(
-                principal=principal,
-                cfg=cfg,
-                mcp_tools=tuple(self.mcp_tools),
-                find_attachments=find_attachments,
-                resolve_attachment=resolve_attachment,
-                search_personal_knowledge=search_personal_knowledge,
-                process_tracker=process_tracker,
-            )
-            # 每轮重新装配图：不同会话的工作区、记忆目录与角色挂载互不相同。
-            graph = build_tutor_agent(model, run_ctx)
+            # MCP 按 Run 生命周期绑定当前会话工作区，结束、取消或异常时统一回收。
+            async with AsyncExitStack() as stack:
+                mcp_tools = (
+                    self.mcp_tools
+                    if self.mcp_tools is not None
+                    else await stack.enter_async_context(load_mcp_tools(cwd=principal.workspace_dir))
+                )
+                run_ctx = AgentRunContext(
+                    principal=principal,
+                    cfg=cfg,
+                    mcp_tools=tuple(mcp_tools),
+                    find_attachments=find_attachments,
+                    resolve_attachment=resolve_attachment,
+                    search_personal_knowledge=search_personal_knowledge,
+                    process_tracker=process_tracker,
+                    runtime=runtime,
+                )
+                # 每轮重新装配图：不同会话的工作区、记忆目录与角色挂载互不相同。
+                graph = build_tutor_agent(model, run_ctx)
 
-            # 显式关闭内层 stream_graph，保证消费端中断时先停止图与工具，再回收本轮进程组。
-            async with aclosing(stream_graph(
-                graph,
-                messages,
-                principal=principal,
-                cfg=cfg,
-                enable_checkpoint=enable_checkpoint,
-                root_agent=graph.name or "tutor",
-            )) as outputs:
-                async for output in outputs:
-                    yield output
+                # 显式关闭内层 stream_graph，保证消费端中断时先停止图与工具，再回收本轮进程组。
+                async with aclosing(stream_graph(
+                    graph,
+                    messages,
+                    principal=principal,
+                    cfg=cfg,
+                    enable_checkpoint=enable_checkpoint,
+                    root_agent=graph.name or "tutor",
+                    runtime=runtime,
+                )) as outputs:
+                    async for output in outputs:
+                        yield output
 
         finally:
             try:

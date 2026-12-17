@@ -1,4 +1,4 @@
-// Package logger 统一管理网关日志，接管应用、Gin 和标准库日志的输出与文件轮转。
+// Package logger 统一管理网关日志，接管应用和标准库日志的输出与文件轮转。
 package logger
 
 import (
@@ -6,7 +6,6 @@ import (
 	"os"
 
 	"github.com/coustea/ModelGate/internal/config"
-	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"gopkg.in/natefinch/lumberjack.v2"
@@ -26,7 +25,7 @@ func Default(log *zap.Logger) *zap.Logger {
 	return log
 }
 
-// New 根据统一配置创建正式日志器，并接管 Gin 和标准库日志输出。
+// New 根据统一配置创建正式日志器，并接管标准库日志输出。
 // 日志同时写入控制台和轮转文件，配置解析或日志适配失败时返回错误。
 func New(cfg *config.Config) (*zap.Logger, error) {
 	logCfg := cfg.Logger
@@ -67,18 +66,9 @@ func New(cfg *config.Config) (*zap.Logger, error) {
 		zap.AddCaller(),
 	)
 
-	// 将 Gin 的错误输出适配为 Error 级别，使框架错误与应用日志使用同一出口。
-	errorLog, err := zap.NewStdLogAt(log, zap.ErrorLevel)
-	if err != nil {
-		return nil, fmt.Errorf("configure gin error log: %w", err)
-	}
 	// 标准库 HTTP 服务等组件使用 log 包输出的错误也汇入当前日志器。
 	if _, err := zap.RedirectStdLogAt(log, zap.ErrorLevel); err != nil {
 		return nil, fmt.Errorf("redirect server error log: %w", err)
 	}
-
-	// 接管 Gin 的普通输出和错误输出，业务组件则通过显式注入使用返回的日志器。
-	gin.DefaultWriter = zap.NewStdLog(log).Writer()
-	gin.DefaultErrorWriter = errorLog.Writer()
 	return log, nil
 }

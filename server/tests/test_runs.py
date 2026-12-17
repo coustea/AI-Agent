@@ -96,15 +96,9 @@ class CommandAgent:
         yield RunOutcome(
             status=STATUS_COMPLETED,
             final_message=final,
-            snapshot=build_snapshot([*base_messages, final]),
-            request_tokens=outcome.request_tokens if outcome else 0,
-            request_breakdown=outcome.request_breakdown if outcome else None,
-            input_tokens=outcome.input_tokens if outcome else None,
-            output_tokens=outcome.output_tokens if outcome else None,
-            total_tokens=outcome.total_tokens if outcome else None,
-            cached_tokens=outcome.cached_tokens if outcome else 0,
-            model_calls=outcome.model_calls if outcome else 0,
-            model_usage=outcome.model_usage if outcome else {},
+            snapshot=await build_snapshot([*base_messages, final]),
+            context_tokens=outcome.context_tokens if outcome else 0,
+            context_breakdown=outcome.context_breakdown if outcome else None,
             tool_calls=outcome.tool_calls if outcome else (),
             peak_concurrency=outcome.peak_concurrency if outcome else 0,
             thinking_ms=outcome.thinking_ms if outcome else 0,
@@ -133,13 +127,13 @@ async def test_idle_sse_pings_without_cancelling_execution(
         assert all(fields.get("name") != "ping" for _, fields in entries)
 
 
-async def test_run_inherits_host_env_without_injecting_workspace_vars(
+async def test_run_uses_minimal_env_without_injecting_workspace_vars(
     test_engine: Any, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """HTTP 启动的实际命令原生继承宿主机系统环境，不注入工作区变量。"""
+    """HTTP 启动的实际命令只获得最小基础环境，不继承任意宿主机变量，也不注入工作区变量。"""
     monkeypatch.setenv("HOST_SYSTEM_MARKER", "visible-to-agent")
     monkeypatch.delenv("WORKSPACE", raising=False)
-    agent = CommandAgent('test "$HOST_SYSTEM_MARKER" = "visible-to-agent" && test -z "$WORKSPACE" && pwd > output/pwd.txt')
+    agent = CommandAgent('test -z "$HOST_SYSTEM_MARKER" && test -z "$WORKSPACE" && pwd > output/pwd.txt')
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
         headers = await login(client)
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
@@ -575,6 +569,40 @@ async def test_user_run_stream_pushes_snapshot_and_isolates_users(
         status_events = [payload for name, payload in frames if name == "run_status"]
         assert all(ev["conversation_id"] in {conv_a1, conv_a2} for ev in status_events)
         assert {ev["conversation_id"] for ev in status_events if ev["status"] == "completed"} == {conv_a1, conv_a2}
+
+
+async def test_user_run_stream_releases_channel_when_subscribe_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Redis 订阅建立失败时清理频道引用并关闭 Pub/Sub 连接。"""
+    from app.services.run_stream import UserRunBroadcaster
+
+    state = {"closed": False}
+
+    class _BrokenPubSub:
+        async def subscribe(self, channel: str) -> None:
+            """模拟订阅建立失败。"""
+            raise ConnectionError("redis down")
+
+        async def unsubscribe(self, channel: str) -> None:
+            """模拟取消订阅无返回值。"""
+            return None
+
+        async def aclose(self) -> None:
+            """记录客户端关闭状态。"""
+            state["closed"] = True
+
+    class _FakeRedis:
+        def pubsub(self) -> _BrokenPubSub:
+            """返回总是订阅失败的 Pub/Sub 替身。"""
+            return _BrokenPubSub()
+
+    monkeypatch.setattr("app.services.run_stream.get_redis", lambda: _FakeRedis())
+    broadcaster = UserRunBroadcaster()
+    with pytest.raises(ConnectionError):
+        async for _ in broadcaster.subscribe("u", is_closing=lambda: False):
+            pass
+    assert broadcaster._channel_counts == {} and state["closed"]
 
 
 async def test_concurrent_new_user_profile_memory_init_and_sync(
@@ -1024,7 +1052,7 @@ async def test_cancel_during_event_or_checkpoint_write_preserves_valid_text_and_
                 AIMessage(content="检查点前有效正文", tool_calls=[{"id": "t1", "name": "ls", "args": {}}]),
                 ToolMessage(content="ok", name="ls", tool_call_id="t1"),
             ]
-            yield RunCheckpoint(snapshot=build_snapshot(cp_msgs))
+            yield RunCheckpoint(snapshot=await build_snapshot(cp_msgs))
             await asyncio.Event().wait()
 
     orig_save_cp = run_stream.save_checkpoint
@@ -1178,14 +1206,14 @@ async def test_redis_checkpoint_zero_midrun_mysql_writes_and_resume_skips_comple
                     AIMessage(content="", tool_calls=[{"id": "t1", "name": "search_knowledge", "args": {"query": "408"}}]),
                     ToolMessage(content="408 重点资料", name="search_knowledge", tool_call_id="t1"),
                 ]
-                yield RunCheckpoint(snapshot=build_snapshot(cp_msgs))
+                yield RunCheckpoint(snapshot=await build_snapshot(cp_msgs))
                 self.checkpoint_saved.set()
                 await self.continue_to_fail.wait()
                 yield RunOutcome(
                     status="failed",
                     error="上游临时中断",
                     retryable=True,
-                    snapshot=build_snapshot(cp_msgs),
+                    snapshot=await build_snapshot(cp_msgs),
                 )
                 return
 
@@ -1194,7 +1222,7 @@ async def test_redis_checkpoint_zero_midrun_mysql_writes_and_resume_skips_comple
             yield RunOutcome(
                 status=STATUS_COMPLETED,
                 final_message=final,
-                snapshot=build_snapshot([*messages, final]),
+                snapshot=await build_snapshot([*messages, final]),
             )
 
     agent = ResumableAgent()
@@ -1260,6 +1288,44 @@ async def test_redis_checkpoint_zero_midrun_mysql_writes_and_resume_skips_comple
             json={"action": "resume"},
         )
         assert rejected.status_code == 400 and "已完成" in rejected.json()["message"]
+
+
+async def test_corrupted_redis_checkpoint_falls_back_to_mysql_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Redis 热断点消息结构损坏时回退 MySQL 终态快照，不直接中断续跑。"""
+    from langchain_core.messages import HumanMessage
+    from app.agent.harness.context.messages import dump_messages
+    from app.services import run_stream as run_stream_mod
+    from app.services.runs import RunService, _LoadedRun
+
+    agent = ScriptAgent()
+    service = RunService(agent=agent)
+    memory_path = tmp_path / "AGENTS.md"
+    memory_path.write_text("memory", encoding="utf-8")
+    loaded = _LoadedRun(
+        run_id="run-resume",
+        user_id="u",
+        conversation_id="c",
+        user_message_id=1,
+        user_content=[{"type": "text", "text": "继续"}],
+        action="resume",
+        enable_thinking=False,
+        input_context=[],
+        resumable_context=dump_messages([HumanMessage(content="历史断点")]),
+        current_attachments={},
+        principal=ChatPrincipal("u", "c", tmp_path / "ws", tmp_path),
+        memory_path=memory_path,
+        memory_before=memory_path.stat(),
+    )
+
+    async def broken_checkpoint(conversation_id: str, user_message_id: int) -> dict[str, Any]:
+        """返回消息结构损坏的 Redis 断点。"""
+        return {"user_message_id": user_message_id, "messages": [{"type": "human"}]}
+
+    monkeypatch.setattr(run_stream_mod, "load_checkpoint", broken_checkpoint)
+    messages, source = await service._prepare_initial_messages(loaded)
+    assert source == "mysql" and str(messages[0].content) == "历史断点"
 
 
 async def test_cold_sse_replay_from_timeline_after_redis_expiry(
@@ -1338,3 +1404,47 @@ async def test_redis_blocking_read_timeout_covers_stream_window() -> None:
 
     kwargs = get_redis().connection_pool.connection_kwargs
     assert kwargs["socket_timeout"] * 1000 > STREAM_READ_BLOCK_MS
+
+async def test_done_and_cold_replay_query_model_gate_usage(
+    test_engine: Any, temp_roots: tuple[Path, Path],
+) -> None:
+    """热流 done 与 Redis 过期后的冷回放都按 run_id 查询网关 RunUsage，不读本地持久化字段。"""
+    from app.agent.runtime.model_gate import get_default_model_runtime
+    from tests.token_support import FakeTokenClient
+
+    runtime = get_default_model_runtime()
+    token_client = runtime.client
+    assert isinstance(token_client, FakeTokenClient)
+    usage_summary = {
+        "model_calls": 2, "pending_calls": 0, "unknown_calls": 0,
+        "input_tokens": 30, "output_tokens": 8, "total_tokens": 38,
+        "cached_tokens": 2, "complete": True, "usage_source": "provider",
+    }
+    token_client.default_usage = usage_summary
+    agent = ScriptAgent()
+    async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
+        headers = await login(client)
+        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        accepted = await client.post(
+            f"/api/v1/conversations/{conv}/runs", headers=headers,
+            json={"action": "send", "content": [{"type": "text", "text": "冷回放用量"}]},
+        )
+        run_id = accepted.json()["data"]["id"]
+        hot = parse_sse((await client.get(f"/api/v1/runs/{run_id}/events", headers=headers)).text)
+        hot_done = next(data for name, data in hot if name == "done")
+        assert hot_done["total_tokens"] == 38 and hot_done["usage_source"] == "provider"
+        assert any(
+            record["method"] == "run_usage" and record["run_id"] == run_id
+            for record in token_client.requests
+        )
+        token_client.requests.clear()
+        await get_redis().delete(run_events_key(run_id))
+        cold = parse_sse((await client.get(f"/api/v1/runs/{run_id}/events", headers=headers)).text)
+        cold_done = next(data for name, data in cold if name == "done")
+        assert cold_done["total_tokens"] == 38
+        assert cold_done["cached_tokens"] == 2 and cold_done["model_calls"] == 2
+        assert cold_done["usage_complete"] is True
+        assert any(
+            record["method"] == "run_usage" and record["run_id"] == run_id
+            for record in token_client.requests
+        )

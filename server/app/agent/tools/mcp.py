@@ -20,6 +20,7 @@ from langchain.mcp import MCPAdapter
 from langchain_core.tools import BaseTool, StructuredTool
 from loguru import logger
 
+from app.agent.runtime.backend import minimal_shell_env
 from app.core.config import SERVER_DIR
 from app.core.logger import error_reason, log_exception
 
@@ -127,9 +128,10 @@ def _load_mcp_config(path: Path) -> dict[str, Any] | None:
 class MCPManager:
     """管理 MCP 连接生命周期、代理工具包装以及传输断开后的单次自动重连。"""
 
-    def __init__(self, path: Path = DEFAULT_MCP_CONFIG) -> None:
-        """保存 MCP 配置文件路径并初始化连接状态与并发防抖代次。"""
-        self.path = path
+    def __init__(self, path: Path | None = None, *, cwd: Path | None = None) -> None:
+        """保存 MCP 配置文件路径、会话工作目录与连接状态。"""
+        self.path = path or DEFAULT_MCP_CONFIG
+        self.cwd = cwd.resolve() if cwd is not None else None
         self._config: dict[str, Any] | None = None
         self._stack: AsyncExitStack | None = None
         self._raw_tools: dict[str, BaseTool] = {}
@@ -138,10 +140,21 @@ class MCPManager:
         self._generation = 0
 
     async def __aenter__(self) -> list[BaseTool]:
-        """读取配置、建立初始 MCP 连接并返回带断线自愈能力的代理工具列表。"""
+        """读取配置、按会话工作目录准备本地 stdio 服务并建立连接返回工具列表。"""
         self._config = _load_mcp_config(self.path)
         if self._config is None:
             return []
+        for server in self._config["mcpServers"].values():
+            if not isinstance(server, dict):
+                continue
+            transport = server.get("transport") or server.get("type") or "stdio"
+            if transport != "stdio":
+                continue
+            # 本地 stdio MCP 以当前会话工作区为初始目录，仅注基础进程环境与配置声明变量。
+            if self.cwd is not None:
+                server["cwd"] = str(self.cwd)
+            configured = server.get("env") if isinstance(server.get("env"), dict) else {}
+            server["env"] = {**minimal_shell_env(), **configured}
         await self._connect()
         return [self._wrap_tool(tool) for tool in self._raw_tools.values()]
 
@@ -252,8 +265,10 @@ class MCPManager:
 
 @asynccontextmanager
 async def load_mcp_tools(
-    path: Path = DEFAULT_MCP_CONFIG,
+    path: Path | None = None,
+    *,
+    cwd: Path | None = None,
 ) -> AsyncIterator[list[BaseTool]]:
-    """读取配置、发现工具，并在上下文内维持具备自愈能力的 MCP 连接。"""
-    async with MCPManager(path) as tools:
+    """读取配置、发现工具，并在上下文内维持当前会话工作区绑定的 MCP 连接。"""
+    async with MCPManager(path, cwd=cwd) as tools:
         yield tools

@@ -13,7 +13,7 @@ from langgraph.types import Command
 
 from app.agent.harness.context.images import reference_images
 from app.agent.harness.context.messages import compact_tool_args, effective_messages
-from app.agent.harness.context.tokens import count_context_tokens, replace_message
+from app.agent.runtime.model_gate import ModelRuntime, get_default_model_runtime
 
 
 def _message_key(message: BaseMessage) -> str | int:
@@ -25,11 +25,17 @@ def _message_key(message: BaseMessage) -> str | int:
 class ToolHistoryMiddleware(AgentMiddleware):
     """按完整输入预算裁剪工具历史，显式通过 Command 回写持久状态。"""
 
-    def __init__(self, *, trigger: int, keep: int = 3, image_inputs: bool = True) -> None:
-        """保存清理阈值、最近保留工具结果数与当前模型图片能力。"""
+    def __init__(
+        self,
+        *,
+        trigger: int,
+        keep: int = 3,
+        runtime: ModelRuntime | None = None,
+    ) -> None:
+        """保存清理阈值、最近保留工具结果数与 ModelGate 模型运行时。"""
         self.trigger = trigger
         self.keep = keep
-        self.image_inputs = image_inputs
+        self.runtime = runtime or get_default_model_runtime()
 
     async def awrap_model_call(
         self, request: ModelRequest,
@@ -37,11 +43,11 @@ class ToolHistoryMiddleware(AgentMiddleware):
     ) -> ModelResponse | ExtendedModelResponse:
         """复用一次有效历史投影，仅在超过阈值时复制裁剪并将持久修改显式回写图状态。"""
         effective = effective_messages(request.messages, request.state.get(SUMMARIZATION_EVENT_KEY))
-        # 预算计入系统提示词与工具 Schema，和摘要/溢出判断使用同一口径。
-        total = count_context_tokens(
+        # 预算计入系统提示词与工具 Schema，由 ModelGate 统一估算。
+        counts = await self.runtime.tokenize_context(
             effective, system_message=request.system_message, tools=request.tools,
-            image_inputs=self.image_inputs,
         )
+        total = counts.total
         if total <= self.trigger:
             # 未触发阈值时不复制、不回写，保持零额外开销。
             return await handler(request)
@@ -76,7 +82,7 @@ class ToolHistoryMiddleware(AgentMiddleware):
                 {**call, "args": compact_tool_args(call["args"], text_limit=300)}
                 if call["id"] == call_id else call for call in ai.tool_calls
             ]
-            updated = replace_message(ai, tool_calls=calls)
+            updated = ai.model_copy(update={"tool_calls": calls})
             # 工具结果替换为占位文本并标记 cleared，后续预算统计与再次清理都能识别。
             content = message.content
             if isinstance(content, list) and any(
@@ -86,10 +92,14 @@ class ToolHistoryMiddleware(AgentMiddleware):
                 cleared_content: str | list[Any] = reference_images(content)
             else:
                 cleared_content = "[cleared]"
-            replacement = replace_message(
-                message, artifact=None, content=cleared_content,
-                response_metadata={**message.response_metadata, "context_editing": {"cleared": True}},
-            )
+            replacement = message.model_copy(update={
+                "artifact": None,
+                "content": cleared_content,
+                "response_metadata": {
+                    **message.response_metadata,
+                    "context_editing": {"cleared": True},
+                },
+            })
             if messages is request.messages:
                 # 首次写入时才复制列表，未命中任何目标时不产生副本。
                 messages = list(messages)

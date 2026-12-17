@@ -1,18 +1,64 @@
 {
   "nvidia/nemotron-3.5-super-vl-120b-a12b": {
     "provider": "nvidia",
+    "upstream_model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
     "context_window": 204800,
     "max_output_tokens": 32768,
     "tokenizer": "heuristic",
     "supports_vision": true,
-    "supports_tools": true
+    "supports_tools": true,
+    "request_profile": "nemotron",
+    "thinking": {
+      "supported": true,
+      "default_effort": "high",
+      "supported_efforts": ["none", "low", "medium", "high"],
+      "allow_disable": true
+    }
   },
   "minimaxai/minimax-m3.1-flash": {
     "provider": "nvidia",
+    "upstream_model": "minimaxai/minimax-m3.1-flash",
     "context_window": 1000000,
     "max_output_tokens": 4096,
     "tokenizer": "heuristic",
     "supports_vision": true,
-    "supports_tools": true
+    "supports_tools": true,
+    "request_profile": "minimax",
+    "thinking": {
+      "supported": true,
+      "default_effort": "high",
+      "supported_efforts": ["none", "low", "medium", "high"],
+      "allow_disable": true
+    }
+  },
+  "Qwen/Qwen3.8-Flash-Next": {
+    "provider": "modelscope",
+    "upstream_model": "Qwen/Qwen3.8-Flash-Next",
+    "context_window": 262144,
+    "max_output_tokens": 131072,
+    "tokenizer": "heuristic",
+    "supports_vision": true,
+    "supports_tools": true,
+    "request_profile": "modelscope_qwen",
+    "thinking": {
+      "supported": true,
+      "default_effort": "medium",
+      "supported_efforts": ["none", "low", "medium", "high"],
+      "allow_disable": true,
+      "budget": true
+    }
+  },
+  "gemma4": {
+    "provider": "llamacpp",
+    "upstream_model": "gemma4",
+    "context_window": 131072,
+    "max_output_tokens": 32768,
+    "tokenizer": "heuristic",
+    "supports_vision": true,
+    "supports_tools": true,
+    "request_profile": "openai",
+    "thinking": {
+      "supported": false
+    }
   }
 }

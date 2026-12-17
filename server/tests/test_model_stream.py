@@ -7,7 +7,7 @@ import email.utils
 import hashlib
 import json
 import socket
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -52,13 +52,49 @@ from app.agent.runtime.stream import stream_graph
 from langchain_core.tools import ToolException
 from app.agent.runtime.backend import build_backend
 from app.core.config import AppSettings, settings
+from tests.token_support import capture_correlation_headers, install_runtime
 
 
 @pytest_asyncio.fixture
 async def model_server(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
     """提供可控 OpenAI 流式端点，并记录请求及断连，完全不访问供应商。"""
     app = FastAPI()
-    state = SimpleNamespace(attempts={}, closed={}, requests=[], headers=[], target=tmp_path / "must-not-exist.txt")
+    state = SimpleNamespace(
+        attempts={}, closed={}, requests=[], headers=[], target=tmp_path / "must-not-exist.txt",
+        correlation=[],
+    )
+
+    class CorrelationHeaderASGI:
+        """纯 ASGI 中间件：记录并回显 X-Run-ID/X-Call-ID，不缓冲流式响应体。"""
+
+        def __init__(self, app: Any) -> None:
+            """保存被包裹的 ASGI 应用。"""
+            self.app = app
+
+        async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+            """在响应开始消息中补充关联头，并记录本次请求携带的头部。"""
+            if scope.get("type") != "http":
+                await self.app(scope, receive, send)
+                return
+            headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers") or []}
+            state.correlation.append(capture_correlation_headers(headers))
+            extras = [
+                (name.lower().encode(), headers[name.lower()].encode())
+                for name in ("X-Run-ID", "X-Call-ID") if headers.get(name.lower())
+            ]
+
+            async def send_with_headers(message: dict[str, Any]) -> None:
+                """为 http.response.start 追加关联响应头。"""
+                if message["type"] == "http.response.start" and extras:
+                    existing = {name.lower() for name, _ in message.get("headers") or []}
+                    merged = list(message.get("headers") or [])
+                    merged.extend((name, value) for name, value in extras if name not in existing)
+                    message = {**message, "headers": merged}
+                await send(message)
+
+            await self.app(scope, receive, send_with_headers)
+
+    app.add_middleware(CorrelationHeaderASGI)
 
     @app.post("/v2/chat/completions")
     @app.post("/v1/chat/completions")
@@ -70,6 +106,19 @@ async def model_server(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
         mode = payload["model"]
         state.attempts[mode] = state.attempts.get(mode, 0) + 1
         attempt = state.attempts[mode]
+        if mode == "multi-role" and not payload.get("stream"):
+            text_blob = json.dumps(payload.get("messages") or [], ensure_ascii=False)
+            content = "历史摘要" if "# 摘要任务" in text_blob else "视觉检查完成"
+            return JSONResponse({
+                "id": "reply", "object": "chat.completion", "created": 1, "model": mode,
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                    "role": "assistant", "content": content,
+                }}],
+                "usage": {
+                    "prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13,
+                    "usage_source": "provider",
+                },
+            })
         if mode == "unsupported-image":
             # 只有明确携带图片块时模拟 400 不支持图片错误；降级为纯文本引用后返回流式完成。
             user_content = (payload.get("messages") or [{}])[-1].get("content")
@@ -142,7 +191,58 @@ async def model_server(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
                     "model": mode, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
                 }) + "\n\n"
 
+            def usage_frame() -> str:
+                """编码带标准 Usage 的尾部分片，模拟 ModelGate 归一化结果。"""
+                return "data: " + json.dumps({
+                    "id": "same-message-id", "object": "chat.completion.chunk", "created": 1,
+                    "model": mode, "choices": [],
+                    "usage": {
+                        "prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13,
+                        "usage_source": "provider",
+                    },
+                }) + "\n\n"
+
             try:
+                if mode == "multi-role":
+                    system = str((payload.get("messages") or [{}])[0].get("content") or "")
+                    finish_reason = "stop"
+                    if "# 摘要任务" in system:
+                        yield frame({"role": "assistant", "content": "历史摘要"})
+                    elif "你是研究智能体" in system or "你是任务执行智能体" in system:
+                        yield frame({"role": "assistant", "content": "子任务完成"})
+                    elif any(
+                        isinstance(message, dict) and message.get("role") == "tool"
+                        for message in payload.get("messages") or []
+                    ):
+                        yield frame({"role": "assistant", "content": "主代理汇总完成"})
+                    else:
+                        finish_reason = "tool_calls"
+                        yield frame({"role": "assistant", "content": "", "tool_calls": [
+                            {
+                                "index": 0, "id": "role-explore", "type": "function",
+                                "function": {"name": "task", "arguments": json.dumps({
+                                    "subagent_type": "explorer", "description": "阅读资料",
+                                }, ensure_ascii=False)},
+                            },
+                            {
+                                "index": 1, "id": "role-work", "type": "function",
+                                "function": {"name": "task", "arguments": json.dumps({
+                                    "subagent_type": "worker", "description": "检查文件",
+                                }, ensure_ascii=False)},
+                            },
+                            {
+                                "index": 2, "id": "role-review", "type": "function",
+                                "function": {"name": "review", "arguments": json.dumps({
+                                    "image_url": "https://example.test/image.png",
+                                    "prompt": "检查图片",
+                                }, ensure_ascii=False)},
+                            },
+                        ]})
+                    yield frame({}, finish_reason)
+                    # 结束帧后再发送 Usage 尾帧，与 ModelGate 流式顺序一致。
+                    yield usage_frame()
+                    yield "data: [DONE]\n\n"
+                    return
                 if mode in {"summary-recovery", "summary-exhausted", "summary-main-error"}:
                     if mode in {"summary-exhausted", "summary-main-error"} or attempt <= 2:
                         if attempt > 1:
@@ -253,25 +353,24 @@ async def model_server(tmp_path: Path) -> AsyncIterator[SimpleNamespace]:
 
 def local_config(server: SimpleNamespace, mode: str, *, timeout: float) -> AppSettings:
     """用独立 HTTP 超时和无效测试密钥构造本地模型配置。"""
+    install_runtime(context_window=32768, max_output_tokens=2048)
     llm = replace(
-        settings.agent.llm, provider="llamacpp", api_key="test-only", base_url=server.url, model=mode,
-        timeout=timeout, max_output_tokens=2048, max_retries=0,
+        settings.agent.llm, api_key="test-only", base_url=server.url, model=mode,
+        timeout=timeout, max_retries=0,
     )
-    return replace(settings, agent=replace(settings.agent, llm=llm,
-        context=replace(settings.agent.context, context_window=32768)))
+    return replace(settings, agent=replace(settings.agent, llm=llm))
 
 
 @pytest.mark.parametrize("thinking", [False, True])
-@pytest.mark.parametrize("provider", ["deepseek", "nvidia", "minimax"])
 @pytest.mark.parametrize("api_path", ["/v1", "/v2/"])
 async def test_model_wire_parameters(
-    model_server: SimpleNamespace, thinking: bool, provider: str, api_path: str,
+    model_server: SimpleNamespace, thinking: bool, api_path: str,
 ) -> None:
     """从实际 HTTP 请求核对思考参数、reasoning_effort、输出上限字段名和子任务覆写。"""
     cfg = local_config(model_server, "complete", timeout=5)
     cfg = replace(cfg, agent=replace(cfg.agent, llm=replace(
-        cfg.agent.llm, provider=provider,
-        top_p=0.95 if provider == "minimax" else None,
+        cfg.agent.llm,
+        top_p=0.95,
         base_url=model_server.url.removesuffix("/v1") + api_path,
     )))
     base = build_chat_model(cfg)
@@ -286,26 +385,9 @@ async def test_model_wire_parameters(
     assert base.enable_thinking is False
     await client.bind(max_tokens=137).ainvoke("测试")
     payload = model_server.requests[-1]
-    if provider == "minimax":
-        assert payload["reasoning_split"] is True
-        assert payload["reasoning_effort"] == ("high" if thinking else "low")
-        assert "thinking" not in payload and payload["top_p"] == 0.95
-        assert payload["max_completion_tokens"] == 137 and "max_tokens" not in payload
-    elif provider == "nvidia":
-        assert payload["chat_template_kwargs"] == {"enable_thinking": thinking}
-        assert ("reasoning_effort" in payload) is thinking
-        if thinking:
-            assert payload["reasoning_effort"] == "high"
-        assert "thinking" not in payload
-        assert payload["max_tokens"] == 137 and "max_completion_tokens" not in payload
-    else:
-        assert payload["thinking"] == ({"type": "enabled"} if thinking else {"type": "disabled"})
-        if thinking:
-            assert payload["reasoning_effort"] == "high"
-            assert "temperature" not in payload
-        else:
-            assert "reasoning_effort" not in payload
-        assert payload["max_tokens"] == 137 and "max_completion_tokens" not in payload
+    assert payload["reasoning_effort"] == ("high" if thinking else "none")
+    assert payload["top_p"] == 0.95
+    assert payload.get("max_completion_tokens", payload.get("max_tokens")) == 137
 
 
 @pytest.mark.parametrize("main_thinking", [False, True])
@@ -316,9 +398,10 @@ async def test_summary_wire_parameters_follow_config(
     cfg = local_config(model_server, "complete", timeout=5)
     skills = tmp_path / "skills"
     skills.mkdir()
+    install_runtime(context_window=32768, max_output_tokens=257)
     cfg = replace(cfg, skills_dir=skills, agent=replace(cfg.agent, llm=replace(
-        cfg.agent.llm, provider="deepseek",
-        temperature=0.71, max_output_tokens=257,
+        cfg.agent.llm,
+        temperature=0.71,
     )))
     base = build_chat_model(cfg)
     model = configure_model_thinking(base, enable_thinking=main_thinking)
@@ -333,14 +416,14 @@ async def test_summary_wire_parameters_follow_config(
     assert outcome is not None and outcome.final_message.content == "完成" and outcome.snapshot is not None
     assert outcome.snapshot.messages[0].additional_kwargs["lc_source"] == "summarization"
     summary_request, main_request = model_server.requests
-    assert summary_request["thinking"]["type"] == "disabled"
+    assert summary_request["reasoning_effort"] == "none"
     assert summary_request["temperature"] == 0.71
-    assert summary_request["max_tokens"] == 257 and "max_completion_tokens" not in summary_request
-    assert main_request["thinking"]["type"] == ("enabled" if main_thinking else "disabled")
-    assert main_request["max_tokens"] == 257 and "max_completion_tokens" not in main_request
+    assert "max_tokens" not in summary_request and "max_completion_tokens" not in summary_request
+    assert main_request["reasoning_effort"] == ("high" if main_thinking else "none")
+    assert "max_tokens" not in main_request and "max_completion_tokens" not in main_request
     if main_thinking:
         assert main_request["reasoning_effort"] == "high"
-        assert "temperature" not in main_request
+        assert main_request["temperature"] == 0.71
     else:
         assert main_request["temperature"] == 0.71
     assert base.enable_thinking is False
@@ -547,12 +630,12 @@ async def test_vision_wire_parameters_follow_config(
 ) -> None:
     """图片分析和审核共享统一协议客户端，真实请求使用配置中的视觉生成参数与厂商字段。"""
     vision_cfg = replace(
-        settings.agent.vision, provider="nvidia", base_url=model_server.url, api_key="test-only", model="complete",
-        enable_thinking=False, temperature=0.57, max_output_tokens=79, timeout=0.5,
+        settings.agent.vision, model="complete",
+        enable_thinking=False, temperature=0.57, timeout=0.5,
         top_p=0.81, seed=7,
     )
     monkeypatch.setattr("app.agent.tools.vision.settings", replace(
-        settings, agent=replace(settings.agent, vision=vision_cfg),
+        settings, agent=replace(settings.agent, llm=replace(settings.agent.llm, base_url=model_server.url, api_key="test-only"), vision=vision_cfg),
     ))
     assert get_vision_client.cache_info().currsize == 0
     client, semaphore = get_vision_client()
@@ -572,8 +655,8 @@ async def test_vision_wire_parameters_follow_config(
     assert model_server.headers == ["Bearer test-only", "Bearer test-only"]
     for payload, expected_image in zip(model_server.requests, ("https://example.test/image.png", "data:image/png;base64,aW1hZ2U="), strict=True):
         assert payload["temperature"] == 0.57
-        assert payload["max_tokens"] == 79 and "max_completion_tokens" not in payload
-        assert payload["chat_template_kwargs"] == {"enable_thinking": False}
+        assert "max_tokens" not in payload and "max_completion_tokens" not in payload
+        assert payload["reasoning_effort"] == "none"
         assert payload["top_p"] == 0.81 and payload["seed"] == 7
         assert payload["model"] == "complete" and payload["stream"] is False
         assert payload["messages"][-1]["content"][1] == {
@@ -587,14 +670,14 @@ async def test_vision_retries_http_rate_limit(
 ) -> None:
     """OpenAI 兼容服务返回限流时，遵循应用配置重试并返回图片分析正文。"""
     vision_cfg = replace(
-        settings.agent.vision, base_url=model_server.url, api_key="test-only", model="vision-retry",
+        settings.agent.vision, model="vision-retry",
         timeout=1.0,
     )
     monkeypatch.setattr("app.agent.tools.vision.settings", replace(
         settings,
         agent=replace(
             settings.agent,
-            llm=replace(settings.agent.llm, max_retries=1),
+            llm=replace(settings.agent.llm, max_retries=1, base_url=model_server.url, api_key="test-only"),
             vision=vision_cfg,
         ),
     ))
@@ -615,8 +698,8 @@ async def test_image_request_and_history_use_one_message_path(
     cfg = local_config(model_server, "complete", timeout=5)
     skills = tmp_path / "skills"
     skills.mkdir()
-    cfg = replace(cfg, skills_dir=skills,
-                  agent=replace(cfg.agent, llm=replace(cfg.agent.llm, image_inputs=mode == "native")))
+    install_runtime(context_window=32768, max_output_tokens=2048, supports_vision=mode == "native")
+    cfg = replace(cfg, skills_dir=skills)
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     principal.workspace_dir.mkdir()
     image = b"test-image"
@@ -678,14 +761,14 @@ async def test_vision_wire_timeout_uses_config(
 ) -> None:
     """视觉请求使用配置中的短超时且关闭额外重试，不等待服务端延迟结束。"""
     vision_cfg = replace(
-        settings.agent.vision, base_url=model_server.url, api_key="test-only", model="headers",
+        settings.agent.vision, model="headers",
         timeout=0.05,
     )
     monkeypatch.setattr("app.agent.tools.vision.settings", replace(
         settings,
         agent=replace(
             settings.agent,
-            llm=replace(settings.agent.llm, max_retries=0),
+            llm=replace(settings.agent.llm, max_retries=0, base_url=model_server.url, api_key="test-only"),
             vision=vision_cfg,
         ),
     ))
@@ -818,7 +901,6 @@ async def test_midstream_failure_never_executes_partial_tool_arguments(
         assert outcome is not None
         assert outcome.status == "failed" and isinstance(outcome.exception, ModelTimeoutError)
         assert model_server.attempts["partial"] == 1
-        assert outcome.model_calls == 1
         assert not model_server.target.exists()
         assert "write_file" not in outcome.tool_calls
         for kind in ("message", "thinking"):
@@ -860,7 +942,7 @@ def test_format_run_error_exposes_reason_and_redacts_secrets() -> None:
     assert "sk-secret-123" not in secret_msg and "[redacted]" in secret_msg and not secret_retryable
 
 
-@pytest.mark.parametrize("section", ["llm", "vision"])
+@pytest.mark.parametrize("section", ["llm"])
 @pytest.mark.parametrize("suffix", ["/chat/completions", "/chat/completions/", "/chat/completions?x=1"])
 def test_model_config_rejects_full_endpoint(
     monkeypatch: pytest.MonkeyPatch, section: str, suffix: str,
@@ -876,7 +958,7 @@ def test_model_config_rejects_full_endpoint(
         config.load_settings()
 
 
-@pytest.mark.parametrize("section", ["llm", "vision"])
+@pytest.mark.parametrize("section", ["llm"])
 @pytest.mark.parametrize("base_url", [
     "http://127.0.0.1:18080/v1", "https://example.test/v2/",
     "https://example.test/api/paas/v4/", "",
@@ -1116,14 +1198,14 @@ async def test_vision_respects_retry_after_header_on_429(
     import time
 
     vision_cfg = replace(
-        settings.agent.vision, base_url=model_server.url, api_key="test-only",
+        settings.agent.vision,
         model="vision-retry",
     )
     monkeypatch.setattr("app.agent.tools.vision.settings", replace(
         settings,
         agent=replace(
             settings.agent,
-            llm=replace(settings.agent.llm, max_retries=1),
+            llm=replace(settings.agent.llm, max_retries=1, base_url=model_server.url, api_key="test-only"),
             vision=vision_cfg,
         ),
     ))
@@ -1210,3 +1292,116 @@ async def test_transport_rotates_on_proxy_change_without_closing_inflight(
     finally:
         await model.root_async_client.close()
         model.root_client.close()
+
+async def test_physical_requests_share_run_id_generate_unique_call_ids_and_validate_echo(
+    model_server: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一 Run 的重试请求共享 X-Run-ID、每次生成新 X-Call-ID，并校验回显响应头。"""
+    import re
+
+    from app.agent.runtime.model_gate import ACTIVE_RUN_ID
+
+    cfg = local_config(model_server, "retry-once", timeout=5)
+    cfg = replace(cfg, agent=replace(cfg.agent, llm=replace(cfg.agent.llm, max_retries=1)))
+    model = build_chat_model(cfg)
+    assert model is not None
+    token = ACTIVE_RUN_ID.set("run-header-retry")
+    try:
+        reply = await model.ainvoke("测试")
+    finally:
+        ACTIVE_RUN_ID.reset(token)
+        await model.root_async_client.close()
+        model.root_client.close()
+    assert str(reply.content) == "完成"
+    records = model_server.correlation
+    assert len(records) == 2
+    assert [item["x-run-id"] for item in records] == ["run-header-retry", "run-header-retry"]
+    call_ids = [item["x-call-id"] for item in records]
+    assert all(isinstance(call_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", call_id) for call_id in call_ids)
+    assert len(set(call_ids)) == 2
+    assert reply.response_metadata["call_id"] == call_ids[-1]
+
+
+async def test_run_headers_cover_tutor_subagents_summary_and_vision_and_usage_call_ids(
+    model_server: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """一个 Run 内 Tutor/Explorer/Worker/摘要/视觉请求共享 X-Run-ID 且 X-Call-ID 唯一并关联 Usage。"""
+    import re
+
+    from app.agent.runtime.contracts import AgentRunContext, RunOutcome
+    from app.agent.runtime.model_gate import ACTIVE_RUN_ID
+
+    cfg = local_config(model_server, "multi-role", timeout=5)
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    cfg = replace(
+        cfg,
+        skills_dir=skills,
+        agent=replace(cfg.agent, vision=replace(cfg.agent.vision, model="multi-role", timeout=5)),
+    )
+    monkeypatch.setattr("app.agent.tools.vision.settings", cfg)
+    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
+    principal.workspace_dir.mkdir(parents=True)
+    principal.memory_dir.mkdir(parents=True)
+    (principal.memory_dir / "AGENTS.md").write_text("学习者", encoding="utf-8")
+    model = build_chat_model(cfg)
+    assert model is not None
+    history = [
+        HumanMessage(content="历史约束" * 10000),
+        AIMessage(content="已确认"),
+        HumanMessage(content="并行分析并检查图片"),
+    ]
+    token = ACTIVE_RUN_ID.set("run-multi-role")
+    outcome: RunOutcome | None = None
+    events = []
+    try:
+        graph = build_tutor_agent(model, AgentRunContext(principal=principal, cfg=cfg))
+        async for item in stream_graph(graph, history, principal=principal, cfg=cfg):
+            if isinstance(item, RunOutcome):
+                outcome = item
+            elif isinstance(item, StreamEvent):
+                events.append((item.name, item.data))
+    finally:
+        ACTIVE_RUN_ID.reset(token)
+        await model.root_async_client.close()
+        model.root_client.close()
+    assert outcome is not None and outcome.status == "completed"
+    assert outcome.final_message is not None and "主代理汇总完成" in str(outcome.final_message.content)
+    assert any(
+        name == "progress" and data.get("phase") == "summary" and data.get("state") == "completed"
+        for name, data in events
+    )
+    records = model_server.correlation
+    assert len(records) >= 6
+    assert [item["x-run-id"] for item in records] == ["run-multi-role"] * len(records)
+    call_ids = [item["x-call-id"] for item in records]
+    assert all(isinstance(call_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", call_id) for call_id in call_ids)
+    assert len(set(call_ids)) == len(call_ids)
+    usage_events = [data for name, data in events if name == "usage"]
+    assert {data["agent"] for data in usage_events} >= {"tutor_summary", "tutor", "explorer", "worker", "vision"}
+    usage_call_ids = [data["call_id"] for data in usage_events]
+    assert set(usage_call_ids) <= set(call_ids)
+    assert len(set(usage_call_ids)) == len(usage_call_ids)
+
+
+async def test_mismatched_modelgate_response_headers_raise_protocol_error() -> None:
+    """ModelGate 回显的关联头与请求不一致时显式协议失败。"""
+    import httpx2
+
+    from app.agent.runtime.model import ModelProtocolError, _verify_model_gate_response_headers
+
+    request = httpx2.Request("POST", "http://gateway.test/v1/chat/completions", headers={
+        "X-Run-ID": "run-1", "X-Call-ID": "call-1",
+    })
+    matching = httpx2.Response(200, request=request, headers={
+        "X-Run-ID": "run-1", "X-Call-ID": "call-1",
+    })
+    await _verify_model_gate_response_headers(matching)
+    for header, value in (("X-Call-ID", "call-2"), ("X-Run-ID", "run-2")):
+        headers = {"X-Run-ID": "run-1", "X-Call-ID": "call-1", header: value}
+        mismatched = httpx2.Response(200, request=request, headers=headers)
+        with pytest.raises(ModelProtocolError, match=header):
+            await _verify_model_gate_response_headers(mismatched)
+    missing = httpx2.Response(200, request=request, headers={"X-Run-ID": "run-1"})
+    with pytest.raises(ModelProtocolError, match="X-Call-ID"):
+        await _verify_model_gate_response_headers(missing)

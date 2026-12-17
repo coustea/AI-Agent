@@ -15,7 +15,7 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
-const testJWTSecret = "0123456789abcdef0123456789abcdef"
+const testJWTSecret = "3f8a1c7e5d2b9046a1e8c4f7b2d9036a"
 
 func openTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
@@ -30,9 +30,6 @@ func openTestDB(t *testing.T) *gorm.DB {
 	}
 	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	if err := db.AutoMigrate(&database.User{}); err != nil {
-		t.Fatal(err)
-	}
 	if err := database.Migrate(db); err != nil {
 		t.Fatal(err)
 	}
@@ -60,14 +57,7 @@ func signToken(t *testing.T, method jwt.SigningMethod, secret any, claims jwt.Cl
 }
 
 func TestVerifyJWT(t *testing.T) {
-	db := openTestDB(t)
-	if err := db.Create(&database.User{ID: "u-active", Username: "alice", Status: database.UserStatusActive}).Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Create(&database.User{ID: "u-disabled", Username: "bob", Status: 0}).Error; err != nil {
-		t.Fatal(err)
-	}
-	auth, err := service.NewAuthService(db, testJWTSecret)
+	auth, err := service.NewAuthService(testJWTSecret)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,6 +67,7 @@ func TestVerifyJWT(t *testing.T) {
 	noExp := validClaims("u-active")
 	delete(noExp, "exp")
 	emptySub := validClaims("")
+	blankSub := validClaims("   ")
 
 	cases := []struct {
 		name    string
@@ -91,12 +82,11 @@ func TestVerifyJWT(t *testing.T) {
 		{"none rejected", signToken(t, jwt.SigningMethodNone, jwt.UnsafeAllowNoneSignatureType, validClaims("u-active")), service.ErrInvalidToken},
 		{"malformed", "not-a-jwt", service.ErrInvalidToken},
 		{"empty sub", signToken(t, jwt.SigningMethodHS256, []byte(testJWTSecret), emptySub), service.ErrInvalidToken},
-		{"unknown user", signToken(t, jwt.SigningMethodHS256, []byte(testJWTSecret), validClaims("missing")), service.ErrInvalidToken},
-		{"disabled user", signToken(t, jwt.SigningMethodHS256, []byte(testJWTSecret), validClaims("u-disabled")), service.ErrUserDisabled},
+		{"blank sub", signToken(t, jwt.SigningMethodHS256, []byte(testJWTSecret), blankSub), service.ErrInvalidToken},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			identity, err := auth.VerifyJWT(t.Context(), tc.token)
+			identity, err := auth.VerifyJWT(tc.token)
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("got err %v, want %v", err, tc.wantErr)
 			}
@@ -109,11 +99,23 @@ func TestVerifyJWT(t *testing.T) {
 		})
 	}
 
-	if _, err := service.NewAuthService(nil, testJWTSecret); err == nil {
-		t.Fatal("nil database must be rejected")
-	}
-	if _, err := service.NewAuthService(db, "short"); err == nil {
+	if _, err := service.NewAuthService("short"); err == nil {
 		t.Fatal("short secret must be rejected")
+	}
+}
+
+// TestVerifyJWTIsStateless 确认验签不依赖任何用户表：任意非空 sub 都按不透明标识接受。
+func TestVerifyJWTIsStateless(t *testing.T) {
+	auth, err := service.NewAuthService(testJWTSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := auth.VerifyJWT(signToken(t, jwt.SigningMethodHS256, []byte(testJWTSecret), validClaims("opaque-user-id")))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if identity.UserID != "opaque-user-id" || identity.Username != "alice" || identity.APIKeyID != 0 {
+		t.Fatalf("unexpected identity: %+v", identity)
 	}
 }
 

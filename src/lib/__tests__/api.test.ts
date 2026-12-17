@@ -24,6 +24,33 @@ describe("chat run content contract", () => {
   });
 });
 
+describe("model catalog contract", () => {
+  it("lists ModelGate models with providers and posts the selected model", async () => {
+    const catalog = {
+      models: [{
+        model: "nvidia/model-a", provider: "nvidia", context_window: 131072,
+        max_output_tokens: 8192, input_budget: 115000, supports_vision: true,
+        supports_tools: true, supports_thinking: true,
+      }],
+      current: "nvidia/model-a",
+    };
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ code: 0, data: catalog })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ code: 0, data: { current: "nvidia/model-a" } })));
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      expect(await api.listModels()).toEqual(catalog);
+      expect(await api.selectModel("nvidia/model-a")).toEqual({ current: "nvidia/model-a" });
+      expect(fetcher.mock.calls[0][0]).toBe("/api/v1/models");
+      expect(fetcher.mock.calls[1][0]).toBe("/api/v1/models/select");
+      expect(fetcher.mock.calls[1][1].method).toBe("POST");
+      expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({ model: "nvidia/model-a" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe("failure correlation", () => {
   it.each([
     [JSON.stringify({ code: 50000, message: "服务内部错误" }), "服务内部错误"],

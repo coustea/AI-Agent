@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from langchain_core.messages import BaseMessage
 from langchain_core.tools import BaseTool
 
+from app.agent.runtime.model_gate import ModelRuntime
 from app.core.config import AppSettings
 from app.storage.personal_kb import PersonalKnowledgeHit
 
@@ -146,7 +147,7 @@ class StreamEvent:
 
 @dataclass(frozen=True)
 class ContextSnapshot:
-    """已完成归一化与文本估值的上下文快照，由 build_snapshot 唯一构造。"""
+    """已完成归一化与网关计量的上下文快照，由 build_snapshot 唯一构造；不是调用 Usage。"""
 
     messages: list[BaseMessage]
     tokens: int
@@ -171,29 +172,13 @@ class RunOutcome:
     retryable: bool = False
     exception: Exception | None = None
     snapshot: ContextSnapshot | None = None
-    request_tokens: int = 0
-    request_breakdown: dict[str, int] | None = None
-    input_tokens: int | None = None
-    output_tokens: int | None = None
-    total_tokens: int | None = None
-    cached_tokens: int = 0
-    model_calls: int = 0
-    model_usage: dict[str, dict[str, int]] = field(default_factory=dict)
+    # 网关计量快照（当前上下文输入与分类构成），仅用于上下文展示与断点保存，不是调用 Usage。
+    context_tokens: int = 0
+    context_breakdown: dict[str, int] | None = None
     tool_calls: tuple[str, ...] = ()
     peak_concurrency: int = 0
     thinking_ms: int = 0
     analyses: tuple[AttachmentAnalysisDraft, ...] = ()
-
-    @property
-    def usage_complete(self) -> bool:
-        """判断本轮所有模型调用是否均收到了供应商真实 usage。"""
-        # 先排除零调用场景，再比较各智能体分组的 usage_calls 之和与总调用次数；
-        # 任一物理调用缺失 usage 都会让两者不相等，避免把估算值当成真实消耗落库。
-        return (
-            self.model_calls > 0
-            and sum(item.get("usage_calls", 0) for item in self.model_usage.values())
-            == self.model_calls
-        )
 
 
 AgentOutput = StreamEvent | RunCheckpoint | RunOutcome
@@ -210,3 +195,4 @@ class AgentRunContext:
     resolve_attachment: AttachmentResolver | None = None
     search_personal_knowledge: PersonalKnowledgeFinder | None = None
     process_tracker: ProcessTracker | None = None
+    runtime: ModelRuntime | None = None

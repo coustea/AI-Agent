@@ -21,7 +21,9 @@
  *        redo step 2/3 with corrected strips. Never skip this.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, copyFileSync } from "node:fs";
+import { existsSync, mkdirSync, copyFileSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const N1 = 9,
   PAD1 = 0.4; // stage 1: strips per axis, padding in STRIP units
@@ -53,20 +55,22 @@ function probe(img) {
   const [w, h] = out.split(",").map(Number);
   return { w, h };
 }
+let cachedFont = null;
 function font() {
-  const dst = "/tmp/locate-font.ttf";
-  if (!existsSync(dst)) {
-    for (const c of [
-      "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-      "/System/Library/Fonts/Supplemental/Arial.ttf",
-      "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    ]) {
-      if (existsSync(c)) {
-        copyFileSync(c, dst);
-        break;
-      }
+  if (cachedFont) return cachedFont;
+  const dir = mkdtempSync(join(tmpdir(), "locate-font-"));
+  const dst = join(dir, "font.ttf");
+  for (const c of [
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+  ]) {
+    if (existsSync(c)) {
+      copyFileSync(c, dst);
+      break;
     }
   }
+  cachedFont = dst;
   return dst;
 }
 function gridFilters(w, h, n, axis, fz) {
@@ -187,42 +191,7 @@ if (cmd === "overlay") {
     marked: dst,
     next: "READ it — red box on the target? If off, redo region/final with corrected strips.",
   });
-} else if (cmd === "auto") {
-  // OPTIONAL fast path — only if a strong detector key happens to exist. Never assume it.
-  const key = process.env.GEMINI_API_KEY;
-  if (!key) {
-    console.error(
-      "auto needs GEMINI_API_KEY; use the grid loop instead (overlay→region→final→mark)",
-    );
-    process.exit(1);
-  }
-  const target = pos[1];
-  const b64 = execFileSync("base64", ["-i", img]).toString().replace(/\n/g, "");
-  const mime = img.match(/\.png$/i) ? "image/png" : "image/jpeg";
-  const body = {
-    contents: [
-      {
-        parts: [
-          { inline_data: { mime_type: mime, data: b64 } },
-          {
-            text: `Detect "${target}". Return ONLY {"box_2d":[ymin,xmin,ymax,xmax]} integers 0-1000.`,
-          },
-        ],
-      },
-    ],
-    generationConfig: { temperature: 0, response_mime_type: "application/json" },
-  };
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key=${key}`,
-    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
-  );
-  const t = (await res.json()).candidates[0].content.parts[0].text;
-  let bb = JSON.parse(t.match(/\{[\s\S]*\}/)[0]).box_2d;
-  if (Array.isArray(bb[0])) bb = bb[0];
-  const s = Math.max(...bb) > 1.5 ? 1000 : 1;
-  const box = [bb[1] / s, bb[0] / s, bb[3] / s, bb[2] / s].map(r4);
-  out({ box, center: [r4((box[0] + box[2]) / 2), r4((box[1] + box[3]) / 2)] });
 } else {
-  console.error("usage: locate.mjs overlay|region|final|mark|auto … (see header comment)");
+  console.error("usage: locate.mjs overlay|region|final|mark … (see header comment)");
   process.exit(1);
 }

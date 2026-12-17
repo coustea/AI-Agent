@@ -160,7 +160,7 @@ async def ensure_memory(session: AsyncSession, user_id: str, memory_root: Path) 
     rendered = render_agents_md(profile).encode("utf-8")
     async with path_lock(path):
         if not path.exists():
-            await asyncio.to_thread(write_atomic, path, rendered)
+            await asyncio.to_thread(write_atomic, path, rendered, private=True)
     return path
 
 
@@ -177,7 +177,7 @@ async def sync_memory_from_disk(
         if path.exists():
             raw = await asyncio.to_thread(path.read_text, encoding="utf-8")
         else:
-            await asyncio.to_thread(write_atomic, path, render_agents_md(profile).encode("utf-8"))
+            await asyncio.to_thread(write_atomic, path, render_agents_md(profile).encode("utf-8"), private=True)
     if raw is not None:
         notes = extract_memory_notes(raw)
         if notes is not None and notes != profile.memory_notes.strip():
@@ -222,5 +222,5 @@ async def update_learner_profile(
     await session.commit()
     rendered = render_agents_md(profile).encode("utf-8")
     async with path_lock(path):
-        await asyncio.to_thread(write_atomic, path, rendered)
+        await asyncio.to_thread(write_atomic, path, rendered, private=True)
     return _to_resp(profile)

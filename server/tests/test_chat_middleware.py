@@ -44,17 +44,15 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.agent.runtime.contracts import AgentRunContext, ChatPrincipal, RunOutcome, StreamEvent
 from app.agent.harness.middleware.filesystem import WorkspaceFilesystemMiddleware
 from app.agent.harness.context.messages import project_reasoning, snapshot_messages
-from app.agent.harness.metrics import emit_context_metrics, emit_usage_metrics
-from app.agent.harness.context.tokens import (
-    count_context_tokens,
-    estimate_context,
-)
+from app.agent.harness.metrics import emit_context_metrics, emit_usage_refresh
 from app.agent.harness.middleware.filesystem import FileMutationMiddleware
 from app.agent.harness.middleware.tool_guard import ShellGuardMiddleware
 from app.agent.runtime.errors import format_tool_error
 from app.agent.runtime.model import ReasoningChatOpenAI
 from app.agent.runtime.backend import build_backend
+from app.agent.runtime.model_gate import get_default_model_runtime
 from app.core.config import settings
+from tests.token_support import fake_tokenize_breakdown, fake_tokenize_total, install_runtime
 
 
 class BoundModel(GenericFakeChatModel):
@@ -73,9 +71,9 @@ def test_context_counter_accepts_framework_message_representations() -> None:
     messages = iter(
         [{"role": "system", "content": "规则"}, ("user", "问题"), AIMessage(content="回答")]
     )
-    assert count_context_tokens(messages) == count_context_tokens(native)
+    assert fake_tokenize_total(messages) == fake_tokenize_total(native)
     assert list(messages) == []
-    assert count_context_tokens(iter(["问题"])) == count_context_tokens([HumanMessage(content="问题")])
+    assert fake_tokenize_total(iter(["问题"])) == fake_tokenize_total([HumanMessage(content="问题")])
 
 
 @pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
@@ -84,8 +82,8 @@ def test_context_counter_counts_both_vendor_reasoning_fields(field: str) -> None
     message = AIMessage(content="回答", additional_kwargs={field: "推理" * 100})
     plain = AIMessage(content="回答")
     question = HumanMessage(content="问题")
-    assert count_context_tokens([question, message]) > count_context_tokens([question, plain])
-    assert count_context_tokens(project_reasoning([message, question], "")) == count_context_tokens([plain, question])
+    assert fake_tokenize_total([question, message]) > fake_tokenize_total([question, plain])
+    assert fake_tokenize_total(project_reasoning([message, question], "")) == fake_tokenize_total([plain, question])
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -336,6 +334,7 @@ async def test_tokens_count_effective_request_without_state_usage_anchors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """系统提示、完整 Schema、正文、摘要、参数和结果都按同一估算口径统计。"""
+    from app.agent.runtime.model_gate import get_default_model_runtime
     from app.agent.harness import metrics as metrics_mod
 
     frames: list[dict[str, Any]] = []
@@ -366,9 +365,9 @@ async def test_tokens_count_effective_request_without_state_usage_anchors(
         state={"context_tokens": 999999},
         runtime=None,
     )
-    expected = estimate_context(messages, tools=[lookup], system_message=request.system_message)
+    expected = fake_tokenize_breakdown(messages, tools=[lookup], system_message=request.system_message)
     assert all(value > 0 for value in expected.values())
-    assert sum(expected.values()) == count_context_tokens(
+    assert sum(expected.values()) == fake_tokenize_total(
         messages, tools=[lookup], system_message=request.system_message
     )
     verbose_schema = {
@@ -383,28 +382,30 @@ async def test_tokens_count_effective_request_without_state_usage_anchors(
         },
     }
     assert (
-        estimate_context([], tools=[verbose_schema])["tools"]
-        > estimate_context([], tools=[lookup])["tools"]
+        fake_tokenize_breakdown([], tools=[verbose_schema])["tools"]
+        > fake_tokenize_breakdown([], tools=[lookup])["tools"]
     )
     from app.agent.harness import metrics as metrics_mod
 
-    for usage in ({"input_tokens": 800, "output_tokens": 120, "total_tokens": 920}, None):
-        from app.agent.harness import metrics
-        monkeypatch.setattr(metrics, "get_stream_writer", lambda: frames.append)
-        monkeypatch.setattr(metrics, "get_config", lambda: {"metadata": {}})
-        emit_context_metrics(
-            "tutor",
-            estimate_context(request.messages, system_message=request.system_message, tools=request.tools),
-            call_id="c-metric", details={},
-        )
-        emit_usage_metrics("tutor", usage, call_id="c-metric")
-        context = next(frame for frame in reversed(frames) if frame["type"] == "context")
-        assert context["context_tokens"] == sum(expected.values())
-        assert context["context_breakdown"] == expected
-        if usage:
-            assert frames[-1]["type"] == "usage" and frames[-1]["usage"] == usage
-        else:
-            assert frames[-1]["type"] == "context"
+    from app.agent.harness import metrics
+    monkeypatch.setattr(metrics, "get_stream_writer", lambda: frames.append)
+    monkeypatch.setattr(metrics, "get_config", lambda: {"metadata": {}})
+    emit_context_metrics(
+        "tutor",
+        await get_default_model_runtime().tokenize_context(
+            request.messages, system_message=request.system_message, tools=request.tools,
+        ),
+        call_id="c-metric", details={},
+    )
+    context = next(frame for frame in reversed(frames) if frame["type"] == "context")
+    assert context["context_tokens"] == sum(expected.values())
+    assert context["context_breakdown"] == expected
+    # 模型调用结束通知只携带 agent 与物理 call_id，不携带任何 Usage 数值。
+    emit_usage_refresh("tutor", call_id="c-metric")
+    assert frames[-1] == {"type": "usage", "agent": "tutor", "call_id": "c-metric"}
+    count = len(frames)
+    emit_usage_refresh("tutor", call_id="")
+    assert len(frames) == count
     assert request.state == {"context_tokens": 999999}
 
 
@@ -671,7 +672,11 @@ async def test_production_parallel_subagents_have_progress_and_separate_usage(
             outcome = item
         elif isinstance(item, StreamEvent):
             events.append((item.name, item.data))
-    assert outcome is not None and outcome.total_tokens == 2010 and outcome.final_message.content == "最终回答"
+    assert outcome is not None and outcome.final_message.content == "最终回答"
+    # Usage 只通过结束通知触发服务层查询，不再从模型响应本地提取或累计。
+    usage_events = [data for kind, data in events if kind == "usage"]
+    assert usage_events and all(set(data) == {"type", "agent", "call_id"} for data in usage_events)
+    assert {data["agent"] for data in usage_events} == {"tutor", "explorer", "worker"}
     assert "子代理结果" not in "".join(data["text"] for kind, data in events if kind == "message")
     progress = [data for kind, data in events if kind == "progress"]
     assert {data["agent"] for data in progress} == {"tutor", "explorer", "worker"}
@@ -815,13 +820,8 @@ async def test_invalid_model_results_never_become_success(tmp_path: Path, failur
     if failure == "empty_summary":
         model = BoundModel(messages=iter([AIMessage(content="")]))
         history = [HumanMessage(content="旧历史" * 1000) for _ in range(8)] + history
-        cfg = replace(
-            cfg, agent=replace(
-                cfg.agent,
-                llm=replace(cfg.agent.llm, max_output_tokens=512),
-                context=replace(cfg.agent.context, context_window=16000),
-            )
-        )
+        install_runtime(context_window=16000, max_output_tokens=512)
+        cfg = replace(cfg)
     run_ctx = AgentRunContext(principal=principal, cfg=cfg)
     graph = build_tutor_agent(model, run_ctx)
     events = []
@@ -1336,7 +1336,6 @@ async def test_summary_thinking_is_always_disabled(
             settings.agent,
             llm=replace(
                 settings.agent.llm,
-                provider="deepseek",
                 model="deepseek-chat",
                 base_url="http://127.0.0.1:9999/v1",
                 api_key="test-key",
@@ -1347,8 +1346,8 @@ async def test_summary_thinking_is_always_disabled(
     assert base_model is not None
     thinking_model = configure_model_thinking(base_model, enable_thinking=main_thinking)
     main_payload = thinking_model._get_request_payload([HumanMessage(content="测试")])
-    main_body = {"thinking": {"type": "enabled" if main_thinking else "disabled"}}
-    assert main_payload["extra_body"] == main_body
+    assert main_payload["extra_body"] == {}
+    assert main_payload["reasoning_effort"] == ("high" if main_thinking else "none")
 
     summary_middleware = build_summary_middleware(
         thinking_model,
@@ -1386,9 +1385,8 @@ async def test_summary_thinking_is_always_disabled(
 
     assert len(captured_models) == 1
     summary_payload = captured_models[0]._get_request_payload([HumanMessage(content="摘要")])
-    assert summary_payload["extra_body"] == {
-        "thinking": {"type": "disabled"},
-    }
+    assert summary_payload["extra_body"] == {}
+    assert summary_payload["reasoning_effort"] == "none"
     assert captured_models[0].enable_thinking is False
     assert thinking_model.enable_thinking is main_thinking
 
@@ -1437,12 +1435,12 @@ async def test_tutor_fixed_overhead_eviction_and_append_tail_preview(
     await graph.ainvoke({"messages": [HumanMessage(content="hi")]}, context=principal)
 
     assert "## Shell paths vs. virtual paths" in str(captured_reqs[0].system_message.content)
-    fixed = count_context_tokens(
+    fixed = fake_tokenize_total(
         [],
         system_message=captured_reqs[0].system_message,
         tools=captured_reqs[0].tools,
     )
-    assert fixed <= settings.agent.input_budget
+    assert fixed <= get_default_model_runtime().input_budget
     for name in ("tutor", "explorer", "worker"):
         role_fs = next(m for m in stacks[name] if m.name == "WorkspaceFilesystemMiddleware")
         assert role_fs._tool_token_limit_before_evict == 4096
@@ -1584,20 +1582,19 @@ async def test_unified_trigger_skips_summary_when_tool_clearing_suffices_and_cha
     from app.agent.harness.middleware.summary import build_summary_middleware
 
     backend = workspace_backend(tmp_path)
+    runtime = install_runtime(context_window=2048, max_output_tokens=256)
     cfg = replace(
         settings,
         agent=replace(
             settings.agent,
-            llm=replace(settings.agent.llm, max_output_tokens=256),
             context=replace(
                 settings.agent.context,
-                context_window=2048,
                 summary_trigger_ratio=0.80,
                 tool_results_keep=1,
             ),
         ),
     )
-    trigger = max(1, int(cfg.agent.input_budget * cfg.agent.context.summary_trigger_ratio))
+    trigger = max(1, int(runtime.input_budget * cfg.agent.context.summary_trigger_ratio))
 
     # 场景 A：旧工具结果造成超限，清空后回落到阈值以下 → 不应调用摘要模型。
     summary_calls_a = 0

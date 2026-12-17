@@ -67,8 +67,8 @@ func (a *APIKeyHandler) Create(c *gin.Context) {
 	}
 
 	var req createAPIKeyRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.Error(c, http.StatusBadRequest, "invalid request body")
+	if _, err := decodeJSONBody(c, maxAPIKeyRequestBytes, &req, true); err != nil {
+		respondBodyError(c, err)
 		return
 	}
 	if req.ExpiresIn == nil {

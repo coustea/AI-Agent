@@ -1,6 +1,18 @@
 {
+  "spark": {
+    "base_url": "https://maas-api.cn-huabei-1.xf-yun.com/v2",
+    "api_key": "${SPARK_API_KEY}"
+  },
   "nvidia": {
     "base_url": "https://integrate.api.nvidia.com/v1",
+    "api_key": "${NVIDIA_API_KEY}"
+  },
+  "modelscope": {
+    "base_url": "https://api-inference.modelscope.cn/v1",
+    "api_key": "${MODELSCOPE_API_KEY}"
+  },
+  "llamacpp": {
+    "base_url": "http://127.0.0.1:8080/v1",
     "api_key": ""
   }
 }

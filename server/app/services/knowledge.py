@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import shutil
 
@@ -142,10 +143,20 @@ async def delete_collection(
     await session.commit()
 
     kb_root = safe_join(cfg.personal_kb_dir, user_id)
-    await asyncio.to_thread(delete_personal_entries, kb_root / "index.sqlite3", collection_id=collection_id)
+    try:
+        await asyncio.to_thread(delete_personal_entries, kb_root / "index.sqlite3", collection_id=collection_id)
+    except Exception as exc:
+        logger.bind(user_id=user_id, collection_id=collection_id).warning(
+            "清理个人知识库索引失败；原因：{}", error_reason(exc),
+        )
     col_dir = safe_join(kb_root, "collections", collection_id)
     if col_dir.exists():
-        await asyncio.to_thread(shutil.rmtree, col_dir, True)
+        try:
+            await asyncio.to_thread(shutil.rmtree, col_dir, True)
+        except OSError as exc:
+            logger.bind(user_id=user_id, collection_id=collection_id).warning(
+                "清理个人知识库目录失败；原因：{}", error_reason(exc),
+            )
 
 
 async def list_documents(
@@ -230,13 +241,15 @@ async def upload_document(
     async def _cleanup_partial() -> None:
         """回滚数据库并清理已写入的磁盘文件与个人知识库索引条目。"""
         await session.rollback()
-        stored_file.unlink(missing_ok=True)
-        extracted_file.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            stored_file.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            extracted_file.unlink(missing_ok=True)
         if indexed:
             await asyncio.to_thread(delete_personal_entries, index_path, document_id=doc.id)
 
     try:
-        await asyncio.to_thread(write_atomic, stored_file, data)
+        await asyncio.to_thread(write_atomic, stored_file, data, private=True)
         try:
             extracted_text = await asyncio.to_thread(
                 extract_document_text,
@@ -253,7 +266,7 @@ async def upload_document(
             extracted_text = ""
 
         if extracted_text:
-            await asyncio.to_thread(write_atomic, extracted_file, extracted_text.encode("utf-8"))
+            await asyncio.to_thread(write_atomic, extracted_file, extracted_text.encode("utf-8"), private=True)
             doc.extracted_path = extracted_rel
             chunks = extract_knowledge_chunks(extracted_text, chunk_chars=800)
             vectors: list[bytes] | None = None
@@ -351,13 +364,20 @@ async def delete_document(
     await session.commit()
 
     kb_root = safe_join(cfg.personal_kb_dir, user_id)
-    await asyncio.to_thread(delete_personal_entries, kb_root / "index.sqlite3", document_id=document_id)
+    try:
+        await asyncio.to_thread(delete_personal_entries, kb_root / "index.sqlite3", document_id=document_id)
+    except Exception as exc:
+        logger.bind(user_id=user_id, collection_id=collection_id, document_id=document_id).warning(
+            "清理个人知识库索引失败；原因：{}", error_reason(exc),
+        )
     for rel in (stored_path, extracted_path):
         if rel:
             try:
                 safe_join(kb_root, rel).unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.bind(user_id=user_id, collection_id=collection_id, document_id=document_id).warning(
+                    "清理个人知识库文件失败 path={}；原因：{}", rel, error_reason(exc),
+                )
 
 
 async def search_personal_knowledge(

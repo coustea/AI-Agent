@@ -9,7 +9,6 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
-import anyio
 from loguru import logger
 from sqlalchemy import DateTime, text
 from sqlalchemy.dialects import mysql
@@ -19,6 +18,7 @@ from sqlalchemy.types import TypeDecorator
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.core.async_utils import await_uninterruptible
 from app.core.config import settings
 
 
@@ -107,27 +107,27 @@ async def check_db_ready() -> None:
 
 @asynccontextmanager
 async def _open_session(*, commit: bool) -> AsyncGenerator[AsyncSession, None]:
-    """统一管理 AsyncSession 生命周期，并在 AnyIO 屏蔽取消域内安全清理连接。"""
+    """统一管理 AsyncSession 生命周期，并在屏蔽取消下安全回滚与释放连接。"""
     session = AsyncSession(engine, expire_on_commit=False)
     try:
         yield session
         if commit:
-            await session.commit()
+            # 提交过程不可被取消打断，避免 SQLAlchemy 绿色线程中断后遗留数据库写锁。
+            await await_uninterruptible(session.commit())
     except asyncio.CancelledError:
-        # 客户端断连或任务取消可能中断进行中的 aiomysql 查询；屏蔽取消域后销毁受损连接。
-        with anyio.CancelScope(shield=True):
-            with contextlib.suppress(DBAPIError, OSError, RuntimeError):
-                await session.invalidate()
+        # 客户端断连或任务取消可能中断进行中的 aiomysql 查询；先回滚释放事务锁，再销毁受损连接。
+        with contextlib.suppress(DBAPIError, OSError, RuntimeError, asyncio.CancelledError):
+            await await_uninterruptible(session.rollback())
+        with contextlib.suppress(DBAPIError, OSError, RuntimeError, asyncio.CancelledError):
+            await await_uninterruptible(session.invalidate())
         raise
     except Exception:
-        with anyio.CancelScope(shield=True):
-            with contextlib.suppress(DBAPIError, OSError, RuntimeError):
-                await session.rollback()
+        with contextlib.suppress(DBAPIError, OSError, RuntimeError):
+            await await_uninterruptible(session.rollback())
         raise
     finally:
-        with anyio.CancelScope(shield=True):
-            with contextlib.suppress(DBAPIError, OSError, RuntimeError):
-                await session.close()
+        with contextlib.suppress(DBAPIError, OSError, RuntimeError):
+            await await_uninterruptible(session.close())
 
 
 async def get_session() -> AsyncGenerator[AsyncSession, None]:

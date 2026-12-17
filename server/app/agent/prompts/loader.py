@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import platform
 from dataclasses import dataclass
 from datetime import date
 from functools import cache
@@ -15,7 +13,7 @@ from typing import Literal
 import yaml
 
 from app.agent.runtime.contracts import ChatPrincipal
-from app.core.config import SERVER_DIR, AppSettings
+from app.core.config import AppSettings
 
 _PROMPTS_DIR = Path(__file__).resolve().parent
 
@@ -123,22 +121,7 @@ def load_prompt(name: str, *, variables: tuple[str, ...] = ()) -> Prompt:
 def build_workspace_prompt(
     principal: ChatPrincipal, cfg: AppSettings, *, role: Literal["tutor", "worker", "explorer"],
 ) -> str:
-    """按角色提供工作区规范与路径；Explorer 只读，Tutor 与 Worker 默认附加本地执行环境信息。"""
-    host: dict[str, object] = {}
-    if role != "explorer":
-        # Explorer 不执行 Shell，只有 Tutor/Worker 需要真实主机路径、系统与 CPU 信息。
-        workspace = principal.workspace_dir.resolve()
-        host = {
-            "shell_workspace": workspace,
-            "shell_attachments": workspace / "attachments",
-            "shell_temp": workspace / ".temp",
-            "shell_output": workspace / "output",
-            "shell_skills": cfg.skills_dir.resolve(),
-            "project": SERVER_DIR,
-            "os": platform.system(),
-            "arch": platform.machine(),
-            "cpu_cores": os.cpu_count() or 0,
-        }
+    """所有角色统一加载公共权限规则、Shell 使用说明与精简路径块。"""
     # 虚拟文件路径为所有角色共用；记忆文件入口仅 Tutor 拥有（其余角色传 None 被省略）。
     paths = build_xml_block(
         "execution_paths",
@@ -148,10 +131,7 @@ def build_workspace_prompt(
         files_output="/output/",
         files_skills="/skills/",
         files_memory="/memory/AGENTS.md" if role == "tutor" else None,
+        shell_skills=cfg.skills_dir.resolve(),
         today=date.today().isoformat(),
-        **host,
     )
-    if role == "explorer":
-        # Explorer 只需要路径约定，不附加工作区规范与本地 Shell 说明。
-        return paths
     return join_blocks(load_prompt("workspace").body, load_prompt("local_shell").body, paths)

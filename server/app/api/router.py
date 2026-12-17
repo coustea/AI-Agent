@@ -9,6 +9,7 @@ from app.api.response import fail, ok
 from app.api.routes.auth import router as auth_router
 from app.api.routes.chat import router as chat_router
 from app.api.routes.knowledge import router as knowledge_router
+from app.api.routes.models import router as models_router
 from app.api.routes.profile import router as profile_router
 from app.core.database import check_db_ready
 from app.core.logger import error_reason, log_exception
@@ -42,4 +43,5 @@ async def readyz() -> JSONResponse:
 api_router.include_router(auth_router, prefix="/api/v1", tags=["auth"])
 api_router.include_router(profile_router, prefix="/api/v1", tags=["profile"])
 api_router.include_router(knowledge_router, prefix="/api/v1", tags=["knowledge"])
+api_router.include_router(models_router, prefix="/api/v1", tags=["models"])
 api_router.include_router(chat_router, prefix="/api/v1", tags=["chat"])

@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.agent.runtime.model_gate import get_default_model_runtime
 from app.core.config import AppSettings, settings
 from app.core.database import utcnow
 from app.core.redis import delete_checkpoints
@@ -16,6 +17,7 @@ from app.repositories import chat as repo
 from app.schemas.chat import ActiveRunBrief, ConversationResp, MessageResp, OutputFileResp
 from app.services.attachments import attachment_response
 from app.services.runs import ConversationBusyError
+from app.services.usage import fetch_runs_usage
 from app.storage.workspace import list_output_files, resolve_output_file
 
 
@@ -27,7 +29,7 @@ def to_conversation_resp(
 ) -> ConversationResp:
     """将持久化会话模型转换为附带上下文窗口大小与活跃运行摘要的响应 DTO。"""
     response = ConversationResp.model_validate(conversation, from_attributes=True)
-    response.context_window = cfg.agent.context.context_window
+    response.context_window = get_default_model_runtime().spec.context_window
     if active_run is not None:
         response.active_run = ActiveRunBrief(
             id=active_run.id,
@@ -103,7 +105,7 @@ async def list_messages(
     user_id: str,
     limit: int = 0,
 ) -> list[MessageResp]:
-    """从可见消息、运行关联和持久事件装配历史，不重建隐藏模型消息。"""
+    """从可见消息、运行关联和持久事件装配历史，并按 run_id 批量填充最终助手消息 Usage。"""
     await repo.assert_conversation_access(session, conversation_id, user_id)
     rows = await repo.list_messages(session, conversation_id, limit=limit)
     attachment_ids = [
@@ -113,6 +115,15 @@ async def list_messages(
     by_id = {attachment.id: attachment_response(attachment) for attachment in attachments}
     answer_ids = [row.id for row in rows if row.role == repo.ROLE_ASSISTANT and row.id is not None]
     by_answer = await repo.list_runs_by_answer_ids(session, answer_ids)
+    # 仅运行绑定的最终助手消息需要展示 Run 累计 Usage，按 run_id 批量查询网关（客户端自动分批）。
+    usage_run_ids = [
+        run.id
+        for row in rows
+        if row.role == repo.ROLE_ASSISTANT
+        and (run := by_answer.get(row.id)) is not None
+        and row.id == run.assistant_message_id
+    ]
+    usage_by_run = await fetch_runs_usage(usage_run_ids)
     messages: list[MessageResp] = []
     for row in rows:
         run = by_answer.get(row.id)
@@ -122,14 +133,19 @@ async def list_messages(
             else block
             for block in row.content
         ]
+        is_final_answer = (
+            run is not None
+            and row.role == repo.ROLE_ASSISTANT
+            and row.id == run.assistant_message_id
+        )
         messages.append(MessageResp(
             id=row.id,
             role=row.role,
             content=content,
             status=row.status,
-            tokens=row.tokens,
             events=list(run.timeline) if run and run.timeline else [],
-            usage=run.usage if run else None,
+            # 一个 Run 只在其唯一最终助手消息上展示一次累计 Usage；用户与中间消息不带。
+            usage=usage_by_run.get(run.id) if is_final_answer and run is not None else None,
             elapsed_ms=run.elapsed_ms if run else 0,
             run_id=run.id if run else None,
             error=run.error if run else "",

@@ -17,15 +17,6 @@ import (
 
 func TestCreateValidateAPIKey(t *testing.T) {
 	db := openTestDB(t)
-	for _, user := range []database.User{
-		{ID: "u1", Username: "alice", Status: database.UserStatusActive},
-		{ID: "u2", Username: "bob", Status: database.UserStatusActive},
-		{ID: "u3", Username: "carol", Status: 0},
-	} {
-		if err := db.Create(&user).Error; err != nil {
-			t.Fatal(err)
-		}
-	}
 	core, logs := observer.New(zap.DebugLevel)
 	svc, err := service.NewAPIKeyService(db, zap.New(core))
 	if err != nil {
@@ -94,12 +85,12 @@ func TestCreateValidateAPIKey(t *testing.T) {
 		}
 	}
 
-	// Validate 返回完整身份。
+	// Validate 只依赖 api_keys 记录：返回 Key 归属的用户标识，不查询任何用户表。
 	identity, err := svc.Validate(ctx, plain)
 	if err != nil {
 		t.Fatalf("Validate failed: %v", err)
 	}
-	if identity.UserID != "u1" || identity.Username != "alice" || identity.APIKeyID != key.ID {
+	if identity.UserID != "u1" || identity.Username != "" || identity.APIKeyID != key.ID {
 		t.Fatalf("unexpected identity: %+v", identity)
 	}
 	for _, bad := range []string{"", "mg_short", "sk-" + plain[3:], "mg_" + strings.Repeat("A", 43)} {
@@ -108,19 +99,19 @@ func TestCreateValidateAPIKey(t *testing.T) {
 		}
 	}
 
-	// 过期 Key、禁用用户 Key 均不可用。
+	// 过期 Key 不可用；用户停用不再由网关判定，任意 user_id 的 Key 只受自身状态与有效期约束。
 	if err := db.Model(&database.APIKey{}).Where("id = ?", key2.ID).Update("expires_at", time.Now().UTC().Add(-time.Minute)).Error; err != nil {
 		t.Fatal(err)
 	}
 	if _, err := svc.Validate(ctx, plain2); !errors.Is(err, service.ErrInvalidAPIKey) {
 		t.Fatalf("expired key must be rejected, got %v", err)
 	}
-	disabledPlain, _, err := svc.Create(ctx, "u3", "disabled-user", 0)
+	opaquePlain, _, err := svc.Create(ctx, "u3", "opaque-user", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Validate(ctx, disabledPlain); !errors.Is(err, service.ErrInvalidAPIKey) {
-		t.Fatalf("disabled user key must be rejected, got %v", err)
+	if opaque, err := svc.Validate(ctx, opaquePlain); err != nil || opaque.UserID != "u3" || opaque.Username != "" {
+		t.Fatalf("opaque user key must validate without user table: %+v, %v", opaque, err)
 	}
 
 	// 列表只返回本人全部 Key（含已撤销），且不含明文。

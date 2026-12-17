@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from pathlib import Path
+import os
 from typing import Literal
 
 import pytest
@@ -89,7 +90,7 @@ async def test_virtual_paths_share_shell_files_and_search_results(backend: Compo
 def test_role_backend_and_memory_boundaries(
     tmp_path: Path, role: Literal["tutor", "worker", "explorer"],
 ) -> None:
-    """验证各角色的文件后端、命令工具和提示词边界：Explorer 只读，Tutor/Worker 默认可执行命令。"""
+    """三个角色统一拥有会话工作区、文件工具与本地 Shell 能力，仅记忆挂载按角色区分。"""
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     cfg = replace(settings, skills_dir=tmp_path / "skills")
     backend = build_backend(
@@ -98,22 +99,17 @@ def test_role_backend_and_memory_boundaries(
     middleware = filesystem(backend, role)
     prompt = build_workspace_prompt(principal, cfg, role=role)
     assert ("/memory/" in backend.routes) == (role == "tutor")
-    assert isinstance(backend.default, FilesystemBackend)
+    assert isinstance(backend.default, LocalShellBackend)
     assert 'files_temp="/.temp/"' in prompt
-    expected = {"ls", "read_file", "glob", "grep"}
-    if role != "explorer":
-        expected.update({"write_file", "edit_file", "delete", "execute"})
-        assert isinstance(backend.default, LocalShellBackend)
-        assert f'shell_workspace="{principal.workspace_dir.resolve()}"' in prompt
-    else:
-        assert not isinstance(backend.default, LocalShellBackend)
-        assert not any(secret in prompt for secret in ("shell_", "execute", str(tmp_path), str(SERVER_DIR)))
+    expected = {"ls", "read_file", "glob", "grep", "write_file", "edit_file", "delete", "execute"}
+    assert f'shell_skills="{cfg.skills_dir.resolve()}"' in prompt
+    assert "当前会话工作目录内完整的任务执行权限" in prompt
     assert {t.name for t in middleware.tools} == expected
 
 
-@pytest.mark.parametrize("operation", ["read_file", "write_file", "edit_file", "delete"])
+@pytest.mark.parametrize("operation", ["read_file", "write_file", "edit_file"])
 async def test_file_backend_denies_symlink_escape(backend: CompositeBackend, operation: str) -> None:
-    """链接到工作区之外的文件不能经原生文件工具读写删除。"""
+    """链接到工作区之外的文件不能经原生文件工具读写或修改。"""
     outside = backend.default.cwd.parent / "outside.txt"
     outside.write_text("保留")
     (backend.default.cwd / "alias.txt").symlink_to(outside)
@@ -126,7 +122,17 @@ async def test_file_backend_denies_symlink_escape(backend: CompositeBackend, ope
     assert result[0].status == "error" and outside.read_text() == "保留"
 
 
-@pytest.mark.parametrize("operation", ["write_file", "edit_file", "delete"])
+async def test_delete_symlink_removes_link_only(backend: CompositeBackend) -> None:
+    """删除符号链接只移除链接本身，不跟随访问外部目标。"""
+    outside = backend.default.cwd.parent / "outside.txt"
+    outside.write_text("保留")
+    (backend.default.cwd / "alias.txt").symlink_to(outside)
+    result = await run_tools(backend, [call("delete", {"file_path": "/alias.txt"})])
+    assert result[0].status == "success" and outside.read_text() == "保留"
+    assert not (backend.default.cwd / "alias.txt").exists()
+
+
+@pytest.mark.parametrize("operation", ["write_file", "edit_file"])
 async def test_attachment_symlink_alias_is_readonly(backend: CompositeBackend, operation: str) -> None:
     """工作区内指向附件的链接仍受原生解析后权限规则保护。"""
     (backend.default.cwd / "alias.txt").symlink_to(backend.default.cwd / "attachments/a.txt")
@@ -140,6 +146,14 @@ async def test_attachment_symlink_alias_is_readonly(backend: CompositeBackend, o
     assert (backend.default.cwd / "attachments/a.txt").read_text() == "附件原件"
 
 
+async def test_delete_attachment_symlink_keeps_original(backend: CompositeBackend) -> None:
+    """删除指向附件的符号链接只移除链接，不修改原始附件。"""
+    (backend.default.cwd / "alias.txt").symlink_to(backend.default.cwd / "attachments/a.txt")
+    result = await run_tools(backend, [call("delete", {"file_path": "/alias.txt"})])
+    assert result[0].status == "success"
+    assert (backend.default.cwd / "attachments/a.txt").read_text() == "附件原件"
+
+
 async def test_delete_root_cannot_remove_attachment_mount(backend: CompositeBackend) -> None:
     """递归删除不能覆盖受保护的附件和技能子树。"""
     result = await run_tools(backend, [call("delete", {"file_path": "/"})])
@@ -147,11 +161,12 @@ async def test_delete_root_cannot_remove_attachment_mount(backend: CompositeBack
     assert (backend.default.cwd / "attachments/a.txt").is_file()
 
 
-async def test_shell_inherits_host_env_without_code_injection(
+async def test_shell_uses_minimal_env_with_original_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Shell 原生继承宿主机系统环境，且不在代码中注入业务变量。"""
+    """Shell 仅获得最小基础环境与宿主机原值 PATH，不复制敏感或被注入变量。"""
     monkeypatch.setenv("HOST_SYSTEM_MARKER", "from-host")
+    monkeypatch.setenv("MENTORLY_JWT_SECRET", "secret")
     for key in ("WORKSPACE", "SKILLS_DIR", "SERVER_PYTHON"):
         monkeypatch.delenv(key, raising=False)
     backend = build_backend(
@@ -160,12 +175,14 @@ async def test_shell_inherits_host_env_without_code_injection(
         shell_timeout=1,
         role="tutor",
     )
-    assert backend.default._env.get("HOST_SYSTEM_MARKER") == "from-host"
+    assert backend.default._env.get("PATH") == os.environ["PATH"]
+    assert "HOST_SYSTEM_MARKER" not in backend.default._env
+    assert "MENTORLY_JWT_SECRET" not in backend.default._env
     for key in ("WORKSPACE", "SKILLS_DIR", "SERVER_PYTHON"):
         assert key not in backend.default._env
     response = await backend.aexecute('printf "%s|%s|%s|%s" "$HOST_SYSTEM_MARKER" "$WORKSPACE" "$SKILLS_DIR" "$SERVER_PYTHON"; pwd')
     assert response.exit_code == 0
-    assert response.output.startswith("from-host|||") and str(backend.default.cwd) in response.output
+    assert response.output.startswith("|||") and str(backend.default.cwd) in response.output
 
 
 async def test_shell_can_discover_and_set_its_own_environment(backend: CompositeBackend) -> None:

@@ -7,7 +7,6 @@ import json
 from collections.abc import AsyncGenerator, Callable
 from typing import Any
 
-import anyio
 from loguru import logger
 from sqlalchemy.orm import defer
 from sqlmodel import select
@@ -15,6 +14,7 @@ from sqlmodel import select
 from app.agent.harness.context.messages import dump_messages
 from app.agent.runtime.contracts import STATUS_COMPLETED, ContextSnapshot
 from app.agent.runtime.stream import apply_message_event
+from app.core.async_utils import await_uninterruptible
 from app.core.database import readonly_session
 from app.core.logger import error_reason
 from app.core.redis import (
@@ -27,6 +27,7 @@ from app.core.redis import (
 from app.models import AgentRun, Conversation
 from app.repositories import chat as repo
 from app.schemas.chat import RunResp
+from app.services.usage import fetch_run_usage
 
 
 def append_timeline(
@@ -124,10 +125,11 @@ def build_done_event(
     context_window: int,
     context_breakdown: dict[str, int] | None,
     usage: dict[str, Any] | None,
+    peak_concurrency: int = 0,
     tool_calls: list[str] | None = None,
 ) -> dict[str, Any]:
-    """构造统一的 done 结束汇总事件载荷（供热流直推与冷回放共用）。"""
-    u = usage or {}
+    """构造统一 done 汇总事件：显式接收网关 RunUsage 与独立并发峰值，失败时不伪造 Usage。"""
+    u = usage if isinstance(usage, dict) else None
     return {
         "message_id": message_id,
         "status": status,
@@ -136,14 +138,17 @@ def build_done_event(
         "context_tokens": context_tokens,
         "context_window": context_window,
         "context_breakdown": context_breakdown,
-        "input_tokens": u.get("input_tokens"),
-        "output_tokens": u.get("output_tokens"),
-        "total_tokens": u.get("total_tokens"),
-        "cached_tokens": u.get("cached_tokens", 0),
-        "model_calls": u.get("model_calls", 0),
-        "peak_concurrency": u.get("peak_concurrency", 0),
+        "input_tokens": u.get("input_tokens") if u is not None else None,
+        "output_tokens": u.get("output_tokens") if u is not None else None,
+        "total_tokens": u.get("total_tokens") if u is not None else None,
+        "cached_tokens": u.get("cached_tokens") if u is not None else None,
+        "model_calls": u.get("model_calls") if u is not None else None,
+        "pending_calls": u.get("pending_calls") if u is not None else None,
+        "unknown_calls": u.get("unknown_calls") if u is not None else None,
+        "peak_concurrency": peak_concurrency,
         "tool_calls": tool_calls or None,
-        "usage_complete": bool(u.get("complete", False)),
+        "usage_source": u.get("usage_source") if u is not None else None,
+        "usage_complete": bool(u.get("complete", False)) if u is not None else False,
     }
 
 
@@ -333,6 +338,8 @@ async def stream_run_events(
             cursor += 1
             yield cursor, str(entry["name"]), dict(entry["data"])
         if current.assistant_message_id and current.status != "interrupted":
+            # 冷回放按 run_id 查询 ModelGate 累计 Usage，不读取本地持久化字段。
+            usage = await fetch_run_usage(current.id)
             cursor += 1
             yield cursor, "done", build_done_event(
                 message_id=current.assistant_message_id,
@@ -342,7 +349,8 @@ async def stream_run_events(
                 context_tokens=context_tokens,
                 context_window=context_window,
                 context_breakdown=context_breakdown,
-                usage=current.usage,
+                usage=usage,
+                peak_concurrency=current.peak_concurrency,
             )
     yield cursor, "end", _end_payload(current)
 
@@ -386,8 +394,8 @@ class UserRunBroadcaster:
         channel = user_runs_channel(user_id)
         pubsub = get_redis().pubsub()
         self._channel_counts[channel] = self._channel_counts.get(channel, 0) + 1
-        await pubsub.subscribe(channel)
         try:
+            await pubsub.subscribe(channel)
             async with readonly_session() as session:
                 runs = await repo.list_active_runs(session, user_id)
             yield {
@@ -403,7 +411,13 @@ class UserRunBroadcaster:
                 raw_data = message.get("data")
                 if not isinstance(raw_data, str):
                     continue
-                event = json.loads(raw_data)
+                try:
+                    event = json.loads(raw_data)
+                except ValueError:
+                    logger.warning("忽略无法解析的用户运行态事件 user_id={}", user_id)
+                    continue
+                if not isinstance(event, dict):
+                    continue
                 if event.get("type") == "_close":
                     return
                 yield event
@@ -413,7 +427,12 @@ class UserRunBroadcaster:
                 self._channel_counts[channel] = remaining
             else:
                 self._channel_counts.pop(channel, None)
-            with anyio.CancelScope(shield=True):
+
+            async def _close_pubsub() -> None:
+                """关闭当前订阅连接，避免退出或取消后遗留 Redis 连接。"""
                 with contextlib.suppress(Exception):
                     await pubsub.unsubscribe(channel)
+                with contextlib.suppress(Exception):
                     await pubsub.aclose()
+
+            await await_uninterruptible(_close_pubsub())

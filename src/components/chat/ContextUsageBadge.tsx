@@ -66,8 +66,8 @@ export function ContextUsageBadge({
       <DropdownMenuTrigger asChild>
         <button
           type="button"
-          aria-label={`文本上下文估算 ${formatTokenCount(safeTokens)} / ${formatTokenCount(windowSize)} (${pctText})`}
-          title="查看文本上下文估算与构成"
+          aria-label={`当前上下文消耗 ${formatTokenCount(safeTokens)} / ${formatTokenCount(windowSize)} (${pctText})`}
+          title="查看当前上下文消耗与构成"
           className={cn(
             "inline-flex h-8 items-center gap-1.5 rounded-lg px-2 font-mono text-[11.5px] tabular-nums transition-colors hover:bg-muted",
             isDanger
@@ -115,7 +115,7 @@ export function ContextUsageBadge({
 
       <DropdownMenuContent align="end" className="w-72 p-3">
         <div className="flex items-baseline justify-between gap-2">
-          <span className="text-xs font-medium text-foreground">文本上下文估算</span>
+          <span className="text-xs font-medium text-foreground">当前上下文消耗</span>
           <span
             className={cn(
               "font-mono text-xs font-medium tabular-nums",
@@ -187,14 +187,14 @@ export function ContextUsageBadge({
           </div>
         ) : (
           <p className="mt-2.5 text-[11px] leading-relaxed text-muted-foreground">
-            发送消息后将实时展示文本上下文估算大小与构成。
+            发送消息后将实时展示当前上下文消耗与构成。
           </p>
         )}
 
         <div className="mt-3 space-y-0.5 border-t border-border/70 pt-2 text-[10.5px] text-muted-foreground">
           <div>接近阈值时自动压缩上下文，可在聊天中查看进度和摘要</div>
           {rows.length > 0 && safeTokens > 0 && (
-            <div>总计优先取模型 usage，构成按内容估算分摊</div>
+            <div>上下文计量来自 ModelGate 计量快照（非调用 Usage），构成按内容分类</div>
           )}
         </div>
       </DropdownMenuContent>

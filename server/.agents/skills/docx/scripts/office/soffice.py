@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import atexit
 import shutil
 import socket
 import subprocess
@@ -57,7 +58,7 @@ def run_soffice(args: Iterable[str], **kwargs) -> subprocess.CompletedProcess:
 
 
 
-_SHIM_SO = Path(tempfile.gettempdir()) / "lo_socket_shim.so"
+_SHIM_DIR: Path | None = None
 
 _DRAWN_FORMATS = frozenset(
     {"pdf", "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp", "svg", "eps", "emf", "wmf"}
@@ -144,18 +145,22 @@ def _needs_shim() -> bool:
 
 
 def _ensure_shim() -> Path:
-    if _SHIM_SO.exists():
-        return _SHIM_SO
-
-    src = Path(tempfile.gettempdir()) / "lo_socket_shim.c"
+    global _SHIM_DIR
+    if _SHIM_DIR is None:
+        _SHIM_DIR = Path(tempfile.mkdtemp(prefix="lo_socket_shim_"))
+        atexit.register(shutil.rmtree, _SHIM_DIR, ignore_errors=True)
+    shim = _SHIM_DIR / "lo_socket_shim.so"
+    if shim.exists():
+        return shim
+    src = _SHIM_DIR / "lo_socket_shim.c"
     src.write_text(_SHIM_SOURCE, encoding="utf-8")
     subprocess.run(
-        ["gcc", "-shared", "-fPIC", "-o", str(_SHIM_SO), str(src), "-ldl"],
+        ["gcc", "-shared", "-fPIC", "-o", str(shim), str(src), "-ldl"],
         check=True,
         capture_output=True,
     )
     src.unlink()
-    return _SHIM_SO
+    return shim
 
 
 

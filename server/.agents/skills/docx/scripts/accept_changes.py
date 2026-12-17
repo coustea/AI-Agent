@@ -7,14 +7,13 @@ import argparse
 import logging
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from office.soffice import get_soffice_env
 
 logger = logging.getLogger(__name__)
 
-LIBREOFFICE_PROFILE = "/tmp/libreoffice_docx_profile"
-MACRO_DIR = f"{LIBREOFFICE_PROFILE}/user/basic/Standard"
 
 ACCEPT_CHANGES_MACRO = """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE script:module PUBLIC "-//OpenOffice.org//DTD OfficeDocument 1.0//EN" "module.dtd">
@@ -37,6 +36,16 @@ def accept_changes(
     input_file: str,
     output_file: str,
 ) -> tuple[None, str]:
+    """Accept all tracked changes in a DOCX file using an isolated LibreOffice profile."""
+    with tempfile.TemporaryDirectory(prefix="lo_docx_profile_", ignore_cleanup_errors=True) as profile:
+        return _accept_changes(input_file, output_file, Path(profile))
+
+
+def _accept_changes(
+    input_file: str,
+    output_file: str,
+    profile: Path,
+) -> tuple[None, str]:
     input_path = Path(input_file)
     output_path = Path(output_file)
 
@@ -52,13 +61,13 @@ def accept_changes(
     except Exception as e:
         return None, f"Error: Failed to copy input file to output location: {e}"
 
-    if not _setup_libreoffice_macro():
+    if not _setup_libreoffice_macro(profile):
         return None, "Error: Failed to setup LibreOffice macro"
 
     cmd = [
         "soffice",
         "--headless",
-        f"-env:UserInstallation=file://{LIBREOFFICE_PROFILE}",
+        f"-env:UserInstallation={profile.as_uri()}",
         "--norestore",
         "vnd.sun.star.script:Standard.Module1.AcceptAllTrackedChanges?language=Basic&location=application",
         str(output_path.absolute()),
@@ -88,8 +97,8 @@ def accept_changes(
     )
 
 
-def _setup_libreoffice_macro() -> bool:
-    macro_dir = Path(MACRO_DIR)
+def _setup_libreoffice_macro(profile: Path) -> bool:
+    macro_dir = profile / "user/basic/Standard"
     macro_file = macro_dir / "Module1.xba"
 
     if macro_file.exists() and "AcceptAllTrackedChanges" in macro_file.read_text():
@@ -100,7 +109,7 @@ def _setup_libreoffice_macro() -> bool:
             [
                 "soffice",
                 "--headless",
-                f"-env:UserInstallation=file://{LIBREOFFICE_PROFILE}",
+                f"-env:UserInstallation={profile.as_uri()}",
                 "--terminate_after_init",
             ],
             capture_output=True,

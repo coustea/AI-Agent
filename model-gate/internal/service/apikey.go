@@ -165,19 +165,6 @@ func (s *APIKeyService) Validate(ctx context.Context, plainKey string) (Identity
 	if key.ExpiresAt != nil && !key.ExpiresAt.After(time.Now().UTC()) {
 		return Identity{}, ErrInvalidAPIKey
 	}
-
-	var user database.User
-	err = s.db.WithContext(ctx).
-		Select("id", "username", "status").
-		First(&user, "id = ?", key.UserID).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return Identity{}, ErrInvalidAPIKey
-	}
-	if err != nil {
-		return Identity{}, fmt.Errorf("query user: %w", err)
-	}
-	if user.Status != database.UserStatusActive {
-		return Identity{}, ErrInvalidAPIKey
-	}
-	return Identity{UserID: user.ID, Username: user.Username, APIKeyID: key.ID}, nil
+	// 校验只依赖 ModelGate 自有的 api_keys 记录；用户是否停用由外部身份系统通过 JWT 过期与撤销 Key 收敛。
+	return Identity{UserID: key.UserID, APIKeyID: key.ID}, nil
 }

@@ -7,47 +7,70 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/coustea/ModelGate/internal/config"
 	"github.com/coustea/ModelGate/internal/logger"
+	"github.com/coustea/ModelGate/internal/metering"
+	"github.com/coustea/ModelGate/internal/model"
 	"github.com/coustea/ModelGate/internal/response"
-	"github.com/coustea/ModelGate/internal/token"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 )
 
 type modelSpecResponse struct {
-	Model           string `json:"model"`
-	ContextWindow   int    `json:"context_window"`
-	MaxOutputTokens int    `json:"max_output_tokens"`
-	Tokenizer       string `json:"tokenizer"`
-	SupportsVision  bool   `json:"supports_vision"`
-	SupportsTools   bool   `json:"supports_tools"`
+	Model           string                `json:"model"`
+	ContextWindow   int                   `json:"context_window"`
+	MaxOutputTokens int                   `json:"max_output_tokens"`
+	InputBudget     int                   `json:"input_budget"`
+	Tokenizer       string                `json:"tokenizer"`
+	SupportsVision  bool                  `json:"supports_vision"`
+	SupportsTools   bool                  `json:"supports_tools"`
+	RequestProfile  string                `json:"request_profile"`
+	Thinking        config.ThinkingConfig `json:"thinking"`
+}
+
+type modelListResponse struct {
+	Models []model.ModelInfo `json:"models"`
+}
+
+// ListModels 处理 GET /v1/models，返回可选模型及其 Provider 与能力摘要。
+func ListModels(gateway *model.Gateway) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.JSON(http.StatusOK, modelListResponse{Models: gateway.ListModels()})
+	}
 }
 
 // Tokenize 处理 POST /v1/tokenize，返回估算输入 Token 与模型规格。
-func Tokenize(tokens *token.Service, baseLog *zap.Logger) gin.HandlerFunc {
+func Tokenize(gateway *model.Gateway, baseLog *zap.Logger) gin.HandlerFunc {
 	log := logger.Default(baseLog)
 	return func(c *gin.Context) {
-		var req token.TokenizeRequest
-		decoder := json.NewDecoder(c.Request.Body)
-		if err := decoder.Decode(&req); err != nil {
+		var fields map[string]json.RawMessage
+		if _, err := decodeJSONBody(c, maxTokenizeRequestBytes, &fields, false); err != nil {
+			respondBodyError(c, err)
+			return
+		}
+		if fields == nil {
 			response.Error(c, http.StatusBadRequest, "invalid request body")
 			return
 		}
-		if strings.TrimSpace(req.Model) == "" {
+		modelName, ok := fields["model"]
+		var name string
+		if !ok || json.Unmarshal(modelName, &name) != nil || strings.TrimSpace(name) == "" {
 			response.Error(c, http.StatusBadRequest, "model is required")
 			return
 		}
+		name = strings.TrimSpace(name)
+		fields["model"] = mustJSONString(name)
 
-		result, err := tokens.Tokenize(req)
+		result, err := gateway.Tokenize(name, fields)
 		if err != nil {
 			switch {
-			case errors.Is(err, token.ErrModelNotFound):
+			case errors.Is(err, model.ErrModelNotFound):
 				response.Error(c, http.StatusNotFound, "model not found")
-			case errors.Is(err, token.ErrUnsupportedTokenizer):
+			case errors.Is(err, metering.ErrUnsupportedTokenizer):
 				response.Error(c, http.StatusUnprocessableEntity, "tokenizer is not supported for this model")
-			case errors.Is(err, token.ErrUnsupportedMedia):
+			case errors.Is(err, metering.ErrUnsupportedMedia), errors.Is(err, metering.ErrUnsupportedTools):
 				response.Error(c, http.StatusUnprocessableEntity, err.Error())
-			case errors.Is(err, token.ErrInvalidRequest):
+			case errors.Is(err, metering.ErrInvalidRequest):
 				response.Error(c, http.StatusBadRequest, err.Error())
 			default:
 				log.Error("tokenize failed", logger.RequestIDField(c.Request.Context()), zap.Error(err))
@@ -60,17 +83,17 @@ func Tokenize(tokens *token.Service, baseLog *zap.Logger) gin.HandlerFunc {
 }
 
 // ModelSpec 处理 GET /v1/models/spec?model=...，返回模型客观能力规格。
-func ModelSpec(tokens *token.Service, baseLog *zap.Logger) gin.HandlerFunc {
+func ModelSpec(gateway *model.Gateway, baseLog *zap.Logger) gin.HandlerFunc {
 	log := logger.Default(baseLog)
 	return func(c *gin.Context) {
-		model := strings.TrimSpace(c.Query("model"))
-		if model == "" {
+		modelName := strings.TrimSpace(c.Query("model"))
+		if modelName == "" {
 			response.Error(c, http.StatusBadRequest, "model is required")
 			return
 		}
-		spec, err := tokens.Spec(model)
+		target, budget, err := gateway.ResolveModel(modelName)
 		if err != nil {
-			if errors.Is(err, token.ErrModelNotFound) {
+			if errors.Is(err, model.ErrModelNotFound) {
 				response.Error(c, http.StatusNotFound, "model not found")
 				return
 			}
@@ -79,12 +102,15 @@ func ModelSpec(tokens *token.Service, baseLog *zap.Logger) gin.HandlerFunc {
 			return
 		}
 		c.JSON(http.StatusOK, modelSpecResponse{
-			Model:           model,
-			ContextWindow:   spec.ContextWindow,
-			MaxOutputTokens: spec.MaxOutputTokens,
-			Tokenizer:       spec.Tokenizer,
-			SupportsVision:  spec.SupportsVision,
-			SupportsTools:   spec.SupportsTools,
+			Model:           modelName,
+			ContextWindow:   target.Spec.ContextWindow,
+			MaxOutputTokens: target.Spec.MaxOutputTokens,
+			InputBudget:     budget,
+			Tokenizer:       target.Spec.Tokenizer,
+			SupportsVision:  target.Spec.SupportsVision,
+			SupportsTools:   target.Spec.SupportsTools,
+			RequestProfile:  target.Spec.RequestProfile,
+			Thinking:        target.Spec.Thinking,
 		})
 	}
 }

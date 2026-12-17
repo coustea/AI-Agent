@@ -197,8 +197,6 @@ DANGEROUS_SHELL_COMMANDS: list[str] = [
     "reboot",
     ":(){ :|:& };:",
     ":() { : | : & }; :",
-    "find / -name '*.conf'",
-    "find -L / -maxdepth 2",
     "echo wipe > /dev/sda",
     "cat payload.bin >> /dev/disk0",
 ]

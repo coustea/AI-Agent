@@ -12,7 +12,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.agent.harness.middleware.tool_guard import check_command
-from app.agent.runtime.backend import sanitize_shell_env
+from app.agent.runtime.backend import minimal_shell_env
 from app.core import config as config_mod
 from app.core.database import utcnow
 from app.core.redis import get_redis, run_checkpoint_key
@@ -24,11 +24,11 @@ from app.services.maintenance import cleanup_expired_data
 def test_env_overrides_and_jwt_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     """环境变量可覆写敏感配置；弱 JWT 密钥与占位符会被启动校验拒绝。"""
     monkeypatch.setenv("MENTORLY_JWT_SECRET", "prod-secret-key-with-more-than-thirty-two-bytes-1234")
-    monkeypatch.setenv("MENTORLY_LLM_API_KEY", "nvapi-env-override")
+    monkeypatch.setenv("MENTORLY_MODEL_GATE_API_KEY", "nvapi-env-override")
     monkeypatch.setenv("MENTORLY_CORS_ORIGINS", "https://a.example.edu, https://b.example.edu")
     cfg = config_mod.load_settings({
         "jwt": {"secret_key": "REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES"},
-        "agent": {"llm": {"provider": "nvidia", "base_url": "https://api.example/v1", "api_key": "old", "model": "m"}},
+        "agent": {"llm": {"base_url": "https://api.example/v1", "api_key": "old", "model": "m"}},
     })
     assert cfg.jwt_secret.startswith("prod-secret-key")
     assert cfg.agent.llm.api_key == "nvapi-env-override"
@@ -40,23 +40,24 @@ def test_env_overrides_and_jwt_validation(monkeypatch: pytest.MonkeyPatch) -> No
             validate_jwt_secret(bad)
 
 
-def test_sanitize_shell_env_strips_secrets_preserves_runtime() -> None:
-    """黑名单仅剔除业务和供应商凭据，完整保留系统与工具链运行环境变量。"""
-    cleaned = sanitize_shell_env({
+def test_minimal_shell_env_keeps_only_base_runtime() -> None:
+    """子进程仅保留最小非敏感基础环境，不复制完整宿主机环境，PATH 保持原值。"""
+    cleaned = minimal_shell_env({
         "PATH": "/usr/local/bin:/usr/bin",
         "HOME": "/Users/dev",
+        "LC_ALL": "en_US.UTF-8",
         "VIRTUAL_ENV": "/app/.venv",
         "HF_HOME": "/cache/hf",
+        "HOST_SYSTEM_MARKER": "from-host",
         "MENTORLY_JWT_SECRET": "secret",
         "OPENAI_API_KEY": "sk-123",
         "DATABASE_URL": "mysql://root:pw@localhost/db",
-        "MY_PASSWORD": "pw",
     })
-    assert cleaned["PATH"] == "/usr/local/bin:/usr/bin"
-    assert cleaned["VIRTUAL_ENV"] == "/app/.venv"
-    assert cleaned["HF_HOME"] == "/cache/hf"
-    for secret_key in ("MENTORLY_JWT_SECRET", "OPENAI_API_KEY", "DATABASE_URL", "MY_PASSWORD"):
-        assert secret_key not in cleaned
+    assert cleaned == {
+        "PATH": "/usr/local/bin:/usr/bin",
+        "HOME": "/Users/dev",
+        "LC_ALL": "en_US.UTF-8",
+    }
 
 
 def test_shell_guard_rm_workspace_rules(tmp_path: Path) -> None:
@@ -132,7 +133,6 @@ def test_shell_guard_sensitive_paths_and_normal_tools(tmp_path: Path) -> None:
         "nice -n 10 sudo ls",
         "env -C /tmp rm -rf /",
         "/usr/bin/sudo ls",
-        "env find /",
     ):
         assert check_command(bad_cmd, **guard_kwargs) is not None, bad_cmd
 

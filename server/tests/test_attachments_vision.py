@@ -290,8 +290,7 @@ async def test_analysis_groups_isolated_and_unified_image_doc_lifecycle(
         chat=replace(settings.chat, max_extract_chars=600),
         agent=replace(
             settings.agent,
-            llm=replace(settings.agent.llm, image_inputs=True),
-            vision=replace(settings.agent.vision, model="fake-vision", api_key="k", base_url="https://v.test/v1"),
+            vision=replace(settings.agent.vision, model="fake-vision"),
         ),
     )
     monkeypatch.setattr("app.agent.roles.tutor.build_chat_model", lambda _cfg: UnifiedFakeModel(messages=iter([])))

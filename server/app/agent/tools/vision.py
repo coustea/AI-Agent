@@ -22,8 +22,7 @@ from app.agent.harness.context.images import (
     resolve_attachment_cached,
 )
 from app.agent.harness.context.messages import extract_message_text
-from app.agent.harness.context.tokens import estimate_context
-from app.agent.harness.metrics import emit_attachment_analysis, emit_context_metrics, emit_usage_metrics
+from app.agent.harness.metrics import emit_attachment_analysis, emit_usage_refresh
 from app.agent.runtime.backend import resolve_target
 from app.agent.runtime.contracts import AttachmentResolver
 from app.agent.runtime.model import ReasoningChatOpenAI, build_vision_model
@@ -118,13 +117,12 @@ def build_review_tool(
 async def analyze_image(payload: str, prompt: str) -> str:
     """发送已准备的图片，记录一次视觉请求及其实际用量。"""
     cfg = settings.agent.vision
-    call_id = uuid4()
+    call_id = uuid4().hex
     started = time.monotonic()
-    labels = {"call_id": str(call_id), "parent_call_id": CURRENT_CALL_ID.get()}
+    labels = {"call_id": call_id, "parent_call_id": CURRENT_CALL_ID.get()}
     call_log = logger.bind(agent="vision", **labels)
     call_log.info(
-        "视觉请求开始 provider={} model={} thinking={} timeout={}s",
-        cfg.provider,
+        "视觉请求开始 model={} thinking={} timeout={}s",
         cfg.model,
         "on" if cfg.enable_thinking else "off",
         cfg.timeout,
@@ -137,15 +135,17 @@ async def analyze_image(payload: str, prompt: str) -> str:
         ])
         # 并发闸门只包住真正的模型调用；排队等待不占用上游并发额度。
         async with semaphore:
-            emit_context_metrics("vision", estimate_context([message]), details={}, **labels)
             response = await model.ainvoke([message], config={"run_id": call_id})
-        emit_usage_metrics("vision", response.usage_metadata, **labels)
+        emit_usage_refresh(
+            "vision",
+            call_id=str(response.response_metadata.get("call_id") or call_id),
+        )
         result = extract_message_text(response.content).strip()
         if not result:
             if response.response_metadata.get("finish_reason") == "length":
                 raise ModelAPIError(
-                    "视觉模型输出达到 max_output_tokens 上限且正文为空；"
-                    "请确认已关闭 agent.vision.enable_thinking 或调大 agent.vision.max_output_tokens"
+                    "视觉模型输出达到 ModelGate 模型规格的 max_output_tokens 上限且正文为空；"
+                    "请确认已关闭 agent.vision.enable_thinking 或调整 ModelGate 的模型规格"
                 )
             raise ModelAPIError("视觉模型未返回有效内容")
         call_log.info(
@@ -153,6 +153,11 @@ async def analyze_image(payload: str, prompt: str) -> str:
             int((time.monotonic() - started) * 1000), len(result),
         )
     except Exception as exc:
+        # 失败同样对应一次物理调用，按实际 call_id 通知运行层刷新 Run Usage。
+        emit_usage_refresh(
+            "vision",
+            call_id=str(getattr(exc, "call_id", None) or call_id),
+        )
         # 统一脱敏后只取首行原因，返回可恢复的工具错误回执，不中止整轮运行。
         log_exception(
             exc, "视觉请求失败 model={}；原因：{}", cfg.model, error_reason(exc),

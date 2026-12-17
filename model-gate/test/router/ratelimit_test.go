@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/coustea/ModelGate/internal/middleware"
+	"github.com/coustea/ModelGate/internal/model"
 	"github.com/coustea/ModelGate/internal/router"
 	"go.uber.org/zap"
 )
@@ -31,8 +32,6 @@ func TestRateLimitPerUserSharedAcrossKeys(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	env := newTestEnv(t, 2, map[string]http.Handler{"a": upstream}, zap.NewNop())
-	env.addUser(userAlice, "alice", 1)
-	env.addUser(userBob, "bob", 1)
 	aliceKey1, _ := env.createKey(userAlice, "alice-1", 0)
 	aliceKey2, _ := env.createKey(userAlice, "alice-2", 0)
 	bobKey, _ := env.createKey(userBob, "bob-1", 0)
@@ -96,10 +95,10 @@ func TestRateLimitConcurrentGateways(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	env := newTestEnv(t, limit, map[string]http.Handler{"a": upstream}, zap.NewNop())
-	env.addUser(userAlice, "alice", 1)
 	key, _ := env.createKey(userAlice, "concurrent", 0)
 
-	second := router.New(env.auth, env.keys, middleware.RateLimit(env.rdb, limit, time.Minute, zap.NewNop()), map[string]http.Handler{"a": upstream}, env.tokens, env.usage, zap.NewNop())
+	secondGateway := model.NewGateway(env.catalog, env.tokens, env.usage, map[string]http.Handler{"a": upstream}, zap.NewNop())
+	second := router.New(env.auth, env.keys, middleware.RateLimit(env.rdb, limit, time.Minute, zap.NewNop()), secondGateway, env.usage, zap.NewNop())
 	engines := []http.Handler{env.engine, second}
 
 	var group sync.WaitGroup
@@ -124,7 +123,6 @@ func TestRateLimitRedisFailureStopsForwarding(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	env := newTestEnv(t, 60, map[string]http.Handler{"a": upstream}, zap.NewNop())
-	env.addUser(userAlice, "alice", 1)
 	key, _ := env.createKey(userAlice, "redis-failure", 0)
 
 	env.redis.SetError("ERR script unavailable")

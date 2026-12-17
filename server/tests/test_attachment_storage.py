@@ -133,6 +133,30 @@ async def test_dedup_restore_and_parse_cache(
     assert len((await db_session.exec(select(Attachment))).all()) == 1
 
 
+async def test_dedup_reuse_persists_repaired_extraction_fields(
+    db_session: AsyncSession, temp_roots: tuple[Path, Path],
+) -> None:
+    """复用附件修复缺失派生文件后，更新后的提取路径与字数必须写回数据库。"""
+    ws, mem = temp_roots
+    cfg = replace(settings, chat_workspace_dir=ws, memory_dir=mem)
+    conv = await repo.create_conversation(db_session, "u", "附件")
+    first = await upload(cfg, db_session, "u", conv.id)
+    att = await db_session.get(Attachment, first.id)
+    assert att is not None
+    workspace = ws / "u" / conv.id
+    att.extracted_path = "attachments/stale-missing.md"
+    att.text_length = 0
+    db_session.add(att)
+    await db_session.commit()
+
+    restored = await upload(cfg, db_session, "u", conv.id)
+    assert restored.id == first.id and restored.text_length == len(DATA)
+    await db_session.refresh(att)
+    assert att.extracted_path == f"attachments/{att.id}.extracted.md"
+    assert att.text_length == len(DATA)
+    assert safe_join(workspace, att.extracted_path).read_text(encoding="utf-8") == DATA.decode()
+
+
 async def test_dedup_scope_and_ownership(
     db_session: AsyncSession, temp_roots: tuple[Path, Path]
 ) -> None:
@@ -396,11 +420,11 @@ async def test_cancelled_upload_waits_for_disk_then_cleans_candidate(
     started, release = threading.Event(), threading.Event()
     write = attachments_mod.write_atomic
 
-    def slow_write(path: Path, data: bytes) -> None:
+    def slow_write(path: Path, data: bytes, **kwargs: Any) -> None:
         """在磁盘写入前等待测试释放。"""
         started.set()
         assert release.wait(2)
-        write(path, data)
+        write(path, data, **kwargs)
 
     monkeypatch.setattr(attachments_mod, "write_atomic", slow_write)
     cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])

@@ -6,6 +6,7 @@ import {
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
+  Shuffle,
   SquarePen,
   Sun,
 } from "lucide-react";
@@ -24,6 +25,12 @@ interface ChatHeaderProps {
   contextBreakdown?: ContextBreakdown | null;
   workspaceCount: number;
   hasNewFiles: boolean;
+  modelName: string;
+  modelProvider: string;
+  modelCount: number;
+  modelLoading: boolean;
+  modelSwitching: boolean;
+  modelError: string | null;
   sidebarOpen: boolean;
   workspaceOpen: boolean;
   isDark: boolean;
@@ -32,6 +39,8 @@ interface ChatHeaderProps {
   onOpenDesktopSidebar: () => void;
   onCreateConversation: () => void;
   onToggleWorkspace: () => void;
+  onRandomModel: () => void;
+  onReloadModels: () => void;
 }
 
 export const ChatHeader = memo(function ChatHeader({
@@ -43,6 +52,12 @@ export const ChatHeader = memo(function ChatHeader({
   contextBreakdown,
   workspaceCount,
   hasNewFiles,
+  modelName,
+  modelProvider,
+  modelCount,
+  modelLoading,
+  modelSwitching,
+  modelError,
   sidebarOpen,
   workspaceOpen,
   isDark,
@@ -51,8 +66,24 @@ export const ChatHeader = memo(function ChatHeader({
   onOpenDesktopSidebar,
   onCreateConversation,
   onToggleWorkspace,
+  onRandomModel,
+  onReloadModels,
 }: ChatHeaderProps) {
   const displayTitle = hasMessages ? title : "新对话";
+  const modelBusy = modelLoading || modelSwitching;
+  const modelTitle = modelError
+    ? `模型目录不可用：${modelError}。点击重试`
+    : modelLoading
+      ? "正在加载模型目录"
+      : modelSwitching
+        ? "正在切换模型…"
+        : streaming
+          ? "生成结束前不能切换模型"
+          : modelCount < 2
+            ? "当前只有一个可用模型"
+            : `当前模型：${modelProvider || "未知厂商"} · ${modelName}\n点击随机切换到其他可用模型`;
+  const visibleModelName =
+    modelName || (modelLoading ? "加载模型…" : modelError ? "模型目录不可用" : "无可用模型");
 
   return (
     <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/60 bg-background/85 px-3 backdrop-blur-md sm:px-5">
@@ -114,6 +145,29 @@ export const ChatHeader = memo(function ChatHeader({
       </div>
 
       <div className="flex shrink-0 items-center gap-1">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={modelError ? onReloadModels : onRandomModel}
+          disabled={streaming || modelBusy || (!modelError && modelCount < 2)}
+          aria-label={modelError ? "重试加载模型目录" : "随机切换模型"}
+          title={modelTitle}
+          className="h-8 max-w-[44vw] gap-1.5 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:text-foreground md:max-w-[28rem]"
+        >
+          {modelBusy ? (
+            <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+          ) : (
+            <Shuffle className="size-3.5 shrink-0" aria-hidden="true" />
+          )}
+          {modelProvider && (
+            <span className="shrink-0 font-semibold uppercase tracking-[0.04em] text-accent">
+              {modelProvider}
+            </span>
+          )}
+          <span className="min-w-0 truncate">{visibleModelName}</span>
+        </Button>
+
         <Button
           type="button"
           variant="ghost"

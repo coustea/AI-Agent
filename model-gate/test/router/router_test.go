@@ -17,12 +17,13 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/coustea/ModelGate/internal/config"
 	"github.com/coustea/ModelGate/internal/database"
+	"github.com/coustea/ModelGate/internal/metering"
 	"github.com/coustea/ModelGate/internal/middleware"
+	"github.com/coustea/ModelGate/internal/model"
 	"github.com/coustea/ModelGate/internal/proxy"
 	"github.com/coustea/ModelGate/internal/response"
 	"github.com/coustea/ModelGate/internal/router"
 	"github.com/coustea/ModelGate/internal/service"
-	"github.com/coustea/ModelGate/internal/token"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/redis/go-redis/v9"
@@ -34,22 +35,24 @@ import (
 )
 
 const (
-	testJWTSecret = "0123456789abcdef0123456789abcdef"
+	testJWTSecret = "3f8a1c7e5d2b9046a1e8c4f7b2d9036a"
 	userAlice     = "11111111-1111-1111-1111-111111111111"
 	userBob       = "22222222-2222-2222-2222-222222222222"
 	userCarol     = "33333333-3333-3333-3333-333333333333"
 )
 
 type testEnv struct {
-	t      *testing.T
-	db     *gorm.DB
-	redis  *miniredis.Miniredis
-	rdb    *redis.Client
-	engine *gin.Engine
-	auth   *service.AuthService
-	keys   *service.APIKeyService
-	tokens *token.Service
-	usage  *service.UsageRecorder
+	t       *testing.T
+	db      *gorm.DB
+	redis   *miniredis.Miniredis
+	rdb     *redis.Client
+	engine  *gin.Engine
+	auth    *service.AuthService
+	keys    *service.APIKeyService
+	catalog *model.Catalog
+	gateway *model.Gateway
+	tokens  *metering.TokenEstimator
+	usage   *metering.UsageRecorder
 }
 
 func testModelSpecs() map[string]config.ModelSpec {
@@ -57,6 +60,15 @@ func testModelSpecs() map[string]config.ModelSpec {
 		"test-model":    {Provider: "test", ContextWindow: 100000, MaxOutputTokens: 4096, Tokenizer: "heuristic", SupportsVision: true, SupportsTools: true},
 		"a-model":       {Provider: "a", ContextWindow: 100000, MaxOutputTokens: 1024, Tokenizer: "heuristic", SupportsVision: false, SupportsTools: true},
 		"bad-tokenizer": {Provider: "test", ContextWindow: 4096, MaxOutputTokens: 512, Tokenizer: "unsupported:xyz"},
+		"small-model":   {Provider: "test", ContextWindow: 1000, MaxOutputTokens: 100, Tokenizer: "heuristic"},
+		"thinking-model": {
+			Provider: "test", UpstreamModel: "upstream-thinking", RequestProfile: "nemotron",
+			ContextWindow: 8192, MaxOutputTokens: 2048, Tokenizer: "heuristic",
+			Thinking: config.ThinkingConfig{
+				Supported: true, DefaultEffort: "high",
+				SupportedEfforts: []string{"none", "low", "medium", "high"},
+			},
+		},
 	}
 }
 
@@ -73,13 +85,10 @@ func newTestEnv(t *testing.T, limit int, proxies map[string]http.Handler, log *z
 	}
 	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	if err := db.AutoMigrate(&database.User{}); err != nil {
-		t.Fatal(err)
-	}
 	if err := database.Migrate(db); err != nil {
 		t.Fatal(err)
 	}
-	auth, err := service.NewAuthService(db, testJWTSecret)
+	auth, err := service.NewAuthService(testJWTSecret)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,21 +99,21 @@ func newTestEnv(t *testing.T, limit int, proxies map[string]http.Handler, log *z
 	server := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { _ = rdb.Close() })
-	tokens := token.NewService(testModelSpecs())
-	usage, err := service.NewUsageRecorder(db, log)
+	catalog, err := model.NewCatalog(testModelSpecs(), map[string]config.Provider{
+		"test": {},
+		"a":    {},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(usage.Close)
-	engine := router.New(auth, keys, middleware.RateLimit(rdb, limit, time.Minute, log), proxies, tokens, usage, log)
-	return &testEnv{t: t, db: db, redis: server, rdb: rdb, engine: engine, auth: auth, keys: keys, tokens: tokens, usage: usage}
-}
-
-func (e *testEnv) addUser(id, username string, status int16) {
-	e.t.Helper()
-	if err := e.db.Create(&database.User{ID: id, Username: username, Status: status}).Error; err != nil {
-		e.t.Fatal(err)
+	tokens, err := metering.NewTokenEstimator(0.05)
+	if err != nil {
+		t.Fatal(err)
 	}
+	usage := &metering.UsageRecorder{DB: db, WriteTimeout: 5 * time.Second, Log: log}
+	gateway := model.NewGateway(catalog, tokens, usage, proxies, log)
+	engine := router.New(auth, keys, middleware.RateLimit(rdb, limit, time.Minute, log), gateway, usage, log)
+	return &testEnv{t: t, db: db, redis: server, rdb: rdb, engine: engine, auth: auth, keys: keys, catalog: catalog, gateway: gateway, tokens: tokens, usage: usage}
 }
 
 func signJWT(t *testing.T, method jwt.SigningMethod, secret any, claims jwt.MapClaims) string {
@@ -194,7 +203,6 @@ func TestRoutesAndRemovedOldRoutes(t *testing.T) {
 		{"GET", "/public/api-key"},
 		{"POST", "/admin/api-keys"},
 		{"GET", "/v1/api-keys"},
-		{"GET", "/v1/models"},
 		{"GET", "/missing"},
 	} {
 		rec := env.request(tc.method, tc.path, "Bearer invalid", "", nil)
@@ -209,8 +217,6 @@ func TestRoutesAndRemovedOldRoutes(t *testing.T) {
 
 func TestJWTManagementAuth(t *testing.T) {
 	env := newTestEnv(t, 60, nil, zap.NewNop())
-	env.addUser(userAlice, "alice", database.UserStatusActive)
-	env.addUser(userCarol, "carol", 0)
 
 	now := time.Now()
 	makeClaims := func(sub string) jwt.MapClaims {
@@ -236,8 +242,8 @@ func TestJWTManagementAuth(t *testing.T) {
 		{"missing exp", "Bearer " + signJWT(t, jwt.SigningMethodHS256, []byte(testJWTSecret), missingExp), 401, "Invalid or expired token"},
 		{"hs512 rejected", "Bearer " + signJWT(t, jwt.SigningMethodHS512, []byte(testJWTSecret), makeClaims(userAlice)), 401, "Invalid or expired token"},
 		{"none rejected", "Bearer " + signJWT(t, jwt.SigningMethodNone, jwt.UnsafeAllowNoneSignatureType, makeClaims(userAlice)), 401, "Invalid or expired token"},
-		{"unknown user", "Bearer " + signJWT(t, jwt.SigningMethodHS256, []byte(testJWTSecret), makeClaims("missing-user")), 401, "Invalid or expired token"},
-		{"disabled user", "Bearer " + env.token(userCarol), 403, "User is disabled"},
+		{"opaque subject accepted", "Bearer " + signJWT(t, jwt.SigningMethodHS256, []byte(testJWTSecret), makeClaims("missing-user")), 200, "ok"},
+		{"empty subject rejected", "Bearer " + signJWT(t, jwt.SigningMethodHS256, []byte(testJWTSecret), makeClaims("  ")), 401, "Invalid or expired token"},
 		{"valid", "Bearer " + env.token(userAlice), 200, "ok"},
 		{"case insensitive scheme", "  bEaReR  " + env.token(userAlice) + "  ", 200, "ok"},
 	}
@@ -251,7 +257,7 @@ func TestJWTManagementAuth(t *testing.T) {
 		})
 	}
 
-	// 模型调用接口不接受 Mentorly JWT。
+	// 模型调用接口不接受管理接口的 JWT。
 	rec := env.request("POST", "/v1/chat/completions", "Bearer "+env.token(userAlice), "", nil)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("model route accepted JWT: %d %s", rec.Code, rec.Body.String())
@@ -260,8 +266,6 @@ func TestJWTManagementAuth(t *testing.T) {
 
 func TestAPIKeyManagement(t *testing.T) {
 	env := newTestEnv(t, 60, nil, zap.NewNop())
-	env.addUser(userAlice, "alice", database.UserStatusActive)
-	env.addUser(userBob, "bob", database.UserStatusActive)
 	aliceAuth := "Bearer " + env.token(userAlice)
 	bobAuth := "Bearer " + env.token(userBob)
 
@@ -409,7 +413,6 @@ func TestAPIKeyManagement(t *testing.T) {
 
 func TestAPIKeyModelAuth(t *testing.T) {
 	env := newTestEnv(t, 60, nil, zap.NewNop())
-	env.addUser(userAlice, "alice", database.UserStatusActive)
 
 	validKey, _ := env.createKey(userAlice, "valid", 0)
 	if rec := env.request("POST", "/v1/chat/completions", "Bearer "+validKey, "{}", nil); rec.Code != http.StatusBadRequest {
@@ -448,13 +451,10 @@ func TestAPIKeyModelAuth(t *testing.T) {
 		t.Fatalf("expired key accepted: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 用户被禁用后，现有 Key 不能再调用。
-	disabledKey, _ := env.createKey(userAlice, "disabled", 0)
-	if err := env.db.Model(&database.User{}).Where("id = ?", userAlice).Update("status", 0).Error; err != nil {
-		t.Fatal(err)
-	}
-	if rec := env.request("POST", "/v1/chat/completions", "Bearer "+disabledKey, "{}", nil); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("disabled user key accepted: %d %s", rec.Code, rec.Body.String())
+	// 网关不查询用户表：没有对应用户记录的 user_id 只要 Key 自身有效即可通过鉴权。
+	opaqueKey, _ := env.createKey("opaque-user", "opaque", 0)
+	if rec := env.request("POST", "/v1/chat/completions", "Bearer "+opaqueKey, "{}", nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("opaque user key should pass auth and fail provider validation: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -512,7 +512,7 @@ func TestCORSActualRequests(t *testing.T) {
 			env.engine.ServeHTTP(rec, req)
 			h := rec.Result().Header
 			if rec.Code != tc.status || h.Get("Access-Control-Allow-Origin") != "*" ||
-				!strings.EqualFold(h.Get("Access-Control-Expose-Headers"), "X-Request-ID,Retry-After") {
+				!strings.EqualFold(h.Get("Access-Control-Expose-Headers"), "X-Request-ID,Retry-After,X-Run-ID,X-Call-ID") {
 				t.Fatalf("unexpected cross-origin response: %d %v %s", rec.Code, h, rec.Body.String())
 			}
 		})
@@ -528,7 +528,6 @@ func newProxyEnv(t *testing.T, baseURL string, limit int, log *zap.Logger) *test
 		t.Fatal(err)
 	}
 	env := newTestEnv(t, limit, proxies, log)
-	env.addUser(userAlice, "alice", database.UserStatusActive)
 	return env
 }
 
@@ -553,7 +552,7 @@ func TestForwarding(t *testing.T) {
 				if r.Header.Get("Authorization") != "Bearer upstream-secret" {
 					t.Error("upstream authorization was not replaced")
 				}
-				for _, name := range []string{"X-Provider", "Cookie", "X-Api-Key", "Proxy-Authorization", "X-Forwarded-For"} {
+				for _, name := range []string{"X-Provider", "X-Run-ID", "X-Call-ID", "Cookie", "X-Api-Key", "Proxy-Authorization", "X-Forwarded-For"} {
 					if r.Header.Get(name) != "" {
 						t.Errorf("client header leaked: %s", name)
 					}
@@ -578,14 +577,19 @@ func TestForwarding(t *testing.T) {
 
 			req := httptest.NewRequestWithContext(t.Context(), "POST", "/v1/chat/completions?tag=a&tag=b&value=x%2By", strings.NewReader(payload))
 			req.Header.Set("Origin", "https://agent.example")
-			for _, name := range []string{"Authorization", "Cookie", "X-Api-Key", "Proxy-Authorization", "X-Forwarded-For"} {
+			for _, name := range []string{"Cookie", "X-Api-Key", "Proxy-Authorization", "X-Forwarded-For"} {
 				req.Header.Set(name, "client-secret")
 			}
 			req.Header.Set("Authorization", "Bearer "+apiKey)
+			req.Header.Set("X-Run-ID", "echo-run")
+			req.Header.Set("X-Call-ID", "echo-call")
 			rec := httptest.NewRecorder()
 			env.engine.ServeHTTP(rec, req)
 			if rec.Code != status || rec.Header().Get("X-Upstream") != "preserved" {
 				t.Fatalf("upstream response changed: %d %v %s; logs: %v", rec.Code, rec.Header(), rec.Body.String(), logs.All())
+			}
+			if rec.Header().Get("X-Run-ID") != "echo-run" || rec.Header().Get("X-Call-ID") != "echo-call" {
+				t.Fatalf("call headers were not echoed: %v", rec.Header())
 			}
 			var responseBody map[string]json.RawMessage
 			if err := json.Unmarshal(rec.Body.Bytes(), &responseBody); err != nil || string(responseBody["result"]) != `"unchanged"` {
@@ -617,9 +621,9 @@ func TestForwarding(t *testing.T) {
 			if fields["request_id"] != id {
 				t.Fatalf("access request ID differs from response: %v", fields)
 			}
-			for _, entry := range logs.FilterMessage("relay request").All() {
+			for _, entry := range logs.FilterMessage("model request").All() {
 				if entry.ContextMap()["request_id"] != id {
-					t.Fatalf("relay request ID differs: %v", entry.ContextMap())
+					t.Fatalf("model request ID differs: %v", entry.ContextMap())
 				}
 			}
 		})
@@ -696,8 +700,8 @@ func TestSSEFlushesBeforeUpstreamCompletes(t *testing.T) {
 	}
 	close(release)
 	rest, err := io.ReadAll(resp.Body)
-	if err != nil || !strings.HasSuffix(string(rest), last) || !strings.Contains(string(rest), `"usage_source":"estimated"`) {
-		t.Fatalf("SSE usage/ending changed: %q, %v", rest, err)
+	if err != nil || !strings.HasSuffix(string(rest), last) || strings.Contains(string(rest), `"usage_source"`) {
+		t.Fatalf("SSE ending was changed or usage was injected: %q, %v", rest, err)
 	}
 }
 
@@ -800,6 +804,36 @@ func TestRecoveryUsesRouteErrorFormat(t *testing.T) {
 	const want = `{"error":{"message":"internal server error","type":"internal_error"}}`
 	if rec.Code != http.StatusInternalServerError || rec.Body.String() != want {
 		t.Fatalf("got %d %s, want 500 %s", rec.Code, rec.Body.String(), want)
+	}
+}
+
+func TestRequestLifecyclePreservesAbortHandler(t *testing.T) {
+	core, logs := observer.New(zap.DebugLevel)
+	env := newTestEnv(t, 60, nil, zap.New(core))
+	env.engine.GET("/abort", func(*gin.Context) {
+		panic(http.ErrAbortHandler)
+	})
+
+	rec := httptest.NewRecorder()
+	recovered := func() (recovered any) {
+		defer func() {
+			recovered = recover()
+		}()
+		env.engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/abort", nil))
+		return nil
+	}()
+	if recovered != http.ErrAbortHandler {
+		t.Fatalf("panic = %v, want http.ErrAbortHandler", recovered)
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("abort handler wrote response body: %q", rec.Body.String())
+	}
+	access := logs.FilterMessage("http request").All()
+	if len(access) != 1 || access[0].ContextMap()["response_interrupted"] != true {
+		t.Fatalf("unexpected access log: %v", logs.All())
+	}
+	if entries := logs.FilterMessage("panic recovered").All(); len(entries) != 0 {
+		t.Fatalf("abort handler must not be logged as a recovered panic: %v", entries)
 	}
 }
 

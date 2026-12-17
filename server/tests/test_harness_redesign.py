@@ -23,12 +23,6 @@ from app.agent.harness.context.images import (
     TURN_ATTACHMENT_STATE,
     TurnAttachmentState,
 )
-from app.agent.harness.context.tokens import (
-    IMAGE_CAPTION_FLAG,
-    count_context_tokens,
-    estimate_context,
-    estimate_message_tokens,
-)
 from app.agent.harness.middleware.context import ToolHistoryMiddleware
 from app.agent.harness.middleware.filesystem import FileMutationMiddleware
 from app.agent.harness.middleware.media import ToolMediaMiddleware, store_tool_media
@@ -47,6 +41,7 @@ from app.agent.runtime.model import ReasoningChatOpenAI
 from app.core.config import settings
 from app.core.logger import CURRENT_CALL_ID
 from tests.conftest import make_test_client, workspace_backend
+from tests.token_support import install_runtime
 from tests.test_chat_api_sse import ScriptAgent, login
 
 
@@ -233,21 +228,22 @@ async def test_overflow_summarization_preserves_current_doc_and_caps_summary_inp
         AIMessage(id="a0", content="旧回答 " * 140),
         current_user,
     ]
+    runtime = install_runtime(context_window=4096, max_output_tokens=256)
     cfg = replace(
         settings,
         agent=replace(
             settings.agent,
-            llm=replace(settings.agent.llm, max_output_tokens=256),
             context=replace(
                 settings.agent.context,
-                context_window=4096,
                 summary_trigger_ratio=0.80,
             ),
         ),
     )
     summary_model = _BoundFakeModel(messages=iter([AIMessage(content="简短历史摘要")]))
     backend = workspace_backend(tmp_path)
-    summary_mw = build_summary_middleware(summary_model, name="tutor", backend=backend, cfg=cfg)
+    summary_mw = build_summary_middleware(
+        summary_model, name="tutor", backend=backend, cfg=cfg, runtime=runtime,
+    )
 
     calls: list[list[BaseMessage]] = []
 
@@ -268,8 +264,8 @@ async def test_overflow_summarization_preserves_current_doc_and_caps_summary_inp
 
     # 验证 _fit_summary_text 严格将超长待摘要文本裁剪进预算内，并保留首尾。
     huge = "头部背景" + ("中间冗余段落" * 5000) + "尾部最新进展"
-    fitted = _fit_summary_text(huge, 400)
-    assert count_context_tokens([HumanMessage(content=fitted)]) <= 450
+    fitted = await _fit_summary_text(runtime, huge, 400)
+    assert await runtime.tokenize_text(fitted) <= 400
     assert "头部背景" in fitted and "尾部最新进展" in fitted
 
 

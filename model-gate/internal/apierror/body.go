@@ -1,6 +1,5 @@
-// openai.go 定义聊天接口共用的 OpenAI 协议错误体。
-
-package response
+// Package apierror 定义网关 OpenAI 兼容协议错误体，供响应辅助和代理传输错误共用。
+package apierror
 
 import "net/http"
 

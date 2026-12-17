@@ -4,6 +4,7 @@ package response
 import (
 	"net/http"
 
+	"github.com/coustea/ModelGate/internal/apierror"
 	"github.com/gin-gonic/gin"
 )
 
@@ -26,7 +27,7 @@ func Success(c *gin.Context, status int, data any) {
 // Error 返回错误消息，普通接口的 data 为 null。
 func Error(c *gin.Context, status int, message string) {
 	if _, ok := c.Get(openAIErrorKey{}); ok {
-		c.JSON(status, OpenAIErrorBody(status, message))
+		c.JSON(status, apierror.OpenAIErrorBody(status, message))
 		return
 	}
 	c.JSON(status, Body{Code: status, Message: message})
@@ -34,8 +35,14 @@ func Error(c *gin.Context, status int, message string) {
 
 type openAIErrorKey struct{}
 
+// EnableOpenAIErrors marks the current route as an OpenAI-format endpoint.
+// It is exported for NoRoute/NoMethod handlers, which run outside v1 middleware.
+func EnableOpenAIErrors(c *gin.Context) {
+	c.Set(openAIErrorKey{}, true)
+}
+
 // UseOpenAIErrors 让对话处理器和异常恢复共用 OpenAI 格式的错误体。
 func UseOpenAIErrors(c *gin.Context) {
-	c.Set(openAIErrorKey{}, true)
+	EnableOpenAIErrors(c)
 	c.Next()
 }

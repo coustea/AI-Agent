@@ -1,8 +1,7 @@
-// jwt.go 验证管理接口携带的 Mentorly JWT。
+// jwt.go 验证管理接口携带的外部身份系统 JWT（无状态 HS256 验签）。
 package middleware
 
 import (
-	"context"
 	"errors"
 	"net/http"
 
@@ -13,22 +12,20 @@ import (
 	"go.uber.org/zap"
 )
 
-// JWTAuth 验证 Mentorly 签发的 Bearer JWT，并绑定数据库中的可信用户身份。
-func JWTAuth(verify func(context.Context, string) (service.Identity, error), baseLog *zap.Logger) gin.HandlerFunc {
+// JWTAuth 验证外部身份系统签发的 Bearer JWT，并把验签得到的身份写入请求上下文。
+func JWTAuth(verify func(string) (service.Identity, error), baseLog *zap.Logger) gin.HandlerFunc {
 	log := logger.Default(baseLog)
 	return func(c *gin.Context) {
 		token, ok := bearerToken(c)
 		if !ok {
 			return
 		}
-		identity, err := verify(c.Request.Context(), token)
+		identity, err := verify(token)
 		if err != nil {
 			c.Abort()
 			switch {
 			case errors.Is(err, service.ErrInvalidToken):
 				response.Error(c, http.StatusUnauthorized, "Invalid or expired token")
-			case errors.Is(err, service.ErrUserDisabled):
-				response.Error(c, http.StatusForbidden, "User is disabled")
 			default:
 				log.Error("jwt authentication failed", logger.RequestIDField(c.Request.Context()), zap.Error(err))
 				response.Error(c, http.StatusInternalServerError, "Internal Server Error")

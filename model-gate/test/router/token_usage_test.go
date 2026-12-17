@@ -17,7 +17,6 @@ import (
 
 func TestTokenizeAndModelSpecEndpoints(t *testing.T) {
 	env := newTestEnv(t, 1, nil, zap.NewNop())
-	env.addUser(userAlice, "alice", database.UserStatusActive)
 	apiKey, _ := env.createKey(userAlice, "token", 0)
 	auth := "Bearer " + apiKey
 
@@ -29,6 +28,7 @@ func TestTokenizeAndModelSpecEndpoints(t *testing.T) {
 		Model           string `json:"model"`
 		ContextWindow   int    `json:"context_window"`
 		MaxOutputTokens int    `json:"max_output_tokens"`
+		InputBudget     int    `json:"input_budget"`
 		Tokenizer       string `json:"tokenizer"`
 		SupportsVision  bool   `json:"supports_vision"`
 		SupportsTools   bool   `json:"supports_tools"`
@@ -37,7 +37,7 @@ func TestTokenizeAndModelSpecEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	if spec.Model != "test-model" || spec.ContextWindow != 100000 || spec.MaxOutputTokens != 4096 ||
-		spec.Tokenizer != "heuristic" || !spec.SupportsVision || !spec.SupportsTools {
+		spec.InputBudget != 90904 || spec.Tokenizer != "heuristic" || !spec.SupportsVision || !spec.SupportsTools {
 		t.Fatalf("unexpected spec response: %+v", spec)
 	}
 	if rec := env.request("GET", "/v1/models/spec", auth, "", nil); rec.Code != http.StatusBadRequest {
@@ -67,23 +67,38 @@ func TestTokenizeAndModelSpecEndpoints(t *testing.T) {
 		InputTokens      int            `json:"input_tokens"`
 		ContextWindow    int            `json:"context_window"`
 		MaxOutputTokens  int            `json:"max_output_tokens"`
+		InputBudget      int            `json:"input_budget"`
 		Tokenizer        string         `json:"tokenizer"`
 		Estimated        bool           `json:"estimated"`
 		EstimationMethod string         `json:"estimation_method"`
 		MessageTokens    []int          `json:"message_tokens"`
 		ToolTokens       int            `json:"tool_tokens"`
 		Media            map[string]any `json:"media"`
+		Breakdown        map[string]int `json:"breakdown"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
 	if result.Model != "test-model" || result.ContextWindow != 100000 || result.MaxOutputTokens != 4096 ||
-		result.Tokenizer != "heuristic" || !result.Estimated || result.EstimationMethod != "heuristic" {
+		result.InputBudget != 90904 || result.Tokenizer != "heuristic" || !result.Estimated || result.EstimationMethod != "heuristic" {
 		t.Fatalf("unexpected tokenize response: %+v", result)
 	}
 	if len(result.MessageTokens) != 2 || result.ToolTokens <= 0 ||
 		result.InputTokens != result.MessageTokens[0]+result.MessageTokens[1]+result.ToolTokens {
 		t.Fatalf("unexpected token breakdown: %+v", result)
+	}
+	// breakdown 必须覆盖六个固定桶，且总量与 input_tokens 一致，tools 等于 tool_tokens。
+	sum := 0
+	for _, key := range []string{"system", "tools", "summary", "user", "assistant", "tool_results"} {
+		value, ok := result.Breakdown[key]
+		if !ok || value < 0 {
+			t.Fatalf("breakdown missing key %q: %+v", key, result.Breakdown)
+		}
+		sum += value
+	}
+	if len(result.Breakdown) != 6 || sum != result.InputTokens || result.Breakdown["tools"] != result.ToolTokens ||
+		result.Breakdown["system"] != result.MessageTokens[0] || result.Breakdown["user"] != result.MessageTokens[1] {
+		t.Fatalf("unexpected breakdown: %+v", result.Breakdown)
 	}
 	if len(env.redis.Keys()) != 0 {
 		t.Fatalf("tokenize should not consume model rate limit: %v", env.redis.Keys())
@@ -99,6 +114,7 @@ func TestTokenizeAndModelSpecEndpoints(t *testing.T) {
 		{"unknown model", "/v1/tokenize", `{"model":"missing","messages":[]}`, http.StatusNotFound, "model not found"},
 		{"unsupported tokenizer", "/v1/tokenize", `{"model":"bad-tokenizer","messages":[{"role":"user","content":"x"}]}`, http.StatusUnprocessableEntity, "tokenizer is not supported"},
 		{"unsupported media", "/v1/tokenize", `{"model":"a-model","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}`, http.StatusUnprocessableEntity, "media input not supported"},
+		{"invalid category", "/v1/tokenize", `{"model":"a-model","messages":[{"role":"user","content":"x","category":"system"}]}`, http.StatusBadRequest, "invalid message category"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -122,9 +138,60 @@ func TestTokenizeAndModelSpecEndpoints(t *testing.T) {
 	}
 }
 
+// TestModelsListEndpoint 验证前端可读取的模型/provider 目录，且不可用模型与
+// Provider 私有连接配置都不会泄漏到响应中。
+func TestModelsListEndpoint(t *testing.T) {
+	env := newTestEnv(t, 60, nil, zap.NewNop())
+	apiKey, _ := env.createKey(userAlice, "models-list", 0)
+	rec := env.request("GET", "/v1/models", "Bearer "+apiKey, "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list models failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Models []struct {
+			Model            string `json:"model"`
+			Provider         string `json:"provider"`
+			ContextWindow    int    `json:"context_window"`
+			MaxOutputTokens  int    `json:"max_output_tokens"`
+			InputBudget      int    `json:"input_budget"`
+			SupportsVision   bool   `json:"supports_vision"`
+			SupportsTools    bool   `json:"supports_tools"`
+			SupportsThinking bool   `json:"supports_thinking"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	wantOrder := []string{"a-model", "small-model", "test-model", "thinking-model"}
+	if len(body.Models) != len(wantOrder) {
+		t.Fatalf("unexpected model list: %d %s", len(body.Models), rec.Body.String())
+	}
+	for i, want := range wantOrder {
+		if body.Models[i].Model != want || body.Models[i].Provider == "" {
+			t.Fatalf("model[%d] mismatch: %+v", i, body.Models[i])
+		}
+	}
+	if body.Models[0].Provider != "a" || body.Models[1].Provider != "test" ||
+		body.Models[2].ContextWindow != 100000 || body.Models[2].MaxOutputTokens != 4096 ||
+		body.Models[2].InputBudget != 90904 || !body.Models[2].SupportsVision ||
+		!body.Models[2].SupportsTools || body.Models[2].SupportsThinking {
+		t.Fatalf("unexpected model capability summary: %+v", body.Models)
+	}
+	if strings.Contains(rec.Body.String(), "bad-tokenizer") || strings.Contains(rec.Body.String(), "base_url") ||
+		strings.Contains(rec.Body.String(), "api_key") || strings.Contains(rec.Body.String(), "upstream-secret") {
+		t.Fatalf("model list exposed unavailable/private data: %s", rec.Body.String())
+	}
+	if len(env.redis.Keys()) != 0 {
+		t.Fatalf("model list must not consume model rate limit: %v", env.redis.Keys())
+	}
+	if missing := env.request("GET", "/v1/models", "", "", nil); missing.Code != http.StatusUnauthorized ||
+		!strings.Contains(missing.Body.String(), `"error"`) {
+		t.Fatalf("model list must require API key with OpenAI error: %d %s", missing.Code, missing.Body.String())
+	}
+}
+
 func usageRows(t *testing.T, env *testEnv) []database.UsageRecord {
 	t.Helper()
-	env.usage.Close()
 	var rows []database.UsageRecord
 	if err := env.db.Order("id ASC").Find(&rows).Error; err != nil {
 		t.Fatal(err)
@@ -139,20 +206,20 @@ func TestNonStreamUsageProviderAndEstimated(t *testing.T) {
 			var payload map[string]json.RawMessage
 			_ = json.Unmarshal(raw, &payload)
 			if string(payload["max_tokens"]) != "4096" {
-				t.Errorf("max_tokens not capped: %s", raw)
+				t.Errorf("max_tokens not injected: %s", raw)
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{
 				"id":"chatcmpl-1","object":"chat.completion","model":"test-model",
 				"choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],
-				"usage":{"input_tokens":11,"output_tokens":7,"prompt_tokens_details":{"cached_tokens":3}}
+				"usage":{"input_tokens":11,"output_tokens":7,"prompt_tokens_details":{"cached_tokens":3},"completion_tokens_details":{"reasoning_tokens":2}}
 			}`)
 		}))
 		defer upstream.Close()
 		env := newProxyEnv(t, upstream.URL, 60, zap.NewNop())
 		apiKey, keyID := env.createKey(userAlice, "provider-usage", 0)
 		rec := env.request("POST", "/v1/chat/completions", "Bearer "+apiKey,
-			`{"model":"test-model","messages":[{"role":"user","content":"hello"}],"max_tokens":9000}`, nil)
+			`{"model":"test-model","messages":[{"role":"user","content":"hello"}]}`, nil)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("chat failed: %d %s", rec.Code, rec.Body.String())
 		}
@@ -168,8 +235,12 @@ func TestNonStreamUsageProviderAndEstimated(t *testing.T) {
 			usage["total_tokens"] != float64(18) || usage["usage_source"] != "provider" {
 			t.Fatalf("unexpected normalized usage: %+v", usage)
 		}
-		if _, ok := usage["prompt_tokens_details"]; !ok {
-			t.Fatalf("provider usage details lost: %+v", usage)
+		details, _ := usage["prompt_tokens_details"].(map[string]any)
+		if details == nil || details["cached_tokens"] != float64(3) {
+			t.Fatalf("provider cached details lost: %+v", usage)
+		}
+		if usage["reasoning_tokens"] != float64(2) {
+			t.Fatalf("provider reasoning tokens lost: %+v", usage)
 		}
 		rows := usageRows(t, env)
 		if len(rows) != 1 {
@@ -178,7 +249,9 @@ func TestNonStreamUsageProviderAndEstimated(t *testing.T) {
 		row := rows[0]
 		if row.RequestID == "" || row.UserID != userAlice || row.APIKeyID != keyID ||
 			row.Model != "test-model" || row.Provider != "test" ||
-			row.InputTokens != 11 || row.OutputTokens != 7 || row.TotalTokens != 18 || row.UsageSource != "provider" {
+			row.InputTokens != 11 || row.OutputTokens != 7 || row.TotalTokens != 18 ||
+			row.CachedTokens != 3 || row.ReasoningTokens != 2 || row.UsageSource != "provider" ||
+			row.Status != database.UsageStatusCompleted || row.Streaming {
 			t.Fatalf("unexpected usage record: %+v", row)
 		}
 	})
@@ -213,9 +286,14 @@ func TestNonStreamUsageProviderAndEstimated(t *testing.T) {
 		if input <= 0 || output <= 0 || int(usage["total_tokens"].(float64)) != input+output {
 			t.Fatalf("unexpected estimated counts: %+v", usage)
 		}
+		details, _ := usage["prompt_tokens_details"].(map[string]any)
+		if details == nil || details["cached_tokens"] != float64(0) {
+			t.Fatalf("estimated usage must expose zero cached tokens: %+v", usage)
+		}
 		rows := usageRows(t, env)
-		if len(rows) != 1 || rows[0].UsageSource != "estimated" ||
-			rows[0].InputTokens != input || rows[0].OutputTokens != output || rows[0].TotalTokens != input+output {
+		if len(rows) != 1 || rows[0].UsageSource != "estimated" || rows[0].Status != database.UsageStatusCompleted ||
+			rows[0].InputTokens != int64(input) || rows[0].OutputTokens != int64(output) ||
+			rows[0].TotalTokens != int64(input+output) || rows[0].CachedTokens != 0 {
 			t.Fatalf("unexpected estimated usage record: %+v", rows)
 		}
 	})
@@ -232,6 +310,7 @@ func TestChatModelAndTokenLimitErrors(t *testing.T) {
 		{"malformed body", `{bad`, http.StatusBadRequest, "invalid request body"},
 		{"missing model", `{}`, http.StatusBadRequest, "model is required"},
 		{"unknown model", `{"model":"missing"}`, http.StatusNotFound, "model not found"},
+		{"max_tokens above model limit", `{"model":"test-model","messages":[{"role":"user","content":"hi"}],"max_tokens":9000}`, http.StatusBadRequest, "exceeds model max_output_tokens"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := env.request("POST", "/v1/chat/completions", "Bearer "+apiKey, tc.body, nil)
@@ -266,8 +345,12 @@ func TestChatPreservesSmallerMaxCompletionTokens(t *testing.T) {
 }
 
 func TestStreamUsageProviderAndEstimated(t *testing.T) {
-	t.Run("provider usage chunk is rewritten", func(t *testing.T) {
+	t.Run("provider usage frame is forwarded byte-for-byte", func(t *testing.T) {
 		var sawIncludeUsage bool
+		const upstreamBody = "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hel\"},\"finish_reason\":null}]}\n\n" +
+			"data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n" +
+			"data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test-model\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n" +
+			"data: [DONE]\n\n"
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var payload struct {
 				StreamOptions struct {
@@ -277,12 +360,7 @@ func TestStreamUsageProviderAndEstimated(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&payload)
 			sawIncludeUsage = payload.StreamOptions.IncludeUsage
 			w.Header().Set("Content-Type", "text/event-stream")
-			flusher := w.(http.Flusher)
-			_, _ = io.WriteString(w, "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hel\"},\"finish_reason\":null}]}\n\n")
-			_, _ = io.WriteString(w, "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n")
-			flusher.Flush()
-			_, _ = io.WriteString(w, "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test-model\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n")
-			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			_, _ = io.WriteString(w, upstreamBody)
 		}))
 		defer upstream.Close()
 		env := newProxyEnv(t, upstream.URL, 60, zap.NewNop())
@@ -296,22 +374,22 @@ func TestStreamUsageProviderAndEstimated(t *testing.T) {
 			t.Fatal("stream_options.include_usage was not injected")
 		}
 		body := rec.Body.String()
-		if strings.Count(body, `"usage"`) != 1 || !strings.Contains(body, `"usage_source":"provider"`) ||
-			!strings.HasSuffix(body, "data: [DONE]\n\n") || !strings.Contains(body, `"content":"hel"`) {
-			t.Fatalf("unexpected stream body: %s", body)
+		if body != upstreamBody || strings.Contains(body, `"usage_source"`) {
+			t.Fatalf("SSE data was modified instead of forwarded raw: %q", body)
 		}
 		rows := usageRows(t, env)
-		if len(rows) != 1 || rows[0].UsageSource != "provider" ||
+		if len(rows) != 1 || rows[0].UsageSource != "provider" || rows[0].Status != database.UsageStatusCompleted || !rows[0].Streaming ||
 			rows[0].InputTokens != 10 || rows[0].OutputTokens != 5 || rows[0].TotalTokens != 15 {
 			t.Fatalf("unexpected stream usage record: %+v", rows)
 		}
 	})
 
-	t.Run("missing usage chunk is injected before done", func(t *testing.T) {
+	t.Run("missing usage is not injected; estimated usage is persisted after a clean stream", func(t *testing.T) {
+		const upstreamBody = "data: {\"id\":\"s2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello stream\"},\"finish_reason\":\"stop\"}]}\n\n" +
+			"data: [DONE]\n\n"
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = io.WriteString(w, "data: {\"id\":\"s2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello stream\"},\"finish_reason\":\"stop\"}]}\n\n")
-			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			_, _ = io.WriteString(w, upstreamBody)
 		}))
 		defer upstream.Close()
 		env := newProxyEnv(t, upstream.URL, 60, zap.NewNop())
@@ -322,13 +400,12 @@ func TestStreamUsageProviderAndEstimated(t *testing.T) {
 			t.Fatalf("stream failed: %d %s", rec.Code, rec.Body.String())
 		}
 		body := rec.Body.String()
-		doneIndex := strings.Index(body, "data: [DONE]")
-		usageIndex := strings.LastIndex(body, `"usage_source":"estimated"`)
-		if usageIndex < 0 || usageIndex > doneIndex || !strings.Contains(body, `"choices":[]`) {
-			t.Fatalf("estimated usage chunk was not injected before DONE: %s", body)
+		if body != upstreamBody || strings.Contains(body, `"usage"`) {
+			t.Fatalf("stream frames changed or estimated usage was injected: %s", body)
 		}
 		rows := usageRows(t, env)
-		if len(rows) != 1 || rows[0].UsageSource != "estimated" || rows[0].InputTokens <= 0 || rows[0].OutputTokens <= 0 {
+		if len(rows) != 1 || rows[0].UsageSource != "estimated" || rows[0].Status != database.UsageStatusCompleted ||
+			rows[0].InputTokens <= 0 || rows[0].OutputTokens <= 0 {
 			t.Fatalf("unexpected estimated stream usage record: %+v", rows)
 		}
 	})
@@ -347,7 +424,7 @@ func TestStreamUsageProviderAndEstimated(t *testing.T) {
 			t.Fatalf("stream failed: %d %s", rec.Code, rec.Body.String())
 		}
 		rows := usageRows(t, env)
-		if len(rows) != 1 || rows[0].UsageSource != "estimated" || rows[0].OutputTokens <= 0 {
+		if len(rows) != 1 || rows[0].UsageSource != "estimated" || rows[0].Status != database.UsageStatusCompleted || rows[0].OutputTokens <= 0 {
 			t.Fatalf("interrupted stream usage not recorded: %+v", rows)
 		}
 	})
@@ -398,4 +475,55 @@ func TestUsageConcurrentWrites(t *testing.T) {
 		t.Fatalf("rate limit did not count concurrent requests: %v", err)
 	}
 	_ = time.Now()
+}
+
+func TestRunUsageIsImmediatelyVisibleAndScopedToKey(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Run-ID") != "" {
+			t.Error("forwarded internal run header")
+		}
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		if _, ok := req["modelgate_thinking"]; ok {
+			t.Error("forwarded gateway thinking switch")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if req["seed"] == float64(2) {
+			w.WriteHeader(503)
+			return
+		}
+		fields := map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": "answer"}}}}
+		if req["seed"] == float64(1) {
+			fields["usage"] = map[string]any{"prompt_tokens": 11, "completion_tokens": 7, "prompt_tokens_details": map[string]int{"cached_tokens": 3}}
+		}
+		json.NewEncoder(w).Encode(fields)
+	}))
+	defer upstream.Close()
+	env := newProxyEnv(t, upstream.URL, 60, zap.NewNop())
+	owner, _ := env.createKey(userAlice, "owner", 0)
+	other, _ := env.createKey(userAlice, "other", 0)
+	for seed := range 3 {
+		body := fmt.Sprintf(`{"model":"test-model","seed":%d,"messages":[{"role":"user","content":"hi"}]}`, seed)
+		rec := env.request("POST", "/v1/chat/completions", "Bearer "+owner, body, map[string]string{"X-Run-ID": "test-run"})
+		if seed < 2 && rec.Code != 200 || seed == 2 && rec.Code != 503 {
+			t.Fatal(rec.Code, rec.Body.String())
+		}
+	}
+	for _, key := range []string{owner, other} {
+		rec := env.request("GET", "/v1/usage/runs/test-run", "Bearer "+key, "", nil)
+		var summary map[string]any
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &summary) != nil {
+			t.Fatal(rec.Code, rec.Body.String())
+		}
+		if key == other {
+			if summary["model_calls"] != float64(0) || summary["total_tokens"] != nil {
+				t.Fatal(summary)
+			}
+		} else if summary["complete"] != false || summary["model_calls"] != float64(3) || summary["usage_source"] != "mixed" || summary["cached_tokens"] != float64(3) || summary["total_tokens"].(float64) <= 18 {
+			t.Fatal(summary)
+		}
+	}
 }

@@ -1,6 +1,5 @@
 # =============================================================================
 # Mentorly 服务配置
-# 所有模型连接、模型名称、温度、最大输出 Token 和运行限制均由后端配置。
 # 前端每轮只能提交 enable_thinking，不能修改模型连接或生成参数。
 # =============================================================================
 
@@ -38,26 +37,22 @@ security:
 
 # ------------------------------ Agent Harness -------------------------------
 agent:
-  # 主对话模型。供应商支持 nvidia、deepseek、minimax、openai、dashscope、llamacpp、openai_compatible。
+  # 主对话模型。上游供应商与协议方言由 ModelGate 的 provider.json 按模型路由。
   # 除 enable_thinking 外，前端不能覆盖以下任何模型参数。
   llm:
-    provider: "nvidia"
-    base_url: "https://integrate.api.nvidia.com/v1"
-    api_key: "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"
+    base_url: "http://127.0.0.1:9090/v1"  # ModelGate API 基础地址，上游供应商由 ModelGate 按模型路由
+    api_key: "replace-with-modelgate-api-key"  # ModelGate API Key，仅保存在后端；可用 MENTORLY_MODEL_GATE_API_KEY 覆盖
     model: "nvidia/nemotron-3.5-super-vl-120b-a12b"
-    image_inputs: true
     temperature: 1.0
     top_p: 0.95
     # 思考强度（minimal / low / medium / high / xhigh / max）；由协议适配层按厂商映射生效。
     reasoning_effort: "high"
-    max_output_tokens: 32768
     timeout: 300.0              # HTTP 各阶段及相邻流式分片等待上限（秒），不是整次生成总时限。
     max_retries: 8              # 模型层统一重试次数（总尝试数 = 1 + max_retries，0 表示关闭）；主对话、摘要与视觉共用。
 
   # 所有 Agent 共用的上下文与历史压缩配置。
   context:
-    context_window: 204800          # 模型单次请求总上下文容量。
-    summary_trigger_ratio: 0.80     # 输入预算达到该比例时触发上下文压缩（先清理旧工具结果，仍超限则滚动摘要）。
+    summary_trigger_ratio: 0.70     # 输入预算达到该比例时触发上下文压缩（先清理旧工具结果，仍超限则滚动摘要）。
     tool_results_keep: 5            # 清理旧工具历史时，最近保留的工具结果条数。
     image_history_keep: 2           # 跨轮快照额外保留的最近历史用户图片张数；当前用户提问图片优先保留。
 
@@ -69,14 +64,10 @@ agent:
 
   # 独立视觉审核模型；与主模型共享跨厂商协议适配，默认关闭思考。
   vision:
-    provider: "nvidia"                                   # 按实际部署端点选择厂商协议（与 base_url 一致）。
-    base_url: "https://integrate.api.nvidia.com/v1"      # OpenAI 兼容 API 基础地址。
-    api_key: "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"
     model: "minimaxai/minimax-m3.1-flash"                # 视觉审核模型 ID。
     enable_thinking: false                               # 视觉审核默认关闭思考，避免耗尽输出上限。
     temperature: 1.0                                     # 图片描述与审核共用的生成温度。
     top_p: 0.95                                          # 核采样概率上限。
-    max_output_tokens: 4096                              # 映射为厂商原生输出上限字段（NIM 为 max_tokens）。
     timeout: 300.0                                       # 单次视觉请求超时（秒）。
     max_concurrency: 3                                   # 进程内同时执行的视觉请求上限。
 

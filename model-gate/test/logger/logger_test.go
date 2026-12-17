@@ -1,10 +1,9 @@
-// logger_test.go 验证应用、Gin 和标准库日志统一输出，以及请求 Context 日志字段组合行为。
+// logger_test.go 验证应用与标准库日志统一输出，以及请求 Context 日志字段组合行为。
 
 package logger_test
 
 import (
 	"context"
-	"fmt"
 	stdlog "log"
 	"os"
 	"path/filepath"
@@ -13,18 +12,15 @@ import (
 
 	"github.com/coustea/ModelGate/internal/config"
 	applogger "github.com/coustea/ModelGate/internal/logger"
-	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
 
-// TestNewLogger 检查返回的日志器以及 Gin、标准库日志是否按级别正确写入同一文件。
+// TestNewLogger 检查返回的日志器以及标准库日志是否按级别正确写入同一文件。
 func TestNewLogger(t *testing.T) {
-	// 日志初始化会接管 Gin 和标准库输出，先保存原始状态，避免影响后续测试。
-	ginOutput, ginErrors := gin.DefaultWriter, gin.DefaultErrorWriter
+	// 日志初始化会接管标准库输出，先保存原始状态，避免影响后续测试。
 	stdOutput, stdFlags, stdPrefix := stdlog.Writer(), stdlog.Flags(), stdlog.Prefix()
 	t.Cleanup(func() {
-		gin.DefaultWriter, gin.DefaultErrorWriter = ginOutput, ginErrors
 		stdlog.SetOutput(stdOutput)
 		stdlog.SetFlags(stdFlags)
 		stdlog.SetPrefix(stdPrefix)
@@ -44,8 +40,6 @@ func TestNewLogger(t *testing.T) {
 	log.Info("app info", zap.String("component", "test"))
 	log.Sugar().Info("sugared info")
 	log.Debug("filtered debug")
-	_, _ = fmt.Fprintln(gin.DefaultWriter, "gin startup")
-	_, _ = fmt.Fprintln(gin.DefaultErrorWriter, "gin failure")
 	stdlog.Print("server failure")
 	_ = log.Sync()
 
@@ -58,8 +52,6 @@ func TestNewLogger(t *testing.T) {
 	for _, entry := range []struct{ level, message string }{
 		{"INFO", "app info"},
 		{"INFO", "sugared info"},
-		{"INFO", "gin startup"},
-		{"ERROR", "gin failure"},
 		{"ERROR", "server failure"},
 	} {
 		found := false
