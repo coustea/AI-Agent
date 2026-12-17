@@ -91,7 +91,7 @@ def isolate_auxiliary_models() -> Iterator[None]:
 @pytest.fixture(autouse=True)
 def disable_default_mcp_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """默认将 MCP 配置指向不存在路径，测试不隐式拉起真实 npx 服务。"""
-    from app.agent.tools import mcp as mcp_mod
+    from app.agent.runtime import mcp as mcp_mod
     monkeypatch.setattr(mcp_mod, "DEFAULT_MCP_CONFIG", tmp_path / "disabled-mcp.json")
 
 

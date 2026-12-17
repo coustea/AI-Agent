@@ -255,11 +255,27 @@ class ContextSettings(StrictSection):
 
 
 @dataclass(frozen=True)
+class MCPSettings(StrictSection):
+    """MCP 工具的角色授权规则（默认拒绝）、加载数量与 Schema 总字节上限。"""
+
+    # 角色 -> 授权模式（"*"、"server/*"、"server/tool"）；未列出的角色拒绝全部 MCP 工具。
+    allow: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # 单次模型请求内最多可见的 MCP 工具数。
+    max_loaded: PositiveInt = 6
+    # 已加载 MCP 工具的近似字节预算上限（仅计描述 + inputSchema，不含最终请求包装与元数据）。
+    max_schema_bytes: PositiveInt = 32768
+
+    def allow_for(self, role: str) -> frozenset[str]:
+        """取角色的授权规则；未配置即空集（默认拒绝）。"""
+        return frozenset(self.allow.get(role, ()))
+
+
+@dataclass(frozen=True)
 class AgentSettings(StrictSection):
     """Agent Harness 的统一模型、执行、上下文、视觉与向量检索配置。"""
 
-    tutor_mcp_tools: tuple[str, ...] = ()
     llm: ModelSettings = field(default_factory=ModelSettings)
+    mcp: MCPSettings = field(default_factory=MCPSettings)
     vision: VisionSettings = field(default_factory=VisionSettings)
     embedding: EmbeddingSettings = field(default_factory=EmbeddingSettings)
     execution: ExecutionSettings = field(default_factory=ExecutionSettings)

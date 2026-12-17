@@ -123,8 +123,7 @@ async def test_parallel_workers_discover_skills_and_preserve_main_context(tmp_pa
     model = CollaborationModel(root=tmp_path)
     cfg = replace(settings, skills_dir=skills)
     with patch("app.agent.roles.tutor.build_chat_model", return_value=model):
-        agent = TutorAgent(cfg=cfg)
-    agent.mcp_tools = [rendezvous]
+        agent = TutorAgent(cfg=cfg, extra_tools=[rendezvous])
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
     outcome: RunOutcome | None = None
     events: list[tuple[str, dict[str, Any]]] = []
@@ -208,8 +207,7 @@ async def test_worker_failure_returns_evidence_without_false_delivery(tmp_path: 
         return "完成"
 
     with patch("app.agent.roles.tutor.build_chat_model", return_value=CollaborationModel(root=tmp_path)):
-        agent = TutorAgent(cfg=replace(settings, skills_dir=skills))
-    agent.mcp_tools = [rendezvous]
+        agent = TutorAgent(cfg=replace(settings, skills_dir=skills), extra_tools=[rendezvous])
     backend = build_backend(principal, skills_dir=skills, shell_timeout=3, role='tutor')
     outcome: RunOutcome | None = None
     events: list[tuple[str, dict[str, Any]]] = []

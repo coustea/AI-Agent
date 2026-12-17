@@ -36,6 +36,7 @@ from app.agent.harness.middleware.filesystem import (
     FileMutationMiddleware,
     WorkspaceFilesystemMiddleware,
 )
+from app.agent.harness.middleware.mcp import MCPToolsMiddleware
 from app.agent.harness.middleware.media import ToolMediaMiddleware
 from app.agent.harness.middleware.response import ModelResponseMiddleware
 from app.agent.harness.middleware.summary import build_summary_middleware
@@ -71,7 +72,7 @@ from app.agent.tools.attachments import (
     build_find_attachments_tool,
     build_search_document_tool,
 )
-from app.agent.tools.mcp import DEFAULT_MCP_CONFIG, load_mcp_tools
+from app.agent.runtime.mcp import DEFAULT_MCP_CONFIG, MCPRuntime
 from app.agent.tools.search import build_search_knowledge_tool, web_search
 from app.agent.tools.vision import build_review_tool
 from app.core.config import CONFIG_FILE, SERVER_DIR, AppSettings, settings
@@ -93,15 +94,11 @@ def build_tutor_agent(
         shell_timeout=execution.shell_timeout, role="tutor",
         process_tracker=run_ctx.process_tracker,
     )
-    # MCP 工具由每轮运行按当前会话工作区加载，或由测试显式注入覆盖。
-    mcp_tools = run_ctx.mcp_tools
-
     prompt = load_prompt("agents/tutor")
     todo_prompt = load_prompt("middleware/todo")
     if todo_prompt.tool_description is None:
         raise ValueError("Todo 提示词缺少 tool_description")
 
-    # MCP 默认只授予 Worker；若配置显式声明白名单则允许 Tutor 直接调用。
     # 知识库检索始终可用；联网搜索与视觉审核分别依赖各自配置密钥/模型是否启用。
     tools: list[BaseTool] = [build_search_knowledge_tool(run_ctx.search_personal_knowledge)]
     if cfg.search.api_key:
@@ -115,7 +112,7 @@ def build_tutor_agent(
         tools.append(build_search_document_tool(
             run_ctx.find_attachments, backend, agent_name="tutor",
         ))
-    tools.extend(tool for tool in mcp_tools if tool.name in cfg.agent.tutor_mcp_tools)
+    tools.extend(run_ctx.extra_tools)
 
     # 子智能体复用同一模型与运行上下文，各自装配独立后端与中间件。
     explorer = build_explorer_agent(model, run_ctx)
@@ -147,6 +144,15 @@ def build_tutor_agent(
         ToolTraceMiddleware("tutor", principal=run_ctx.principal),
         ToolErrorMiddleware(on_error=format_tool_error),
         ToolMediaMiddleware(run_ctx.principal.workspace_dir),
+        *(
+            [MCPToolsMiddleware(
+                session=run_ctx.mcp_session,
+                allow=cfg.agent.mcp.allow_for("tutor"),
+                max_loaded=cfg.agent.mcp.max_loaded,
+                max_schema_bytes=cfg.agent.mcp.max_schema_bytes,
+            )]
+            if run_ctx.mcp_session is not None and cfg.agent.mcp.allow_for("tutor") else []
+        ),
         ToolHistoryMiddleware(
             trigger=max(1, int(budget * context.summary_trigger_ratio)),
             keep=context.tool_results_keep,
@@ -223,20 +229,22 @@ def build_tutor_agent(
 
 
 class TutorAgent:
-    """管理共享模型客户端、工具实例与启动期 MCP 工具。"""
+    """管理共享模型客户端、默认模型运行时与进程级 MCP 运行时。"""
 
     def __init__(
         self,
         *,
         cfg: AppSettings | None = None,
+        mcp: MCPRuntime | None = None,
+        extra_tools: tuple[BaseTool, ...] = (),
     ) -> None:
-        """初始化共享模型客户端并准备 MCP 工具槽位。"""
+        """初始化共享模型客户端并保存显式注入的 MCP 运行时与额外工具。"""
         self.cfg = cfg or settings
+        self.mcp = mcp
+        self.extra_tools = tuple(extra_tools)
         self.model = build_chat_model(self.cfg)
         self._runtime: ModelRuntime | None = None
         self._select_lock = asyncio.Lock()
-        # 显式注入时可覆盖按会话工作区加载的 MCP 工具；默认 None 表示每轮按需加载。
-        self.mcp_tools: list[BaseTool] | None = None
 
     @property
     def enabled(self) -> bool:
@@ -335,15 +343,17 @@ class TutorAgent:
         try:
             # MCP 按 Run 生命周期绑定当前会话工作区，结束、取消或异常时统一回收。
             async with AsyncExitStack() as stack:
-                mcp_tools = (
-                    self.mcp_tools
-                    if self.mcp_tools is not None
-                    else await stack.enter_async_context(load_mcp_tools(cwd=principal.workspace_dir))
+                session = (
+                    self.mcp.open_session(principal.workspace_dir)
+                    if self.mcp is not None and self.mcp.enabled else None
                 )
+                if session is not None:
+                    stack.push_async_callback(session.aclose)
                 run_ctx = AgentRunContext(
                     principal=principal,
                     cfg=cfg,
-                    mcp_tools=tuple(mcp_tools),
+                    mcp_session=session,
+                    extra_tools=self.extra_tools,
                     find_attachments=find_attachments,
                     resolve_attachment=resolve_attachment,
                     search_personal_knowledge=search_personal_knowledge,

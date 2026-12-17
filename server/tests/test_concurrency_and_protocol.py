@@ -112,8 +112,7 @@ async def test_tutor_issues_multiple_tasks_and_workers_overlap(tmp_path: Path) -
 
     cfg = replace(settings, skills_dir=skills)
     with patch("app.agent.roles.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
-        agent = TutorAgent(cfg=cfg)
-    agent.mcp_tools = [rendezvous]
+        agent = TutorAgent(cfg=cfg, extra_tools=[rendezvous])
     outcome: RunOutcome | None = None
     events: list[tuple[str, dict[str, Any]]] = []
     async for item in agent.stream_run([HumanMessage(content='并行完成两个模块')], principal=principal):
@@ -169,8 +168,7 @@ async def test_cancelling_the_run_cancels_every_subtask(tmp_path: Path) -> None:
 
     cfg = replace(settings, skills_dir=skills)
     with patch("app.agent.roles.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
-        agent = TutorAgent(cfg=cfg)
-    agent.mcp_tools = [rendezvous]
+        agent = TutorAgent(cfg=cfg, extra_tools=[rendezvous])
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
 
     cancelled_outcome: RunOutcome | None = None
@@ -267,8 +265,7 @@ async def test_one_worker_failure_does_not_cancel_the_other(tmp_path: Path) -> N
 
     cfg = replace(settings, skills_dir=skills)
     with patch("app.agent.roles.tutor.build_chat_model", return_value=ConcurrentModel(root=tmp_path)):
-        agent = TutorAgent(cfg=cfg)
-    agent.mcp_tools = [rendezvous]
+        agent = TutorAgent(cfg=cfg, extra_tools=[rendezvous])
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
     outcome: RunOutcome | None = None
     events: list[tuple[str, dict[str, Any]]] = []

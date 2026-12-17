@@ -223,27 +223,28 @@ def test_skill_scripts_avoid_fixed_temp_paths() -> None:
 
 
 async def test_mcp_session_cwd_and_minimal_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """本地 stdio MCP 使用会话工作区为 cwd，仅获得最小基础环境与配置声明变量。"""
+    """本地 stdio MCP 建连时才注入会话工作区为 cwd，且仅获得最小基础环境与声明变量。"""
+    from app.agent.runtime.mcp import MCPRuntime
+
     config = tmp_path / "mcp.json"
     config.write_text(
-        '{"mcpServers": {"demo": {"command": "echo", "args": ["ok"], "env": {"DEMO_TOKEN": "t"}}}}',
+        '{"mcpServers": {"demo": {"command": "echo", "args": ["${WORKSPACE}"], "env": {"DEMO_TOKEN": "t"}}}}',
         encoding="utf-8",
     )
     monkeypatch.setenv("SECRET_SHOULD_NOT_LEAK", "secret")
     workspace = tmp_path / "work"
     workspace.mkdir()
 
-    async def fake_connect(self: mcp_mod.MCPManager) -> None:
-        """跳过真实子进程连接，仅记录配置。"""
-
-    monkeypatch.setattr(mcp_mod.MCPManager, "_connect", fake_connect)
-    manager = mcp_mod.MCPManager(config, cwd=workspace)
-    async with manager:
-        server = manager._config["mcpServers"]["demo"]
-    assert server["cwd"] == str(workspace.resolve())
-    assert server["env"]["PATH"] == os.environ["PATH"]
-    assert server["env"]["DEMO_TOKEN"] == "t"
-    assert "SECRET_SHOULD_NOT_LEAK" not in server["env"]
+    runtime = MCPRuntime.load(config)
+    assert runtime is not None
+    spec = runtime.specs[0]
+    client = spec.build_client(workspace)
+    transport = client.transport
+    assert transport.cwd == str(workspace)
+    assert transport.args == [str(workspace)]
+    assert transport.env["PATH"] == os.environ["PATH"]
+    assert transport.env["DEMO_TOKEN"] == "t"
+    assert "SECRET_SHOULD_NOT_LEAK" not in transport.env
     assert set(minimal_shell_env({"PATH": "/bin", "SECRET": "x", "LC_ALL": "C"})) == {"PATH", "LC_ALL"}
 
 

@@ -317,7 +317,7 @@ async def test_large_tool_result_is_saved_at_real_workspace_path(tmp_path: Path)
     outcome: RunOutcome | None = None
     cfg = replace(settings, skills_dir=skills)
     run_ctx = AgentRunContext(principal=principal, cfg=cfg)
-    graph = build_tutor_agent(model, replace(run_ctx, mcp_tools=tuple([long_output])))
+    graph = build_tutor_agent(model, replace(run_ctx, extra_tools=tuple([long_output])))
     async for item in stream_graph(graph, [HumanMessage(content="读取工具结果")], principal=principal, cfg=cfg):
         if isinstance(item, RunOutcome):
             outcome = item

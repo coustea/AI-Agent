@@ -261,11 +261,7 @@ async def test_checkpoint_and_final_snapshot_tokens_exact_and_zero_vs_multi_imag
             })
         return HumanMessage(id=f"u-{num_images}", content=blocks)
 
-    cfg = replace(
-        settings,
-        skills_dir=skills,
-        agent=replace(settings.agent, tutor_mcp_tools=("quick_tool",)),
-    )
+    cfg = replace(settings, skills_dir=skills)
 
     context_snapshots: dict[int, tuple[int, dict[str, int]]] = {}
     for count in (0, 1, 3):
@@ -278,7 +274,7 @@ async def test_checkpoint_and_final_snapshot_tokens_exact_and_zero_vs_multi_imag
                 AIMessage(content="最终结论"),
             ],
         )
-        graph = build_tutor_agent(model, AgentRunContext(principal=principal, cfg=cfg, mcp_tools=(quick_tool,)))
+        graph = build_tutor_agent(model, AgentRunContext(principal=principal, cfg=cfg, extra_tools=(quick_tool,)))
         checkpoints: list[RunCheckpoint] = []
         outcome: RunOutcome | None = None
         async for item in stream_graph(graph, [make_msg(count)], principal=principal, cfg=cfg, runtime=runtime):
