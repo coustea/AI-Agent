@@ -19,6 +19,7 @@ from app.agent.harness.middleware.filesystem import (
     FileMutationMiddleware,
     WorkspaceFilesystemMiddleware,
 )
+from app.agent.harness.middleware.mcp import MCPToolsMiddleware
 from app.agent.harness.middleware.media import ToolMediaMiddleware
 from app.agent.harness.middleware.response import ModelResponseMiddleware
 from app.agent.harness.middleware.summary import build_summary_middleware
@@ -31,7 +32,7 @@ from app.agent.runtime.errors import format_tool_error
 from app.agent.runtime.model import configure_model_spec
 from app.agent.runtime.model_gate import get_default_model_runtime
 from app.agent.tools.attachments import build_find_attachments_tool, build_search_document_tool
-from app.agent.tools.mcp import DEFAULT_MCP_CONFIG
+from app.agent.runtime.mcp import DEFAULT_MCP_CONFIG
 from app.agent.tools.vision import build_review_tool
 from app.core.config import CONFIG_FILE, SERVER_DIR
 
@@ -55,7 +56,7 @@ def build_worker_agent(
         process_tracker=run_ctx.process_tracker,
     )
 
-    # Worker 不接入个人知识库检索，只保留视觉、附件与全部 MCP 工具（适合做文件处理）。
+    # Worker 不接入个人知识库检索，只保留视觉与附件工具。
     tools: list[BaseTool] = []
     if cfg.agent.vision.enabled:
         tools.append(build_review_tool(
@@ -66,7 +67,7 @@ def build_worker_agent(
         tools.append(build_search_document_tool(
             run_ctx.find_attachments, worker_backend, agent_name="worker",
         ))
-    tools.extend(run_ctx.mcp_tools)
+    tools.extend(run_ctx.extra_tools)
 
     # 与 Tutor 同序装配，区别是使用 Worker 角色后端与更低的子智能体模型调用上限。
     middleware: list[AgentMiddleware] = [
@@ -89,6 +90,15 @@ def build_worker_agent(
         ToolTraceMiddleware("worker", principal=run_ctx.principal),
         ToolErrorMiddleware(on_error=format_tool_error),
         ToolMediaMiddleware(run_ctx.principal.workspace_dir),
+        *(
+            [MCPToolsMiddleware(
+                session=run_ctx.mcp_session,
+                allow=cfg.agent.mcp.allow_for("worker"),
+                max_loaded=cfg.agent.mcp.max_loaded,
+                max_schema_bytes=cfg.agent.mcp.max_schema_bytes,
+            )]
+            if run_ctx.mcp_session is not None and cfg.agent.mcp.allow_for("worker") else []
+        ),
         ToolHistoryMiddleware(
             trigger=max(1, int(budget * context.summary_trigger_ratio)),
             keep=context.tool_results_keep,

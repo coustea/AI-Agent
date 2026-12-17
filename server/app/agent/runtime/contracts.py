@@ -16,6 +16,7 @@ from app.storage.personal_kb import PersonalKnowledgeHit
 
 if TYPE_CHECKING:
     from app.agent.runtime.backend import ProcessTracker
+    from app.agent.runtime.mcp import MCPSession
 
 # 本轮运行的三种终态；取消与失败分开统计，便于业务层决定是否允许重试。
 RunStatus = Literal["completed", "failed", "cancelled"]
@@ -190,7 +191,8 @@ class AgentRunContext:
 
     principal: ChatPrincipal
     cfg: AppSettings
-    mcp_tools: tuple[BaseTool, ...] = ()
+    mcp_session: "MCPSession | None" = None
+    extra_tools: tuple[BaseTool, ...] = ()
     find_attachments: AttachmentFinder | None = None
     resolve_attachment: AttachmentResolver | None = None
     search_personal_knowledge: PersonalKnowledgeFinder | None = None

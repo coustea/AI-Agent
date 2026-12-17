@@ -1,415 +1,743 @@
-"""官方 MCPAdapter 生命周期、配置展开与真实传输验证。"""
+"""MCP 运行时：配置校验、按需加载执行、真实 stdio 错误边界、排水生命周期与取消语义。"""
 
 from __future__ import annotations
 
 import asyncio
 import json
-import os
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
-from fastmcp import FastMCP
-from langchain.mcp import MCPAdapter
-from langchain_core.messages import ToolMessage
-from langchain_core.tools import StructuredTool
-from loguru import logger
-from mcp.shared.exceptions import MCPError
 import pytest
+from fastmcp import Client, FastMCP
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.tools import ToolException
+from langgraph.prebuilt.tool_node import ToolCallRequest
+from loguru import logger
+from mcp import MCPError
 
-from app.agent.tools import mcp
+from app.agent.harness.middleware.mcp import MCPToolsMiddleware
+from app.agent.runtime.mcp import (
+    MCPConfigError,
+    MCPServerClosed,
+    MCPRuntime,
+    MCPServerSpec,
+    _ToolNames,
+    _handle_tool_error,
+)
+from app.agent.tools.mcp import build_mcp_tools
+
+FIXTURE_SERVER = Path(__file__).with_name("mcp_fixture_server.py")
 
 
-@pytest.mark.parametrize("failure", [None, "start", "running", "close"])
-async def test_application_closes_tasks_before_mcp(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None,
+def _runtime(monkeypatch: pytest.MonkeyPatch, servers: dict[str, FastMCP], *, scope: str = "run") -> MCPRuntime:
+    """把配置中的每个 Server 的 Client 替换为进程内 FastMCP，返回真实 Runtime。"""
+    def build_client(self: MCPServerSpec, workspace: Path | None) -> Client[Any]:
+        return Client(servers[self.name], timeout=self.timeout)
+
+    monkeypatch.setattr(MCPServerSpec, "build_client", build_client)
+    specs = [
+        MCPServerSpec(name=name, scope=scope, server=object(), timeout=None)  # type: ignore[arg-type]
+        for name in servers
+    ]
+    return MCPRuntime(specs)
+
+
+def _stdio_runtime(tmp_path: Path, *, timeout_ms: int = 800) -> MCPRuntime:
+    """用真实 stdio 子进程 Server 构造 Runtime，走 MCPRuntime.load 的完整配置校验路径。"""
+    config = tmp_path / "mcp.json"
+    config.write_text(json.dumps({"mcpServers": {"local": {
+        "command": sys.executable,
+        "args": [str(FIXTURE_SERVER)],
+        "scope": "run",
+        "timeout": timeout_ms,
+    }}}), encoding="utf-8")
+    runtime = MCPRuntime.load(config)
+    assert runtime is not None
+    return runtime
+
+
+def _request(session: Any, key: str, args: dict[str, Any]) -> ToolCallRequest:
+    """构造一条已加载该工具的模型工具调用请求。"""
+    ref = session.ref_for_key(key)
+    assert ref is not None
+    return ToolCallRequest(
+        tool_call={"name": ref.call_name, "args": args, "id": "call-1", "type": "tool_call"},
+        tool=None,
+        state={"mcp_loaded": [key]},
+        runtime=None,  # type: ignore[arg-type]
+    )
+
+
+async def _call_through_middleware(
+    middleware: MCPToolsMiddleware,
+    session: Any,
+    key: str,
+    args: dict[str, Any],
+) -> ToolMessage:
+    """用真实请求走一遍中间件分发，handler 直接调用被解析出的工具。"""
+    async def handler(request: ToolCallRequest) -> Any:
+        assert request.tool is not None
+        return await request.tool.ainvoke({
+            "name": request.tool.name, "args": args, "id": "call-1", "type": "tool_call",
+        })
+
+    result = await middleware.awrap_tool_call(_request(session, key, args), handler)
+    assert isinstance(result, ToolMessage)
+    return result
+
+
+def test_config_loading_expands_env_and_isolates_servers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """文件级错误抛错；单 Server 缺变量/非法 scope/不支持的 WORKSPACE 字段仅跳过自己；run 建连时才替换工作区。"""
+    monkeypatch.setenv("MCP_TEST_TOKEN", "secret-value")
+    config = tmp_path / "mcp.json"
+    config.write_text(json.dumps({"mcpServers": {
+        "good": {"command": "echo", "args": ["${WORKSPACE}"], "env": {"TOKEN": "${MCP_TEST_TOKEN}"}},
+        "remote": {
+            "url": "https://example.com/mcp?workspace=${WORKSPACE}",
+            "headers": {"X-Workspace": "${WORKSPACE}"},
+        },
+        "bad_scope": {"command": "echo", "scope": "session"},
+        "missing": {"command": "echo", "env": {"TOKEN": "${MCP_ABSENT_TEST_TOKEN}"}},
+        "process_ws": {"command": "echo", "scope": "process", "args": ["${WORKSPACE}"]},
+        "oauth": {"url": "https://example.com/mcp", "auth": "oauth"},
+        "remote_bad_field": {"url": "https://example.com/mcp", "description": "${WORKSPACE}"},
+        "stdio_bad_field": {"command": "${WORKSPACE}/bin/server"},
+    }}), encoding="utf-8")
+    runtime = MCPRuntime.load(config)
+    assert runtime is not None
+    assert [spec.name for spec in runtime.specs] == ["good", "remote"]
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    transport = runtime.specs[0].build_client(workspace).transport
+    assert transport.cwd == str(workspace)
+    assert transport.args == [str(workspace)]
+    assert transport.env["TOKEN"] == "secret-value"
+    assert "MCP_TEST_TOKEN" not in {key for key in transport.env}
+
+    remote_transport = runtime.specs[1].build_client(workspace).transport
+    assert str(remote_transport.url) == f"https://example.com/mcp?workspace={workspace}"
+    assert remote_transport.headers == {"X-Workspace": str(workspace)}
+
+    for bad in ("{", "{}", "[]"):
+        config.write_text(bad, encoding="utf-8")
+        with pytest.raises(MCPConfigError):
+            MCPRuntime.load(config)
+    with pytest.raises(MCPConfigError):
+        MCPRuntime.load(tmp_path / "absent.json")
+    monkeypatch.setattr("app.agent.runtime.mcp.DEFAULT_MCP_CONFIG", tmp_path / "disabled.json")
+    assert MCPRuntime.load() is None
+
+
+def test_tool_names_are_idempotent_unique_and_bounded() -> None:
+    """重复注册返回同一身份与同名；清洗后同名/超长/冲突按线性探测消歧，名字 ≤64 且以 mcp__ 开头。"""
+    names = _ToolNames()
+    first_ref = names.register("filesystem", "read_file")
+    assert first_ref is names.register("filesystem", "read_file")
+    first = first_ref.call_name
+    assert first.startswith("mcp__") and len(first) <= 64
+    long_a = names.register("server", "x" * 200).call_name
+    long_b = names.register("server", "x" * 199 + "y").call_name
+    assert long_a != long_b and len(long_a) <= 64 and len(long_b) <= 64
+    dotted = names.register("a.b", "c.d").call_name
+    underscored = names.register("a_b", "c_d").call_name
+    assert dotted != underscored
+    assert names.ref_for_call(first).key == "filesystem/read_file"
+    assert names.ref_for_key("filesystem/read_file") is first_ref
+
+
+def test_handle_tool_error_only_converts_server_reported_errors() -> None:
+    """只有带 tool_content 的服务端 isError 结果转内容块；其它 ToolException 原样上抛。"""
+    local = ToolException("local failure")
+    with pytest.raises(ToolException) as caught:
+        _handle_tool_error(local)
+    assert caught.value is local
+
+    class ServerReported(ToolException):
+        """模拟 Adapter 的 isError 结果异常，携带原始内容块。"""
+
+        def __init__(self) -> None:
+            super().__init__("server failure")
+            self.tool_content = [{"type": "text", "text": "业务失败详情"}]
+
+    assert _handle_tool_error(ServerReported()) == [{"type": "text", "text": "业务失败详情"}]
+
+
+async def test_real_stdio_adapter_boundaries_and_connection_recovery(
+    tmp_path: Path,
 ) -> None:
-    """正常退出或启动、运行、清理失败时，MCP 都会释放且排在任务清理之后。"""
-    from app import main
-    from app.services.runs import RunService
+    """真实子进程 Server：isError 保留内容；超时/转换失败保持未知且不退役；进程死亡才排水并重建。"""
+    runtime = _stdio_runtime(tmp_path)
+    session = runtime.open_session(tmp_path)
+    allow = frozenset({"local/*"})
+    catalog = await session.catalog(allow)
+    assert {"local/echo", "local/fail", "local/slow", "local/crash", "local/audio"} <= {
+        info.ref.key for info in catalog
+    }
+    middleware = MCPToolsMiddleware(session=session, allow=allow, max_loaded=6, max_schema_bytes=32768)
+    connection = session.connection_for("local")
+    assert connection is not None
+    generation = connection._current
+    assert generation is not None and generation.number == 1
 
-    events: list[str] = []
+    ok = await _call_through_middleware(middleware, session, "local/echo", {"value": 5})
+    assert ok.status == "success" and "5" in str(ok.content)
 
-    @asynccontextmanager
-    async def connect() -> AsyncIterator[list[Any]]:
-        """记录连接生命周期，不连接外部 MCP。"""
-        events.append("connect")
-        try:
-            yield []
-        finally:
-            events.append("disconnect")
+    # 成功结果中的图片内容块仍由 Adapter 转成 LangChain image block，不被错误处理改动。
+    image = await _call_through_middleware(middleware, session, "local/image", {})
+    assert image.status == "success" and isinstance(image.content, list)
+    assert any(isinstance(block, dict) and block.get("type") == "image" for block in image.content)
 
-    async def start(self: RunService) -> None:
-        """模拟启动完成或失败。"""
-        events.append("start")
-        if failure == "start":
-            raise RuntimeError("start failed")
+    # 服务端 isError=True：保留原始错误内容为错误 ToolMessage，不退役连接。
+    failed = await _call_through_middleware(middleware, session, "local/fail", {})
+    assert failed.status == "error" and "业务失败详情：参数不合法" in str(failed.content)
+    assert "结果未知" not in str(failed.content)
+    assert connection._current is generation
 
-    async def close(self: RunService) -> None:
-        """模拟任务清理完成或失败。"""
-        events.append("close")
-        if failure == "close":
-            raise RuntimeError("close failed")
+    # 真实超时：Adapter 上抛 MCPError(-32001)，Middleware 判未知；连接仍健康，不退役。
+    slow = await _call_through_middleware(middleware, session, "local/slow", {"seconds": 2})
+    assert slow.status == "error" and "结果未知" in str(slow.content)
+    assert connection._current is generation and connection._draining is None
+    after_timeout = await _call_through_middleware(middleware, session, "local/echo", {"value": 6})
+    assert after_timeout.status == "success" and "6" in str(after_timeout.content)
 
-    cfg = replace(main.settings, chat_workspace_dir=tmp_path / "work", memory_dir=tmp_path / "memory")
-    monkeypatch.setattr(main, "settings", cfg)
-    monkeypatch.setattr(main, "init_db", AsyncMock())
-    monkeypatch.setattr(main, "close_db", AsyncMock())
-    monkeypatch.setattr(RunService, "start", start)
-    monkeypatch.setattr(RunService, "close", close)
-    application = main.create_app()
+    # 真实内容转换失败（音频块不被 Adapter 支持）：结果未知，但连接健康，不退役、不重启 Server。
+    audio = await _call_through_middleware(middleware, session, "local/audio", {})
+    assert audio.status == "error" and "结果未知" in str(audio.content)
+    assert connection._current is generation and connection._draining is None
+    after_audio = await _call_through_middleware(middleware, session, "local/echo", {"value": 7})
+    assert after_audio.status == "success" and "7" in str(after_audio.content)
 
-    async def run() -> None:
-        """运行应用生命周期，并按测试参数模拟运行期异常。"""
-        async with application.router.lifespan_context(application):
-            events.append("running")
-            if failure == "running":
-                raise RuntimeError("running failed")
+    # 服务端进程死亡：结果未知 + 探测失败 → 退役旧代；下一次调用等待旧代关闭后新建第 2 代。
+    crashed = await _call_through_middleware(middleware, session, "local/crash", {})
+    assert crashed.status == "error" and "结果未知" in str(crashed.content)
+    assert connection._current is None and connection._draining is generation
+    recovered = await _call_through_middleware(middleware, session, "local/echo", {"value": 8})
+    assert recovered.status == "success" and "8" in str(recovered.content)
+    assert generation.closed_event.is_set() and generation.retired
+    assert connection._current is not None and connection._current.number == 2
+    assert connection._draining is None
 
-    if failure is None:
-        await run()
-    else:
-        with pytest.raises(RuntimeError, match=f"{failure} failed"):
-            await run()
-    expected = ["start"]
-    if failure != "start":
-        expected.append("running")
-    # 启动期不再全局加载 MCP；启动中途失败也必须先回收任务。
-    assert events == [*expected, "close"]
-    main.init_db.assert_awaited_once()
-    main.close_db.assert_awaited_once()
+    await session.aclose()
+    await runtime.aclose()
+    assert connection.closed
 
 
-@pytest.mark.asyncio
-async def test_official_adapter_success_error_and_cleanup() -> None:
-    """真实进程内 MCP 返回结构化产物及模型可见错误，并关闭连接。"""
-    server = FastMCP("local-test")
+async def test_drain_blocks_new_generation_until_old_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """退役后禁止新调用进入旧代；在途调用结束并关闭旧代后才建立新代。"""
+    server = FastMCP("local")
 
     @server.tool
-    async def echo(value: int) -> dict[str, int]:
-        """返回输入，负数触发服务端错误。"""
-        if value < 0:
-            raise ValueError("negative value")
-        return {"value": value}
+    async def echo(value: int) -> int:
+        """原样返回整数。"""
+        return value
 
-    async with MCPAdapter(server) as adapter:
-        tool = (await adapter.list_tools())[0]
-        success = await tool.ainvoke({"type": "tool_call", "id": "success", "name": tool.name, "args": {"value": 2}})
-        assert isinstance(success, ToolMessage)
-        assert success.artifact == {"structured_content": {"value": 2}}
-        failure = await tool.ainvoke({"type": "tool_call", "id": "failure", "name": tool.name, "args": {"value": -1}})
-        assert failure.status == "error"
-    assert not adapter.client.is_connected()
+    runtime = _runtime(monkeypatch, {"local": server})
+    session = runtime.open_session(tmp_path)
+    allow = frozenset({"local/*"})
+    await session.catalog(allow)
+    connection = session.connection_for("local")
+    assert connection is not None
+    old = connection._current
+    assert old is not None and old.number == 1
 
+    lease_cm = connection.lease()
+    held = await lease_cm.__aenter__()
+    assert held is old and old.inflight == 1
 
-@pytest.mark.asyncio
-async def test_bad_config_and_missing_credentials(tmp_path: Path) -> None:
-    """无效配置和缺失的 `${VAR}` 凭据都不会被静默忽略。"""
-    path = tmp_path / "mcp.json"
-    path.write_text("{}")
-    with pytest.raises(ValueError, match="mcpServers"):
-        async with mcp.load_mcp_tools(path):
-            pytest.fail("invalid config accepted")
-    path.write_text(json.dumps({"mcpServers": {"remote": {"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer ${MCP_MISSING_TEST_TOKEN}"}}}}))
-    with pytest.raises(KeyError):
-        async with mcp.load_mcp_tools(path):
-            pytest.fail("missing credential accepted")
+    refresh_task = asyncio.create_task(connection.refresh())
+    ensure_task = asyncio.create_task(connection.ensure())
+    await asyncio.sleep(0.02)
+    assert not refresh_task.done() and not ensure_task.done()
+    assert old.retired and connection._current is None and connection._draining is old
+    assert connection._number == 1
 
+    await lease_cm.__aexit__(None, None, None)
+    refreshed = await asyncio.wait_for(refresh_task, timeout=2)
+    ensured = await asyncio.wait_for(ensure_task, timeout=2)
+    assert refreshed is ensured and refreshed is not old
+    assert refreshed.number == 2 and old.closed_event.is_set()
+    assert connection._draining is None and connection._current is refreshed
 
-@pytest.mark.asyncio
-async def test_empty_server_config_disables_tools(tmp_path: Path) -> None:
-    """空 `mcpServers` 表示不启用 MCP，不建立任何连接。"""
-    path = tmp_path / "mcp.json"
-    path.write_text(json.dumps({"mcpServers": {}}))
-    async with mcp.load_mcp_tools(path) as tools:
-        assert tools == []
+    await session.aclose()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("agent_name", ["tutor", "worker"])
-async def test_agents_load_skills_and_call_real_mcp(
-    tmp_path: Path, agent_name: str,
+async def test_cancellation_keeps_connection_alive(tmp_path: Path) -> None:
+    """取消工具调用只归还租约，不探测、不退役共享连接，后续调用仍可用。"""
+    runtime = _stdio_runtime(tmp_path)
+    session = runtime.open_session(tmp_path)
+    allow = frozenset({"local/*"})
+    await session.catalog(allow)
+    middleware = MCPToolsMiddleware(session=session, allow=allow, max_loaded=6, max_schema_bytes=32768)
+    connection = session.connection_for("local")
+    assert connection is not None
+    generation = connection._current
+    assert generation is not None
+
+    async def handler(request: ToolCallRequest) -> Any:
+        assert request.tool is not None
+        return await request.tool.ainvoke({
+            "name": request.tool.name, "args": {"seconds": 5}, "id": "call-1", "type": "tool_call",
+        })
+
+    task = asyncio.create_task(
+        middleware.awrap_tool_call(_request(session, "local/slow", {"seconds": 5}), handler)
+    )
+    await asyncio.sleep(0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.05)
+    assert connection._current is generation and not generation.retired
+    assert connection._draining is None and generation.inflight == 0
+
+    ok = await _call_through_middleware(middleware, session, "local/echo", {"value": 11})
+    assert ok.status == "success" and "11" in str(ok.content)
+    assert connection._current is generation
+
+    await session.aclose()
+    await runtime.aclose()
+
+
+async def test_local_errors_and_server_answered_errors_do_not_retire_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """主代理直调或委派局部模块时，均可加载技能、经真实 MCP 协议调用并归属轨迹。"""
-    from dataclasses import replace
+    """本地执行异常判未知但探测健康即不退役；服务端明确应答错误判失败且不退役。"""
+    server = FastMCP("local")
 
-    from langchain_core.messages import AIMessage, HumanMessage
+    @server.tool
+    async def echo(value: int) -> int:
+        """原样返回整数。"""
+        return value
 
+    runtime = _runtime(monkeypatch, {"local": server})
+    session = runtime.open_session(tmp_path)
+    allow = frozenset({"local/*"})
+    await session.catalog(allow)
+    middleware = MCPToolsMiddleware(session=session, allow=allow, max_loaded=6, max_schema_bytes=32768)
+    connection = session.connection_for("local")
+    assert connection is not None
+    generation = connection._current
+    assert generation is not None
+
+    async def local_error(request: ToolCallRequest) -> Any:
+        raise RuntimeError("本地内容转换失败：secret-detail")
+
+    unknown = await middleware.awrap_tool_call(_request(session, "local/echo", {"value": 1}), local_error)
+    assert isinstance(unknown, ToolMessage) and unknown.status == "error"
+    assert "结果未知" in str(unknown.content)
+    assert "secret-detail" not in str(unknown.content)
+    assert connection._current is generation and connection._draining is None
+
+    async def server_error(request: ToolCallRequest) -> Any:
+        raise MCPError(-32602, "Invalid params", None)
+
+    answered = await middleware.awrap_tool_call(_request(session, "local/echo", {"value": 1}), server_error)
+    assert isinstance(answered, ToolMessage) and answered.status == "error"
+    assert "执行失败" in str(answered.content) and "结果未知" not in str(answered.content)
+    assert "Invalid params" not in str(answered.content)
+    assert connection._current is generation and connection._draining is None
+
+    ok = await _call_through_middleware(middleware, session, "local/echo", {"value": 2})
+    assert ok.status == "success"
+    await session.aclose()
+
+
+async def test_connection_failure_message_and_log_are_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """建连失败回执只含异常类型，不含 URL/凭据；日志保留脱敏后的详情。"""
+    secret_url = "https://user:pass@example.com/mcp?token=secret-value"
+    runtime = MCPRuntime([MCPServerSpec(name="local", scope="run", server=object(), timeout=None)])  # type: ignore[arg-type]
+    call_name = runtime.names.register("local", "echo").call_name
+    session = runtime.open_session(tmp_path)
+    middleware = MCPToolsMiddleware(
+        session=session, allow=frozenset({"local/*"}), max_loaded=6, max_schema_bytes=32768,
+    )
+
+    def fail_build(self: MCPServerSpec, workspace: Path | None) -> Client[Any]:
+        raise RuntimeError(f"cannot connect {secret_url}")
+
+    monkeypatch.setattr(MCPServerSpec, "build_client", fail_build)
+    request = ToolCallRequest(
+        tool_call={"name": call_name, "args": {}, "id": "call-1", "type": "tool_call"},
+        tool=None,
+        state={"mcp_loaded": ["local/echo"]},
+        runtime=None,  # type: ignore[arg-type]
+    )
+
+    async def handler(request: ToolCallRequest) -> Any:
+        raise AssertionError("建连失败时不得进入执行")
+
+    records: list[str] = []
+    sink = logger.add(lambda message: records.append(str(message)), level="WARNING")
+    try:
+        message = await middleware.awrap_tool_call(request, handler)
+    finally:
+        logger.remove(sink)
+
+    assert isinstance(message, ToolMessage) and message.status == "error"
+    assert "未执行" in str(message.content) and "RuntimeError" in str(message.content)
+    for secret in ("secret-value", "user:pass", "example.com"):
+        assert secret not in str(message.content)
+    joined = "".join(records)
+    assert "[redacted]" in joined and "secret-value" not in joined and "user:pass" not in joined
+    await session.aclose()
+
+
+async def test_load_tool_checks_permission_before_lookup_and_connect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """已登记但未授权的工具直接拒绝，不触发 lookup/建连；未知身份不触网。"""
+    server = FastMCP("local")
+
+    @server.tool
+    async def echo() -> str:
+        """返回固定文本。"""
+        return "ok"
+
+    builds: list[str] = []
+
+    def build_client(self: MCPServerSpec, workspace: Path | None) -> Client[Any]:
+        builds.append(self.name)
+        return Client(server, timeout=self.timeout)
+
+    monkeypatch.setattr(MCPServerSpec, "build_client", build_client)
+    runtime = MCPRuntime([MCPServerSpec(name="local", scope="run", server=object(), timeout=None)])  # type: ignore[arg-type]
+    owner = runtime.open_session(tmp_path)
+    await owner.catalog(frozenset({"local/*"}))
+    assert builds == ["local"]
+    await owner.aclose()
+
+    worker = runtime.open_session(tmp_path)
+    assert worker.ref_for("local/echo") is not None  # 进程级命名表已登记，可被猜测
+    tools = build_mcp_tools(worker, frozenset({"other/*"}), 6, 32768)
+    load = next(tool for tool in tools if tool.name == "load_mcp_tool")
+    fake = SimpleNamespace(state={}, tool_call_id="call-1")
+    denied = await load.coroutine(mcp_tool="local/echo", runtime=fake)  # type: ignore[union-attr]
+    assert isinstance(denied, str) and "无权" in denied
+    assert builds == ["local"]
+    connection = worker.connection_for("local")
+    assert connection is not None and connection._current is None
+
+    missing = await load.coroutine(mcp_tool="local/ghost", runtime=fake)  # type: ignore[union-attr]
+    assert isinstance(missing, str) and "没有找到" in missing
+    assert builds == ["local"]
+    await worker.aclose()
+    await runtime.aclose()
+
+
+async def test_run_close_waits_for_inflight_call_and_process_close_is_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run 关闭等待在途调用结束再关连接；process Runtime 关闭幂等并拒绝新调用。"""
+    server = FastMCP("local")
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    @server.tool
+    async def hold() -> str:
+        """等待测试放行后返回。"""
+        started.set()
+        await release.wait()
+        return "held"
+
+    runtime = _runtime(monkeypatch, {"local": server})
+    session = runtime.open_session(tmp_path)
+    allow = frozenset({"local/*"})
+    await session.catalog(allow)
+    middleware = MCPToolsMiddleware(session=session, allow=allow, max_loaded=6, max_schema_bytes=32768)
+    connection = session.connection_for("local")
+    assert connection is not None
+    generation = connection._current
+    assert generation is not None
+
+    task = asyncio.create_task(_call_through_middleware(middleware, session, "local/hold", {}))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    closing = asyncio.create_task(session.aclose())
+    await asyncio.sleep(0.05)
+    assert not closing.done()
+    assert connection._current is None and connection._draining is generation
+    release.set()
+    result = await asyncio.wait_for(task, timeout=2)
+    assert result.status == "success" and "held" in str(result.content)
+    await asyncio.wait_for(closing, timeout=2)
+    assert generation.closed_event.is_set() and connection.closed
+    await session.aclose()  # 幂等
+
+    # process 作用域：Runtime 关闭幂等，关闭后拒绝新调用。
+    process_runtime = _runtime(monkeypatch, {"local": server}, scope="process")
+    process_session = process_runtime.open_session(tmp_path)
+    await process_session.catalog(allow)
+    process_connection = process_session.connection_for("local")
+    assert process_connection is not None
+    await process_session.aclose()
+    assert not process_connection.closed
+    await process_runtime.aclose()
+    await process_runtime.aclose()
+    assert process_connection.closed
+    with pytest.raises(MCPServerClosed):
+        await process_connection.ensure()
+
+
+async def test_process_scope_cancellation_keeps_shared_connection_for_other_session(
+    tmp_path: Path,
+) -> None:
+    """process 作用域：一个 Session 取消调用不退役共享连接，另一个 Session 仍可调用。"""
+    config = tmp_path / "mcp.json"
+    config.write_text(json.dumps({"mcpServers": {"local": {
+        "command": sys.executable,
+        "args": [str(FIXTURE_SERVER)],
+        "scope": "process",
+        "timeout": 2000,
+    }}}), encoding="utf-8")
+    runtime = MCPRuntime.load(config)
+    assert runtime is not None
+    allow = frozenset({"local/*"})
+    first, second = runtime.open_session(tmp_path / "w1"), runtime.open_session(tmp_path / "w2")
+    await first.catalog(allow)
+    await second.catalog(allow)
+    connection = first.connection_for("local")
+    assert connection is not None and connection is second.connection_for("local")
+    generation = connection._current
+    assert generation is not None
+
+    async def handler(request: ToolCallRequest) -> Any:
+        assert request.tool is not None
+        return await request.tool.ainvoke({
+            "name": request.tool.name, "args": {"seconds": 5}, "id": "call-1", "type": "tool_call",
+        })
+
+    task = asyncio.create_task(
+        MCPToolsMiddleware(
+            session=first, allow=allow, max_loaded=6, max_schema_bytes=32768,
+        ).awrap_tool_call(_request(first, "local/slow", {"seconds": 5}), handler)
+    )
+    await asyncio.sleep(0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert connection._current is generation and not generation.retired
+    assert connection._draining is None
+
+    middleware = MCPToolsMiddleware(session=second, allow=allow, max_loaded=6, max_schema_bytes=32768)
+    ok = await _call_through_middleware(middleware, second, "local/echo", {"value": 21})
+    assert ok.status == "success" and "21" in str(ok.content)
+    assert connection._current is generation
+    await first.aclose()
+    assert not connection.closed and connection._current is generation
+    await second.aclose()
+    await runtime.aclose()
+    assert connection.closed
+
+
+async def test_close_failure_does_not_block_other_connections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """单个连接关闭失败只记录，不阻止同一 Runtime 的其它连接完成关闭。"""
+    def server(name: str) -> FastMCP:
+        s = FastMCP(name)
+
+        @s.tool
+        async def a() -> str:
+            """a。"""
+            return "a"
+
+        return s
+
+    runtime = _runtime(monkeypatch, {"one": server("one"), "two": server("two")}, scope="process")
+    session = runtime.open_session(tmp_path)
+    await session.catalog(frozenset({"one/*", "two/*"}))
+    one, two = runtime.connection_for("one"), runtime.connection_for("two")
+    assert one is not None and two is not None
+    original = one.aclose
+    attempts = 0
+
+    async def flaky() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("close failed")
+        await original()
+
+    monkeypatch.setattr(one, "aclose", flaky)
+    await runtime.aclose()
+    assert two.closed and two._current is None
+    assert not one.closed
+    await one.aclose()  # 第二次调用走原实现，测试收尾不泄漏连接
+    assert one.closed
+
+
+async def test_permission_prefilter_and_true_refresh_remove_stale_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """空 allow 不建连；未授权 Server 不预连接；refresh 真正重新 list_tools 并使被删工具失效。"""
+    def server(name: str) -> FastMCP:
+        s = FastMCP(name)
+
+        @s.tool
+        async def a() -> str:
+            """a。"""
+            return "a"
+
+        return s
+
+    servers = {"one": server("one"), "two": server("two")}
+    rt = _runtime(monkeypatch, servers)
+    session = rt.open_session(tmp_path)
+    assert await session.catalog(frozenset()) == []
+    assert session.connection_for("one")._current is None
+    assert session.connection_for("two")._current is None
+
+    allow = frozenset({"one/*"})
+    catalog = await session.catalog(allow)
+    assert {info.ref.key for info in catalog} == {"one/a"}
+    assert session.connection_for("one")._current is not None
+    assert session.connection_for("two")._current is None
+
+    # 服务端新增工具：普通 catalog 不重新发现；refresh=True 才重新 list_tools 并登记新工具。
+    one = servers["one"]
+
+    async def b() -> str:
+        """b。"""
+        return "b"
+
+    one.add_tool(b)
+    assert {info.ref.key for info in await session.catalog(allow)} == {"one/a"}
+    refreshed = await session.catalog(allow, refresh=True)
+    assert {info.ref.key for info in refreshed} == {"one/a", "one/b"}
+
+    # 当前目录是可见集合的必要条件：state 里不存在的旧 key 不进入注入或计数。
+    loaded = ["one/a", "one/ghost", "one/b"]
+    visible = await session.visible(loaded, allow, 6, 32768)
+    assert [info.ref.key for info in visible] == ["one/a", "one/b"]
+    await session.aclose()
+
+
+async def test_middleware_blocks_unloaded_and_unauthorized_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """未加载/未授权调用返回回执且不会进入 handler；空 allow 连目录都需显式授权。"""
+    server = FastMCP("local")
+    calls: list[str] = []
+
+    @server.tool
+    async def echo() -> str:
+        """记录一次真实调用。"""
+        calls.append("called")
+        return "ok"
+
+    runtime = _runtime(monkeypatch, {"local": server})
+    session = runtime.open_session(tmp_path)
+    middleware = MCPToolsMiddleware(
+        session=session, allow=frozenset({"local/*"}), max_loaded=6, max_schema_bytes=32768,
+    )
+    # 第一次 catalog 才登记身份；随后伪造一次未加载调用。
+    await session.catalog(frozenset({"local/*"}))
+    ref = session.ref_for_key("local/echo")
+    assert ref is not None
+
+    async def handler(request: ToolCallRequest) -> Any:
+        raise AssertionError("未加载工具不得进入 handler")
+
+    request = ToolCallRequest(
+        tool_call=_tool_call(ref.call_name, {}), tool=None, state={}, runtime=None,  # type: ignore[arg-type]
+    )
+    message = await middleware.awrap_tool_call(request, handler)
+    assert isinstance(message, ToolMessage) and "未加载" in message.content
+    assert calls == []
+    await session.aclose()
+
+
+def _tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    return {"name": name, "args": args, "id": "call-1", "type": "tool_call"}
+
+
+async def test_end_to_end_load_inject_execute_unload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """真实图流程：搜索 → 加载 → 模型请求出现 mcp__ 工具 → 执行 → 卸载后不再可见。"""
     from app.agent.roles.tutor import TutorAgent
-    from app.agent.runtime.contracts import ChatPrincipal, RunOutcome, StreamEvent
-    from app.agent.runtime.backend import build_backend
+    from app.agent.runtime.contracts import ChatPrincipal, RunOutcome
     from app.core.config import settings
     from tests.test_chat_middleware import BoundModel
 
-    server = FastMCP("agent-capability-test")
+    server = FastMCP("local")
     received: list[int] = []
 
     @server.tool
-    async def external_metric(value: int) -> dict[str, int]:
-        """记录真实 MCP 请求并返回结构化数值。"""
+    async def echo(value: int) -> int:
+        """接收一个整数并原样返回。"""
         received.append(value)
-        return {"value": value}
+        return value
 
-    skills = tmp_path / "skills"
-    skill = skills / "metric-reader" / "SKILL.md"
-    skill.parent.mkdir(parents=True)
-    skill.write_text(
-        "---\nname: metric-reader\ndescription: 外部指标读取模块的校验流程。\n---\n读取指标后核对数值。",
-    )
-    responses = [
-        AIMessage(content="", tool_calls=[{
-            "id": "read-skill", "name": "read_file", "args": {"file_path": "/skills/metric-reader/SKILL.md"},
-        }]),
-        AIMessage(content="", tool_calls=[{
-            "id": "metric", "name": "external_metric", "args": {"value": 42},
-        }]),
-        AIMessage(content="数值已获取"),
-    ]
-    if agent_name == "worker":
-        responses.insert(0, AIMessage(content="", tool_calls=[{
-            "id": "delegate", "name": "task",
-            "args": {
-                "subagent_type": "worker",
-                "description": "只完成指标读取模块，按 metric-reader 技能读取并返回数值，由我分析和交付。",
-            },
-        }]))
-        responses.append(AIMessage(content="数值已获取"))
-    model = BoundModel(messages=iter(responses))
-    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
-    cfg = replace(settings, skills_dir=skills, agent=replace(
-        settings.agent, tutor_mcp_tools=("external_metric",) if agent_name == "tutor" else (),
+    runtime = _runtime(monkeypatch, {"local": server})
+    cfg = replace(settings, agent=replace(
+        settings.agent,
+        mcp=replace(settings.agent.mcp, allow={"tutor": ("local/*",)}),
     ))
+    model = BoundModel(messages=iter([
+        AIMessage(content="", tool_calls=[{"id": "s", "name": "search_mcp_tools", "args": {"query": "echo"}}]),
+        AIMessage(content="", tool_calls=[{"id": "l", "name": "load_mcp_tool", "args": {"mcp_tool": "local/echo"}}]),
+        AIMessage(content="", tool_calls=[{"id": "e", "name": "mcp__local__echo", "args": {"value": 42}}]),
+        AIMessage(content="", tool_calls=[{"id": "u", "name": "unload_mcp_tool", "args": {"mcp_tool": "local/echo"}}]),
+        AIMessage(content="", tool_calls=[{"id": "x", "name": "mcp__local__echo", "args": {"value": 43}}]),
+        AIMessage(content="完成"),
+    ]))
     with patch("app.agent.roles.tutor.build_chat_model", return_value=model):
-        agent = TutorAgent(cfg=cfg)
+        agent = TutorAgent(cfg=cfg, mcp=runtime)
+    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
+    principal.workspace_dir.mkdir()
+    principal.memory_dir.mkdir()
     outcome: RunOutcome | None = None
-    events = []
-    async with MCPAdapter(server) as adapter:
-        agent.mcp_tools = await adapter.list_tools()
-        async for item in agent.stream_run([HumanMessage(content='获取外部指标')], principal=principal):
-            if isinstance(item, RunOutcome):
-                outcome = item
-            elif isinstance(item, StreamEvent):
-                events.append((item.name, item.data))
+    async for item in agent.stream_run([HumanMessage(content="调用外部工具")], principal=principal):
+        if isinstance(item, RunOutcome):
+            outcome = item
     assert received == [42]
-    assert outcome is not None and outcome.final_message.content == "数值已获取"
-    expected_parent = "delegate" if agent_name == "worker" else None
-    assert any(
-        name == "progress" and payload["name"] == "read_file"
-        and payload["agent"] == agent_name and payload["state"] == "completed"
-        and payload["parent_call_id"] == expected_parent
-        for name, payload in events
-    )
-    assert any(
-        name == "progress" and payload["name"] == "external_metric"
-        and payload["agent"] == agent_name and payload["state"] == "completed"
-        and payload["parent_call_id"] == expected_parent
-        for name, payload in events
-    )
-    assert any(
-        name == "progress" and payload["name"] == "external_metric"
-        and payload["state"] == "completed"
-        for name, payload in events
-    )
+    assert outcome is not None and outcome.status == "completed"
+    # Run 结束即释放 run 作用域连接；进程级 runtime 仍可重复使用。
+    await runtime.aclose()
+    assert runtime.connection_for("local") is None
 
 
-@pytest.mark.skipif(os.getenv("RUN_MCP_INTEGRATION") != "1", reason="显式启用真实 npm/AntV 渲染集成")
-@pytest.mark.asyncio
-async def test_antv_real_stdio_flow_and_pie_tools() -> None:
-    """真实 stdio 渲染流程图、饼图和折线图，工具成功返回且错误参数可见。"""
-    async with mcp.load_mcp_tools() as tools:
-        by_name = {tool.name: tool for tool in tools}
-        inputs: dict[str, dict[str, Any]] = {
-            "generate_flow_diagram": {"data": {"nodes": [{"name": "Jobs"}, {"name": "Worker Pool"}, {"name": "Results"}], "edges": [{"source": "Jobs", "target": "Worker Pool"}, {"source": "Worker Pool", "target": "Results"}]}},
-            "generate_pie_chart": {"data": [{"category": "running", "value": 4}, {"category": "idle", "value": 2}], "title": "Go Worker Pool"},
-            "generate_line_chart": {"data": [{"time": "2022", "value": 10}, {"time": "2023", "value": 12}, {"time": "2024", "value": 15}], "title": "MCP integration test"},
-        }
-        for name, args in inputs.items():
-            tool = by_name[f"antv_chart_{name}"]
-            message = await tool.ainvoke({"type": "tool_call", "id": name, "name": name, "args": args})
-            assert message.status == "success"
-        with pytest.raises(MCPError, match="nodes"):
-            await by_name["antv_chart_generate_flow_diagram"].ainvoke({"type": "tool_call", "id": "invalid", "name": "antv_chart_generate_flow_diagram", "args": {}})
-
-
-@pytest.mark.asyncio
-async def test_real_streamable_http_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """通过真实 HTTP 连接发现并调用工具，验证配置中的凭据注入。"""
-    import asyncio
-    import socket
-
-    from fastmcp.server.dependencies import get_http_headers
-    import uvicorn
-
-    server = FastMCP("remote-test")
-
-    @server.tool
-    async def credential_seen() -> bool:
-        """确认请求携带指定测试凭据。"""
-        return get_http_headers().get("x-mcp-test") == "injected"
-
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    application = server.http_app(path="/mcp", transport="streamable-http")
-    http_server = uvicorn.Server(uvicorn.Config(application, log_level="error", lifespan="on"))
-    serving = asyncio.create_task(http_server.serve(sockets=[sock]))
-    try:
-        async with asyncio.timeout(5):
-            while not http_server.started:
-                if serving.done():
-                    await serving
-                await asyncio.sleep(0.01)
-        monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
-        monkeypatch.setenv("MCP_TEST_HEADER", "injected")
-        config = tmp_path / "mcp.json"
-        config.write_text(json.dumps({"mcpServers": {"remote": {"url": f"http://127.0.0.1:{port}/mcp", "transport": "streamable-http", "headers": {"X-MCP-Test": "${MCP_TEST_HEADER}"}}}}))
-        async with mcp.load_mcp_tools(config) as tools:
-            result = await tools[0].ainvoke({"type": "tool_call", "id": "http", "name": tools[0].name, "args": {}})
-            assert result.status == "success"
-            assert result.artifact == {"structured_content": {"result": True}}
-    finally:
-        http_server.should_exit = True
-        await asyncio.wait_for(serving, timeout=5)
-        sock.close()
-
-
-@pytest.mark.asyncio
-async def test_antv_protocol_error_is_model_visible() -> None:
-    """AntV 实际返回的 JSON-RPC 错误应成为可修正的 ToolMessage。"""
-    from langchain.agents.middleware.types import ToolCallRequest
-
-    from langchain.agents.middleware import ToolErrorMiddleware
-    from app.agent.runtime.errors import format_tool_error
-
-    request = ToolCallRequest(tool_call={"id": "bad", "name": "generate_flow_diagram", "args": {}}, tool=None, state={}, runtime=None)
-
-    async def fail(request: ToolCallRequest) -> ToolMessage:
-        """模拟实测的 AntV 缺失 data 参数错误。"""
-        raise MCPError(code=-32603, message="Cannot read properties of undefined (reading nodes)")
-
-    message = await ToolErrorMiddleware(on_error=format_tool_error).awrap_tool_call(request, fail)
-    assert message.status == "error"
-    assert message.tool_call_id == "bad"
-    assert "nodes" in str(message.content)
-
-
-async def test_stdio_diagnostics_are_named_and_redacted(tmp_path: Path) -> None:
-    """真实 stdio 子进程的诊断进入应用日志，保留服务名称并隐藏凭据。"""
-    import sys
-    from app.core.config import settings
-    from app.core.logger import setup_logger
-
-    script = tmp_path / "mcp_server.py"
-    script.write_text('''import sys
-from fastmcp import FastMCP
-server = FastMCP("logging-test")
-@server.tool
-async def ping() -> str:
-    """返回测试回执。"""
-    print("audit child diagnostic Authorization: Bearer private-mcp-token", file=sys.stderr, flush=True)
-    return "pong"
-server.run(transport="stdio", show_banner=False)
-''')
-    config = tmp_path / "mcp.json"
-    config.write_text(json.dumps({"mcpServers": {"audit-child": {"command": sys.executable, "args": [str(script)]}}}))
-    path = setup_logger(tmp_path / "logs", settings.logging)
-    try:
-        async with mcp.load_mcp_tools(config) as tools:
-            response = await tools[0].ainvoke({"type": "tool_call", "id": "ping", "name": tools[0].name, "args": {}})
-            assert response.status == "success" and "pong" in str(response.content)
-    finally:
-        await logger.complete()
-        setup_logger(settings.logs_dir, settings.logging)
-    text = path.read_text()
-    assert "audit child diagnostic" in text and "mcp_server=audit-child" in text
-    assert "private-mcp-token" not in text and "[redacted]" in text
-
-
-async def test_mcp_manager_auto_reconnects_on_transport_error(
+async def test_scope_isolation_and_process_connection_sharing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """单次传输中断自动触发重连并重试成功；并发故障同代仅重连一次；业务异常不触发重连。"""
-    config_file = tmp_path / "mcp.json"
-    config_file.write_text(
-        json.dumps({"mcpServers": {"demo": {"command": "echo", "args": ["ok"], "transport": "stdio"}}}),
-        encoding="utf-8",
-    )
+    """process 连接跨 Session 共享同一对象；run 连接各 Session 独立且关闭互不影响。"""
+    def server() -> FastMCP:
+        s = FastMCP("s")
 
-    connect_count = 0
-    closed_count = 0
+        @s.tool
+        async def ping() -> str:
+            """ping。"""
+            return "pong"
 
-    class FakeClient:
-        """模拟 MCP 客户端连接对象。"""
+        return s
 
-        transport = object()
+    rt = _runtime(monkeypatch, {"s": server()}, scope="process")
+    s1, s2 = rt.open_session(tmp_path / "w1"), rt.open_session(tmp_path / "w2")
+    allow = frozenset({"s/*"})
+    await s1.catalog(allow)
+    await s2.catalog(allow)
+    c1, c2 = s1.connection_for("s"), s2.connection_for("s")
+    assert c1 is not None and c1 is c2 and c1._current is not None
+    await s1.aclose()
+    assert c2._current is not None
+    await rt.aclose()
+    assert c2.closed
 
-        async def close(self) -> None:
-            """记录关闭次数。"""
-            nonlocal closed_count
-            closed_count += 1
-
-    class FakeGroup:
-        """模拟 MCP 客户端组。"""
-
-        def __init__(self) -> None:
-            """挂载单个模拟客户端。"""
-            self.clients = {"demo": FakeClient()}
-
-    class FakeAdapter:
-        """模拟 MCPAdapter 工具发现，首代连接首次调用抛出断管错误，重连后恢复正常。"""
-
-        def __init__(self, _group: Any) -> None:
-            """记录当前连接代次。"""
-            nonlocal connect_count
-            connect_count += 1
-            self.generation = connect_count
-
-        async def __aenter__(self) -> FakeAdapter:
-            """进入模拟适配器上下文。"""
-            return self
-
-        async def __aexit__(self, *args: Any) -> None:
-            """退出模拟适配器上下文。"""
-
-        async def list_tools(self) -> list[StructuredTool]:
-            """返回绑定当前连接代次的模拟工具。"""
-            gen = self.generation
-
-            async def run_chart(topic: str) -> str:
-                """模拟图表工具：首代模拟子进程崩溃，重连后返回结果，非法输入抛 ValueError。"""
-                if topic == "bad":
-                    raise ValueError("invalid chart topic")
-                if gen == 1:
-                    raise BrokenPipeError("stdio pipe closed")
-                return f"chart:{topic}:gen{gen}"
-
-            return [StructuredTool.from_function(coroutine=run_chart, name="draw_chart", description="画图")]
-
-    monkeypatch.setattr(mcp.ClientGroup, "from_config", lambda _cfg: FakeGroup())
-    monkeypatch.setattr(mcp, "MCPAdapter", FakeAdapter)
-
-    async with mcp.load_mcp_tools(config_file) as tools:
-        assert len(tools) == 1
-        tool = tools[0]
-        assert connect_count == 1
-
-        # 并发两次调用同时遇到 gen=1 断管，应合并为仅 1 次重连且均成功返回 gen=2 结果
-        res_a, res_b = await asyncio.gather(
-            tool.ainvoke({"topic": "cpu"}),
-            tool.ainvoke({"topic": "mem"}),
-        )
-        assert res_a == "chart:cpu:gen2"
-        assert res_b == "chart:mem:gen2"
-        assert connect_count == 2
-        assert closed_count == 1
-
-        # 业务参数错误不应触发重连
-        with pytest.raises(ValueError, match="invalid chart topic"):
-            await tool.ainvoke({"topic": "bad"})
-        assert connect_count == 2
-
-    assert closed_count == 2
+    rt2 = _runtime(monkeypatch, {"s": server()}, scope="run")
+    r1, r2 = rt2.open_session(tmp_path / "w1"), rt2.open_session(tmp_path / "w2")
+    await r1.catalog(allow)
+    await r2.catalog(allow)
+    rc1, rc2 = r1.connection_for("s"), r2.connection_for("s")
+    assert rc1 is not None and rc2 is not None and rc1 is not rc2
+    assert rc1._current is not None and rc2._current is not None
+    await r1.aclose()
+    assert rc1.closed and not rc2.closed and rc2._current is not None
+    await r2.aclose()

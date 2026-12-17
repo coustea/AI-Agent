@@ -23,6 +23,7 @@ try:
 
     setup_logger(settings.logs_dir, settings.logging)
     from app.agent.roles.tutor import TutorAgent
+    from app.agent.runtime.mcp import MCPRuntime
     from app.agent.runtime.model import close_model_clients
     from app.agent.runtime.model_gate import close_model_runtime
     from app.api.middleware.jwt import JWTAuthMiddleware, RequestLogMiddleware
@@ -143,7 +144,8 @@ def _check_runtime_dirs(cfg: object) -> None:
 def create_app() -> FastAPI:
     """装配正式运行的应用及其生命周期。"""
     cfg = settings
-    tutor = TutorAgent(cfg=cfg)
+    mcp_runtime = MCPRuntime.load()
+    tutor = TutorAgent(cfg=cfg, mcp=mcp_runtime)
     run_service = RunService(agent=tutor)
 
     @asynccontextmanager
@@ -169,6 +171,8 @@ def create_app() -> FastAPI:
                         runtime.spec.tokenizer,
                         runtime.spec.supports_vision,
                     )
+                if mcp_runtime is not None:
+                    stack.push_async_callback(mcp_runtime.aclose)
                 stack.push_async_callback(run_service.close)
                 await run_service.start()
                 await stack.enter_async_context(maintenance_loop(cfg))

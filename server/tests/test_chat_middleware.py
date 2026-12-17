@@ -1208,38 +1208,6 @@ def test_preview_args_and_trace_redact_inline_base64() -> None:
     assert "AAAA" not in compact({"image_url": data})
 
 
-async def test_tutor_mcp_tools_allowlist_and_worker_default(tmp_path: Path) -> None:
-    """MCP 工具默认仅授予 Worker；配置 tutor_mcp_tools 后 Tutor 按白名单开放。"""
-    from app.agent.roles.tutor import build_tutor_agent
-    from app.agent.roles.worker import build_worker_agent
-
-    @tool
-    def keep_tool() -> str:
-        """允许授予 Tutor 的工具。"""
-        return "keep"
-
-    @tool
-    def drop_tool() -> str:
-        """默认仅由 Worker 执行的工具。"""
-        return "drop"
-
-    skills = tmp_path / "skills"
-    skills.mkdir()
-    principal = ChatPrincipal("u", "c", tmp_path / "ws", tmp_path / "mem")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role='tutor')
-    model = BoundModel(messages=iter([AIMessage(content="ok")]))
-    worker_spec = build_worker_agent(model, replace(AgentRunContext(principal=principal, cfg=replace(settings, skills_dir=skills)), mcp_tools=tuple([keep_tool, drop_tool])))
-    assert {item.name for item in worker_spec["tools"]} >= {"keep_tool", "drop_tool"}
-
-    default_graph = build_tutor_agent(model, replace(AgentRunContext(principal=principal, cfg=replace(settings, skills_dir=skills)), mcp_tools=tuple([keep_tool, drop_tool])))
-    default_tutor_tools = set(default_graph.nodes["tools"].bound.tools_by_name)
-    assert "keep_tool" not in default_tutor_tools and "drop_tool" not in default_tutor_tools
-
-    allowed_graph = build_tutor_agent(model, replace(AgentRunContext(principal=principal, cfg=replace(settings, skills_dir=skills, agent=replace(settings.agent, tutor_mcp_tools=('keep_tool',)))), mcp_tools=tuple([keep_tool, drop_tool])))
-    allowed_tutor_tools = set(allowed_graph.nodes["tools"].bound.tools_by_name)
-    assert "keep_tool" in allowed_tutor_tools and "drop_tool" not in allowed_tutor_tools
-
-
 async def test_unknown_task_error_propagates_without_losing_sibling_result() -> None:
     """非模型异常保持原样传播；并发兄弟任务的成功结果仍保留。"""
     middleware = ToolErrorMiddleware(on_error=format_tool_error)

@@ -31,7 +31,7 @@ from app.agent.runtime.errors import format_tool_error
 from app.agent.runtime.model import configure_model_spec
 from app.agent.runtime.model_gate import get_default_model_runtime
 from app.agent.tools.attachments import build_find_attachments_tool, build_search_document_tool
-from app.agent.tools.mcp import DEFAULT_MCP_CONFIG
+from app.agent.runtime.mcp import DEFAULT_MCP_CONFIG
 from app.agent.tools.search import build_search_knowledge_tool, web_search
 from app.agent.tools.vision import build_review_tool
 from app.core.config import CONFIG_FILE, SERVER_DIR
