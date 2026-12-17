@@ -54,7 +54,7 @@ bash script/install_system_deps.sh        # macOS / Ubuntu (do not run with sudo
 
 Key commands: `ffmpeg`, `ffprobe`, `soffice` (LibreOffice), `pdftoppm`, `pdftotext`, `qpdf`, `pandoc`, `zip`, `curl`. macOS `soffice` is not on default `PATH` — add `/Applications/LibreOffice.app/Contents/MacOS` to `PATH`.
 
-The scripts also install: root `node_modules` via `npm ci` (`pptxgenjs`, `react-icons`, `sharp` for the pptx skill), Playwright Chromium (ppt-master visual review), ppt-master extras outside `uv.lock` (`skia-pathops`, `uharfbuzz`, `cairosvg`, `edge-tts` via `uv pip install`; kept by `--inexact`), the HyperFrames CLI, and prefetch the AntV MCP npm package (`@antv/mcp-server-chart`, version pinned in `server/config/mcp.json`).
+The scripts also install: root `node_modules` via `npm ci` (`pptxgenjs`, `react-icons`, `sharp` for the pptx skill), Playwright Chromium (ppt-master visual review), ppt-master extras outside `uv.lock` (`skia-pathops`, `uharfbuzz`, `cairosvg`, `edge-tts` via `uv pip install`; kept by `--inexact`), and the HyperFrames CLI.
 
 ### Database
 
@@ -104,7 +104,7 @@ Unified response envelope: success `{"code": 0, "message": "ok", "data": ...}`; 
 
 ### Configuration
 
-Backend runtime configuration comes from the tracked `server/config.yaml`. Required: `database.url` (`mysql+aiomysql://...`), `jwt.secret_key`, `agent.llm` connection fields. MCP servers declared in `server/config/mcp.json`.
+Backend runtime configuration comes from the tracked `server/config.yaml`. Required: `database.url` (`mysql+aiomysql://...`), `jwt.secret_key`, `agent.llm` connection fields. Optional MCP servers are declared in `server/config/mcp.json`; no MCP is loaded while that file is absent.
 
 ### Database and schema source of truth
 

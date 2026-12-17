@@ -1,6 +1,6 @@
 ---
 name: modern-diagram
-description: 全领域教学与工程图解说明指南。指导 Agent 根据结构与交互需求选择内联 HTML 图解（主力，支持 CSS Grid/Flex 自动排版、内嵌 SVG 与交互推演）、Mermaid 轻量拓扑、原生 SVG 几何矢量或独立 /output/*.html 产物，覆盖系统架构、流程闭环、时序泳道、协议帧、内存与指针数据结构、概念对比、象限层级、时间线路线图、AI 与数理原理示意。不用于统计数据图表（交由 antv_chart MCP）、可编辑白板（excalidraw-diagram）或商业信息长图（antv-infographic）。
+description: 全领域教学与工程图解说明指南。指导 Agent 根据结构与交互需求选择内联 HTML 图解（主力，支持 CSS Grid/Flex 自动排版、内嵌 SVG 与交互推演）、Mermaid 轻量拓扑、原生 SVG 几何矢量或独立 /output/*.html 产物，覆盖系统架构、流程闭环、时序泳道、协议帧、内存与指针数据结构、概念对比、象限层级、时间线路线图、AI 与数理原理示意，以及基于真实数据的柱状图、折线图、饼图与散点图。不用于可编辑白板（excalidraw-diagram）或商业信息长图（antv-infographic）。
 ---
 
 # Modern Diagram：全领域图解说明技能
@@ -11,14 +11,13 @@ description: 全领域教学与工程图解说明指南。指导 Agent 根据结
 
 ---
 
-## 1. 系统内绘图工具分工边界
+## 1. 系统内绘图技能分工边界
 
 在开始画图前，先确认职责归属：
 
-| 工具 / 技能 | 核心定位 | 何时选用 | 触发路径 / 方式 |
+| 技能 | 核心定位 | 何时选用 | 触发路径 / 方式 |
 | :--- | :--- | :--- | :--- |
-| **`modern-diagram`（本技能）** | **知识图解、原理可视化与交互推演** | 架构、流程、时序、状态、协议、内存、数据结构、概念对比、象限权衡、层级模型、路线图、AI/数理示意、单步交互演示 | 对话内联 ` ```html `（主力）/ ` ```mermaid ` / ` ```svg `，或导出 `/output/*.html` |
-| **`antv_chart` MCP 工具** | **真实统计数据图表** | 柱状图、折线图、饼图、散点图、雷达图、漏斗图、面积图、热力图、词云、数值仪表盘 | 委派 Worker 调用 `antv_chart` MCP |
+| **`modern-diagram`（本技能）** | **知识图解、真实数据可视化与交互推演** | 架构、流程、时序、状态、协议、内存、数据结构、概念对比、象限权衡、层级模型、路线图、AI/数理示意、单步交互演示、真实数据的柱状图/折线图/饼图/散点图 | 对话内联 ` ```html `（主力）/ ` ```mermaid ` / ` ```svg `，或导出 `/output/*.html` |
 | **`excalidraw-diagram`** | **手绘/可编辑白板源文件** | 用户明确要求生成可拖拽二次编辑的 `.excalidraw` 文件 | 读取 `/skills/excalidraw-diagram/SKILL.md` |
 | **`antv-infographic`** | **信息长图与榜单海报** | 用户明确要求生成宣传/汇报式 Infographic HTML 长图 | 读取 `/skills/antv-infographic/SKILL.md` |
 
@@ -37,6 +36,7 @@ description: 全领域教学与工程图解说明指南。指导 Agent 根据结
 | **A vs B 对比 / 2×2 象限权衡 / 金字塔与同心圆层级 / 时间线路线图 / 知识卡片树** | ` ```html `（主力） | `/skills/modern-diagram/references/html_diagrams.md` 或 `concepts_and_comparison.md` |
 | **网络协议 32-bit 报文标尺 / 虚拟内存与栈帧 / 链表・树・哈希结构** | ` ```html `（Grid+内嵌 SVG） | `/skills/modern-diagram/references/html_diagrams.md` 或 `structures_and_protocols.md` |
 | **交互式单步推演（算法/TCP 握手/状态机）/ 滑块调参 / Tab 切换演示** | ` ```html `（内联原生 JS） | `/skills/modern-diagram/references/html_diagrams.md` |
+| **真实数值图表（柱状/条形图、折线图、饼图/构成图、散点图）** | ` ```html `（CSS Grid + 内嵌 SVG） | `/skills/modern-diagram/references/html_diagrams.md`（第 5 节） |
 | **标准拓扑快绘（≤ 8~10 节点流程图、状态机、简明时序、ER、类图、Git 分支）** | ` ```mermaid ` | `/skills/modern-diagram/references/architecture_and_flow.md`（第 4 节） |
 | **数学几何与函数定性示意 / 物理受力光路电路 / 纯矢量 AI 框图** | ` ```svg `（或 ` ```html ` 内嵌 SVG） | `/skills/modern-diagram/references/science_and_interactive.md` |
 | **用户明确要求导出独立网页文件，或体量庞大的多面板专题模拟器** | `write_file` → `/output/*.html` | `/skills/modern-diagram/references/science_and_interactive.md`（第 3 节） |
@@ -71,7 +71,7 @@ description: 全领域教学与工程图解说明指南。指导 Agent 根据结
 
 ## 4. 交付前质量自检清单
 
-- [ ] **载体最优**：统计数据交 `antv_chart`；简明拓扑用 `mermaid`；架构/对比/协议/内存/交互推演用内联 `html`；纯几何曲线用 `svg`。
+- [ ] **载体最优**：真实数据图表、架构/对比/协议/内存/交互推演用内联 `html`；简明拓扑用 `mermaid`；纯几何曲线用 `svg`。
 - [ ] **零外联与暗亮兼容**：内联 `html` 无任何外部链接，使用 `var(--...)` 语义变量适配亮/暗双主题；带 `<style>` 确保默认即展示预览。
 - [ ] **排版清爽无遮挡**：无横向爆框、无文字截断或压线，交互按钮与状态反馈清晰可达。
 - [ ] **图文互补**：图解下方用 **1~2 句精炼文字**点明核心因果、关键取舍或学习要点，不机械复述图内全部文字。

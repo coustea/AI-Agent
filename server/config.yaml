@@ -40,7 +40,7 @@ agent:
   # 主对话模型。上游供应商与协议方言由 ModelGate 的 provider.json 按模型路由。
   # 除 enable_thinking 外，前端不能覆盖以下任何模型参数。
   llm:
-    base_url: "http://127.0.0.1:9090/v1"  # ModelGate API 基础地址，上游供应商由 ModelGate 按模型路由
+    base_url: "http://127.0.0.1:9998/v1"  # ModelGate API 基础地址，上游供应商由 ModelGate 按模型路由
     api_key: "replace-with-modelgate-api-key"  # ModelGate API Key，仅保存在后端；可用 MENTORLY_MODEL_GATE_API_KEY 覆盖
     model: "nvidia/nemotron-3.5-super-vl-120b-a12b"
     temperature: 1.0

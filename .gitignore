@@ -50,6 +50,9 @@ Thumbs.db
 # Dev/plan files
 IMPLEMENTATION_PLAN.md
 
+# 本地三服务开发脚本的运行状态（PID、日志、构建缓存）
+/.dev-services/
+
 # Server excludes
 server/.langgraph_api/
 server/data/
