@@ -42,13 +42,13 @@ docker compose ps
 
 1. 对照 [docker-compose.yml](server/docker-compose.yml) 核对 `database.url` 的账号、数据库名和端口。MySQL 连接串格式为 `mysql+aiomysql://用户:密码@127.0.0.1:3306/库名`，本地 Redis 可使用 `redis://127.0.0.1:6379/0`。
 2. 先启动同仓库的 [ModelGate](model-gate/README.md)：在另一个终端按其中的环境变量说明准备 `config.yaml`、`provider.json` 与 `models.json` 后执行 `cd model-gate && go run ./cmd/server`。供应商密钥通过环境变量引用，模型规格与请求协议分别配置。Mentorly 的模型调用、Token 估算与 Usage 统计统一经由 ModelGate；上下文窗口与最大输出不再在 Mentorly 重复配置。
-3. 用下面的片段**替换原有的 `agent.llm` 子段**，保留同级的 `context` 和 `execution`。`base_url` 指向 ModelGate 的 API 基础地址（例如 `http://127.0.0.1:9090/v1`），`api_key` 填写 ModelGate API Key，`model` 必须与 ModelGate 的 `models.json` 一致。协议适配由 ModelGate 负责，Mentorly 不再配置 `provider`。
+3. 用下面的片段**替换原有的 `agent.llm` 子段**，保留同级的 `context` 和 `execution`。`base_url` 指向 ModelGate 的 API 基础地址（例如 `http://127.0.0.1:9998/v1`），`api_key` 填写 ModelGate API Key，`model` 必须与 ModelGate 的 `models.json` 一致。协议适配由 ModelGate 负责，Mentorly 不再配置 `provider`。
 4. 暂时不用独立视觉模型时，将整个 `agent.vision` 子段替换为 `vision: {}`。不用联网搜索时将顶层 `search` 改为 `search: {}`。环境变量传入的非空密钥仍会生效。
 
 ```yaml
 agent:
   llm:
-    base_url: http://127.0.0.1:9090/v1
+    base_url: http://127.0.0.1:9998/v1
     model: your-model-id
     api_key: ""
 ```
@@ -79,6 +79,17 @@ npm run dev
 两次请求的 `data.status` 应分别为 `ok` 和 `ready`。第二个探针检查 MySQL 和 Redis 的连接，模型调用需要在首次对话中验证。
 
 打开 [学习工作台](http://localhost:5173)，注册账号并登录。后端的 [交互式接口文档](http://127.0.0.1:9999/docs) 和 [OpenAPI 描述](http://127.0.0.1:9999/openapi.json) 可用于单独调试接口。
+
+本地开发也可以用统一脚本一次管理三个服务（ModelGate `9998`、后端 `9999`、Vite `5173`）：
+
+```bash
+./script/dev-services.sh start     # 按依赖顺序启动并等待健康检查
+./script/dev-services.sh stop      # 按相反顺序停止
+./script/dev-services.sh restart   # 重启全部
+./script/dev-services.sh status    # 查看 PID、端口与 HTTP 状态
+```
+
+脚本每次启动都会临时签发一个 ModelGate API Key，只经环境变量注入后端，不写入 `config.yaml`；日志和 PID 保存在未跟踪的 `.dev-services/` 目录。也可在命令后加 `gateway`、`backend` 或 `frontend` 只操作单个服务。
 
 ## 第一次使用
 
@@ -190,7 +201,7 @@ uv run --no-sync python knowledge_base/sync.py --only hello-algo
 | `search.api_key` | `MENTORLY_SEARCH_API_KEY` | Tavily 联网搜索 |
 | `security.cors_origins` | `MENTORLY_CORS_ORIGINS` | 逗号分隔的浏览器来源白名单 |
 
-- `agent.llm.base_url` 与 `agent.vision.base_url` 填 ModelGate 的 API 基础地址（如 `http://127.0.0.1:9090/v1`），不要包含 `/chat/completions`。上游调用渠道与凭据由 ModelGate `provider.json` 配置，请求协议由 `models.json` 的 `request_profile` 决定；模型上下文窗口、最大输出 Token、Tokenizer、输入预算 `input_budget` 与视觉/工具能力统一由 ModelGate `models.json` 与 `/v1/models/spec` 提供，Mentorly 不再重复配置。
+- `agent.llm.base_url` 与 `agent.vision.base_url` 填 ModelGate 的 API 基础地址（如 `http://127.0.0.1:9998/v1`），不要包含 `/chat/completions`。上游调用渠道与凭据由 ModelGate `provider.json` 配置，请求协议由 `models.json` 的 `request_profile` 决定；模型上下文窗口、最大输出 Token、Tokenizer、输入预算 `input_budget` 与视觉/工具能力统一由 ModelGate `models.json` 与 `/v1/models/spec` 提供，Mentorly 不再重复配置。
 - 当前 YAML 中，运行结束后事件流保留 24 小时，检查点过期时间为 7 天。分别由 `redis.event_ttl_seconds` 和 `redis.checkpoint_ttl_seconds` 控制。
 - `paths.workspace`、`paths.skills`、`paths.logs` 和 `paths.knowledge_base` 的相对路径以 `server/` 为基准。迁移环境时需同时保留数据库和本地文件。
 - [Vite](vite.config.ts) 将 `/api`、`/healthz` 和 `/readyz` 代理到 `http://127.0.0.1:9999`。后端换端口后，可从根目录运行 `VITE_API_TARGET=http://127.0.0.1:8888 npm run dev`。

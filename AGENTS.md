@@ -22,7 +22,7 @@ uv run --no-sync pytest -x               # stop on first failure
 
 ### ModelGate (`model-gate/`)
 ```bash
-go run ./cmd/server                      # starts on :9090, reads config.yaml/provider.json/models.json from cwd
+go run ./cmd/server                      # starts on :9998, reads config.yaml/provider.json/models.json from cwd
 go test ./...                            # tests live in test/
 go test -race ./...
 ```
@@ -33,6 +33,7 @@ go test -race ./...
 |---------|------|
 | Vite dev server | 5173 |
 | FastAPI backend | 9999 |
+| ModelGate gateway | 9998 |
 
 `vite.config.ts` proxies `/api`, `/healthz`, and `/readyz` → `http://127.0.0.1:9999`. Configurable via `VITE_API_TARGET`. Proxy mismatch → 500s.
 

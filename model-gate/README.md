@@ -116,7 +116,7 @@ go run ./cmd/server
 app:
   server:
     host: 127.0.0.1
-    port: 9090
+    port: 9998
   jwt:
     secret_key: "${MODELGATE_JWT_SECRET}"
   api_key:

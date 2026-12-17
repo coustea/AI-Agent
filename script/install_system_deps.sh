@@ -10,7 +10,6 @@ SERVER="$ROOT/server"
 PYTHON="$SERVER/.venv/bin/python"
 KOKORO="$SERVER/models/kokoro"
 NODE_DIR="$HOME/.local/share/mentorly/node22"
-ANTV='@antv/mcp-server-chart@0.9.10'
 FAILED=0
 APT_UPDATED=0
 
@@ -294,28 +293,6 @@ install_node_deps() {
   (cd "$ROOT" && npm install --include=dev --include=optional --package-lock=true --no-audit --no-fund)
 }
 
-# 检查 npm exec 已缓存的 MCP 版本，不启动 MCP 服务。
-antv_ready() {
-  local cache
-  cache=$(npm config get cache) || return 1
-  node - "$ROOT" "$cache" <<'JS'
-const fs = require('fs'), path = require('path');
-const [root, cache] = process.argv.slice(2);
-const npx = path.join(cache, '_npx');
-const dirs = [root, ...(fs.existsSync(npx) ? fs.readdirSync(npx).map(d => path.join(npx, d)) : [])];
-for (const dir of dirs) {
-  try {
-    const base = path.join(dir, 'node_modules/@antv/mcp-server-chart');
-    const pkg = require(path.join(base, 'package.json'));
-    const bins = typeof pkg.bin === 'string' ? [pkg.bin] : Object.values(pkg.bin || {});
-    if (pkg.version === '0.9.10' && bins.length && bins.every(b => fs.existsSync(path.join(base, b)))) process.exit(0);
-  } catch (_) {}
-}
-process.exit(1);
-JS
-}
-install_antv() { (cd "$ROOT" && npm exec --yes --package="$ANTV" -- node -e ''); }
-
 kokoro_ready() {
   [[ -s "$KOKORO/config.json" && -s "$KOKORO/kokoro-v1_1-zh.pth" && -d "$KOKORO/voices" ]] || return 1
   local count
@@ -379,9 +356,8 @@ main() {
   ensure edge-tts module_ready install_module edge_tts edge-tts
   ensure 'Playwright Chromium' chromium_ready install_chromium
 
-  log 'Node.js 与 MCP'
+  log 'Node.js'
   ensure 'Node 项目依赖' node_deps_ready install_node_deps
-  ensure 'AntV MCP' antv_ready install_antv
 
   log '视频配音（Kokoro）'
   ensure 'Kokoro TTS' kokoro_ready install_kokoro
