@@ -20,7 +20,6 @@ from app.agent.harness.context.messages import (
     extract_reasoning_text,
     validate_messages,
 )
-from app.agent.harness.metrics import extract_cached_tokens
 from app.agent.runtime.contracts import (
     STATUS_CANCELLED,
     STATUS_COMPLETED,
@@ -37,6 +36,7 @@ from app.agent.runtime.contracts import (
     StreamEvent,
 )
 from app.agent.runtime.errors import format_run_error
+from app.agent.runtime.model_gate import ModelRuntime, get_default_model_runtime
 from app.core.config import AppSettings
 
 
@@ -79,18 +79,19 @@ def join_message_segments(segments: list[tuple[str | None, str]]) -> str:
 
 
 class _StreamAccumulator:
-    """维护单轮图执行期间的正文缓冲、思考计时、用量账本、检查点与附件分析状态机。"""
+    """维护单轮图执行期间的正文缓冲、思考计时、上下文快照、检查点与附件分析状态机。"""
 
     def __init__(
         self,
         *,
-        context_window: int,
+        runtime: ModelRuntime,
         enable_checkpoint: bool,
         root_agent: str,
         image_history_keep: int = 0,
     ) -> None:
         """初始化本轮流归并状态。"""
-        self.context_window = context_window
+        self.runtime = runtime
+        self.context_window = runtime.spec.context_window
         self.enable_checkpoint = enable_checkpoint
         self.root_agent = root_agent
         self.image_history_keep = image_history_keep
@@ -112,17 +113,9 @@ class _StreamAccumulator:
         self._last_effective: list[BaseMessage] | None = None
         self._last_snapshot: ContextSnapshot | None = None
 
-        # 用量、并发峰值与附件分析归并账本。
-        self.request_tokens = 0
-        self.request_breakdown: dict[str, int] | None = None
-        self.cumulative_usage: dict[str, int | None] = {
-            "input_tokens": None,
-            "output_tokens": None,
-            "total_tokens": None,
-        }
-        self.total_cached_tokens = 0
-        self.model_calls = 0
-        self.model_usage: dict[str, dict[str, int]] = {}
+        # 上下文计量快照（非 Usage 累计）、并发峰值与附件分析归并账本。
+        self.context_tokens = 0
+        self.context_breakdown: dict[str, int] | None = None
         self.tool_calls: list[str] = []
         self.peak_concurrency = 0
         self.analyses: list[AttachmentAnalysisDraft] = []
@@ -193,7 +186,7 @@ class _StreamAccumulator:
         self._seen_analyses.add(dedup_key)
         self.analyses.append(draft)
 
-    def handle_values(self, namespace: tuple[Any, ...], payload: dict[str, Any]) -> list[AgentOutput]:
+    async def handle_values(self, namespace: tuple[Any, ...], payload: dict[str, Any]) -> list[AgentOutput]:
         """处理根图 values 状态：去重校验后更新最终回答或产出工具检查点。"""
         if namespace:
             return []
@@ -217,7 +210,11 @@ class _StreamAccumulator:
         if effective and isinstance(effective[-1], AIMessage) and not effective[-1].tool_calls:
             self.final_message = effective[-1]
         if self.enable_checkpoint and effective and isinstance(effective[-1], ToolMessage):
-            snapshot = build_snapshot(effective, keep_images=self.image_history_keep)
+            snapshot = await build_snapshot(
+                effective,
+                keep_images=self.image_history_keep,
+                runtime=self.runtime,
+            )
             self._last_snapshot = snapshot
             return [RunCheckpoint(snapshot=snapshot)]
         return []
@@ -259,13 +256,17 @@ class _StreamAccumulator:
                 out.append(self._emit_message({"text": emit_part, "call_id": self.current_call}))
         return out
 
-    def handle_custom(self, namespace: tuple[Any, ...], payload: Any) -> list[AgentOutput]:
+    async def handle_custom(self, namespace: tuple[Any, ...], payload: Any) -> list[AgentOutput]:
         """分发自定义事件：附件分析、响应对账、进度状态机、上下文估值与用量统计。"""
         if not isinstance(payload, dict):
             return []
         event_type = payload.get("type")
         if event_type == "context_checkpoint" and not namespace:
-            snapshot = build_snapshot(payload["messages"], keep_images=self.image_history_keep)
+            snapshot = await build_snapshot(
+                payload["messages"],
+                keep_images=self.image_history_keep,
+                runtime=self.runtime,
+            )
             self._last_effective = snapshot.messages
             self._last_snapshot = snapshot
             return [RunCheckpoint(snapshot=snapshot)] if self.enable_checkpoint else []
@@ -332,41 +333,23 @@ class _StreamAccumulator:
         return out
 
     def _on_context(self, namespace: tuple[Any, ...], payload: dict[str, Any]) -> list[AgentOutput]:
-        """累加各智能体模型调用次数，并在根智能体时上报本轮上下文估值快照。"""
+        """记录根智能体的网关上下文计量快照并转发 context 事件。"""
         agent = str(payload.get("agent") or "unknown")
-        totals = self.model_usage.setdefault(agent, {})
-        totals["calls"] = totals.get("calls", 0) + 1
-        self.model_calls += 1
         if not namespace and agent == self.root_agent:
-            self.request_tokens = payload["context_tokens"]
-            self.request_breakdown = payload["context_breakdown"]
+            self.context_tokens = payload["context_tokens"]
+            self.context_breakdown = payload["context_breakdown"]
             return [StreamEvent("context", {**payload, "context_window": self.context_window})]
         return []
 
     def _on_usage(self, payload: dict[str, Any]) -> list[AgentOutput]:
-        """按 call_id 去重累加供应商真实 usage，缺失字段保持 None 以区分“零”与“未提供”。"""
+        """按 call_id 去重转发模型调用结束通知；Usage 与上下文快照均由服务层/网关提供，不在此改写。"""
         call_id = payload.get("call_id")
         if not isinstance(call_id, str) or call_id in self._seen_usage:
             return []
         self._seen_usage.add(call_id)
-        agent = str(payload.get("agent") or "unknown")
-        usage = payload.get("usage")
-        if not isinstance(usage, dict):
-            usage = {}
-        totals = self.model_usage.setdefault(agent, {})
-        totals["usage_calls"] = totals.get("usage_calls", 0) + 1
-        for key in ("input_tokens", "output_tokens", "total_tokens"):
-            value = usage.get(key)
-            if value is not None:
-                totals[key] = totals.get(key, 0) + value
-                self.cumulative_usage[key] = (self.cumulative_usage[key] or 0) + value
-        cached = extract_cached_tokens(usage)
-        if cached:
-            totals["cached_tokens"] = totals.get("cached_tokens", 0) + cached
-            self.total_cached_tokens += cached
-        return [StreamEvent("usage", {**payload, "cumulative_usage": dict(self.cumulative_usage)})]
+        return [StreamEvent("usage", payload)]
 
-    def build_outcome(
+    async def build_outcome(
         self,
         status: RunStatus,
         *,
@@ -381,7 +364,11 @@ class _StreamAccumulator:
             snapshot = (
                 self._last_snapshot
                 if self._last_snapshot is not None
-                else build_snapshot(self._last_effective, keep_images=self.image_history_keep)
+                else await build_snapshot(
+                    self._last_effective,
+                    keep_images=self.image_history_keep,
+                    runtime=self.runtime,
+                )
             )
         return RunOutcome(
             status=status,
@@ -391,14 +378,8 @@ class _StreamAccumulator:
             retryable=retryable,
             exception=exception,
             snapshot=snapshot,
-            request_tokens=self.request_tokens,
-            request_breakdown=self.request_breakdown,
-            input_tokens=self.cumulative_usage["input_tokens"],
-            output_tokens=self.cumulative_usage["output_tokens"],
-            total_tokens=self.cumulative_usage["total_tokens"],
-            cached_tokens=self.total_cached_tokens,
-            model_calls=self.model_calls,
-            model_usage=self.model_usage,
+            context_tokens=self.context_tokens,
+            context_breakdown=self.context_breakdown,
             tool_calls=tuple(self.tool_calls),
             peak_concurrency=self.peak_concurrency,
             thinking_ms=self.thinking_ms,
@@ -414,16 +395,17 @@ async def stream_graph(
     cfg: AppSettings,
     enable_checkpoint: bool = True,
     root_agent: str = "tutor",
+    runtime: ModelRuntime | None = None,
 ) -> AsyncIterator[AgentOutput]:
     """消费图流并返回唯一输出序列：StreamEvent、RunCheckpoint 与单次 RunOutcome。"""
     execution = cfg.agent.execution
-    # 递归上限按“模型调用上限 × 图节点数”放大，给工具批处理与子图留出足够步骤。
+    active_runtime = runtime or get_default_model_runtime()
     config = {
         "recursion_limit": (execution.max_model_calls + 1) * len(graph.get_graph().nodes),
         "max_concurrency": execution.max_concurrency,
     }
     acc = _StreamAccumulator(
-        context_window=cfg.agent.context.context_window,
+        runtime=active_runtime,
         enable_checkpoint=enable_checkpoint,
         root_agent=root_agent,
         image_history_keep=cfg.agent.context.image_history_keep,
@@ -439,11 +421,11 @@ async def stream_graph(
         )) as events:
             async for namespace, mode, payload in events:
                 if mode == "values":
-                    outputs = acc.handle_values(namespace, payload)
+                    outputs = await acc.handle_values(namespace, payload)
                 elif mode == "messages":
                     outputs = acc.handle_message_chunk(namespace, payload)
                 elif mode == "custom":
-                    outputs = acc.handle_custom(namespace, payload)
+                    outputs = await acc.handle_custom(namespace, payload)
                 else:
                     continue
                 for output in outputs:
@@ -453,11 +435,15 @@ async def stream_graph(
         if acc.final_message is None or not extract_message_text(acc.final_message.content).strip():
             empty_err = ValueError("Agent 未返回有效的最终回答")
             err_msg, retryable = format_run_error(empty_err)
-            yield acc.build_outcome(STATUS_FAILED, error=err_msg, retryable=retryable, exception=empty_err)
+            yield await acc.build_outcome(
+                STATUS_FAILED, error=err_msg, retryable=retryable, exception=empty_err,
+            )
             return
-        yield acc.build_outcome(STATUS_COMPLETED)
+        yield await acc.build_outcome(STATUS_COMPLETED)
     except asyncio.CancelledError:
-        yield acc.build_outcome(STATUS_CANCELLED, error="任务已停止")
+        yield await acc.build_outcome(STATUS_CANCELLED, error="任务已停止")
     except Exception as exc:
         err_msg, retryable = format_run_error(exc)
-        yield acc.build_outcome(STATUS_FAILED, error=err_msg, retryable=retryable, exception=exc)
+        yield await acc.build_outcome(
+            STATUS_FAILED, error=err_msg, retryable=retryable, exception=exc,
+        )

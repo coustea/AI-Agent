@@ -97,7 +97,7 @@ def test_review_registration_binds_workspace_without_loading_client(
     """系统装配按运行配置注册会话视觉工具，构图不会加载客户端。"""
     from app.agent.runtime.contracts import AgentRunContext, ChatPrincipal
     from app.agent.roles.tutor import build_tutor_agent
-    vision_cfg = VisionSettings(base_url="http://127.0.0.1:1/v1", api_key="test", model="test") if enabled else VisionSettings()
+    vision_cfg = VisionSettings(model="test") if enabled else VisionSettings()
     cfg = replace(settings, agent=replace(settings.agent, vision=vision_cfg))
     local_cfg = replace(cfg, skills_dir=tmp_path / "skills")
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
@@ -263,7 +263,9 @@ def test_vision_settings_are_configurable() -> None:
     from app.core.config import load_settings
 
     assert load_settings().agent.vision.max_concurrency >= 1
-    assert settings.agent.input_budget > 0
+    from app.agent.runtime.model_gate import get_default_model_runtime
+
+    assert get_default_model_runtime().input_budget > 0
 
 
 async def test_tool_history_edit_keeps_arguments_instead_of_empty_object() -> None:

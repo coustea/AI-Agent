@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from pathlib import Path
 from uuid import uuid4
 
@@ -33,7 +34,8 @@ from app.storage.files import (
     sanitize_filename,
     validate_upload,
 )
-from app.storage.workspace import await_uninterruptible, guess_mime, safe_join, write_atomic
+from app.core.async_utils import await_uninterruptible
+from app.storage.workspace import guess_mime, safe_join, write_atomic
 
 
 def attachment_response(attachment: Attachment) -> AttachmentResp:
@@ -71,6 +73,12 @@ def _extract_into_attachment(attachment: Attachment, data: bytes, workspace_dir:
     if written:
         attachment.extracted_path = extracted_rel
         attachment.text_length = text_len
+        attachment.extract_error = ""
+    else:
+        # 提取未产出正文时清理旧派生路径，避免继续指向已缺失或过期的缓存文件。
+        attachment.extracted_path = ""
+        attachment.text_length = 0
+        attachment.extract_error = ""
     if err:
         attachment.extract_error = err
 
@@ -81,7 +89,7 @@ async def _ensure_attachment_files(attachment: Attachment, data: bytes, workspac
     if not await asyncio.to_thread(
         file_matches_sha256, original_path, expected_size=attachment.size, expected_sha256=attachment.sha256,
     ):
-        await await_uninterruptible(asyncio.to_thread(write_atomic, original_path, data))
+        await await_uninterruptible(asyncio.to_thread(write_atomic, original_path, data, private=True))
     if not await asyncio.to_thread(_extracted_exists, attachment, workspace_dir):
         await asyncio.to_thread(_extract_into_attachment, attachment, data, workspace_dir)
 
@@ -132,7 +140,11 @@ async def upload_attachment(
     await session.commit()
     workspace_dir = safe_join(cfg.chat_workspace_dir, user_id, conversation_id)
     if attachment is not None:
+        before = (attachment.extracted_path, attachment.text_length, attachment.extract_error)
         await _ensure_attachment_files(attachment, data, workspace_dir)
+        if (attachment.extracted_path, attachment.text_length, attachment.extract_error) != before:
+            session.add(attachment)
+            await session.commit()
         return attachment_response(attachment)
 
     attachment_id = str(uuid4())
@@ -150,7 +162,7 @@ async def upload_attachment(
     candidate = safe_join(workspace_dir, attachment.stored)
     extracted = safe_join(workspace_dir, f"attachments/{attachment_id}.extracted.md")
     try:
-        await await_uninterruptible(asyncio.to_thread(write_atomic, candidate, data))
+        await await_uninterruptible(asyncio.to_thread(write_atomic, candidate, data, private=True))
         await await_uninterruptible(
             asyncio.to_thread(_extract_into_attachment, attachment, data, workspace_dir)
         )
@@ -159,17 +171,25 @@ async def upload_attachment(
         await session.commit()
     except IntegrityError:
         await session.rollback()
-        candidate.unlink(missing_ok=True)
-        extracted.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            candidate.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            extracted.unlink(missing_ok=True)
         winner = await repo.find_attachment_by_hash(session, conversation_id, sha256)
         if winner is None:
             raise
         await session.commit()
+        before = (winner.extracted_path, winner.text_length, winner.extract_error)
         await _ensure_attachment_files(winner, data, workspace_dir)
+        if (winner.extracted_path, winner.text_length, winner.extract_error) != before:
+            session.add(winner)
+            await session.commit()
         attachment = winner
     except BaseException:
-        candidate.unlink(missing_ok=True)
-        extracted.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            candidate.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            extracted.unlink(missing_ok=True)
         await session.rollback()
         raise
     logger.info(

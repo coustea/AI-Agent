@@ -141,7 +141,8 @@ async def test_tutor_issues_multiple_tasks_and_workers_overlap(tmp_path: Path) -
     for messages in agent.model.captured:
         system = str(messages[0].content)
         assert 'files_workspace="/"' in system
-        assert "shell_workspace=" in system
+        assert "shell_skills=" in system
+        assert "当前会话工作目录内完整的任务执行权限" in system
 
 
 async def test_cancelling_the_run_cancels_every_subtask(tmp_path: Path) -> None:
@@ -193,13 +194,11 @@ async def test_cancelling_the_run_cancels_every_subtask(tmp_path: Path) -> None:
 
 
 async def test_worker_and_tutor_share_the_same_budget() -> None:
-    """检查主子 Agent 的统一输入预算扣除了输出预留与内部安全空间。"""
-    from app.core.config import CONTEXT_SAFETY_RATIO
+    """主子 Agent 共用的输入预算完全来自 ModelGate 模型规格的 input_budget。"""
+    from app.agent.runtime.model_gate import get_default_model_runtime
 
-    cfg = settings.agent
-    assert cfg.input_budget == (
-        int(cfg.context.context_window * (1 - CONTEXT_SAFETY_RATIO)) - cfg.llm.max_output_tokens
-    )
+    runtime = get_default_model_runtime()
+    assert runtime.input_budget == runtime.spec.input_budget > 0
 
 
 @pytest.mark.parametrize("truncated", [True, False])
@@ -394,14 +393,15 @@ async def test_snapshot_keeps_messages_created_after_summarization(tmp_path: Pat
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
     # 工作预算压到历史长度以下，强制本轮先摘要再继续。
     # 摘要阈值固定为本用例设计时的取值，避免部署配置变化导致摘要次数改变、打乱假模型响应顺序。
+    from tests.token_support import install_runtime
+
+    install_runtime(context_window=32768, max_output_tokens=8192)
     cfg = replace(settings, skills_dir=skills, agent=replace(
         settings.agent,
         context=replace(
             settings.agent.context,
-            context_window=32768,
             summary_trigger_ratio=0.85,
         ),
-        llm=replace(settings.agent.llm, max_output_tokens=8192),
     ))
     history: list[BaseMessage] = [HumanMessage(content="最初约束：必须保留")]
     for index in range(5):

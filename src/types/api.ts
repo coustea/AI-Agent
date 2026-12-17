@@ -61,6 +61,23 @@ export interface Conversation {
   updated_at: string;
 }
 
+/** ModelGate 返回的可切换模型及厂商信息（不包含 Provider 连接配置）。 */
+export interface ModelOption {
+  model: string;
+  provider: string;
+  context_window: number;
+  max_output_tokens: number;
+  input_budget: number;
+  supports_vision: boolean;
+  supports_tools: boolean;
+  supports_thinking: boolean;
+}
+
+export interface ModelCatalog {
+  models: ModelOption[];
+  current: string;
+}
+
 export interface AttachmentBrief {
   id: string;
   filename: string;
@@ -87,7 +104,8 @@ export interface AgentRun {
   action: RunAction;
   enable_thinking?: boolean;
   error: string;
-  usage?: UsageEventData["cumulative_usage"] | null;
+  /** 整轮 Run 累计 Usage（ModelGate RunUsage 查询结果）；网关不可用时为 null。 */
+  usage?: RunUsage | null;
   elapsed_ms?: number;
   thinking_ms?: number;
   created_at: string;
@@ -129,13 +147,32 @@ type MessageTimelineEvent =
   | { name: "message"; data: MessageEventData }
   | { name: "progress"; data: ProgressEventData };
 
+export type UsageSource = "provider" | "estimated" | "mixed" | "unknown";
+
+/** ModelGate 按 run_id 聚合的 Run 累计 Usage 契约；Mentorly 不本地累计或持久化。 */
+export interface RunUsage {
+  /** 已结束调用次数（completed + unknown）。 */
+  model_calls: number | null;
+  pending_calls?: number | null;
+  unknown_calls?: number | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  total_tokens: number | null;
+  cached_tokens?: number | null;
+  complete?: boolean;
+  usage_source?: UsageSource | string | null;
+}
+
 export interface Message {
   id: number;
   role: "user" | "assistant";
   content: MessageContentBlock[];
   status: RunStatus | "interrupted";
-  tokens?: number;
-  usage?: UsageEventData["cumulative_usage"];
+  /**
+   * 所属 Run 的累计 Usage（ModelGate RunUsage），仅运行绑定的唯一最终助手消息填充一次；
+   * 用户消息与中间消息不携带，网关查询失败时为空。
+   */
+  usage?: RunUsage | null;
   elapsed_ms?: number;
   events: MessageTimelineEvent[];
   run_id?: string | null;
@@ -246,20 +283,14 @@ export interface ContextEventData {
   context_tokens: number;
   context_window: number;
   context_breakdown?: ContextBreakdown | null;
+  estimated?: boolean;
 }
 
 export interface UsageEventData {
   call_id: string;
   agent: string;
-  usage: Record<string, unknown>;
-  cumulative_usage: {
-    input_tokens: number | null;
-    output_tokens: number | null;
-    total_tokens: number | null;
-    cached_tokens?: number | null;
-    model_calls?: number | null;
-    complete?: boolean;
-  };
+  /** ModelGate 按 run_id 聚合的 Run 累计 Usage。 */
+  usage: RunUsage;
 }
 
 export interface DoneEventData {
@@ -272,10 +303,13 @@ export interface DoneEventData {
   input_tokens?: number | null;
   output_tokens?: number | null;
   total_tokens?: number | null;
+  usage_source?: string | null;
   usage_complete?: boolean;
+  pending_calls?: number | null;
+  unknown_calls?: number | null;
   thinking_ms?: number;
-  cached_tokens?: number;
-  model_calls?: number;
+  cached_tokens?: number | null;
+  model_calls?: number | null;
   peak_concurrency?: number;
   tool_calls?: string[] | null;
 }

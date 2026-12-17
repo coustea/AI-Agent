@@ -6,12 +6,12 @@ import asyncio
 import mimetypes
 import os
 import stat
-import tempfile
 import weakref
-from collections.abc import Awaitable
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 MAX_OUTPUT_BYTES = 128 * 1024 * 1024
 mimetypes.add_type("application/json", ".excalidraw")
@@ -26,22 +26,6 @@ def path_lock(path: Path) -> asyncio.Lock:
         lock = asyncio.Lock()
         _PATH_LOCKS[resolved] = lock
     return lock
-
-
-async def await_uninterruptible[T](awaitable: Awaitable[T]) -> T:
-    """屏蔽嵌套取消直至清理或写入完成，若期间收到取消则在收尾后补抛。"""
-    cancelled = False
-    task = asyncio.ensure_future(awaitable)
-    # 循环 shield 而不是一次性 await：期间每次取消都先记录，等收尾协程真正结束后再补抛，
-    # 保证进程组回收、原子落盘与状态提交不会被外层取消打断。
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            cancelled = True
-    if cancelled:
-        raise asyncio.CancelledError
-    return task.result()
 
 
 class UnsafePathError(ValueError):
@@ -75,6 +59,37 @@ def safe_join(root: Path, *segments: str) -> Path:
         raise UnsafePathError("禁止符号链接或目录穿越")
 
     return resolved
+
+
+def real_path(path: Path) -> Path:
+    """返回跟随符号链接后的真实绝对路径。"""
+    try:
+        return path.resolve()
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise UnsafePathError("非法文件路径") from exc
+
+
+def ensure_within(path: Path, roots: Sequence[Path], *, follow: bool = True) -> Path:
+    """校验目标真实路径位于任一授权根目录内；删除符号链接本身时只校验父目录归属。"""
+    if follow:
+        resolved = real_path(path)
+        if not any(resolved.is_relative_to(real_path(root)) for root in roots):
+            raise UnsafePathError("禁止访问当前会话工作区之外的文件")
+        return resolved
+    parent = real_path(path.parent)
+    if not any(parent.is_relative_to(real_path(root)) for root in roots):
+        raise UnsafePathError("禁止访问当前会话工作区之外的文件")
+    return path.parent / path.name
+
+
+def ensure_single_link(path: Path) -> None:
+    """拒绝不可信的多链接普通文件，避免经由硬链接越权访问其他数据。"""
+    try:
+        info = path.lstat()
+    except OSError:
+        return
+    if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+        raise UnsafePathError("禁止访问不可信的多链接普通文件")
 
 
 def guess_mime(filename: str) -> str:
@@ -151,14 +166,33 @@ def resolve_output_file(
     return path
 
 
-def write_atomic(path: Path, data: bytes) -> None:
-    """在目标目录原子发布原件或派生的只读文本。"""
+def write_atomic(path: Path, data: bytes, *, private: bool = False) -> None:
+    """以随机独占临时文件原子发布内容：普通文件遵循 umask 并保留既有 rwx 权限，私有文件保持私有。"""
     path.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode: int | None = None
+    if not private:
+        try:
+            info = path.lstat()
+        except OSError:
+            info = None
+        if info is not None and stat.S_ISREG(info.st_mode):
+            existing_mode = stat.S_IMODE(info.st_mode) & 0o777
     temporary: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".upload-", delete=False) as file:
-            temporary = Path(file.name)
+        for _ in range(32):
+            candidate = path.parent / f".upload-{uuid4().hex}"
+            try:
+                fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if private else 0o666)
+            except FileExistsError:
+                continue
+            temporary = candidate
+            break
+        else:
+            raise OSError("无法创建临时写入文件")
+        with os.fdopen(fd, "wb") as file:
             file.write(data)
+            if existing_mode is not None:
+                os.fchmod(file.fileno(), existing_mode)
         os.replace(temporary, path)
     finally:
         if temporary is not None:

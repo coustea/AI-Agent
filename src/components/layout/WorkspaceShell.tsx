@@ -9,8 +9,9 @@ import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { WorkspacePanel } from "@/components/workspace/WorkspacePanel";
 import { useAuth } from "@/hooks/useAuth";
 import { useChat } from "@/hooks/useChat";
+import { useModelSelection } from "@/hooks/useModelSelection";
 import { useTheme } from "@/hooks/useTheme";
-import type { PreviewableFile, WorkspaceFile } from "@/types/api";
+import type { ModelOption, PreviewableFile, WorkspaceFile } from "@/types/api";
 
 // 非首屏重型弹层与抽屉按需懒加载，仅在用户实际打开时拉取对应分包。
 const ArtifactPreviewDialog = lazy(() =>
@@ -63,6 +64,13 @@ export default function WorkspaceShell() {
     setEnableThinking,
     setDraftText,
   } = chat;
+  const handleModelApplied = useCallback(
+    (model: ModelOption) => {
+      chat.applyContextWindow(model.context_window);
+    },
+    [chat.applyContextWindow],
+  );
+  const modelSelection = useModelSelection(handleModelApplied);
 
   const handleToggleWorkspace = useCallback(() => {
     if (isDesktopXl) {
@@ -223,6 +231,12 @@ export default function WorkspaceShell() {
           contextBreakdown={chat.activeConversation?.context_breakdown ?? null}
           workspaceCount={chat.outputs.length}
           hasNewFiles={chat.newOutputPaths.size > 0}
+          modelName={modelSelection.currentOption?.model ?? modelSelection.currentModel}
+          modelProvider={modelSelection.currentOption?.provider ?? ""}
+          modelCount={modelSelection.models.length}
+          modelLoading={modelSelection.loading}
+          modelSwitching={modelSelection.switching}
+          modelError={modelSelection.error}
           sidebarOpen={desktopSidebarOpen}
           workspaceOpen={isDesktopXl ? desktopWorkspaceOpen : mobileWorkspaceOpen}
           isDark={isDark}
@@ -231,6 +245,8 @@ export default function WorkspaceShell() {
           onOpenDesktopSidebar={handleOpenDesktopSidebar}
           onCreateConversation={handleCreateConversation}
           onToggleWorkspace={handleToggleWorkspace}
+          onRandomModel={modelSelection.switchRandomModel}
+          onReloadModels={modelSelection.reload}
         />
 
         {isEmpty ? (

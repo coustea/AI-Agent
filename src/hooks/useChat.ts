@@ -91,6 +91,23 @@ export function useChat() {
     [],
   );
 
+  /** 模型切换影响整个进程的后续运行与上下文窗口；刷新已加载会话的窗口显示。 */
+  const applyContextWindow = useCallback(
+    (contextWindow: number) => {
+      if (!Number.isFinite(contextWindow) || contextWindow <= 0) return;
+      updateConversations((prev) => {
+        let changed = false;
+        const next = prev.map((conversation) => {
+          if (conversation.context_window === contextWindow) return conversation;
+          changed = true;
+          return { ...conversation, context_window: contextWindow };
+        });
+        return changed ? next : prev;
+      });
+    },
+    [updateConversations],
+  );
+
   const setConversationActiveRun = useCallback(
     (convId: string, activeRun: ActiveRunBrief | null, title?: string) => {
       updateConversations((prev) => {
@@ -684,6 +701,7 @@ export function useChat() {
     ensureConversationId,
     enableThinking,
     setEnableThinking,
+    applyContextWindow,
     selectConversation,
     createConversation,
     renameConversation,

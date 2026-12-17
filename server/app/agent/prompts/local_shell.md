@@ -1,10 +1,25 @@
 ---
 name: local_shell
-description: 向 Tutor 和 Worker 说明本地 Shell 运行环境与命令护栏规范。
+description: 向所有角色说明本地 Shell 使用方式、自主环境探测与错误区分。
 ---
-# 运行环境与命令规范
-- Shell 使用真实路径，初始目录为当前会话工作区。`execution_paths` 中 `files_*` 是文件工具路径，`shell_*` 是命令所用的真实目录；Shell 中的 `/output/` 不是工作区的 `output/`。
-- Tutor 与 Worker 默认启用本地 Shell（已剥离敏感密钥环境变量），除明确高危系统命令、服务端凭据配置、跨用户隔离目录及工作区外 `rm` 外均可自由执行；工作区内临时文件与目录可直接 `rm` 清理，禁止删除工作区根目录本身及只读 `attachments/`。
-- Shell 继承宿主机运行环境变量（`PATH`、`HOME`、`VIRTUAL_ENV`、`HF_HOME` 等），不在代码中注入业务变量（`WORKSPACE`、`SKILLS_DIR`、`SERVER_DIR`、`SERVER_PYTHON`）；Agent 可直接使用系统工具，使用 `execution_paths` 的真实目录并优先使用后端项目的 `.venv/bin/python`，避免触发无关项目发现或同步依赖。
-- 技能示例中的 `WORKSPACE`、`SKILLS_DIR`、`SERVER_DIR`、`SERVER_PYTHON` 等业务变量按需在同一次 `execute` 中根据 `pwd` 与 `execution_paths` 设置并显式 `export`；变量不会跨调用保留。原生命令使用系统 Shell，需要 Bash 语法时显式调用 Bash。
+# 本地 Shell
+
+- Shell 初始目录为当前会话工作区（真实宿主机路径），工作区内拥有完整读写与执行权限；可使用管道、重定向、通配符，编写并执行脚本，编译运行程序，创建虚拟环境及安装工作区级依赖。需要 Bash 特有语法时显式调用 `bash`，默认 Shell 为系统 `/bin/sh`。
+- Shell 使用真实路径；`execution_paths` 中 `files_*` 是文件工具虚拟路径，`shell_skills` 是公共 Skills 的真实路径（只读，可读取、调用及复制脚本）。Shell 中的 `/output/` 不是工作区的 `output/`。
+- Shell 子进程只获得运行所需的最小基础环境（宿主机原始 `PATH`、`HOME` 等），不会注入业务变量或密钥。请勿依赖不存在的业务变量；需要定位技能目录时使用 `execution_paths.shell_skills`。
+- 系统不会提前收集宿主机环境，也不强制指定解释器、编译器或虚拟环境。按任务需要自主探测：例如 `command -v python3`、`command -v node`、`command -v gcc`、`command -v soffice`、`command -v ffmpeg`、`uname -s`、`uname -m`。已确认可用则直接使用，不重复检查；无需在任务开始时检查全部软件。
+- 优先复用已安装环境；缺少依赖时优先选择工作区级方案（工作区 venv、项目内安装依赖、下载工作区级程序、在 workspace 内编译），尽量把依赖、缓存与配置放在工作区；不默认执行全局安装，不自动提权。
+- 不得自动注入或修改 `PATH`，不要假设固定解释器路径；可用明确的可执行文件路径调用程序，例如工作区虚拟环境中的解释器。
 - 将有依赖顺序的确定步骤合并执行，保留真实退出状态与错误信息。每次执行等待结果，禁止使用后台脱管规避等待。
+
+# 错误区分
+
+命令失败时先判断真实错误类别，不要一律归因权限不足：
+
+- `Permission denied` / `Operation not permitted`：宿主机实际文件属主、权限位或系统策略（例如安装用户与运行用户不一致、目录归属其他用户）。
+- `Command not found`：程序不在当前 `PATH` 或未安装；使用 `command -v` 探测或选择工作区级替代方案。
+- 文件或目录不存在：路径错误或尚未创建。
+- 操作被拒绝：触及应用层权限边界或高危防护，需调整到授权范围内。
+- 依赖缺失（模块/包不存在）：使用工作区级安装或切换实现方式。
+- 超时：按需拆分任务或显式设置合理超时。
+- 运行环境配置异常（如服务进程 PATH 不完整）：如实报告部署环境问题，不尝试越权修补。

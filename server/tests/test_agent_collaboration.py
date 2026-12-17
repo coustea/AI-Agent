@@ -156,9 +156,12 @@ async def test_parallel_workers_discover_skills_and_preserve_main_context(tmp_pa
     )
     assert {p["parent_call_id"] for p in progress
             if p["name"] == "rendezvous" and p["state"] == "completed"} == {"task-A", "task-B"}
-    assert outcome.model_usage["tutor"]["calls"] == 3
-    assert outcome.model_usage["worker"]["calls"] == 6
-    assert outcome.model_usage["worker"]["total_tokens"] == 72
+    usage = [data for name, data in events if name == "usage"]
+    # 新契约：usage 事件只是模型调用结束通知，Usage 数值由后端按 run_id 向 ModelGate 查询。
+    assert all(set(d) == {"type", "agent", "call_id"} and d["call_id"] for d in usage)
+    assert sum(d["agent"] == "tutor" for d in usage) == 3
+    assert sum(d["agent"] == "worker" for d in usage) == 6
+    assert len({d["call_id"] for d in usage}) == len(usage)
     assert [data["text"] for name, data in events if name == "message"] == ["主代理验收完成"]
 
 
@@ -231,7 +234,7 @@ async def test_child_backends_enforce_readonly_and_memory_boundaries(tmp_path: P
     principal, skills = prepare_workspace(tmp_path)
     explorer = build_backend(principal, skills_dir=skills, shell_timeout=2, role="explorer")
     worker = build_backend(principal, skills_dir=skills, shell_timeout=2, role="worker")
-    assert {tool.name for tool in filesystem(explorer, "explorer").tools} == {"ls", "read_file", "glob", "grep"}
+    assert {tool.name for tool in filesystem(explorer, "explorer").tools} == {"ls", "read_file", "glob", "grep", "write_file", "edit_file", "delete", "execute"}
     assert "/memory/" not in explorer.routes and "/memory/" not in worker.routes
     assert (await run_tools(worker, [call("write_file", {"file_path": "/test.txt", "content": "允许"})]))[0].status == "success"
     result = await run_tools(explorer, [call("read_file", {"file_path": "/memory/AGENTS.md"})], role="explorer")

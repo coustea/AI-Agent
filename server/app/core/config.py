@@ -6,7 +6,6 @@ import copy
 import hashlib
 import json
 import os
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
@@ -53,8 +52,7 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
         "MENTORLY_DB_URL": "database.url",
         "MENTORLY_REDIS_URL": "redis.url",
         "MENTORLY_JWT_SECRET": "jwt.secret_key",
-        "MENTORLY_LLM_API_KEY": "agent.llm.api_key",
-        "MENTORLY_VISION_API_KEY": "agent.vision.api_key",
+        "MENTORLY_MODEL_GATE_API_KEY": "agent.llm.api_key",
         "MENTORLY_EMBEDDING_API_KEY": "agent.embedding.api_key",
         "MENTORLY_SEARCH_API_KEY": "search.api_key",
     }
@@ -75,15 +73,6 @@ Seconds = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
 Ratio = Annotated[float, Field(strict=True, gt=0, lt=1)]
 Temperature = Annotated[float, Field(strict=True, ge=0, le=2, allow_inf_nan=False)]
 TopP = Annotated[float, Field(strict=True, ge=0, le=1, allow_inf_nan=False)]
-ModelProvider = Literal[
-    "nvidia",
-    "deepseek",
-    "minimax",
-    "openai",
-    "dashscope",
-    "llamacpp",
-    "openai_compatible",
-]
 ReasoningEffort = Literal["minimal", "low", "medium", "high", "xhigh", "max"]
 
 # extra_body 禁止覆盖由 Harness 独占管理的协议字段，防止破坏消息、工具或双预算冲突。
@@ -94,23 +83,10 @@ PROTECTED_EXTRA_BODY_KEYS = frozenset({
     "tool_choice",
     "stream",
     "stream_options",
+    "reasoning_effort",
     "max_tokens",
     "max_completion_tokens",
 })
-
-_OPENAI_O_SERIES_RE = re.compile(r"^o[134](?:[-.]|$)")
-_OPENAI_GPT5_RE = re.compile(r"^gpt-5(?:[-.]|$)")
-
-
-def is_openai_o_series(model: str) -> bool:
-    """判断模型 ID 是否属于 OpenAI 纯推理 o 系列（o1/o3/o4）。"""
-    return _OPENAI_O_SERIES_RE.match(model.strip().lower()) is not None
-
-
-def is_openai_gpt5(model: str) -> bool:
-    """判断模型 ID 是否属于 OpenAI 混合推理 GPT-5 系列。"""
-    return _OPENAI_GPT5_RE.match(model.strip().lower()) is not None
-
 
 def validate_model_base_url(value: str) -> str:
     """拒绝完整聊天端点，避免 SDK 重复追加请求路径。"""
@@ -135,13 +111,7 @@ class StrictSection:
 class BaseModelEndpointSettings(StrictSection):
     """主模型与视觉模型共用的 OpenAI 兼容端点连接与生成参数基类。"""
 
-    # 供应商协议方言：驱动输出上限字段、思考编码与采样兼容策略。
-    provider: ModelProvider = "llamacpp"
-    # OpenAI 兼容 API 基础地址，不含 /chat/completions，不允许前端覆盖。
-    base_url: ModelBaseUrl = ""
-    # 服务端保存的供应商凭据，不允许返回给前端。
-    api_key: str = field(default="", repr=False)
-    # 服务端固定使用的模型 ID，不允许用户逐轮切换。
+    # 启动默认模型；运行时可经 /api/v1/models/select 切换后续运行的进程当前模型。
     model: str = ""
     # 默认生成温度；留空时使用供应商默认值。
     temperature: Temperature | None = None
@@ -149,8 +119,6 @@ class BaseModelEndpointSettings(StrictSection):
     top_p: TopP | None = None
     # 推理思考强度；按供应商协议映射到对应字段，留空则不显式指定强度。
     reasoning_effort: ReasoningEffort | None = None
-    # 单次模型响应允许生成的最大 Token 数，按供应商协议映射为 max_tokens 或 max_completion_tokens。
-    max_output_tokens: PositiveInt = 8192
     # HTTP 各阶段与相邻流式分片的等待上限（秒），不是整次生成的总时限。
     timeout: Seconds = 300.0
     # 可选随机种子；仅显式配置时发送。
@@ -161,61 +129,17 @@ class BaseModelEndpointSettings(StrictSection):
     @property
     def enabled(self) -> bool:
         """判断当前模型端点是否已完整配置启用。"""
-        return bool(self.base_url and self.api_key and self.model)
-
-    @property
-    def source_id(self) -> str:
-        """生成模型来源标识，防止跨模型复用历史思考内容。"""
-        source = f"{self.provider}:{self.base_url.rstrip('/')}:{self.model}"
-        return hashlib.sha256(source.encode("utf-8")).hexdigest()
-
-    def cache_key(self) -> str:
-        """生成包含全部连接、采样与扩展参数的规范缓存键，确保任意参数变更命中独立客户端。"""
-        payload = {
-            "provider": self.provider,
-            "base_url": self.base_url.rstrip("/"),
-            "api_key": self.api_key,
-            "model": self.model,
-            "temperature": self.temperature,
-            "top_p": self.top_p,
-            "reasoning_effort": self.reasoning_effort,
-            "max_output_tokens": self.max_output_tokens,
-            "timeout": self.timeout,
-            "seed": self.seed,
-            "extra_body": self.extra_body,
-        }
-        return json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return bool(self.model)
 
     @model_validator(mode="after")
     def validate_endpoint(self) -> Self:
         """校验连接完整性、extra_body 边界以及跨厂商必然冲突的死配置。"""
-        connection = (self.base_url, self.api_key, self.model)
-        if any(connection) and not all(connection):
-            raise ValueError("模型必须完整配置 base_url、api_key 和 model")
-
         # 拒绝在 extra_body 中覆写由 Harness 独占管理的字段，防止双预算或破坏工具协议。
         forbidden = sorted(PROTECTED_EXTRA_BODY_KEYS.intersection(self.extra_body))
         if forbidden:
             raise ValueError(
                 f"extra_body 禁止覆写受保护协议字段：{', '.join(forbidden)}"
             )
-
-        if not self.model:
-            return self
-
-        if self.provider == "openai":
-            if is_openai_o_series(self.model):
-                if self.temperature is not None or self.top_p is not None:
-                    raise ValueError(
-                        f"OpenAI o 系列推理模型（{self.model}）不支持 temperature / top_p，请移除这两个参数以避免请求 400"
-                    )
-            elif not is_openai_gpt5(self.model) and self.reasoning_effort is not None:
-                raise ValueError(
-                    f"OpenAI 非推理模型（{self.model}）不支持 reasoning_effort，请移除该参数以避免请求 400"
-                )
-
-        if self.provider == "minimax" and self.temperature is not None and self.temperature == 0:
-            raise ValueError("MiniMax 官方 API 要求 temperature 大于 0，不能配置为 0")
 
         return self
 
@@ -224,10 +148,23 @@ class BaseModelEndpointSettings(StrictSection):
 class ModelSettings(BaseModelEndpointSettings):
     """主对话、摘要与视觉审核共用的模型连接、生成与统一重试参数。"""
 
+    base_url: ModelBaseUrl = ""
+    api_key: str = field(default="", repr=False)
+
+    @property
+    def source_id(self) -> str:
+        """标识模型与网关，限制历史推理内容的复用范围。"""
+        return hashlib.sha256(f"{self.base_url.rstrip('/')}:{self.model}".encode()).hexdigest()
+
+    @model_validator(mode="after")
+    def validate_connection(self) -> Self:
+        """启用模型时要求配置网关地址与凭据。"""
+        if self.model and not (self.base_url and self.api_key):
+            raise ValueError("模型必须完整配置 base_url、api_key 和 model")
+        return self
+
     # 模型层统一重试次数（额外重试，总尝试数 = 1 + max_retries）；主对话、摘要与视觉共用，0 表示关闭。
     max_retries: NonNegativeInt = 8
-    # 主模型图片输入：true 强制原生多模态；false 强制纯文本；auto 读取 LangChain 模型画像，未知按纯文本。
-    image_inputs: bool | Literal["auto"] = False
     # 主对话默认生成温度。
     temperature: Temperature | None = 0.2
 
@@ -236,16 +173,12 @@ class ModelSettings(BaseModelEndpointSettings):
 class VisionSettings(BaseModelEndpointSettings):
     """独立视觉审核模型配置，复用与主模型相同的跨厂商协议适配层。"""
 
-    # 视觉模型默认协议方言。
-    provider: ModelProvider = "openai"
     # 视觉审核默认关闭思考，避免推理链耗尽输出上限或拖慢审图。
     enable_thinking: bool = False
     # 视觉描述与图片审核共用的生成温度。
     temperature: Temperature | None = 1.0
     # 核采样概率上限；留空时使用供应商默认值。
     top_p: TopP | None = 0.95
-    # 单次图片审核允许生成的最大 Token 数。
-    max_output_tokens: PositiveInt = 4096
     # 单次视觉请求超时（秒）。
     timeout: Seconds = 120.0
     # 当前进程允许同时执行的视觉请求数。
@@ -307,16 +240,12 @@ class ExecutionSettings(StrictSection):
     shell_timeout: PositiveInt = 7200
 
 
-# 为协议封装和离线 Token 估算误差预留的内部安全比例，无需暴露到用户配置。
-CONTEXT_SAFETY_RATIO = 0.05
-
+# 输入预算由 ModelGate 按模型规格与 token.safety_ratio 统一计算，Mentorly 不再保留本地安全比例。
 
 @dataclass(frozen=True)
 class ContextSettings(StrictSection):
     """Tutor、Explorer、Worker 共用的上下文容量与历史压缩策略。"""
 
-    # 模型单次请求的总上下文容量；属于 Agent Harness 的输入预算管理。
-    context_window: PositiveInt = 65536
     # 输入预算达到该比例时触发上下文压缩（先清旧工具历史，仍超限则触发滚动摘要）。
     summary_trigger_ratio: Ratio = 0.80
     # 清理旧工具历史时，最近保留多少条工具结果。
@@ -336,21 +265,6 @@ class AgentSettings(StrictSection):
     execution: ExecutionSettings = field(default_factory=ExecutionSettings)
     context: ContextSettings = field(default_factory=ContextSettings)
 
-    @property
-    def input_budget(self) -> int:
-        """计算 Tutor、Explorer、Worker 共用的实际模型输入预算。"""
-        return (
-            int(self.context.context_window * (1 - CONTEXT_SAFETY_RATIO))
-            - self.llm.max_output_tokens
-        )
-
-    @model_validator(mode="after")
-    def validate_context_budget(self) -> Self:
-        """确保共享上下文窗口能够容纳输入预算和最大输出预算。"""
-        if self.input_budget <= 0:
-            raise ValueError("上下文窗口不足以容纳最大输出 Token，请调大 context_window 或调低 max_output_tokens")
-
-        return self
 
 
 @dataclass(frozen=True)

@@ -34,6 +34,11 @@ from app.agent.runtime.backend import build_backend
 from app.agent.runtime.contracts import ChatPrincipal
 from app.agent.tools.vision import build_review_tool, get_vision_client  # noqa: E402
 from app.agent.runtime.model import clear_model_client_cache  # noqa: E402
+from app.agent.runtime.model_gate import (  # noqa: E402
+    clear_default_model_runtime,
+    get_default_model_runtime,
+    set_default_model_runtime,
+)
 from app.agent.tools.search import get_search_client  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.core.config import settings  # noqa: E402
@@ -52,6 +57,25 @@ def review(tmp_path: Path) -> BaseTool:
 
 
 @pytest.fixture(autouse=True)
+def default_model_runtime(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """为测试安装 ModelGate 运行时替身，生产路径仍强制通过远程 Token API。"""
+    from tests.token_support import make_runtime
+
+    runtime = make_runtime(model=settings.agent.llm.model)
+    set_default_model_runtime(runtime)
+
+    async def _load(_cfg: Any) -> Any:
+        return get_default_model_runtime()
+
+    monkeypatch.setattr("app.agent.runtime.model_gate.load_model_runtime", _load)
+    monkeypatch.setattr("app.agent.roles.tutor.load_model_runtime", _load)
+    try:
+        yield runtime
+    finally:
+        clear_default_model_runtime()
+
+
+@pytest.fixture(autouse=True)
 def isolate_auxiliary_models() -> Iterator[None]:
     """清理实际模型客户端缓存，防止测试跨配置和事件循环复用。"""
     clear_model_client_cache()
@@ -62,6 +86,13 @@ def isolate_auxiliary_models() -> Iterator[None]:
     clear_model_client_cache()
     get_vision_client.cache_clear()
     get_search_client.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def disable_default_mcp_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """默认将 MCP 配置指向不存在路径，测试不隐式拉起真实 npx 服务。"""
+    from app.agent.tools import mcp as mcp_mod
+    monkeypatch.setattr(mcp_mod, "DEFAULT_MCP_CONFIG", tmp_path / "disabled-mcp.json")
 
 
 @pytest_asyncio.fixture()

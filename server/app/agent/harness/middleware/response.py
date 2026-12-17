@@ -23,10 +23,9 @@ from app.agent.harness.context.messages import (
     extract_reasoning_text,
     strip_reasoning,
 )
-from app.agent.harness.context.tokens import estimate_message_tokens, replace_message
 from app.agent.harness.metrics import emit_attachment_analysis, emit_model_response
 from app.agent.runtime.contracts import AttachmentResolver
-from app.agent.runtime.model import attach_usage, validate_model_response
+from app.agent.runtime.model import attach_call_id, validate_model_response
 from app.core.logger import CURRENT_CALL_ID
 
 # 匹配回答末尾的结构化附件分析标注块（含前置换行），仅从末尾锚定避免误删正文中的同名文本。
@@ -211,8 +210,8 @@ class ModelResponseMiddleware(AgentMiddleware):
                 try:
                     validate_model_response(message)
                 except Exception as exc:
-                    # 校验失败时附带已收到的 usage 再上抛，计费统计不因响应协议错误而丢失。
-                    attach_usage(exc, message.usage_metadata)
+                    # 校验失败时附带物理 call_id 再上抛，供运行层刷新 Usage 时关联实际调用。
+                    attach_call_id(exc, message.response_metadata.get("call_id"))
                     raise
                 # 在清理最终回复的思考字段前提取文本，保证非流式对账事件能拿到完整思考内容。
                 reasoning_text = extract_reasoning_text(message)
@@ -223,15 +222,13 @@ class ModelResponseMiddleware(AgentMiddleware):
                     # 最终回答可能带结构化附件分析标注：剥离后作为普通正文提交，同时回传分析分组。
                     stripped_content, parsed_items = _extract_analysis_footer(message.content)
                     if parsed_items is not None:
-                        message = replace_message(message, content=stripped_content)
+                        message = message.model_copy(update={"content": stripped_content})
                         clean_text = extract_message_text(message.content).strip()
                         if clean_text and parsed_items:
                             await self._emit_structured_analyses(parsed_items, clean_text)
                 response.result[index] = message
                 last_ai = message
                 last_reasoning = reasoning_text
-            # 主动为响应消息建立文本估值缓存，后续预算统计与落库快照可直接复用。
-            estimate_message_tokens(message)
         if self.emit_response and last_ai is not None and (call_id := CURRENT_CALL_ID.get()):
             # 仅根智能体开启对账事件，非流式调用可据此校正前端已展示的流式文本。
             emit_model_response(

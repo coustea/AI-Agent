@@ -7,6 +7,7 @@ import contextlib
 import os
 import re
 import sys
+import tempfile
 import time
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
@@ -22,11 +23,18 @@ from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.agent.harness.context.messages import (
+    ContextDataError,
     dump_messages,
     extract_message_text,
     load_messages,
 )
 from app.agent.roles.tutor import TutorAgent
+from app.agent.runtime.model_gate import (
+    ACTIVE_RUN_ID,
+    ModelGateError,
+    ModelOption,
+    get_default_model_runtime,
+)
 from app.agent.runtime.contracts import (
     STATUS_CANCELLED,
     STATUS_COMPLETED,
@@ -39,6 +47,7 @@ from app.agent.runtime.contracts import (
 )
 from app.agent.runtime.errors import format_run_error
 from app.agent.runtime.stream import apply_message_event, join_message_segments
+from app.core.async_utils import await_uninterruptible
 from app.core.database import readonly_session, session_scope, utcnow
 from app.core.logger import error_reason, log_exception
 from app.core.redis import delete_checkpoints
@@ -50,9 +59,10 @@ from app.services import knowledge as knowledge_service
 from app.services import profile as profile_service
 from app.services import run_stream
 from app.services.inputs import build_user_message
+from app.services.usage import fetch_run_usage
 from app.storage.files import InvalidUploadError
 from app.storage.personal_kb import PersonalKnowledgeHit
-from app.storage.workspace import await_uninterruptible, safe_join
+from app.storage.workspace import safe_join
 
 
 class AgentUnavailableError(Exception):
@@ -69,6 +79,10 @@ class EmptyQuestionError(Exception):
 
 class RegenerateUnavailableError(Exception):
     """当前会话不满足重新生成或断点续跑前置条件异常（映射 HTTP 400）。"""
+
+
+class ModelSelectionError(ValueError):
+    """所选模型不在 ModelGate 当前目录中（映射 HTTP 400）。"""
 
 
 @dataclass(frozen=True)
@@ -90,13 +104,15 @@ class _LoadedRun:
     memory_before: os.stat_result
 
 
-def to_run_resp(run: AgentRun) -> RunResp:
-    """将 AgentRun ORM 实体转换为隐藏内部锁字段的对外响应 DTO。"""
-    return RunResp.model_validate(run, from_attributes=True)
+async def to_run_resp(run: AgentRun) -> RunResp:
+    """转换运行响应 DTO，并按 run_id 向 ModelGate 查询 Run 累计 Usage 填充。"""
+    response = RunResp.model_validate(run, from_attributes=True)
+    response.usage = await fetch_run_usage(run.id)
+    return response
 
 
 async def _insert_answer(
-    session: AsyncSession, conversation_id: str, status: str, text: str, tokens: int = 0,
+    session: AsyncSession, conversation_id: str, status: str, text: str,
 ) -> int:
     """写入仅用于展示的助手消息并取得主键，不修改模型上下文。"""
     answer = Message(
@@ -104,7 +120,6 @@ async def _insert_answer(
         role=repo.ROLE_ASSISTANT,
         content=[{"type": "text", "text": text}] if text else [],
         status=status,
-        tokens=tokens,
     )
     session.add(answer)
     await session.flush()
@@ -186,6 +201,32 @@ class RunService:
         for run_id in tasks:
             await self.finish_run(run_id, "interrupted", "服务已关闭；未自动重放命令")
         await self._broadcaster.close_all()
+
+    async def list_models(self) -> tuple[list[ModelOption], str]:
+        """读取 ModelGate 的可用模型目录，并返回当前生效的模型 ID。"""
+        runtime = await self._agent.ensure_runtime()
+        try:
+            options = await runtime.client.list_models()
+        except ModelGateError as exc:
+            raise AgentUnavailableError("ModelGate 模型目录不可用") from exc
+        return list(options), runtime.spec.model
+
+    async def select_model(self, model: str) -> str:
+        """切换后续运行的模型；只在没有活动运行时允许，避免一轮调用中途变模型。"""
+        if any(not task.done() for task in self._tasks.values()):
+            raise ConversationBusyError("当前有运行中的对话，请等待结束后再切换模型")
+        runtime = await self._agent.ensure_runtime()
+        try:
+            options = await runtime.client.list_models()
+        except ModelGateError as exc:
+            raise AgentUnavailableError("ModelGate 模型目录不可用") from exc
+        if not any(option.model == model for option in options):
+            raise ModelSelectionError("所选模型不在 ModelGate 可用模型目录中")
+        try:
+            selected = await self._agent.select_model(model)
+        except ModelGateError as exc:
+            raise ModelSelectionError("所选模型不可用，请刷新模型列表后重试") from exc
+        return selected.spec.model
 
     async def start_run(
         self,
@@ -306,7 +347,7 @@ class RunService:
         await self._broadcaster.publish(
             user_id, run_stream.run_status_payload(run, title=conversation.title),
         )
-        return to_run_resp(run)
+        return await to_run_resp(run)
 
     async def execute_run(self, run_id: str) -> None:
         """加载运行、按需从 Redis/MySQL 断点恢复、流式直推 Redis 并原子归档终态。"""
@@ -322,6 +363,7 @@ class RunService:
         latest_checkpoint: RunCheckpoint | None = None
         idle_sleep_guard: asyncio.subprocess.Process | None = None
         run_log = logger.bind(run_id=run_id)
+        scope = ACTIVE_RUN_ID.set(run_id)
 
         try:
             loaded = await self._load_run_context(run_id)
@@ -483,8 +525,20 @@ class RunService:
                     elif isinstance(item, StreamEvent):
                         if item.name == "message":
                             apply_message_event(message_segments, item.data)
+                        data = item.data
+                        if item.name == "usage":
+                            # 模型调用结束通知本身不携带 Usage：向 ModelGate 查询该 Run 的权威累计值，
+                            # 查询失败时跳过该事件（fetch_run_usage 已告警），不推送空值或本地累计结果。
+                            cumulative = await fetch_run_usage(run_id)
+                            if cumulative is None:
+                                continue
+                            data = {
+                                "agent": data.get("agent"),
+                                "call_id": data.get("call_id"),
+                                "usage": cumulative,
+                            }
                         seq = await run_stream.push_event(
-                            run_id, seq, item.name, item.data, timeline,
+                            run_id, seq, item.name, data, timeline,
                         )
 
             if outcome is None:
@@ -577,6 +631,7 @@ class RunService:
                     with contextlib.suppress(asyncio.CancelledError):
                         await await_uninterruptible(cleanup)
             finally:
+                ACTIVE_RUN_ID.reset(scope)
                 if idle_sleep_guard is not None and idle_sleep_guard.returncode is None:
                     idle_sleep_guard.terminate()
                     await idle_sleep_guard.wait()
@@ -590,9 +645,17 @@ class RunService:
                 loaded.conversation_id, loaded.user_message_id,
             )
             if checkpoint_data is not None:
-                restored = load_messages(checkpoint_data["messages"])
-                if restored:
-                    return restored, "redis"
+                try:
+                    restored = load_messages(checkpoint_data["messages"])
+                except ContextDataError as exc:
+                    logger.bind(
+                        user_id=loaded.user_id,
+                        conversation_id=loaded.conversation_id,
+                        run_id=loaded.run_id,
+                    ).warning("Redis 工作记忆断点损坏，回退到 MySQL 断点；原因：{}", exc)
+                else:
+                    if restored:
+                        return restored, "redis"
             if loaded.resumable_context:
                 restored = load_messages(loaded.resumable_context)
                 if restored:
@@ -625,6 +688,12 @@ class RunService:
             safe_join(self._workspace_root, run.user_id, run.conversation_id),
             memory_path.parent,
         )
+        try:
+            principal.workspace_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=principal.workspace_dir, prefix=".probe-", delete=True):
+                pass
+        except OSError as exc:
+            raise RuntimeError(f"会话工作区不可用：{principal.workspace_dir}：{exc}") from exc
         await self._broadcaster.publish(principal.user_id, run_stream.run_status_payload(run))
         return _LoadedRun(
             run_id=run_id,
@@ -696,7 +765,7 @@ class RunService:
             else outcome.partial_text or outcome.error or "[本轮生成已停止]"
         )
         message_id = await _insert_answer(
-            session, conversation_id, effective_status, text, outcome.output_tokens or 0,
+            session, conversation_id, effective_status, text,
         )
 
         if outcome.status == STATUS_COMPLETED and outcome.analyses and run_id:
@@ -720,6 +789,7 @@ class RunService:
 
         current.updated_at = utcnow()
         if outcome.snapshot is not None:
+            # 快照计量来自 ModelGate 计数，仅用于会话上下文展示与断点恢复，不是调用 Usage。
             current.context_messages = dump_messages(outcome.snapshot.messages)
             effective_tokens = outcome.snapshot.tokens
             effective_breakdown = outcome.snapshot.breakdown
@@ -745,7 +815,7 @@ class RunService:
         prepare_ms: int,
         run_log: Any,
     ) -> None:
-        """在单一 MySQL 事务中归档终态与紧凑时间线，提交后再经 Redis 管道通知前端。"""
+        """在单一 MySQL 事务中归档终态、运行指标与时间线，提交后再通知前端。"""
         elapsed_ms = int((time.monotonic() - started) * 1000)
         status, error = _resolve_terminal_state(self._closing, outcome)
         # 取消会先关闭图流，内部最后一条压缩终态可能未被消费；收尾时补齐可回放状态。
@@ -753,6 +823,8 @@ class RunService:
         effective_outcome = replace(outcome, error=error)
         done_payload: dict[str, Any] | None = None
 
+        # 收尾只查询一次最终 RunUsage 聚合；失败返回 None 并告警，不伪造或沿用旧值。
+        usage = await fetch_run_usage(loaded.run_id)
         try:
             async with session_scope() as session:
                 run = await session.get(AgentRun, loaded.run_id, with_for_update=True)
@@ -768,24 +840,13 @@ class RunService:
                     run_id=loaded.run_id,
                     message_status=status,
                 )
-                run_usage = {
-                    "input_tokens": outcome.input_tokens,
-                    "output_tokens": outcome.output_tokens,
-                    "total_tokens": outcome.total_tokens,
-                    "cached_tokens": outcome.cached_tokens,
-                    "complete": outcome.usage_complete,
-                    "model_calls": outcome.model_calls,
-                    "peak_concurrency": outcome.peak_concurrency,
-                    "model_usage": outcome.model_usage,
-                    "request_estimate": {
-                        "tokens": outcome.request_tokens,
-                        "breakdown": outcome.request_breakdown,
-                    },
-                }
                 if message_id and status != "interrupted":
                     if outcome.snapshot is not None:
                         context_tokens = outcome.snapshot.tokens
                         context_breakdown = outcome.snapshot.breakdown
+                    elif outcome.context_tokens > 0:
+                        context_tokens = outcome.context_tokens
+                        context_breakdown = outcome.context_breakdown
                     else:
                         current_conv = await session.get(Conversation, loaded.conversation_id)
                         context_tokens = current_conv.context_tokens if current_conv is not None else 0
@@ -796,9 +857,10 @@ class RunService:
                         elapsed_ms=elapsed_ms,
                         thinking_ms=outcome.thinking_ms,
                         context_tokens=context_tokens,
-                        context_window=self.cfg.agent.context.context_window,
+                        context_window=get_default_model_runtime().spec.context_window,
                         context_breakdown=context_breakdown,
-                        usage=run_usage,
+                        usage=usage,
+                        peak_concurrency=outcome.peak_concurrency,
                         tool_calls=list(outcome.tool_calls),
                     )
                 run.assistant_message_id = message_id
@@ -806,7 +868,7 @@ class RunService:
                 run.status, run.error = status, error
                 run.active_key, run.finished_at = None, utcnow()
                 run.elapsed_ms, run.thinking_ms = elapsed_ms, outcome.thinking_ms
-                run.usage = run_usage
+                run.peak_concurrency = outcome.peak_concurrency
                 session.add(run)
         except Exception as exc:
             log_exception(exc, "结果保存未完成；原因：{}", error_reason(exc))
@@ -843,26 +905,29 @@ class RunService:
                 exc, "画像同步未完成，已提交的对话结果保留；原因：{}",
                 error_reason(exc), level="WARNING",
             )
+        usage_summary = usage or {}
         run_log.info(
             "对话结束 status={} elapsed_ms={} prepare_ms={} model_calls={} tool_calls={} "
             "peak_concurrency={} tokens={}/{}/{} cached={} analyses={}",
-            run.status, elapsed_ms, prepare_ms, outcome.model_calls, len(outcome.tool_calls),
-            outcome.peak_concurrency, outcome.input_tokens, outcome.output_tokens,
-            outcome.total_tokens, outcome.cached_tokens, len(outcome.analyses),
+            run.status, elapsed_ms, prepare_ms, usage_summary.get("model_calls"),
+            len(outcome.tool_calls), outcome.peak_concurrency,
+            usage_summary.get("input_tokens"), usage_summary.get("output_tokens"),
+            usage_summary.get("total_tokens"), usage_summary.get("cached_tokens"),
+            len(outcome.analyses),
         )
 
     async def get_run(self, user_id: str, run_id: str) -> RunResp:
-        """只允许读取当前用户未删除会话的运行。"""
+        """只允许读取当前用户未删除会话的运行，并填充网关 RunUsage。"""
         async with readonly_session() as session:
             run = await repo.get_owned_run(session, user_id, run_id)
-            return to_run_resp(run)
+            return await to_run_resp(run)
 
     async def cancel_run(self, user_id: str, run_id: str) -> RunResp:
         """验证归属并等待取消清理（含前台命令回收），已经结束的运行直接返回原有终态。"""
         async with readonly_session() as session:
             run = await repo.get_owned_run(session, user_id, run_id)
             if run.active_key is None:
-                return to_run_resp(run)
+                return await to_run_resp(run)
         task = self._tasks.get(run_id)
         if task is not None:
             if not task.done() and not task.cancelling():
@@ -871,7 +936,7 @@ class RunService:
         finished = await self.finish_run(run_id, STATUS_CANCELLED, "任务已停止")
         if finished is None:
             raise repo.ConversationNotFoundError("运行不存在")
-        return to_run_resp(finished)
+        return await to_run_resp(finished)
 
     async def finish_run(
         self,
@@ -928,7 +993,7 @@ class RunService:
     ) -> AsyncGenerator[tuple[int, str, dict[str, Any]], None]:
         """订阅 Redis Stream 实时事件流；热流过期后自动从 MySQL timeline 冷回放。"""
         return run_stream.stream_run_events(
-            run, after, context_window=self.cfg.agent.context.context_window,
+            run, after, context_window=get_default_model_runtime().spec.context_window,
         )
 
     def user_run_events(self, user_id: str) -> AsyncGenerator[dict[str, Any], None]:

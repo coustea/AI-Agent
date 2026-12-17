@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-import re
 import signal
 import time
 from pathlib import Path
@@ -17,20 +16,21 @@ from deepagents.backends.protocol import ExecuteResponse
 from deepagents.middleware.filesystem import FilesystemPermission
 
 from app.agent.runtime.contracts import ChatPrincipal
-from app.storage.workspace import await_uninterruptible
+from app.core.async_utils import await_uninterruptible
 
-# 子进程环境变量敏感名黑名单：剔除业务与供应商密钥，完整保留运行环境与工具链路径。
-_SENSITIVE_ENV_RE = re.compile(
-    r"^(?:MENTORLY_.*|.*(?:API_KEY|SECRET|PASSWORD|PASSWD|ACCESS_TOKEN|REFRESH_TOKEN|AUTH_TOKEN)|DATABASE_URL|DB_URL)$",
-    re.IGNORECASE,
-)
+# 正常子进程运行所需的最小基础环境变量白名单，不复制完整宿主机环境。
+_BASE_ENV_KEYS = frozenset({
+    "PATH", "HOME", "TMPDIR", "TMP", "TEMP", "TERM", "SHELL", "USER", "LOGNAME", "LANG",
+})
 
 
-def sanitize_shell_env(source: dict[str, str] | None = None) -> dict[str, str]:
-    """复制环境变量并按黑名单移除敏感密钥，保留全部系统与工具链运行变量。"""
+def minimal_shell_env(source: dict[str, str] | None = None) -> dict[str, str]:
+    """仅提供 Shell 子进程正常运行所需的最小非敏感基础环境，保留宿主机 PATH 原值。"""
     env = os.environ if source is None else source
-    # 采用黑名单而非白名单：子进程仍能继承 PATH、HOME、代理等工具链变量，只剔除密钥。
-    return {key: value for key, value in env.items() if not _SENSITIVE_ENV_RE.match(key)}
+    return {
+        key: value for key, value in env.items()
+        if key in _BASE_ENV_KEYS or key.startswith("LC_")
+    }
 
 
 # 由 Agent 装配时传给官方 FilesystemMiddleware。
@@ -297,7 +297,7 @@ def build_backend(
     role: Literal["tutor", "worker", "explorer"],
     process_tracker: ProcessTracker | None = None,
 ) -> CompositeBackend:
-    """装配角色所需的原生后端；Explorer 只读，Tutor/Worker 默认启用脱敏环境本地 Shell。"""
+    """装配角色所需后端：三角色统一会话工作区、文件工具与本地 Shell 能力。"""
     workspace = principal.workspace_dir
     # 三个基础目录由后端保证存在，模型无需先执行 mkdir 才能写入。
     for name in ("attachments", "output", ".temp"):
@@ -313,16 +313,11 @@ def build_backend(
         principal.memory_dir.mkdir(parents=True, exist_ok=True)
         routes["/memory/"] = FilesystemBackend(root_dir=principal.memory_dir)
 
-    backend = (
-        # Explorer 只读：使用纯文件系统后端，从根本上不提供命令执行能力。
-        FilesystemBackend(root_dir=workspace)
-        if role == "explorer"
-        else AsyncLocalShellBackend(
-            root_dir=workspace,
-            timeout=shell_timeout,
-            inherit_env=False,
-            env=sanitize_shell_env(),
-            process_tracker=process_tracker,
-        )
+    backend = AsyncLocalShellBackend(
+        root_dir=workspace,
+        timeout=shell_timeout,
+        inherit_env=False,
+        env=minimal_shell_env(),
+        process_tracker=process_tracker,
     )
     return CompositeBackend(default=backend, routes=routes)

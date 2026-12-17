@@ -73,7 +73,7 @@ class ScriptAgent:
             try:
                 await self.release.wait()
             except asyncio.CancelledError:
-                yield RunOutcome(status="cancelled", error="任务已停止", snapshot=build_snapshot(messages))
+                yield RunOutcome(status="cancelled", error="任务已停止", snapshot=await build_snapshot(messages))
                 return
         yield StreamEvent("progress", {
             "type": "progress", "agent": "tutor", "phase": "tool", "name": "write_file",
@@ -98,7 +98,7 @@ class ScriptAgent:
                 status="failed",
                 error="模拟运行失败",
                 partial_text="未完成的正文",
-                snapshot=build_snapshot(messages),
+                snapshot=await build_snapshot(messages),
             )
             return
         if enable_thinking:
@@ -110,7 +110,7 @@ class ScriptAgent:
         yield RunOutcome(
             status=STATUS_COMPLETED,
             final_message=final,
-            snapshot=build_snapshot([*messages, final]),
+            snapshot=await build_snapshot([*messages, final]),
         )
 
 
@@ -227,7 +227,7 @@ async def test_chat_full_sse_flow_and_workspace_download(
             stored = await session.get(Conversation, conv)
             metadata = stored.context_messages[-1]["data"]["response_metadata"]
         assert metadata["native"] is True
-        assert stored.context_tokens > 0 and "_text_token_estimate" in metadata
+        assert stored.context_tokens > 0 and metadata["native"] is True
         assert (
             await client.patch(url, headers=headers, json={"title": "新标题"})
         ).status_code == 200
@@ -276,7 +276,7 @@ async def test_video_and_document_live_outputs_and_download(test_engine: Any, te
             await self.release.wait()
             final = AIMessage(content="视频与讲义已完成", id="media-final")
             yield StreamEvent("message", {"text": "视频与讲义已完成", "call_id": "final"})
-            yield RunOutcome(status=STATUS_COMPLETED, final_message=final, snapshot=build_snapshot([*messages, final]))
+            yield RunOutcome(status=STATUS_COMPLETED, final_message=final, snapshot=await build_snapshot([*messages, final]))
 
     agent = MediaAgent()
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
@@ -630,3 +630,185 @@ async def test_attachment_only_input_keeps_content_order_and_paths(
             assert "base64" not in json.dumps(conversation.context_messages)
             assert "text" not in original.model_dump()
             assert all(block["type"] != "text" for block in history[0]["content"])
+
+async def test_history_usage_only_fills_final_assistant_once_from_gateway(
+    test_engine: Any, temp_roots: tuple[Path, Path],
+) -> None:
+    """历史列表只为每个 Run 的唯一最终助手消息填充一次 ModelGate 累计 Usage。"""
+    from app.agent.runtime.model_gate import get_default_model_runtime
+    from app.models import Message as MessageRow
+    from tests.token_support import FakeTokenClient
+
+    runtime = get_default_model_runtime()
+    token_client = runtime.client
+    assert isinstance(token_client, FakeTokenClient)
+    agent = ScriptAgent()
+    async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
+        headers = await login(client)
+        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        run_ids: list[str] = []
+        for text in ("第一问", "第二问"):
+            accepted = await client.post(
+                f"/api/v1/conversations/{conv}/runs", headers=headers,
+                json={"action": "send", "content": [{"type": "text", "text": text}]},
+            )
+            run_id = accepted.json()["data"]["id"]
+            run_ids.append(run_id)
+            await client.get(f"/api/v1/runs/{run_id}/events", headers=headers)
+        usage_one = {
+            "model_calls": 2, "pending_calls": 0, "unknown_calls": 0,
+            "input_tokens": 100, "output_tokens": 20, "total_tokens": 120,
+            "cached_tokens": 10, "complete": True, "usage_source": "provider",
+        }
+        usage_two = {
+            "model_calls": 3, "pending_calls": 0, "unknown_calls": 0,
+            "input_tokens": 200, "output_tokens": 30, "total_tokens": 230,
+            "cached_tokens": 0, "complete": True, "usage_source": "estimated",
+        }
+        token_client.usage_by_run = {run_ids[0]: usage_one, run_ids[1]: usage_two}
+        # 插入一条不属于任何 Run 的助手消息，不得被填充 Usage。
+        async with AsyncSession(test_engine, expire_on_commit=False) as session:
+            extra = MessageRow(
+                conversation_id=conv, role="assistant",
+                content=[{"type": "text", "text": "无运行归属"}], status="completed",
+            )
+            session.add(extra)
+            await session.commit()
+            extra_id = extra.id
+        history = (await client.get(f"/api/v1/conversations/{conv}/messages", headers=headers)).json()["data"]
+        users = [row for row in history if row["role"] == "user"]
+        assistants = [row for row in history if row["role"] == "assistant"]
+        assert all(row["usage"] is None for row in users)
+        assert all("tokens" not in row for row in history)
+        by_run = {row["run_id"]: row for row in assistants if row["run_id"]}
+        assert by_run[run_ids[0]]["usage"] == usage_one
+        assert by_run[run_ids[1]]["usage"] == usage_two
+        assert sum(row["usage"] is not None for row in history) == 2
+        extra_row = next(row for row in history if row["id"] == extra_id)
+        assert extra_row["usage"] is None
+        batch_records = [r for r in token_client.requests if r["method"] == "usage_for_runs"]
+        assert batch_records and set(batch_records[-1]["run_ids"]) == set(run_ids)
+
+
+class UsageStreamAgent(ScriptAgent):
+    """在回答前发送一次标准模型 Usage 事件的脚本 Agent。"""
+
+    async def stream_run(
+        self,
+        messages: list[BaseMessage],
+        *,
+        principal: ChatPrincipal,
+        enable_thinking: bool = False,
+        find_attachments: Any = None,
+        resolve_attachment: Any = None,
+        search_personal_knowledge: Any = None,
+        enable_checkpoint: bool = True,
+    ) -> AsyncIterator[AgentOutput]:
+        """输出模型调用结束通知、正文与完成终态；Usage 只由服务层向网关查询。"""
+        from app.agent.harness.context.messages import build_snapshot
+
+        self.started.set()
+        yield StreamEvent("usage", {
+            "type": "usage", "agent": "tutor", "call_id": "physical-call-1",
+        })
+        final = AIMessage(content="用量回答", id="final-usage")
+        yield StreamEvent("message", {"text": "用量回答", "call_id": "m-usage"})
+        yield RunOutcome(
+            status=STATUS_COMPLETED,
+            final_message=final,
+            snapshot=await build_snapshot([*messages, final]),
+        )
+
+
+@pytest.mark.parametrize("gateway_down", [False, True])
+async def test_sse_usage_forwards_standard_usage_and_queries_cumulative_with_degrade(
+    test_engine: Any, temp_roots: tuple[Path, Path], gateway_down: bool,
+    log_messages: list[str],
+) -> None:
+    """SSE usage 只推送 ModelGate 的 RunUsage；网关不可用时跳过该事件，done 不伪造且历史仍可读。"""
+    from app.agent.runtime.model_gate import ModelGateError, get_default_model_runtime
+    from tests.token_support import FakeTokenClient
+
+    runtime = get_default_model_runtime()
+    token_client = runtime.client
+    assert isinstance(token_client, FakeTokenClient)
+    usage_summary = {
+        "model_calls": 2, "pending_calls": 0, "unknown_calls": 0,
+        "input_tokens": 9, "output_tokens": 3, "total_tokens": 12,
+        "cached_tokens": 1, "complete": True, "usage_source": "mixed",
+    }
+    token_client.default_usage = usage_summary
+    if gateway_down:
+        token_client.usage_error = ModelGateError("usage gateway unavailable")
+    agent = UsageStreamAgent()
+    async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
+        headers = await login(client)
+        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        response = await run_to_end(
+            client, f"/api/v1/conversations/{conv}/runs", headers=headers,
+            json={"action": "send", "content": [{"type": "text", "text": "查询用量"}]},
+        )
+        events = parse_sse(response.text)
+        usage_frames = [data for name, data in events if name == "usage"]
+        done = next(data for name, data in events if name == "done")
+        if gateway_down:
+            assert usage_frames == []
+            assert done["total_tokens"] is None and done["model_calls"] is None
+            assert done["usage_complete"] is False
+        else:
+            assert len(usage_frames) == 1
+            assert {key: usage_frames[0][key] for key in ("agent", "call_id", "usage")} == {
+                "agent": "tutor", "call_id": "physical-call-1", "usage": usage_summary,
+            }
+            assert "cumulative_usage" not in usage_frames[0]
+            assert done["total_tokens"] == 12 and done["model_calls"] == 2
+            assert done["usage_source"] == "mixed" and done["usage_complete"] is True
+        history = (await client.get(f"/api/v1/conversations/{conv}/messages", headers=headers)).json()["data"]
+        assert len(history) == 2
+        if gateway_down:
+            assert history[-1]["usage"] is None
+        else:
+            assert history[-1]["usage"] == usage_summary
+    if gateway_down:
+        text = "\n".join(log_messages)
+        assert "读取运行用量失败" in text and "批量读取运行用量失败" in text
+        assert "usage gateway unavailable" in text
+
+async def test_run_responses_fill_gateway_usage_and_degrade_when_unavailable(
+    test_engine: Any, temp_roots: tuple[Path, Path],
+) -> None:
+    """start/get/cancel 响应按 run_id 查询并填充 RunUsage，网关异常时降级为 null。"""
+    from app.agent.runtime.model_gate import ModelGateError, get_default_model_runtime
+    from tests.token_support import FakeTokenClient
+
+    runtime = get_default_model_runtime()
+    token_client = runtime.client
+    assert isinstance(token_client, FakeTokenClient)
+    usage_summary = {
+        "model_calls": 1, "pending_calls": 0, "unknown_calls": 0,
+        "input_tokens": 4, "output_tokens": 2, "total_tokens": 6,
+        "cached_tokens": 0, "complete": True, "usage_source": "estimated",
+    }
+    token_client.default_usage = usage_summary
+    async with make_test_client(
+        agent=ScriptAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1],
+    ) as client:
+        headers = await login(client)
+        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
+        accepted = await client.post(
+            f"/api/v1/conversations/{conv}/runs", headers=headers,
+            json={"action": "send", "content": [{"type": "text", "text": "运行响应用量"}]},
+        )
+        started = accepted.json()["data"]
+        assert started["usage"] == usage_summary
+        run_id = started["id"]
+        await client.get(f"/api/v1/runs/{run_id}/events", headers=headers)
+        fetched = (await client.get(f"/api/v1/runs/{run_id}", headers=headers)).json()["data"]
+        assert fetched["usage"] == usage_summary
+        stopped = (await client.post(f"/api/v1/runs/{run_id}/cancel", headers=headers)).json()["data"]
+        assert stopped["usage"] == usage_summary
+        token_client.usage_error = ModelGateError("gateway down")
+        assert (await client.get(f"/api/v1/runs/{run_id}", headers=headers)).json()["data"]["usage"] is None
+        assert (
+            await client.post(f"/api/v1/runs/{run_id}/cancel", headers=headers)
+        ).json()["data"]["usage"] is None

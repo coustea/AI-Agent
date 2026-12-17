@@ -194,7 +194,7 @@ def extract_document_to_file(
         text = extract_document_text(ext, data, temp_dir=temp_dir)
         if not text:
             return False, 0, ""
-        write_atomic(dest_path, text.encode("utf-8"))
+        write_atomic(dest_path, text.encode("utf-8"), private=True)
         return True, len(text), ""
     except Exception as exc:
         err = f"文档提取失败（{type(exc).__name__}）"

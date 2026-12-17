@@ -76,7 +76,7 @@ class ImageAgent:
                 "name": "review", "state": state, "args": {"image_url": "/attachments/a.png"},
             })
         yield StreamEvent("message", {"text": "看到了图片", "call_id": "answer"})
-        yield RunOutcome(status=STATUS_COMPLETED, final_message=final, snapshot=build_snapshot([*messages, final]))
+        yield RunOutcome(status=STATUS_COMPLETED, final_message=final, snapshot=await build_snapshot([*messages, final]))
 
 
 async def test_mysql_image_history_and_atomic_result(
@@ -145,7 +145,7 @@ async def test_mysql_image_history_and_atomic_result(
     outcome = RunOutcome(
         status="completed",
         final_message=AIMessage(content="不能被保存"),
-        snapshot=build_snapshot([]),
+        snapshot=await build_snapshot([]),
     )
     with pytest.raises(RuntimeError, match="rollback"):
         async with db.session_scope() as session:
@@ -163,5 +163,32 @@ async def test_mysql_image_history_and_atomic_result(
         answers = (await session.exec(select(Message).where(Message.role == "assistant"))).all()
         assert len(answers) == 1 and answers[0].content[0]["text"] == "看到了图片"
     async with mysql_engine.connect() as connection:
-        columns = await connection.run_sync(lambda conn: [column["name"] for column in inspect(conn).get_columns("attachments")])
-        assert "text" not in columns and "user_id" not in columns
+        attachment_columns = await connection.run_sync(
+            lambda conn: [column["name"] for column in inspect(conn).get_columns("attachments")]
+        )
+        assert "text" not in attachment_columns and "user_id" not in attachment_columns
+        run_columns = await connection.run_sync(
+            lambda conn: [column["name"] for column in inspect(conn).get_columns("agent_runs")]
+        )
+        message_columns = await connection.run_sync(
+            lambda conn: [column["name"] for column in inspect(conn).get_columns("messages")]
+        )
+        assert "usage" not in run_columns and "tokens" not in message_columns
+        assert set(run_columns) == {column.name for column in AgentRun.__table__.columns}
+        assert set(message_columns) == {column.name for column in Message.__table__.columns}
+
+async def test_mysql_schema_has_no_usage_columns_and_matches_orm(
+    mysql_engine: AsyncEngine,
+) -> None:
+    """新库 create_all 后 agent_runs 无 usage、messages 无 tokens，ORM 与实际列一致。"""
+    async with mysql_engine.connect() as connection:
+        def columns(conn: Any, table: str) -> set[str]:
+            """读取指定表的 information_schema 列名集合。"""
+            return {column["name"] for column in inspect(conn).get_columns(table)}
+
+        run_columns = await connection.run_sync(columns, "agent_runs")
+        message_columns = await connection.run_sync(columns, "messages")
+    assert "usage" not in run_columns
+    assert "tokens" not in message_columns
+    assert run_columns == {column.name for column in AgentRun.__table__.columns}
+    assert message_columns == {column.name for column in Message.__table__.columns}

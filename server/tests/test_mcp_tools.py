@@ -54,7 +54,6 @@ async def test_application_closes_tasks_before_mcp(
         if failure == "close":
             raise RuntimeError("close failed")
 
-    monkeypatch.setattr(main, "load_mcp_tools", connect)
     cfg = replace(main.settings, chat_workspace_dir=tmp_path / "work", memory_dir=tmp_path / "memory")
     monkeypatch.setattr(main, "settings", cfg)
     monkeypatch.setattr(main, "init_db", AsyncMock())
@@ -75,11 +74,11 @@ async def test_application_closes_tasks_before_mcp(
     else:
         with pytest.raises(RuntimeError, match=f"{failure} failed"):
             await run()
-    expected = ["connect", "start"]
+    expected = ["start"]
     if failure != "start":
         expected.append("running")
-    # 启动前已经注册关闭回调，启动中途失败也必须先回收任务再断开 MCP。
-    assert events == [*expected, "close", "disconnect"]
+    # 启动期不再全局加载 MCP；启动中途失败也必须先回收任务。
+    assert events == [*expected, "close"]
     main.init_db.assert_awaited_once()
     main.close_db.assert_awaited_once()
 

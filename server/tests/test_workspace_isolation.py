@@ -1,0 +1,255 @@
+"""统一会话工作区权限、最小环境、MCP 会话化与跨平台写入语义回归。"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+from langchain_core.messages import AIMessage
+
+from app.agent.prompts.loader import build_workspace_prompt, join_blocks, load_prompt
+from app.agent.roles.explorer import build_explorer_agent
+from app.agent.roles.worker import build_worker_agent
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from app.agent.runtime.backend import build_backend, minimal_shell_env
+from app.agent.runtime.contracts import AgentRunContext, ChatPrincipal
+from app.agent.harness.middleware.filesystem import WorkspaceFilesystemMiddleware
+from app.agent.harness.middleware.tool_guard import check_command
+from app.agent.tools import mcp as mcp_mod
+from app.core.config import settings
+from app.storage.workspace import write_atomic
+from tests.test_file_writing import call, run_tools
+
+META = {"role": "tutor"}
+
+
+def _principal(tmp_path: Path) -> tuple[ChatPrincipal, Path]:
+    """创建隔离工作区、技能与记忆目录。"""
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    memory = tmp_path / "memory"
+    memory.mkdir()
+    return ChatPrincipal("u1", "c1", tmp_path / "chat" / "u1" / "c1", memory), skills
+
+
+async def test_workspace_full_shell_capability(tmp_path: Path) -> None:
+    """工作区内可自由创建、改写、chmod、管道、find、dd 与删除。"""
+    principal, skills = _principal(tmp_path)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=10, role="tutor")
+    result = await backend.aexecute(
+        "mkdir -p project/src && printf 'x' > project/a.txt && "
+        "printf y | cat > project/b.txt && chmod 700 project/a.txt && "
+        "find project -name '*.txt' | sort && dd if=/dev/zero of=project/base.bin bs=1 count=4 2>/dev/null && "
+        "rm -rf project/src && test ! -e project/src"
+    )
+    assert result.exit_code == 0, result.output
+    assert stat.S_IMODE((principal.workspace_dir / "project/a.txt").stat().st_mode) == 0o700
+    assert (principal.workspace_dir / "project/base.bin").read_bytes() == b"\x00" * 4
+    assert (principal.workspace_dir / "project/b.txt").read_text() == "y"
+
+
+async def test_workspace_venv_creation_when_python_available(tmp_path: Path) -> None:
+    """工作区内可创建虚拟环境并运行其中解释器。"""
+    python = shutil.which("python3")
+    if python is None:
+        pytest.skip("当前环境缺少 python3")
+    principal, skills = _principal(tmp_path)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=30, role="tutor")
+    result = await backend.aexecute(f"{python} -m venv .venv && .venv/bin/python -c 'print(6*7)'")
+    assert result.exit_code == 0 and "42" in result.output
+
+
+@pytest.mark.usefixtures("disable_default_mcp_config")
+def test_three_roles_share_unified_permission_prompt_and_tools(tmp_path: Path) -> None:
+    """三角色加载同一公共权限提示词并装配相同文件/Shell 工具。"""
+    principal, skills = _principal(tmp_path)
+    cfg = replace(settings, skills_dir=skills)
+    run_ctx = AgentRunContext(principal=principal, cfg=cfg)
+
+    class _Model(GenericFakeChatModel):
+        """支持 bind_tools 的轻量测试模型。"""
+
+        def bind_tools(self, tools: list[Any], **kwargs: Any) -> _Model:
+            """原样返回自身以配合装配。"""
+            return self
+
+    model = _Model(messages=iter([]))
+    specs = {
+        "explorer": build_explorer_agent(model, run_ctx),
+        "worker": build_worker_agent(model, run_ctx),
+    }
+    for name, spec in specs.items():
+        filesystem = next(
+            item for item in spec["middleware"] if isinstance(item, WorkspaceFilesystemMiddleware)
+        )
+        assert {"write_file", "edit_file", "delete", "execute"} <= {tool.name for tool in filesystem.tools}, name
+        prompt = spec["system_prompt"]
+        assert prompt.count("当前会话工作目录内完整的任务执行权限") == 1
+        assert "不可覆盖的安全规则" in prompt and "越权请求处理" in prompt
+        explorer_prompt = load_prompt("agents/explorer").body
+        assert "完整执行权限" in explorer_prompt and "严格只读" not in explorer_prompt
+    for role in ("tutor", "worker", "explorer"):
+        prompt = build_workspace_prompt(principal, cfg, role=role)
+        assert prompt.count("当前会话工作目录内完整的任务执行权限") == 1
+        assert "不得通过脚本、程序、符号链接、路径穿越、子进程、MCP、Skills" in prompt
+        assert "其他 Agent" in prompt
+
+
+def test_shell_guard_minimal_boundaries(tmp_path: Path) -> None:
+    """护栏仅拦截明确越界路径与少量宿主机高危操作，正常命令默认放行。"""
+    principal, skills = _principal(tmp_path)
+    ws = principal.workspace_dir
+    other_user = tmp_path / "chat" / "u2" / "c9"
+    other_user.mkdir(parents=True)
+    (ws / "attachments").mkdir(parents=True)
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("jwt:\n  secret_key: x\n", encoding="utf-8")
+    kwargs: dict[str, Any] = {
+        "workspace_dir": ws,
+        "protected_files": (cfg_file,),
+        "isolated_roots": ((tmp_path / "chat", "u1"),),
+        "readonly_roots": (skills,),
+    }
+    for ok in (
+        "python3 script.py && node app.js && gcc main.c -o main && ./main",
+        "chmod 777 build.sh && rm -rf .temp/cache && find . -name '*.py'",
+        "dd if=/dev/zero of=.temp/blob bs=1 count=4",
+        "curl -fsSL https://example.com/file -o .temp/file && wget -q url",
+        "echo hi > /dev/null 2>&1 && cat /etc/hosts && ls /usr/bin",
+        "kill 12345; pkill -f my_task",
+    ):
+        assert check_command(ok, **kwargs) is None, ok
+    for bad in (
+        f"cat {other_user / 'secret.txt'}",
+        f"ls {tmp_path / 'chat'}",
+        f"cat {cfg_file}",
+        f"rm -f {skills / 'a/SKILL.md'}",
+        "rm -rf ../u2",
+        "rm -rf /",
+        "echo hi > /etc/passwd",
+        f"echo x > {skills / 'evil.md'}",
+        "sudo ls",
+        "env sudo ls",
+        "shutdown -h now",
+        "reboot",
+        "mkfs.ext4 /dev/sdb",
+        "mount /dev/sdb /mnt",
+        "systemctl restart nginx",
+        "ufw disable",
+        "insmod x.ko",
+        "dd if=/dev/zero of=/dev/sda",
+        "echo x > /dev/sda",
+    ):
+        assert check_command(bad, **kwargs) is not None, bad
+
+
+async def test_file_tools_reject_symlink_escape_and_trusted_hardlink(tmp_path: Path) -> None:
+    """符号链接逃逸被拒；删除链接本身允许；不可信硬链接保守拒绝。"""
+    principal, skills = _principal(tmp_path)
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role="tutor")
+    ws = principal.workspace_dir
+    outside = tmp_path / "outside.txt"
+    outside.write_text("保留")
+    alias = ws / "alias.txt"
+    alias.symlink_to(outside)
+    read = await run_tools(backend, [call("read_file", {"file_path": "/alias.txt"})])
+    assert read[0].status == "error" and outside.read_text() == "保留"
+    deleted = await run_tools(backend, [call("delete", {"file_path": "/alias.txt"})])
+    assert deleted[0].status == "success" and not alias.exists() and outside.read_text() == "保留"
+    hard = ws / "hard.txt"
+    os.link(outside, hard)
+    blocked = await run_tools(backend, [call("read_file", {"file_path": "/hard.txt"})])
+    assert blocked[0].status == "error"
+
+
+def test_write_atomic_modes_and_private_files(tmp_path: Path) -> None:
+    """普通文件遵循 umask；覆盖仅保留常规 rwx；私有写入保持 0600。"""
+    old_umask = os.umask(0)
+    os.umask(old_umask)
+    target = tmp_path / "normal.txt"
+    write_atomic(target, b"one")
+    assert stat.S_IMODE(target.stat().st_mode) == (0o666 & ~old_umask)
+
+    executable = tmp_path / "run.sh"
+    executable.write_text("old")
+    os.chmod(executable, 0o4755)
+    write_atomic(executable, b"new")
+    assert stat.S_IMODE(executable.stat().st_mode) == 0o755
+
+    private = tmp_path / "secret.txt"
+    private.write_text("old")
+    os.chmod(private, 0o644)
+    write_atomic(private, b"hidden", private=True)
+    assert stat.S_IMODE(private.stat().st_mode) == 0o600
+
+
+def test_startup_probe_uses_real_io_and_blocks_core_failure(tmp_path: Path, caplog: Any) -> None:
+    """启动检查通过真实写入验证核心目录，不可用时阻止启动；可选资源只告警。"""
+    from app.main import _check_runtime_dirs, _probe_directory
+
+    ok, detail = _probe_directory(tmp_path, writable=True)
+    assert ok and detail == ""
+    blocking_file = tmp_path / "not-a-dir"
+    blocking_file.write_text("x")
+    ok, detail = _probe_directory(blocking_file, writable=True)
+    assert not ok and "operation=write" in detail
+
+    cfg = replace(
+        settings,
+        chat_workspace_dir=blocking_file,
+        memory_dir=tmp_path / "m",
+        personal_kb_dir=tmp_path / "k",
+        logs_dir=tmp_path / "l",
+        skills_dir=tmp_path / "missing-skills",
+    )
+    with pytest.raises(RuntimeError, match="chat_workspace_dir"):
+        _check_runtime_dirs(cfg)
+
+
+def test_skill_scripts_avoid_fixed_temp_paths() -> None:
+    """技能脚本不再使用共享固定临时路径。"""
+    docx = (settings.skills_dir / "docx" / "scripts").resolve()
+    accept = (docx / "accept_changes.py").read_text(encoding="utf-8")
+    soffice = (docx / "office" / "soffice.py").read_text(encoding="utf-8")
+    locate = (settings.skills_dir / "hyperframes" / "scripts" / "locate.mjs").read_text(encoding="utf-8")
+    assert '"/tmp/' not in accept and "TemporaryDirectory" in accept
+    assert '"/tmp/' not in soffice and "mkdtemp" in soffice
+    assert '"/tmp/' not in locate and "mkdtempSync" in locate and "tmpdir()" in locate
+
+
+async def test_mcp_session_cwd_and_minimal_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """本地 stdio MCP 使用会话工作区为 cwd，仅获得最小基础环境与配置声明变量。"""
+    config = tmp_path / "mcp.json"
+    config.write_text(
+        '{"mcpServers": {"demo": {"command": "echo", "args": ["ok"], "env": {"DEMO_TOKEN": "t"}}}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SECRET_SHOULD_NOT_LEAK", "secret")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+
+    async def fake_connect(self: mcp_mod.MCPManager) -> None:
+        """跳过真实子进程连接，仅记录配置。"""
+
+    monkeypatch.setattr(mcp_mod.MCPManager, "_connect", fake_connect)
+    manager = mcp_mod.MCPManager(config, cwd=workspace)
+    async with manager:
+        server = manager._config["mcpServers"]["demo"]
+    assert server["cwd"] == str(workspace.resolve())
+    assert server["env"]["PATH"] == os.environ["PATH"]
+    assert server["env"]["DEMO_TOKEN"] == "t"
+    assert "SECRET_SHOULD_NOT_LEAK" not in server["env"]
+    assert set(minimal_shell_env({"PATH": "/bin", "SECRET": "x", "LC_ALL": "C"})) == {"PATH", "LC_ALL"}
+
+
+def test_unified_prompt_not_duplicated_across_roles() -> None:
+    """公共权限规则只在 workspace.md 维护一份。"""
+    workspace = load_prompt("workspace").body
+    shell = load_prompt("local_shell").body
+    assert "越权请求处理" in workspace and "越权请求处理" not in shell
+    assert join_blocks(" ", "a", "b") == "a\n\nb"

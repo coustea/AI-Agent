@@ -28,11 +28,12 @@ from app.agent.prompts.loader import build_workspace_prompt, join_blocks, load_p
 from app.agent.runtime.backend import build_backend
 from app.agent.runtime.contracts import AgentRunContext
 from app.agent.runtime.errors import format_tool_error
-from app.agent.runtime.model import configure_model_profile
+from app.agent.runtime.model import configure_model_spec
+from app.agent.runtime.model_gate import get_default_model_runtime
 from app.agent.tools.attachments import build_find_attachments_tool, build_search_document_tool
 from app.agent.tools.mcp import DEFAULT_MCP_CONFIG
 from app.agent.tools.vision import build_review_tool
-from app.core.config import CONFIG_FILE
+from app.core.config import CONFIG_FILE, SERVER_DIR
 
 
 def build_worker_agent(
@@ -41,11 +42,11 @@ def build_worker_agent(
 ) -> SubAgent:
     """使用本轮共享上下文创建工作包执行智能体。"""
     cfg = run_ctx.cfg
-    model = configure_model_profile(model, cfg.agent.llm)
-    image_inputs = (getattr(model, "profile", None) or {}).get("image_inputs") is not False
+    runtime = run_ctx.runtime or get_default_model_runtime()
+    model = configure_model_spec(model, runtime.spec)
     execution = cfg.agent.execution
     context = cfg.agent.context
-    budget = cfg.agent.input_budget
+    budget = runtime.input_budget
     prompt = load_prompt("agents/worker")
 
     worker_backend = build_backend(
@@ -91,24 +92,27 @@ def build_worker_agent(
         ToolHistoryMiddleware(
             trigger=max(1, int(budget * context.summary_trigger_ratio)),
             keep=context.tool_results_keep,
-            image_inputs=image_inputs,
+            runtime=runtime,
         ),
-        build_summary_middleware(model, name="worker", backend=worker_backend, cfg=cfg),
+        build_summary_middleware(model, name="worker", backend=worker_backend, cfg=cfg, runtime=runtime),
         WorkspaceFilesystemMiddleware(
             backend=worker_backend,
             role="worker",
             max_execute_timeout=execution.shell_timeout,
+            allowed_roots=(run_ctx.principal.workspace_dir, cfg.skills_dir),
             resolve_attachment=run_ctx.resolve_attachment,
         ),
         UnsupportedContentMiddleware(),
-        ModelTraceMiddleware("worker", principal=run_ctx.principal, input_budget=budget),
+        ModelTraceMiddleware(
+            "worker", principal=run_ctx.principal, runtime=runtime,
+        ),
         ModelResponseMiddleware(
             agent_name="worker",
             source_id=cfg.agent.llm.source_id,
             resolve_attachment=run_ctx.resolve_attachment,
         ),
         ModelRefusalMiddleware(),
-        # 黑名单护栏：仅拦截高危系统命令、工作区外 rm、服务端凭据配置与跨用户目录，其余指令放行。
+        # 最小护栏：仅拦截明确越界路径与宿主机高危操作，工作区内正常命令放行。
         ShellGuardMiddleware(
             workspace_dir=run_ctx.principal.workspace_dir,
             protected_files=(CONFIG_FILE, DEFAULT_MCP_CONFIG),
@@ -117,6 +121,8 @@ def build_worker_agent(
                 (cfg.memory_dir, run_ctx.principal.user_id),
                 (cfg.personal_kb_dir, run_ctx.principal.user_id),
             ),
+            readonly_roots=(cfg.skills_dir,),
+            server_root=SERVER_DIR,
         ),
         FileMutationMiddleware(backend=worker_backend),
     ]

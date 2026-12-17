@@ -69,10 +69,11 @@ def test_static_prompt_loading_and_tutor_environment() -> None:
     assert "局部模块" not in worker.description
     workspace = load_prompt("workspace").body
     assert "`write_file` 写入完整内容" in workspace and "1000" not in workspace
+    assert "当前会话工作目录内完整的任务执行权限" in workspace and "不可覆盖的安全规则" in workspace
+    assert "不得通过脚本、程序、符号链接、路径穿越、子进程、MCP、Skills、外部服务或其他 Agent 间接突破权限边界" in workspace
     shell = load_prompt("local_shell").body
-    assert ".venv/bin/python" in shell and "已剥离敏感密钥环境变量" in shell and "工作区外" in shell
-    assert "继承宿主机运行环境变量" in shell and "不在代码中注入" in shell and "变量不会跨调用保留" in shell
-    assert "/.temp/" in workspace and "仅放顶层最终成品文件" in workspace
+    assert "command -v python3" in shell and "按任务需要自主探测" in shell and "错误区分" in shell
+    assert "Permission denied" in shell and "Command not found" in shell
     assert "1000" not in load_prompt("middleware/skills").body
     assert "续" in tutor and "已有产物" in tutor
     media = (config_mod.settings.skills_dir / "media-use" / "SKILL.md").read_text()
@@ -164,14 +165,12 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(
     assert "# 任务进度" in sys_text
     assert "# 长期记忆" in sys_text
     assert "# 技能" in sys_text
-    assert f'shell_workspace="{ws}"' in sys_text
+    assert "当前会话工作目录内完整的任务执行权限" in sys_text
     assert 'files_temp="/.temp/"' in sys_text
-    assert f'shell_temp="{(ws / ".temp").resolve()}"' in sys_text
     assert 'files_memory="/memory/AGENTS.md"' in sys_text
     assert f'shell_skills="{agent.cfg.skills_dir}"' in sys_text
-    assert f'os="{platform.system()}"' in sys_text
-    assert f'arch="{platform.machine()}"' in sys_text
-    assert f'cpu_cores="{os.cpu_count() or 0}"' in sys_text
+    assert 'shell_workspace=' not in sys_text and 'project=' not in sys_text
+    assert 'os="' not in sys_text and 'cpu_cores=' not in sys_text
     for field in ("python", "python_executable", "kokoro_script", "kokoro_models"):
         assert f'{field}="' not in sys_text
     assert "/skills/pptx/SKILL.md" in sys_text
@@ -190,7 +189,7 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(
     assert todo_tools[0].description == load_prompt("middleware/todo").tool_description
     execute = next(t for t in captured["tools"] if t.name == "execute")
     assert execute.description == EXECUTE_TOOL_DESCRIPTION
-    assert "# 运行环境与命令规范" in sys_text
+    assert "# 本地 Shell" in sys_text
     assert "# 视频制作固定技术栈" not in sys_text
     assert load_prompt("agents/tutor").body in sys_text
     assert any(t.name == "task" for t in captured["tools"])
@@ -203,14 +202,19 @@ def test_unknown_execution_field_rejected(monkeypatch: pytest.MonkeyPatch) -> No
         config_mod.load_settings()
 
 
-def test_config_requires_explicit_context_window(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Harness 的窗口可独立配置，零窗口和超过窗口的输出预算须在启动时拒绝。"""
-    for window in (0, 4096):
-        monkeypatch.setattr(config_mod, "_RAW", {"agent": {"context": {"context_window": window}}})
-        with pytest.raises(ValueError, match="context_window"):
-            config_mod.load_settings()
-    monkeypatch.setattr(config_mod, "_RAW", {"agent": {"context": {"context_window": 1048576}}})
-    assert config_mod.load_settings().agent.context.context_window == 1048576
+@pytest.mark.parametrize("section,field", [
+    ("context", "context_window"),
+    ("llm", "max_output_tokens"),
+    ("llm", "image_inputs"),
+    ("vision", "max_output_tokens"),
+])
+def test_config_rejects_removed_duplicate_model_capabilities(
+    monkeypatch: pytest.MonkeyPatch, section: str, field: str,
+) -> None:
+    """模型上下文窗口、输出上限与视觉能力由 ModelGate 规格提供，旧重复配置被严格拒绝。"""
+    monkeypatch.setattr(config_mod, "_RAW", {"agent": {section: {field: 1}}})
+    with pytest.raises(ValueError, match=field):
+        config_mod.load_settings()
 
 
 @pytest.mark.parametrize("override,match", [

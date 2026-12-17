@@ -22,11 +22,12 @@ from app.agent.harness.context.images import (
     CONTENT_EXCERPT,
     CONTENT_READABLE_STATES,
     CONTENT_REFERENCE,
+    DEEPAGENTS_BLOB_KEY,
     attachment_reference,
     attachment_reference_block,
 )
-from app.agent.harness.context.tokens import estimate_context, reconcile_message, replace_message
 from app.agent.runtime.contracts import ContextSnapshot
+from app.agent.runtime.model_gate import ModelRuntime, get_default_model_runtime
 from app.core.logger import redact_log
 
 REASONING_FIELDS = ("reasoning_content", "reasoning")
@@ -67,7 +68,7 @@ def _image_fold_block(block: dict[str, Any]) -> dict[str, Any]:
 def _canonical_image_block(block: dict[str, Any]) -> dict[str, Any] | None:
     """保留图片引用块时剥离内联 Base64；无法安全保留时返回 None 由调用方折叠为引用。"""
     ref = block.get("extras")
-    if block.get("deepagents_blob") is not None:
+    if block.get(DEEPAGENTS_BLOB_KEY) is not None:
         if "base64" in block or str(block.get("url", "")).startswith("data:"):
             return {key: value for key, value in block.items() if key not in {"base64", "url"}}
         return block
@@ -84,10 +85,7 @@ def snapshot_messages(
     messages: Sequence[BaseMessage], *, keep_images: int = 0,
 ) -> list[BaseMessage]:
     """生成模型无关快照：清理跨轮推理，保留当前用户图片与最近 N 张历史用户图片，其余折叠引用。"""
-    last_user = max(
-        (index for index, msg in enumerate(messages) if is_real_user_message(msg)),
-        default=-1,
-    )
+    last_user = find_last_user_index(messages)
     image_positions: list[tuple[int, int]] = []
     for msg_idx, message in enumerate(messages):
         if isinstance(message.content, list):
@@ -130,21 +128,25 @@ def snapshot_messages(
                 elif new_blocks is not None:
                     new_blocks.append(block)
             if new_blocks is not None:
-                current = replace_message(current, content=new_blocks)
+                current = current.model_copy(update={"content": new_blocks})
         snapshot.append(current)
     return snapshot
 
 
-def build_snapshot(
-    messages: Sequence[BaseMessage], *, keep_images: int = 0,
+async def build_snapshot(
+    messages: Sequence[BaseMessage],
+    *,
+    keep_images: int = 0,
+    runtime: ModelRuntime | None = None,
 ) -> ContextSnapshot:
-    """唯一负责快照归一化与估值：清理推理、保留/折叠图片并生成不可变快照结果。"""
+    """归一化快照并调用 ModelGate /v1/tokenize 生成上下文计量快照（不是调用 Usage）。"""
     normalized = snapshot_messages(messages, keep_images=keep_images)
-    breakdown = estimate_context(normalized)
+    active_runtime = runtime or get_default_model_runtime()
+    counts = await active_runtime.tokenize_context(normalized)
     return ContextSnapshot(
         messages=normalized,
-        tokens=sum(breakdown.values()),
-        breakdown=breakdown,
+        tokens=counts.total,
+        breakdown=counts.breakdown,
     )
 
 
@@ -168,7 +170,7 @@ def strip_reasoning(message: AIMessage) -> AIMessage:
         )]
         if len(content) != len(message.content):
             changes["content"] = content
-    return replace_message(message, **changes) if changes else message
+    return message.model_copy(update=changes) if changes else message
 
 
 def find_last_user_index(messages: Sequence[BaseMessage]) -> int:
@@ -349,7 +351,7 @@ def shrink_document_excerpts(
                 new_content = list(msg.content)
             new_content[pos] = attachment_reference_block(ref, text=compact_text)
         if new_content is not msg.content:
-            replaced = replace_message(msg, content=new_content)
+            replaced = msg.model_copy(update={"content": new_content})
             if updated is messages:
                 updated = list(messages)
             updated[index] = replaced
@@ -377,6 +379,4 @@ def effective_messages(original: list[BaseMessage], event: SummarizationEvent | 
             for msg in projected[1:]
         ):
             projected = [projected[0], latest_user, *projected[1:]]
-    by_id = {message.id: message for message in original if message.id}
-    # 投影出的消息对象可能来自旧状态快照，按 ID 回查原始状态并校正继承的 token 缓存。
-    return [reconcile_message(message, by_id.get(message.id)) for message in projected]
+    return projected

@@ -33,6 +33,7 @@ app/
 ├── core/                         系统公共基础能力
 │   ├── config.py                 强类型配置加载（config.yaml）
 │   ├── database.py               异步引擎、UTC 时间列与会话管理
+│   ├── async_utils.py            取消屏蔽下的清理与提交等待
 │   ├── logger.py                 脱敏日志、链路追踪与标准库接管
 │   └── security.py               密码哈希、JWT 签发校验与身份上下文
 ├── api/                          HTTP / SSE 接入层
@@ -46,6 +47,8 @@ app/
 │   ├── auth.py、profile.py       账号认证与学习者画像同步
 │   ├── chat.py                   会话 CRUD、可见历史与产物访问控制
 │   ├── runs.py                   显式运行生命周期：start_run() → execute_run(run_id) → 收尾事务
+│   ├── usage.py                  ModelGate RunUsage 单条/批量查询与失败降级
+│   ├── run_stream.py             Redis 实时事件、时间线归约、检查点与 done 事件
 │   ├── attachments.py            附件上传去重、索引化历史附件查询与分析分组持久化
 │   └── inputs.py                 按用户顺序组装本轮文字、原图引用与文档片段
 ├── models.py                     SQLModel 表结构
@@ -55,8 +58,8 @@ app/
 │   ├── documents.py              已提取正文的分块与相关片段检索
 │   └── workspace.py              路径校验、原子写入、文件锁与产物文件访问
 └── agent/                        独立 Agent 引擎
-    ├── runtime/                  backend.py、model.py、stream.py、contracts.py、errors.py
-    ├── harness/                  metrics.py、context/{images,messages,tokens}.py、middleware/*
+    ├── runtime/                  backend.py、model.py、model_gate.py、stream.py、contracts.py、errors.py
+    ├── harness/                  metrics.py、context/{images,input,messages}.py、middleware/*
     ├── roles/                    tutor.py、explorer.py、worker.py（各自显式装配中间件与工具）
     ├── tools/                    attachments.py、mcp.py、search.py、vision.py
     └── prompts/                  loader.py、workspace.md、agents/*.md、middleware/*.md
@@ -66,6 +69,36 @@ app/
 
 数据库只存图片路径、附件元数据、发送位置索引（`message_attachments`）及分析分组关联（`attachment_analyses`、`attachment_analysis_items`），图片编码发生在 Agent 请求模型之前。各 Agent 仍在各自文件显式装配中间件与工具。被替代的旧平铺模块路径已彻底删除，不保留旧路径转发文件。
 
+### ModelGate 边界、上下文快照与 Usage 口径
+
+| 能力/数据 | ModelGate（唯一所有者） | Mentorly |
+|---|---|---|
+| 模型规格、输入预算公式 | 提供 `/v1/models/spec`（含 `input_budget`） | 只调用并读取 `spec.input_budget` |
+| Tokenizer、上下文逐条计量 | 提供 `/v1/tokenize` | 只用于裁剪/摘要决策与上下文快照 |
+| 供应商协议差异、thinking、输出上限 | 统一处理 | 不接触供应商协议 |
+| Usage 归一化、持久化与按 Run 聚合 | `usage_records` 唯一数据源 | 只按 `run_id` 查询、展示与转发 |
+| 消息序列化、裁剪、摘要、Checkpoint | 不负责 | 负责（完整保留上下文管理能力） |
+| UI 上下文分类映射与 SSE 事件转发 | 不负责 | 负责（只做展示映射，不本地累计） |
+
+统一数据流：
+
+1. **上下文准备**：Mentorly 序列化 LangChain 消息与工具（官方摘要消息带 `category: "summary"`）→ `POST /v1/tokenize` 获取总 Token、逐条 `message_tokens`、六桶 `breakdown` 与 `input_budget` → 据此裁剪/摘要并保存 `Conversation.context_tokens/context_breakdown` 与断点。该快照是“网关计量快照”，**不是调用 Usage**；Tokenize/spec 失败硬失败，无本地估算回退。
+2. **模型调用**：每个物理 `/v1/chat/completions` 请求携带真实 HTTP Header `X-Run-ID`（`ACTIVE_RUN_ID`）与唯一 `X-Call-ID`；模型层每次重试重新生成 `X-Call-ID`，SDK 与 httpx 不隐藏重试。ModelGate 回显响应头 `X-Run-ID`/`X-Call-ID`，Mentorly 校验一致性并把物理 `call_id` 透传到响应元数据/异常，供 trace/summary/vision Usage 事件关联（不写入标准 OpenAI usage JSON）。
+3. **Usage 获取**：模型响应中的 `usage`/`usage_source` 不被 Mentorly 解析。每次物理模型调用结束（含失败）后，trace/summary/vision 只发出 `{type:"usage", agent, call_id}` 通知；后端按 `run_id` 调用 `GET /v1/usage/runs/:run`，成功时只转发 `{agent, call_id, usage}`（`RunUsage` 聚合），网关无记录时跳过该事件；`done` 收尾查询一次最终聚合，冷回放按 `run_id` 查询。`RunResp.usage` 为 Run 累计；`MessageResp.usage` 与所属 Run 累计一致，仅填充 `message.id == run.assistant_message_id` 的唯一最终助手消息（一个 Run 只展示一次，用户/中间消息不带）。历史列表按 `run_id` 批量走 `POST /v1/usage/query`，超过 100 个自动分批。
+4. **失败策略**：Tokenize/spec 失败硬失败终止本轮；Usage 实时/历史读取失败省略或置空并告警，不阻断模型响应与历史消息；Usage 写库失败由 ModelGate 负责，`pending_calls`/`unknown_calls`/`complete` 如实反映完整性。
+
+ModelGate 端点（Mentorly 只作为客户端）：
+
+- `GET /v1/models`：ModelGate 返回的模型、厂商与能力目录，供前端模型切换。
+- `GET /v1/models/spec?model=`：模型规格与 `input_budget`。
+- `POST /v1/tokenize`：上下文计量（含 `input_budget`、逐条 `message_tokens` 与六桶 `breakdown`；请求消息可带 `category: "summary"`，其他取值返回 400）。
+- `POST /v1/chat/completions`：真实请求头 `X-Run-ID`、`X-Call-ID`；响应回显并标准化 Usage（`usage.prompt_tokens_details.cached_tokens`）。
+- 前端模型切换：`GET /api/v1/models` 代理 ModelGate 模型目录；`POST /api/v1/models/select` 切换后续运行的进程当前模型（有活动运行时 409）。
+- `GET /v1/usage/runs/:run`：单 Run 实时累计。
+- `POST /v1/usage/query`：`{"run_ids":[...]}` 批量查询，原始去重前 ≤100；响应 `{"runs":{run_id:RunUsage}}`，RunUsage 含 `model_calls/pending_calls/unknown_calls/input|output|total_tokens/cached_tokens/complete/usage_source`。
+
+可选知识库向量化（`app/storage/embeddings.py`）默认未配置，启用时直连外部 OpenAI 兼容 `/embeddings`，**不属于**聊天 Run Usage，也不经过 ModelGate；未配置时自动降级为纯 FTS5 检索。
+
 ---
 
 ## 1. 为什么必须在启动前装完
@@ -74,12 +107,12 @@ Agent 的任务是生成产物，而不是安装环境。技能脚本在缺少�
 
 | 机制 | 代码位置 | 后果 |
 |------|----------|------|
-| Shell 原生系统环境 | `app/agent/runtime/backend.py::build_backend`（`LocalShellBackend(..., inherit_env=True)`） | 原生继承宿主机 `PATH`/`HOME` 等系统环境，不从代码注入 `env=`；业务变量按 `execution_paths` 使用或导出 |
-| 工具必须能被“查到” | `app/agent/prompts/loader.py::build_execution_paths` | 文件工具用 `files_*` 虚拟路径，Shell 用 `shell_*` 真实路径；Agent 按需设置单次命令的 `PATH` |
+| Shell 最小基础环境 | `app/agent/runtime/backend.py::build_backend`（`AsyncLocalShellBackend(..., inherit_env=False, env=minimal_shell_env())`） | 仅提供 `PATH`（宿主机原值）/`HOME`/`TMPDIR`/`LC_*` 等最小非敏感基础环境，不复制完整宿主机环境，不注入/修改 `PATH` |
+| 路径约定 | `app/agent/prompts/loader.py::build_workspace_prompt` | 文件工具用 `files_*` 虚拟路径，Shell 用工作区真实路径与 `shell_skills`；Agent 按需自主探测解释器与软件 |
 | TTS 强制离线 | `.agents/skills/kokoro-tts/scripts/kokoro_tts.py` | 导入 torch 前设置 `HF_HUB_OFFLINE=1`，模型缺失时直接报错并打印下载命令 |
 | 技能文档约定 | `.agents/skills/*/SKILL.md` | 明确“安装属于部署工作，生成任务不下载模型或安装依赖” |
 
-> **PATH 的实际影响**：Agent Shell 通过 `inherit_env=True` 继承启动服务进程时的宿主系统环境；请确保部署工具位于服务进程可见的系统 `PATH` 中，并将需要额外加路径的工具（如 macOS `soffice`）在命令中显式加入 `PATH`。
+> **部署要求**：Agent Shell 的 `PATH` 为启动服务进程时的宿主机原始 `PATH`（运行时不会修改或追加）；请以安装时同一用户启动服务并确保工具位于该 `PATH` 中，需要时由 Agent 显式探测或使用明确的可执行文件路径。安装与运行用户不一致、`sudo`/systemd 换用户会造成 `Permission denied`。
 
 ---
 
@@ -243,13 +276,14 @@ export PATH="/Applications/LibreOffice.app/Contents/MacOS:$PATH"
 
 ## 8. PATH 与服务环境
 
-Agent 的 Shell 以 `LocalShellBackend(inherit_env=True)` 启动，原生继承宿主机系统环境变量（不在代码中注入自定义 `env=`）。Agent 可直接使用系统 `PATH` 中的工具，业务路径仍依据 `execution_paths`（含 `os`、`arch`、`shell_*`、`project`）在同一次命令中传递或按需导出。
+Agent 的 Shell 以 `AsyncLocalShellBackend(inherit_env=False, env=minimal_shell_env())` 启动：仅提供最小非敏感基础环境（宿主机原始 `PATH`、`HOME`、`TMPDIR`、`LC_*` 等），不复制完整 `os.environ`，不在代码中修改或追加 `PATH`。Agent 通过现有 Shell 按需探测 `command -v python3/node/gcc/soffice/ffmpeg`、`uname -s/-m` 等并在工作区内安装依赖或创建虚拟环境。
 
 因此：
 
-- 系统包、模型、npm 缓存、浏览器与字体必须安装在**同一服务账户**可读、路径稳定的位置。
-- Agent 根据 `execution_paths.shell_*` 和 `project` 查询真实安装位置，在同一次 `execute` 中自行获取系统 `HOME`、`PATH` 并设置 `NODE_PATH`、`SERVER_PYTHON` 等变量；变量不会跨调用保留。
-- macOS 的 `soffice` 不在默认 `PATH`，需在调用命令时加入 `/Applications/LibreOffice.app/Contents/MacOS`。
+- 系统包、模型、npm 缓存、浏览器与字体必须安装在**同一服务账户**可读、路径稳定的位置；安装与运行用户保持一致。
+- 任务产生的依赖、缓存与配置优先通过工具原生能力放在工作区内；系统临时文件使用独立随机目录。
+- macOS 的 `soffice` 不在默认 `PATH`，可由 Agent 探测 `/Applications/LibreOffice.app/Contents/MacOS/soffice` 或调用时显式指定。
+- systemd 等部署方式需提供正确的运行用户、工作目录与基础环境（含宿主机 `PATH`）；服务启动时会真实读写探测 `chat_workspace_dir`、`memory_dir`、`personal_kb_dir`、`logs_dir`，失败时记录路径、当前身份、属主与真实 OS 错误，并在核心目录不可用时终止启动。
 
 ---
 
@@ -274,7 +308,7 @@ uv run --no-sync playwright install chromium
 
 - 后端直接读取仓库中的 `server/config.yaml`。
 - 必填项：`database.url`（`mysql+aiomysql://...`）、`jwt.secret_key`、`agent.llm` 连接字段。
-- 数据库可用 `docker compose up -d mysql` 启动，表结构由 `SQLModel.metadata.create_all` 在启动时创建，但不迁移旧表。
+- 数据库可用 `docker compose up -d mysql` 启动，表结构由 `SQLModel.metadata.create_all` 在启动时创建，但**不会修改已有表**；结构变更（例如移除 `agent_runs.usage` 与 `messages.tokens`）不写迁移脚本，直接删除并重建整个开发数据库（`uv run python reset_chat.py --apply` 仅重置聊天表，不会重建 ModelGate 表）。
 - MCP Server 声明在 `server/config/mcp.json`，默认 AntV 图表服务需预取 npm 包。
 
 ### 9.3 启动服务
@@ -300,11 +334,11 @@ uv run --no-sync pytest -q
 
 ## 10. Agent 工作区与路径
 
-文件工具使用虚拟路径：`/` 为当前会话工作区，`/attachments/` 和 `/skills/` 只读，`/.temp/` 按功能分域存放过程工程与中间素材，`/output/` 仅存放并向前端展示顶层最终产物（禁止在 `/output/` 内建子目录）。只有 Tutor 挂载 `/memory/AGENTS.md`；Worker 与 Explorer 不挂载用户长期记忆。Explorer 仅提供 ls、read_file、glob、grep。
+文件工具使用虚拟路径：`/` 为当前会话工作区，`/attachments/` 和 `/skills/` 只读业务资源，`/.temp/` 可存放过程文件，`/output/` 用于向前端展示顶层最终产物（工作区其他位置可自由组织中间文件、项目与依赖）。只有 Tutor 挂载 `/memory/AGENTS.md`；Worker 与 Explorer 不挂载用户长期记忆。三个角色统一拥有 ls、read_file、write_file、edit_file、delete、glob、grep、execute。
 
-Shell 使用宿主真实路径，以 `workspace/chat/<user_id>/<conversation_id>/` 为初始目录。提示词中的 `execution_paths.files_*` 是文件工具路径，`shell_*` 是 Shell 路径；两者不可混用。Shell 变量必须由 Agent 在同次命令中自行获取或设置并 export。
+Shell 使用宿主机真实路径，以 `workspace/chat/<user_id>/<conversation_id>/` 为初始目录；工作区内拥有完整读写执行权限。所有文件工具与 Shell 显式路径共享统一的真实路径归属校验（覆盖路径穿越、符号链接逃逸与不可信硬链接）。公共权限规则与越权拒绝规则统一写入 `workspace.md` 并由三角色共同加载；Shell 护栏仅拦截明确越权路径与少量宿主机高危操作（提权、关机、磁盘/挂载/内核/防火墙/系统服务等），默认放行工作区内正常命令。错误应区分 `Permission denied`、`Command not found`、文件不存在、应用层拒绝、依赖缺失、超时与环境配置异常。
 
-**部署边界**：LocalShellBackend 不提供操作系统隔离，文件工具权限不限制 Shell。每轮运行通过 `ProcessTracker` 和独立 POSIX 进程组跟踪自己启动的前台命令：用户取消、命令超时或服务关闭时，先终止本轮拥有的前台进程组并等待回收，再释放会话占用，不扫描也不触碰其他会话进程；原生输出超限会截断。面向不可信用户前必须提供真实隔离环境。
+**部署边界**：当前方案是应用层工作区约束与常见误操作防护，不提供操作系统级隔离，无法防御任意恶意程序读取宿主机文件，配置文件/密钥等仍需在部署层面保护；面向不可信的多租户提供任意代码执行前必须引入真实隔离环境。每轮运行通过 `ProcessTracker` 和独立 POSIX 进程组跟踪自己启动的前台命令：用户取消、命令超时或服务关闭时，先终止本轮拥有的前台进程组并等待回收，再释放会话占用，不扫描也不触碰其他会话进程；原生输出超限会截断。启动自检仅检查核心目录，不探测 Agent 软件依赖。
 
 ## 11. 消息、历史压缩与多模态输入
 
@@ -342,8 +376,8 @@ POST /conversations/{id}/runs
 |---|---|---|
 | 可见问答 | `Message.content` JSON 内容块 | 按用户原始图文顺序保存文字与附件引用、助手正文，不存隐藏模型消息 |
 | 附件发送位置投影 | `MessageAttachment` (`message_attachments`) | 与用户消息在同一事务写入的不可变索引投影，按发送顺序、消息位置和附件 ID 定向检索，不扫描全会话消息 |
-| 工具过程与输出顺序 | `RunEvent` | SSE 按游标续读；历史接口返回正文与工具事件，前端复用实时事件处理函数 |
-| 运行状态及消耗 | `AgentRun` | 明确关联用户消息和回答；usage、请求估值、错误、耗时不混入模型消息 |
+| 工具过程与输出顺序 | `AgentRun.timeline` + Redis 事件流 | SSE 按游标续读，热流过期后从持久时间线冷回放；历史接口返回正文与工具事件，前端复用实时事件处理函数 |
+| 运行状态与指标 | `AgentRun` | 明确关联用户消息和回答；错误、耗时、并发峰值与时间线；Usage 不落地本地，按 `run_id` 从 ModelGate 查询 |
 | 模型工作上下文 | `Conversation.context_messages` | 原生角色、消息 ID、完整工具配对和摘要；下一轮唯一历史来源；快照计数与落库消息严格一致 |
 | 上轮提问前的上下文 | `Conversation.input_context` | 只保留一份重生成快照；失败保留原答案和有效分析，成功原子替换 |
 | 附件分析分组与明细 | `AttachmentAnalysis` + `AttachmentAnalysisItem` | 独立保存每次分析分组及关联附件集合，支持同轮多组独立分析、多图对比、文档分析与 Worker 独立结论 |
@@ -359,19 +393,19 @@ POST /conversations/{id}/runs
 uv run python reset_chat.py --apply
 ```
 
-该命令仅重建当前配置库的 `conversations`、`messages`、`agent_runs`、`run_events`、`attachments`、`message_attachments`、`attachment_analyses`、`attachment_analysis_items`，保留 users、learner_profiles 和磁盘上的工作区/长期记忆。旧聊天和附件数据库记录会删除；已有磁盘文件不自动导入新会话。正常启动只执行 `create_all`，不自动删除或变更已有表。
+该命令仅重建当前配置库的 `conversations`、`messages`、`agent_runs`、`attachments`、`message_attachments`、`attachment_analyses`、`attachment_analysis_items`，保留 users、learner_profiles 和磁盘上的工作区/长期记忆。旧聊天和附件数据库记录会删除；已有磁盘文件不自动导入新会话。正常启动只执行 `create_all`，不自动删除或变更已有表；移除 `agent_runs.usage` 与 `messages.tokens` 后请直接删除旧库重建表，不编写迁移或兼容列。
 
 ### 模型请求经过哪些处理
 
 在 macOS 上，每个后台对话任务通过系统自带的 `/usr/bin/caffeinate -i` 临时阻止空闲系统休眠，覆盖附件准备、推理、工具执行、重试和结果保存。屏幕仍可自动熄灭。任务收尾后释放自己的电源断言，后端进程意外退出也会释放。合盖、手动睡眠或关机仍可中断任务。排查长时间停流时，可用 `pmset -g log` 对照休眠、唤醒和模型超时的时间。
 
-各角色中间件在 `agent/roles/tutor.py`、`explorer.py`、`worker.py` 内显式装配。就消息处理而言，顺序是：动态技能提示 → 文件中间件 → 内容能力过滤 → 工具历史清理 → 官方摘要（保护本轮用户图文） → 估算定稿文本、临时编码本轮选中图片 → 回复校验 → 模型客户端协议转换。Explorer 不装技能发现和写入工具。
+各角色中间件在 `agent/roles/tutor.py`、`explorer.py`、`worker.py` 内显式装配。就消息处理而言，顺序是：动态技能提示 → 文件中间件 → 内容能力过滤 → 工具历史清理 → 官方摘要（保护本轮用户图文） → 网关计量定稿输入、临时编码本轮选中图片 → 回复校验 → 模型客户端协议转换。三个角色统一装配技能、文件工具、Shell、护栏与文件锁中间件。
 
 `agent.llm.timeout` 同时控制 HTTP 各阶段和相邻流式数据块的等待上限，默认 300 秒；只要持续收到数据，生成总时长可以超过该值。SSE 心跳不算模型数据块，连续停流达到上限时关闭本次请求。SDK 异常直接沿用 LangChain 的分类，模型层统一负责重试、分片计时器的超时分类与协议完整性校验；日志记录已接收分片数、是否收到结束帧、重试次数及底层错误链。
 
 流式响应以合法 `finish_reason` 和完整工具参数作为完成边界。结束帧和用量帧到齐后主动关闭流，不再等待 HTTP 响应体排空。响应头返回前以及响应头已返回但尚未产出任何思考、正文、工具参数、usage 或结束帧时的连接中断、超时、限流与 5xx 会由模型层自动重放；一旦产出有效分片，断流由流完整性校验明确报错并保留断点，残缺工具参数不执行，正文与思考按失败事件撤回。结束帧之后仅收尾连接失败时保留完整响应并记录警告，未收到的用量保持未知，不伪造统计。输出长度截断、工具参数残缺、鉴权失败仍明确报错。
 
-主、子 Agent、摘要与视觉审核共用同一个 `ReasoningChatOpenAI` 重试策略，重试次数只在 `agent.llm.max_retries` 配置一次（总尝试数 = 1 + max_retries，0 表示关闭）；SDK 自带重试强制关闭，避免重复计数。模型层统一采用约 0.5→8 秒指数退避与向下抖动，并遵守 429/5xx 的 `Retry-After`（单次等待上限 30 秒）；连接中断、超时、限流、408/409 与 5xx 可重试，鉴权、400、上下文溢出与协议错误不重试。流式首包前重放不会向用户展示重复正文；已产出有效分片后的断流保留已提交有效上下文及工作区文件，供续轮或“继续执行”恢复，已完成文件操作不重放。非流式调用（如视觉审核）传输失败自动重试。修改配置或提示词后重启后端生效。
+主、子 Agent、摘要与视觉审核共用同一个 `ReasoningChatOpenAI` 重试策略，重试次数只在 `agent.llm.max_retries` 配置一次（总尝试数 = 1 + max_retries，0 表示关闭）；SDK 自带重试强制关闭，httpx 无隐藏重试，避免重复计数。每个物理模型请求（含 Tutor、Explorer、Worker、SubAgent、摘要与视觉）都通过真实 HTTP Header 携带 `X-Run-ID` 与唯一 `X-Call-ID`；模型层重试循环中每次实际重新发起请求重新生成 `X-Call-ID`，并校验 ModelGate 回显的 `X-Run-ID`/`X-Call-ID` 与请求一致。模型层统一采用约 0.5→8 秒指数退避与向下抖动，并遵守 429/5xx 的 `Retry-After`（单次等待上限 30 秒）；连接中断、超时、限流、408/409 与 5xx 可重试，鉴权、400、上下文溢出与协议错误不重试。流式首包前重放不会向用户展示重复正文；已产出有效分片后的断流保留已提交有效上下文及工作区文件，供续轮或“继续执行”恢复，已完成文件操作不重放。非流式调用（如视觉审核）传输失败自动重试。修改配置或提示词后重启后端生效。
 
 1. **单次大工具结果转存**由 DeepAgents `FilesystemMiddleware` 负责，将适用工具的长输出保存到会话 `large_tool_results/`，返回文件路径和预览。`ls/glob/grep/read_file/edit_file/write_file/delete` 不经过这条通用转存路径，另有原生结果限制、分页等处理。
 2. **旧工具清理**由 `ToolHistoryMiddleware` 按完整请求的文本估值触发。达到阈值后，从旧到新处理可清理的工具结果，保留最近 `tool_results_keep` 条。正文变成 `[cleared]`、artifact 清空；工具名、调用 ID、调用/返回配对、状态以及短参数仍保留。没有按工具名称豁免，`read_file` 的旧结果也可清理。
@@ -384,24 +418,21 @@ uv run python reset_chat.py --apply
 
 ### `agent.context` 参数
 
-```text
-input_budget = int(context_window × 0.95) - agent.llm.max_output_tokens
-```
+输入预算 `input_budget` 完全由 ModelGate 按模型规格与网关侧 `token.safety_ratio` 计算，并通过 `/v1/models/spec` 与 `/v1/tokenize` 返回；Mentorly 不保留本地预算公式或安全比例常量。该预算在 Tutor、Explorer、Worker 中共用；计量包括动态系统提示词、实际披露的工具 Schema 和有效历史。上下文计量与工具定义计数统一调用 ModelGate `POST /v1/tokenize`：`heuristic` Tokenizer 显式标记为估算，图片依据模型 `supports_vision` 按固定 1024 Token 计入并标记 `media.exact=false`，Base64 正文不进入估算请求。相同上下文在 `ModelRuntime` 内按内容摘要缓存 RPC 结果（仅缓存计量，不缓存 Usage），工具裁剪、滚动摘要重新估算与运行追踪复用同一批次结果；ModelGate 不可用或能力不足时直接报错，不回退到本地估算或旧计数。
 
-该预算在 Tutor、Explorer、Worker 中共用（内置 5% 协议封装与离线估算安全余量）；计数包括动态系统提示词、实际披露的工具 Schema 和有效历史。Token 是本地保守估算：文本按中英文混合估算，图片块按固定 1024 Token 计入，不读取图片内容；纯文本模型过滤图片后不计视觉成本，Base64 正文始终不按文本统计。每条消息的正文成本随内部上下文快照保存，媒体增删或折叠为引用时失效缓存。供应商实际消耗单独读取响应 usage；请求估值另外保存在运行记录的 `usage.request_estimate`，二者保持独立。
+上下文计量结果是“网关计量快照”，**不是调用 Usage**；会话 `context_tokens/context_breakdown` 与 SSE `context` 事件来自该快照并用于展示与断点恢复。模型单次调用的标准 Usage 由 ModelGate 在响应中返回并转发到 SSE `usage` 事件；Run 累计 Usage 只通过 `GET /v1/usage/runs/:run` 或 `POST /v1/usage/query` 查询，Mentorly 不本地累计、不持久化，也不做旧值兜底。缓存展示只来自网关 `RunUsage.cached_tokens`，Mentorly 不解析供应商 cached 字段。
 
-文本估算在 `app/agent/harness/context/tokens.py`，观测事件在 `app/agent/harness/metrics.py`；序列化不计数。消息修改统一通过 `replace_message` 使对应成本失效。摘要、工具历史裁剪与运行追踪共用同一能力感知估值入口；裁剪结果通过中间件 `Command` 回写到 Graph 并随有效上下文保存。
-
-`estimate_image_tokens()` 固定返回 1024，是工程保守估值而非供应商精确值或硬上限；不访问图片路径、URL 或 Base64。
+上下文计量客户端在 `app/agent/runtime/model_gate.py`，观测事件在 `app/agent/harness/metrics.py` 与 `app/agent/harness/middleware/trace.py`。摘要、工具历史裁剪与运行追踪共用同一 ModelGate 运行时；裁剪结果通过中间件 `Command` 回写到 Graph 并随有效上下文保存。
 
 | 参数 | 语义 |
 |---|---|
-| `context_window` | 模型单次请求的总窗口，需要同时容纳输入与最大输出 |
 | `summary_trigger_ratio` | 完整有效请求达到 `input_budget × 比例` 时启动压缩：先一次性清理除最近 `tool_results_keep` 条外的旧工具结果；若仍达到阈值则触发滚动摘要（自动保留 `summary_trigger_ratio × 0.5` 的可用近期历史）；硬预算溢出也可触发官方恢复 |
 | `tool_results_keep` | 工具历史清理时保留的最近工具返回条数，不是对话轮数 |
 | `image_history_keep` | 跨轮快照额外保留的最近历史用户图片张数；当前真实用户提问图片优先保留，工具历史图片转文件引用 |
 
-单条工具输出自动落盘阈值（4096 Token，约 16KB 文本）、5% 协议安全缓冲与摘要保留系数（触发比例的 50%）均为内部工程不变量，不暴露到用户配置。例如总窗口 204800、最大输出 32768 时，输入预算为 161792，触发比例 0.80 对应约 129433（摘要自动保留约 40% 可用近期历史）。固定提示词和工具定义本身超过预算时，摘要无法解决，直接报错；不会删除用户当前问题来伪装成功。
+模型上下文窗口、最大输出 Token、Tokenizer 与视觉/工具能力由 ModelGate 的 `models.json` 与 `/v1/models/spec` 提供；Mentorly 不再配置 `agent.context.context_window`、`agent.llm.max_output_tokens` 或 `agent.llm.image_inputs`。
+
+单条工具输出自动落盘阈值（4096 Token，约 16KB 文本）与摘要保留系数（触发比例的 50%）为内部工程不变量；输入预算由 ModelGate 统一给出（例如网关按安全比例计算的 `input_budget`）。固定提示词和工具定义本身超过预算时，摘要无法解决，直接报错；不会删除用户当前问题来伪装成功。
 
 ### 多模态与文档附件
 
@@ -417,7 +448,7 @@ workspace/chat/{user_id}/{conversation_id}/
 - 数据库只保存会话内相对路径、文件名、MIME、大小、SHA-256、提取字数和错误。图片原件、文档全文不存数据库；所有快照均不保存 Base64。
 - 上传时校验并原子保存原件，文档同时提取全文到 `.extracted.md`；DOC 外部转换的临时文件也在当前会话 `.temp/`。提取失败保留原件，并在上传响应中返回 extract_error。
 - 提问时不再提取或写文件：小文档直接加入消息，大文档使用现有 BM25 选择有界片段。`chat.max_extract_chars` 是本轮文档共享的预览字符预算，图片不占文档份额。
-- 内部模型消息使用规范 LangChain 内容块：每张用户图片前附带稳定附件说明文本（`attachment_id`、文件名与虚拟原件路径），图片块携带 `deepagents_blob` 等 Blob 引用元数据，文档块显式标注 `content_state`（`full`/`excerpt`/`reference`/`unavailable`）。Harness 在进入 Agent Graph 前把图片持久化到对话工作区 `/blobs/<sha256>`，框架 `FilesystemMiddleware(offload_binary_content=True)` 在模型请求前自动恢复为标准多模态图片输入；初始与后续检查点、MySQL/Redis 快照均不含 Base64。`agent.llm.image_inputs` 支持 `true`/`false`/`auto`（显式配置优先，`auto` 读取 LangChain 模型画像，未知按纯文本）；框架原生 `UnsupportedContentMiddleware` 按最终 `model.profile` 过滤本次请求。快照保持模型无关：当前真实用户图片与最近 `image_history_keep` 张历史用户图片保留可恢复引用，更早图片与工具生成图片折叠为附件引用，重复快照幂等。
+- 内部模型消息使用规范 LangChain 内容块：每张用户图片前附带稳定附件说明文本（`attachment_id`、文件名与虚拟原件路径），图片块携带 `deepagents_blob` 等 Blob 引用元数据，文档块显式标注 `content_state`（`full`/`excerpt`/`reference`/`unavailable`）。Harness 在进入 Agent Graph 前把图片持久化到对话工作区 `/blobs/<sha256>`，框架 `FilesystemMiddleware(offload_binary_content=True)` 在模型请求前自动恢复为标准多模态图片输入；初始与后续检查点、MySQL/Redis 快照均不含 Base64。模型图片输入能力由 ModelGate 模型规格的 `supports_vision` 决定，运行时写入 `model.profile`；框架原生 `UnsupportedContentMiddleware` 按最终 `model.profile` 过滤本次请求。快照保持模型无关：当前真实用户图片与最近 `image_history_keep` 张历史用户图片保留可恢复引用，更早图片与工具生成图片折叠为附件引用，重复快照幂等。
 - 无论首轮还是多轮，触发滚动摘要时都完整保护当前轮用户消息的图文顺序与工具配对；首轮长工具链可分段压缩旧工具调用对，尾部超大工具输出走官方卸载，本轮文档正文超预算时先收敛为全文引用，仍超限则明确报错。工具返回的内联媒体先保存到 `.temp/tool-media/`，原生读图直接引用原件，不生成重复 blob。
 - 主模型为原生多模态时，用户图文按原始顺序直接发送给主模型；纯文本模型自动过滤图片块，仅保留文字与附件引用并按需调用 `review`。`review` 工具与 `agent.vision` 配置始终保留，不受主模型能力影响；系统不探测图片能力、不按模型名称猜测、也不自动切换主模型。
 - `review` 只接受当前角色挂载中的虚拟路径或 HTTP/HTTPS 图片地址，调用成功且定位到本会话已发送附件时自动回传独立分析；Tutor 与 Worker 对图片或文档的直接分析通过统一的末尾结构化标注 `<attachment_analyses>` 回传（由 `ModelResponseMiddleware` 校验本轮读取记录、剥离标注后随回答在同一收尾事务落库），不增加额外模型轮次。

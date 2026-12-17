@@ -1,12 +1,13 @@
 """工作区文件中间件：按角色装配 DeepAgents 原生工具。"""
 
 import re
+import stat
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Literal
 
 from deepagents.backends import CompositeBackend
-from deepagents.backends.utils import EMPTY_CONTENT_WARNING
+from deepagents.backends.utils import EMPTY_CONTENT_WARNING, validate_path
 from deepagents.middleware.filesystem import FilesystemMiddleware, NO_LINES_REQUESTED_WARNING, supports_execution
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ToolCallRequest
@@ -18,10 +19,15 @@ from app.agent.harness.context.images import (
     resolve_attachment_cached,
 )
 from app.agent.harness.context.messages import extract_message_text
-from app.agent.harness.context.tokens import replace_message
 from app.agent.runtime.backend import WORKSPACE_PERMISSIONS, resolve_target
 from app.agent.runtime.contracts import AttachmentResolver
-from app.storage.workspace import await_uninterruptible, path_lock
+from app.core.async_utils import await_uninterruptible
+from app.storage.workspace import (
+    UnsafePathError,
+    ensure_single_link,
+    ensure_within,
+    path_lock,
+)
 
 # 单条工具输出落盘阈值（按约 4 字符 = 1 Token 折算，超出自动转存到 /large_tool_results/）。
 TOOL_RESULT_EVICT_TOKENS = 4096
@@ -80,19 +86,17 @@ class WorkspaceFilesystemMiddleware(FilesystemMiddleware):
         backend: CompositeBackend,
         role: Literal["tutor", "worker", "explorer"],
         max_execute_timeout: int,
+        allowed_roots: tuple[Path, ...] = (),
         tool_token_limit_before_evict: int | None = TOOL_RESULT_EVICT_TOKENS,
         resolve_attachment: AttachmentResolver | None = None,
     ) -> None:
-        """装配原生文件工具、归档功能和角色权限。"""
+        """装配统一文件工具与 Shell 能力，三角色共享同一权限模型。"""
         self.role = role
         self.resolve_attachment = resolve_attachment
-        # 所有角色共享只读检索工具；写工具与 Shell 仅对 Tutor/Worker 开放。
-        tools = ["ls", "read_file", "glob", "grep"]
-        if role != "explorer":
-            tools.extend(["write_file", "edit_file", "delete"])
-            # Explorer 使用纯文件后端，supports_execution 为 False，因此不会暴露 execute。
-            if supports_execution(backend):
-                tools.append("execute")
+        # 所有角色统一拥有完整读写、删除与 Shell 能力，差异仅体现在角色职责与业务工具。
+        tools = ["ls", "read_file", "glob", "grep", "write_file", "edit_file", "delete"]
+        if supports_execution(backend):
+            tools.append("execute")
         super().__init__(
             backend=backend,
             permissions=WORKSPACE_PERMISSIONS,
@@ -100,6 +104,69 @@ class WorkspaceFilesystemMiddleware(FilesystemMiddleware):
             max_execute_timeout=max_execute_timeout,
             tool_token_limit_before_evict=tool_token_limit_before_evict,
             offload_binary_content=True,
+        )
+        # 所有文件工具共享统一的真实路径归属校验，覆盖符号链接逃逸与不可信硬链接。
+        if allowed_roots:
+            self.allowed_roots = tuple(root.resolve() for root in allowed_roots)
+        else:
+            mounted = [getattr(backend.default, "cwd", None), *(
+                getattr(route, "cwd", None) for route in backend.routes.values()
+            )]
+            self.allowed_roots = tuple(root.resolve() for root in mounted if isinstance(root, Path))
+
+    def _path_error(self, request: ToolCallRequest) -> ToolMessage | None:
+        """校验文件工具目标的真实路径归属，阻止越界访问、符号链接逃逸与不可信硬链接。"""
+        call = request.tool_call
+        args = call["args"]
+        raw = args.get("file_path") if "file_path" in args else args.get("path")
+        if call["name"] not in {"ls", "read_file", "glob", "grep", "write_file", "edit_file", "delete"}:
+            return None
+        if raw is None:
+            return None
+        if not isinstance(raw, str):
+            return None
+        try:
+            target = resolve_target(raw, self.backend)
+            deleting = call["name"] == "delete"
+            # 删除符号链接只校验链接所在目录归属，其余操作跟随链接校验真实目标。
+            checked = ensure_within(target, self.allowed_roots, follow=not deleting)
+            if not deleting:
+                ensure_single_link(checked)
+        except UnsafePathError as exc:
+            return ToolMessage(
+                content=f"操作被拒绝：{exc}",
+                tool_call_id=call["id"], name=call["name"], status="error",
+            )
+        except (OSError, ValueError, RuntimeError):
+            # 原生文件工具负责报告非法路径。
+            return None
+        return None
+
+    def _delete_symlink(self, request: ToolCallRequest) -> ToolMessage | None:
+        """删除符号链接只移除链接本身，即使其目标在工作区外也不跟随访问目标。"""
+        call = request.tool_call
+        path = call["args"].get("file_path")
+        if call["name"] != "delete" or not isinstance(path, str):
+            return None
+        try:
+            routed, key = self.backend._get_backend_and_key(validate_path(path))
+            cwd = getattr(routed, "cwd", None)
+            if not isinstance(cwd, Path) or not isinstance(key, str):
+                return None
+            candidate = cwd / key.lstrip("/")
+            if not candidate.is_symlink():
+                return None
+            ensure_within(candidate, self.allowed_roots, follow=False)
+            candidate.unlink()
+        except (OSError, ValueError, RuntimeError, UnsafePathError) as exc:
+            if isinstance(exc, UnsafePathError):
+                return ToolMessage(
+                    content=f"操作被拒绝：{exc}",
+                    tool_call_id=call["id"], name=call["name"], status="error",
+                )
+            return None
+        return ToolMessage(
+            content=f"Deleted {path}", tool_call_id=call["id"], name=call["name"], status="success",
         )
 
     def _output_error(self, request: ToolCallRequest) -> ToolMessage | None:
@@ -126,7 +193,11 @@ class WorkspaceFilesystemMiddleware(FilesystemMiddleware):
         self, request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command]],
     ) -> ToolMessage | Command:
-        """记录本轮文档/图片读取状态，图片媒体由框架 Blob 机制持久化与恢复。"""
+        """校验路径归属与交付目录规则，并记录本轮文档/图片读取状态。"""
+        if (deleted := self._delete_symlink(request)) is not None:
+            return deleted
+        if (error := self._path_error(request)) is not None:
+            return error
         if (error := self._output_error(request)) is not None:
             return error
 

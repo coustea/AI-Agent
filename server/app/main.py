@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
+import os
+import tempfile
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -21,8 +24,7 @@ try:
     setup_logger(settings.logs_dir, settings.logging)
     from app.agent.roles.tutor import TutorAgent
     from app.agent.runtime.model import close_model_clients
-    from app.agent.runtime.providers import describe_endpoint_protocol, protocol_warnings
-    from app.agent.tools.mcp import load_mcp_tools
+    from app.agent.runtime.model_gate import close_model_runtime
     from app.api.middleware.jwt import JWTAuthMiddleware, RequestLogMiddleware
     from app.api.response import fail
     from app.api.router import api_router
@@ -97,63 +99,84 @@ async def _http_exception_handler(request: Request, exc: HTTPException) -> JSONR
     return fail(exc.status_code, str(exc.detail))
 
 
+
+def _probe_directory(path: Path, *, writable: bool) -> tuple[bool, str]:
+    """用真实读写操作验证目录可用性，返回是否成功与失败详情。"""
+    detail = ""
+    try:
+        if writable:
+            path.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=path, prefix=".probe-", delete=True) as probe:
+                probe.write(b"ok")
+                probe.flush()
+            return True, ""
+        os.listdir(path)
+        return True, ""
+    except OSError as exc:
+        owner = ""
+        try:
+            owner = f" owner_uid={path.stat().st_uid}"
+        except OSError:
+            pass
+        return False, f"path={path} uid={os.getuid()}{owner} operation={'write' if writable else 'read'} error={exc}"
+
+
+def _check_runtime_dirs(cfg: object) -> None:
+    """启动时仅检查系统正常运行必需目录，异常时给出部署修复建议并按级别处理。"""
+    writable = (
+        ("chat_workspace_dir", cfg.chat_workspace_dir),
+        ("memory_dir", cfg.memory_dir),
+        ("personal_kb_dir", cfg.personal_kb_dir),
+        ("logs_dir", cfg.logs_dir),
+    )
+    for name, path in writable:
+        ok, detail = _probe_directory(path, writable=True)
+        if not ok:
+            raise RuntimeError(
+                f"核心运行目录不可写（{name}）：{detail}；请使用与安装时相同的用户运行后端，或修正目录属主与权限"
+            )
+    ok, detail = _probe_directory(cfg.skills_dir, writable=False)
+    if not ok:
+        logger.warning("可选资源目录不可读（skills_dir）：{}；相关技能将不可用", detail)
+
+
 def create_app() -> FastAPI:
     """装配正式运行的应用及其生命周期。"""
     cfg = settings
     tutor = TutorAgent(cfg=cfg)
-    ws_root = cfg.chat_workspace_dir
-    mem_root = cfg.memory_dir
-    kb_root = cfg.personal_kb_dir
     run_service = RunService(agent=tutor)
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        """管理密钥校验、数据库、MCP 工具、后台运行与维护任务的启动与优雅关闭。"""
+        """管理密钥校验、数据库、后台运行与维护任务的启动与优雅关闭。"""
         try:
             validate_jwt_secret(cfg.jwt_secret)
             async with AsyncExitStack() as stack:
                 stack.push_async_callback(close_db)
-                ws_root.mkdir(parents=True, exist_ok=True)
-                mem_root.mkdir(parents=True, exist_ok=True)
-                kb_root.mkdir(parents=True, exist_ok=True)
+                _check_runtime_dirs(cfg)
                 await init_db()
                 stack.push_async_callback(close_redis)
                 await init_redis(cfg.redis.url)
                 stack.push_async_callback(close_model_clients)
-                tutor.mcp_tools = await stack.enter_async_context(load_mcp_tools())
+                if tutor.enabled and hasattr(tutor, "ensure_runtime"):
+                    runtime = await tutor.ensure_runtime()
+                    stack.push_async_callback(close_model_runtime, runtime)
+                    logger.info(
+                        "ModelGate 模型规格 model={} context_window={} max_output_tokens={} tokenizer={} supports_vision={}",
+                        runtime.spec.model,
+                        runtime.spec.context_window,
+                        runtime.spec.max_output_tokens,
+                        runtime.spec.tokenizer,
+                        runtime.spec.supports_vision,
+                    )
                 stack.push_async_callback(run_service.close)
                 await run_service.start()
                 await stack.enter_async_context(maintenance_loop(cfg))
                 logger.info(
-                    "服务启动 app={} model={} mcp_tools={}",
+                    "服务启动 app={} model={}",
                     cfg.app_name,
                     cfg.agent.llm.model,
-                    len(tutor.mcp_tools),
                 )
-                if cfg.agent.llm.enabled:
-                    logger.info(
-                        "主模型协议（思考开启） {}",
-                        describe_endpoint_protocol(cfg.agent.llm, enable_thinking=True),
-                    )
-                    logger.info(
-                        "主模型协议（思考关闭/摘要） {}",
-                        describe_endpoint_protocol(cfg.agent.llm, enable_thinking=False),
-                    )
-                    for warning in protocol_warnings(cfg.agent.llm):
-                        logger.warning("主模型参数提示：{}", warning)
-                if cfg.agent.vision.enabled:
-                    logger.info(
-                        "视觉模型协议 {}",
-                        describe_endpoint_protocol(
-                            cfg.agent.vision,
-                            enable_thinking=cfg.agent.vision.enable_thinking,
-                        ),
-                    )
-                    for warning in protocol_warnings(
-                        cfg.agent.vision,
-                        default_thinking=cfg.agent.vision.enable_thinking,
-                    ):
-                        logger.warning("视觉模型参数提示：{}", warning)
                 yield
         except Exception as exc:
             log_exception(exc, "应用生命周期失败；原因：{}", error_reason(exc))

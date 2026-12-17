@@ -32,6 +32,7 @@ from app.agent.runtime.contracts import (  # noqa: E402
     AttachmentQueryResult,
     ChatPrincipal,
     RunOutcome,
+    StreamEvent,
 )
 from app.agent.runtime.model import build_chat_model, configure_model_thinking  # noqa: E402
 from app.core.config import AppSettings, settings  # noqa: E402
@@ -66,17 +67,15 @@ class EvalCaseSpec:
 
 @dataclass
 class TurnRecord:
-    """单轮 TutorAgent 运行指标与响应摘要。"""
+    """单轮 TutorAgent 的上下文计量快照与响应摘要（不包含本地 Usage 统计）。"""
 
     turn_index: int
     status: str
     error: str
     reply_text: str
-    request_tokens: int
-    input_tokens: int
-    output_tokens: int
-    total_tokens: int
-    cached_tokens: int
+    # 网关 /v1/tokenize 上下文计量快照，不是模型调用 Usage。
+    context_tokens: int
+    context_breakdown: dict[str, int] | None
     model_calls: int
     summary_calls: int
     tool_history_cleared: int
@@ -102,10 +101,7 @@ class CaseEvalResult:
     tool_history_triggered: bool = False
     summary_triggered: bool = False
     total_model_calls: int = 0
-    total_input_tokens: int = 0
-    total_output_tokens: int = 0
-    total_tokens: int = 0
-    total_cached_tokens: int = 0
+    total_context_tokens: int = 0
     elapsed_sec: float = 0.0
 
 
@@ -1764,16 +1760,23 @@ async def _run_single_case(
                 turn_input = [*history, user_msg]
                 t_turn = time.perf_counter()
                 outcome: RunOutcome | None = None
+                model_calls = 0
+                summary_calls = 0
                 async for item in agent.stream_run(
                     turn_input,
                     principal=principal,
                     enable_thinking=False,
                     find_attachments=find_cb,
                     resolve_attachment=resolve_cb,
-                    checkpoint_interval=None,
                 ):
                     if isinstance(item, RunOutcome):
                         outcome = item
+                    elif isinstance(item, StreamEvent) and item.name == "progress":
+                        phase = item.data.get("phase")
+                        if item.data.get("state") == "completed" and phase == "model":
+                            model_calls += 1
+                        elif item.data.get("state") == "completed" and phase == "summary":
+                            summary_calls += 1
 
                 elapsed_turn = time.perf_counter() - t_turn
                 if outcome is None:
@@ -1783,13 +1786,10 @@ async def _run_single_case(
                             status="failed",
                             error="未收到 RunOutcome 终态",
                             reply_text="",
-                            request_tokens=0,
-                            input_tokens=0,
-                            output_tokens=0,
-                            total_tokens=0,
-                            cached_tokens=0,
-                            model_calls=0,
-                            summary_calls=0,
+                            context_tokens=0,
+                            context_breakdown=None,
+                            model_calls=model_calls,
+                            summary_calls=summary_calls,
                             tool_history_cleared=0,
                             tool_calls=[],
                             analyses_count=0,
@@ -1803,7 +1803,6 @@ async def _run_single_case(
                     if outcome.final_message is not None
                     else outcome.partial_text
                 )
-                summary_calls = int(outcome.model_usage.get("tutor_summary", {}).get("calls", 0))
                 cleared_cnt = 0
                 if outcome.snapshot is not None:
                     cleared_cnt = sum(
@@ -1819,12 +1818,17 @@ async def _run_single_case(
                         status=outcome.status,
                         error=outcome.error,
                         reply_text=reply_text,
-                        request_tokens=outcome.request_tokens,
-                        input_tokens=outcome.input_tokens or 0,
-                        output_tokens=outcome.output_tokens or 0,
-                        total_tokens=outcome.total_tokens or 0,
-                        cached_tokens=outcome.cached_tokens,
-                        model_calls=outcome.model_calls,
+                        context_tokens=(
+                            outcome.snapshot.tokens
+                            if outcome.snapshot is not None
+                            else outcome.context_tokens
+                        ),
+                        context_breakdown=(
+                            outcome.snapshot.breakdown
+                            if outcome.snapshot is not None
+                            else outcome.context_breakdown
+                        ),
+                        model_calls=model_calls,
                         summary_calls=summary_calls,
                         tool_history_cleared=cleared_cnt,
                         tool_calls=list(outcome.tool_calls),
@@ -1860,17 +1864,14 @@ async def _run_single_case(
                 tool_history_triggered=any(t.tool_history_cleared > 0 for t in turn_records),
                 summary_triggered=any(t.summary_calls > 0 for t in turn_records),
                 total_model_calls=sum(t.model_calls for t in turn_records),
-                total_input_tokens=sum(t.input_tokens for t in turn_records),
-                total_output_tokens=sum(t.output_tokens for t in turn_records),
-                total_tokens=sum(t.total_tokens for t in turn_records),
-                total_cached_tokens=sum(t.cached_tokens for t in turn_records),
+                total_context_tokens=sum(t.context_tokens for t in turn_records),
                 elapsed_sec=round(time.perf_counter() - t_case_start, 2),
             )
             status_tag = "PASS" if passed else "FAIL"
             print(
                 f"[{case.case_id}] {status_tag} | calls={result.total_model_calls} "
                 f"summary={int(result.summary_triggered)} clear={int(result.tool_history_triggered)} "
-                f"tokens={result.total_tokens} cached={result.total_cached_tokens} "
+                f"context_tokens={result.total_context_tokens} "
                 f"time={result.elapsed_sec}s | {case.title}",
                 flush=True,
             )
@@ -1881,16 +1882,15 @@ async def _run_single_case(
 
 async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None = None) -> dict[str, Any]:
     """在真实触发上下文裁剪与摘要的预算下执行全部 20 条端到端评测并保存报告。"""
-    # 预算校准：Tutor 固定系统提示+工具约 12,400 Token；input_budget = 24,404
-    # -> 统一压缩阈值 summary_trigger ≈ 19,035，确保 seeded 历史+本轮真实触发两级压缩。
+    from app.agent.runtime.model_gate import close_model_runtime, load_model_runtime
+
+    # 输入预算与模型窗口完全来自 ModelGate 模型规格；这里只调整压缩触发比例与执行上限。
     eval_cfg = replace(
         settings,
         agent=replace(
             settings.agent,
-            llm=replace(settings.agent.llm, max_output_tokens=4096),
             context=replace(
                 settings.agent.context,
-                context_window=30000,
                 summary_trigger_ratio=0.78,
                 tool_results_keep=2,
             ),
@@ -1901,9 +1901,11 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
             ),
         ),
     )
+    runtime = await load_model_runtime(eval_cfg)
 
     base_model = build_chat_model(settings)
     if base_model is None:
+        await close_model_runtime(runtime)
         raise RuntimeError("当前 config.yaml 未配置有效的主对话模型，无法执行端到端评测")
     judge_model = configure_model_thinking(
         base_model.model_copy(update={"temperature": 0.0, "max_tokens": 2048}),
@@ -1915,12 +1917,15 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
 
     t_start = time.perf_counter()
     sem = asyncio.Semaphore(max(1, concurrency))
-    results: list[CaseEvalResult] = await asyncio.gather(
-        *(
-            _run_single_case(c, eval_cfg=eval_cfg, judge_model=judge_model, semaphore=sem)
-            for c in cases
+    try:
+        results: list[CaseEvalResult] = await asyncio.gather(
+            *(
+                _run_single_case(c, eval_cfg=eval_cfg, judge_model=judge_model, semaphore=sem)
+                for c in cases
+            )
         )
-    )
+    finally:
+        await close_model_runtime(runtime)
     results.sort(key=lambda r: r.case_id)
     total_elapsed = round(time.perf_counter() - t_start, 2)
 
@@ -1933,13 +1938,7 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
     total_turns = sum(len(r.turns) for r in results)
     total_model_calls = sum(r.total_model_calls for r in results)
     avg_model_calls_per_turn = round((total_model_calls / total_turns) if total_turns else 0.0, 2)
-    total_input_tokens = sum(r.total_input_tokens for r in results)
-    total_output_tokens = sum(r.total_output_tokens for r in results)
-    total_tokens = sum(r.total_tokens for r in results)
-    total_cached_tokens = sum(r.total_cached_tokens for r in results)
-    prompt_cache_hit_rate = round(
-        (total_cached_tokens / total_input_tokens * 100.0) if total_input_tokens else 0.0, 2
-    )
+    total_context_tokens = sum(r.total_context_tokens for r in results)
 
     by_category: dict[str, dict[str, Any]] = {}
     for r in results:
@@ -1966,12 +1965,12 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
     report: dict[str, Any] = {
         "meta": {
             "model": eval_cfg.agent.llm.model,
-            "provider": eval_cfg.agent.llm.provider,
             "vision_model": eval_cfg.agent.vision.model,
             "budget_config": {
-                "context_window": eval_cfg.agent.context.context_window,
-                "max_output_tokens": eval_cfg.agent.llm.max_output_tokens,
-                "input_budget": eval_cfg.agent.input_budget,
+                "context_window": runtime.spec.context_window,
+                "max_output_tokens": runtime.spec.max_output_tokens,
+                "input_budget": runtime.spec.input_budget,
+                "tokenizer": runtime.spec.tokenizer,
                 "summary_trigger_ratio": eval_cfg.agent.context.summary_trigger_ratio,
                 "tool_results_keep": eval_cfg.agent.context.tool_results_keep,
             },
@@ -1989,11 +1988,7 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
             "total_turns": total_turns,
             "total_model_calls": total_model_calls,
             "avg_model_calls_per_turn": avg_model_calls_per_turn,
-            "total_input_tokens": total_input_tokens,
-            "total_output_tokens": total_output_tokens,
-            "total_tokens": total_tokens,
-            "total_cached_tokens": total_cached_tokens,
-            "prompt_cache_hit_rate_pct": prompt_cache_hit_rate,
+            "total_context_tokens": total_context_tokens,
             "cases_with_tool_history_cleared": sum(1 for r in results if r.tool_history_triggered),
             "cases_with_summary_triggered": sum(1 for r in results if r.summary_triggered),
             "total_summary_calls": sum(sum(t.summary_calls for t in r.turns) for r in results),

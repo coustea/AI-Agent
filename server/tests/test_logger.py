@@ -668,7 +668,7 @@ async def test_vision_usage_shares_call_id_with_lifecycle(
     review: BaseTool,
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """视觉生命周期与原生 usage 回调使用同一物理调用编号，并关联父工具。"""
+    """视觉生命周期与 Usage 刷新通知使用同一物理调用编号，并关联父工具。"""
     from dataclasses import replace
     from unittest.mock import Mock
     from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
@@ -692,7 +692,7 @@ async def test_vision_usage_shares_call_id_with_lifecycle(
         CURRENT_CALL_ID.reset(token)
     await logger.complete()
     lines = [line for line in path.read_text().splitlines() if "agent=vision" in line]
-    assert any("模型实际 usage" in line for line in lines)
+    assert any("触发 Run Usage 刷新" in line for line in lines)
     call_ids = {line.split("call_id=")[1].split(" · ")[0] for line in lines}
     assert len(call_ids) == 1
     assert all("parent_call_id=parent-tool" in line for line in lines)

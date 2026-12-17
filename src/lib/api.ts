@@ -10,6 +10,7 @@ import type {
   LearnerProfileUpdatePayload,
   LoginResp,
   Message,
+  ModelCatalog,
   User,
   WorkspaceFile,
   AgentRun,
@@ -209,6 +210,17 @@ export const api = {
       `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages`,
       { signal },
     );
+  },
+
+  listModels(signal?: AbortSignal) {
+    return requestJson<ModelCatalog>("/api/v1/models", { signal });
+  },
+
+  selectModel(model: string) {
+    return requestJson<{ current: string }>("/api/v1/models/select", {
+      method: "POST",
+      body: JSON.stringify({ model }),
+    });
   },
 
   async uploadAttachment(conversationId: string, file: File): Promise<Attachment> {

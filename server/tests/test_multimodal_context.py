@@ -15,35 +15,42 @@ from deepagents.middleware.unsupported_content import UnsupportedContentMiddlewa
 
 from app.agent.harness.context.images import attachment_caption, blob_image_block, persist_image_blob
 from app.agent.harness.context.input import AttachmentMeta, build_user_message
-from app.agent.harness.context.messages import snapshot_messages
+from app.agent.harness.context.messages import build_snapshot, snapshot_messages
 from app.agent.runtime.backend import build_backend
 from app.agent.runtime.contracts import ChatPrincipal
-from app.agent.runtime.model import configure_model_profile, resolve_image_inputs
-from app.core.config import settings
+from app.agent.runtime.model import ReasoningChatOpenAI, configure_model_spec
+from app.agent.runtime.model_gate import ModelSpec
+from tests.token_support import make_runtime
 
 
 class _ProfileModel(GenericFakeChatModel):
     """支持设置 profile 与 bind_tools 的轻量测试模型。"""
 
-    def bind_tools(self, tools, **kwargs):
+    def bind_tools(self, tools: list[object], **kwargs: object) -> _ProfileModel:
         """原样返回自身以配合 Agent 装配。"""
         return self
 
 
-def test_resolve_and_configure_image_profile() -> None:
-    """显式配置优先、画像次之、未知默认 false；未声明工具图片能力保守为 false。"""
-    model = _ProfileModel(messages=iter([]))
-    assert resolve_image_inputs(True, model) == (True, "config")
-    assert resolve_image_inputs(False, model) == (False, "config")
-    assert resolve_image_inputs("auto", model) == (False, "default")
-    model.profile = {"image_inputs": True, "image_tool_message": True, "context_window": 1000}
-    assert resolve_image_inputs("auto", model) == (True, "profile")
-    configured = configure_model_profile(model, replace(settings.agent.llm, image_inputs="auto"))
+def test_model_spec_configures_image_profile() -> None:
+    """ModelGate 模型规格决定图片输入能力，并写入客户端画像供框架多模态适配复用。"""
+    client = ReasoningChatOpenAI(
+        model="demo-model", api_key="test-key", base_url="http://127.0.0.1:1/v1",
+        model_source="spec",
+    )
+    spec = ModelSpec(
+        model="demo-model",
+        context_window=1000,
+        max_output_tokens=100,
+        tokenizer="heuristic",
+        supports_vision=True,
+        supports_tools=True,
+        input_budget=850,
+    )
+    configured = configure_model_spec(client, spec)
     assert configured.profile["image_inputs"] is True
-    assert configured.profile["image_tool_message"] is True
     assert configured.profile["context_window"] == 1000
-    unknown = configure_model_profile(_ProfileModel(messages=iter([])), replace(settings.agent.llm, image_inputs="auto"))
-    assert unknown.profile["image_inputs"] is False and unknown.profile["image_tool_message"] is False
+    text_only = configure_model_spec(client, replace(spec, supports_vision=False))
+    assert text_only.profile["image_inputs"] is False
 
 
 async def test_build_user_message_persists_blob_without_base64(tmp_path: Path) -> None:
@@ -118,12 +125,29 @@ async def test_unsupported_content_filters_image_but_keeps_attachment_caption(tm
         {"type": "text", "text": caption},
         {"type": "image", "mime_type": "image/png", "base64": "aGVsbG8=", "extras": {"attachment_id": "att-1", "stored": "attachments/a.png"}},
     ])
-    text_model = configure_model_profile(_ProfileModel(messages=iter([])), replace(settings.agent.llm, image_inputs=False))
+    text_model = _ProfileModel(messages=iter([]))
+    text_model.profile = {"image_inputs": False}
     captured = {}
-    async def handler(request: ModelRequest):
+    async def handler(request: ModelRequest) -> None:
         captured["messages"] = request.messages
         return None
     await UnsupportedContentMiddleware().awrap_model_call(ModelRequest(model=text_model, messages=[msg], tools=[]), handler)
     blocks = captured["messages"][0].content
     assert all(block["type"] != "image" for block in blocks)
     assert any("att-1" in (block.get("text") or "") for block in blocks)
+
+
+async def test_snapshot_estimation_respects_image_capability() -> None:
+    """快照估值由 ModelGate 模型规格决定：纯文本模型不计保留图片的视觉成本。"""
+    block = blob_image_block(
+        {"stored": "attachments/a.png", "filename": "a.png", "kind": "image", "mime": "image/png"},
+        "a" * 64,
+    )
+    msg = HumanMessage(content=[{"type": "text", "text": "看图"}, block])
+    multimodal = await build_snapshot(
+        [msg], keep_images=2, runtime=make_runtime(supports_vision=True),
+    )
+    text_only = await build_snapshot(
+        [msg], keep_images=2, runtime=make_runtime(supports_vision=False),
+    )
+    assert multimodal.tokens == text_only.tokens + 1024

@@ -91,6 +91,16 @@ server/static/
 # Local configuration example
 server/config.example.yaml
 
+# ModelGate 本地私有配置与运行产物必须从版本控制隔离
+model-gate/config.yaml
+model-gate/provider.json
+model-gate/logs/
+model-gate/bin/
+model-gate/modelgate
+model-gate/main
+model-gate/*.tmp
+model-gate/*.log
+
 # graphify knowledge-graph outputs (local artifacts, not versioned)
 graphify-out/
 server/graphify-out/

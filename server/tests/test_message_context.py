@@ -2,25 +2,27 @@
 
 from __future__ import annotations
 
-import base64
 import json
 from pathlib import Path
 from typing import Any
 from types import SimpleNamespace
 
 import pytest
-from tests.conftest import workspace_backend
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langchain.agents.middleware.types import ToolCallRequest
-from langgraph.types import Command
 
-from app.agent.harness.context.messages import dump_messages, load_messages, snapshot_messages
+from app.agent.harness.context.messages import (
+    dump_messages,
+    load_messages,
+    project_reasoning,
+    snapshot_messages,
+)
 from app.agent.harness.middleware.summary import BudgetedSummary
-from app.agent.harness.middleware.filesystem import WorkspaceFilesystemMiddleware
-from app.agent.runtime.contracts import ChatPrincipal
+from app.agent.runtime.contracts import ChatPrincipal, RunOutcome, RunCheckpoint, StreamEvent
 from app.agent.runtime.backend import build_backend
-from app.agent.harness.context.tokens import estimate_context
-from app.core.config import settings
+from app.agent.runtime.model_gate import ModelRuntime, set_default_model_runtime
+from app.agent.runtime.stream import stream_graph
+from tests.conftest import workspace_backend
+from tests.token_support import FakeTokenClient, make_runtime
 
 
 def image_message(number: int) -> HumanMessage:
@@ -35,24 +37,19 @@ def image_message(number: int) -> HumanMessage:
     ])
 
 
-
-
-
-
-
-
-def test_token_estimation_ignores_internal_attachment_metadata() -> None:
-    """附件元数据不计入供应商文本估算，图片直接跳过。"""
+async def test_token_estimation_ignores_internal_attachment_metadata() -> None:
+    """附件元数据不进入序列化，图片由 ModelGate 按固定口径估算。"""
+    runtime = make_runtime(supports_vision=True)
     message = image_message(1)
-    details: dict[str, int] = {}
-    first = estimate_context([message], details=details)
+    first = await runtime.tokenize_context([message])
     message.content[1]["extras"]["filename"] = "很长的内部展示名称" * 1000
-    assert estimate_context([message]) == first
-    assert details["images"] == 1
-    text_only = estimate_context([HumanMessage(content=message.content[0]["text"])])
-    assert first["user"] == text_only["user"] + 1024
+    second = await runtime.tokenize_context([message])
+    assert second.breakdown == first.breakdown
+    text_only = await runtime.tokenize_context([HumanMessage(content=message.content[0]["text"])])
+    assert first.breakdown["user"] == text_only.breakdown["user"] + 1024
+    assert first.media_images == 1
     historic = snapshot_messages([image_message(1)])
-    assert estimate_context(historic, details=details)["user"] > 0
+    assert (await runtime.tokenize_context(historic)).breakdown["user"] > 0
 
 
 async def test_summary_cutoff_preserves_current_turn_interleaved_content(
@@ -62,10 +59,12 @@ async def test_summary_cutoff_preserves_current_turn_interleaved_content(
     from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 
     backend = workspace_backend(tmp_path)
+    runtime = make_runtime()
     middleware = BudgetedSummary(
         model=GenericFakeChatModel(messages=iter([])),
         backend=backend,
         budget=10000,
+        runtime=runtime,
         trigger=("tokens", 1000),
         keep=("tokens", 5),
     )
@@ -76,60 +75,54 @@ async def test_summary_cutoff_preserves_current_turn_interleaved_content(
         image_message(14).content[1],
     ])
     messages = [
-        HumanMessage(content="第 1 轮历史"),
-        AIMessage(content="第 1 轮回答"),
+        HumanMessage(content="第 1 轮历史" * 200),
+        AIMessage(content="第 1 轮回答" * 200),
         current,
     ]
-    cutoff = middleware._determine_cutoff_index(messages)
+    _, message_tokens = await runtime.tokenize_messages(messages)
+    cutoff = middleware._base_cutoff_with_counts(messages, message_tokens)
     assert cutoff == 2
     assert messages[cutoff:] == [current]
 
 
-def test_text_estimates_survive_restore_and_skip_images(monkeypatch: pytest.MonkeyPatch) -> None:
-    """跨轮恢复复用正文估值，变化消息和图片说明单独入账。"""
-    from app.agent.harness.context import tokens
-    from app.agent.harness.context.messages import project_reasoning
+async def test_text_estimates_route_through_model_gate_and_cache() -> None:
+    """相同上下文复用 ModelGate 批量估算结果；新增消息或图片时重新估算。"""
+    runtime = make_runtime(supports_vision=True)
+    client = runtime.client
+    assert isinstance(client, FakeTokenClient)
     messages = [HumanMessage(content="你好"), AIMessage(content="已经完成")]
-    expected = tokens.estimate_context(messages)
+    first = await runtime.tokenize_context(messages)
     restored = load_messages(dump_messages(messages))
-    original = tokens.estimate_text_tokens
-    calls: list[str] = []
-
-    def count(text: str) -> int:
-        """记录真正执行逐字符估算的新增文本。"""
-        calls.append(text)
-        return original(text)
-
-    monkeypatch.setattr(tokens, "estimate_text_tokens", count)
-    assert tokens.estimate_context(restored) == expected
-    assert calls == []
+    calls_after_first = len(client.calls)
+    second = await runtime.tokenize_context(restored)
+    assert second.breakdown == first.breakdown
+    assert len(client.calls) == calls_after_first
     restored[0] = restored[0].model_copy(update={"content": [
         {"type": "text", "text": "你好"},
         {"type": "image", "base64": "A" * 1_000_000, "mime_type": "image/png"},
     ]})
-    assert tokens.estimate_context(restored, image_inputs=False) == expected
-    assert tokens.estimate_context(restored, image_inputs=True)["user"] == expected["user"] + 1024
-    assert "你好" in calls and all(len(text) < 100 for text in calls)
-    calls.clear()
-    restored.append(ToolMessage(content="图中是流程图", tool_call_id="review"))
-    assert tokens.estimate_context(restored)["tool_results"] > 0
-    assert "图中是流程图" in calls
-    # 进入新轮清理思考字段时，正文估值继续复用。
-    calls.clear()
-    restored[1].additional_kwargs["reasoning_content"] = "内部推理"
-    tokens.estimate_context(project_reasoning(restored, ""))
-    assert "已经完成" not in calls
+    with_image = await runtime.tokenize_context(restored)
+    assert with_image.breakdown["user"] == first.breakdown["user"] + 1024
+    assert with_image.total < first.total + 3000
+    appended = [*restored, ToolMessage(content="图中是流程图", tool_call_id="review")]
+    with_tool = await runtime.tokenize_context(appended)
+    assert with_tool.breakdown["tool_results"] > 0
+    # 进入新轮清理思考字段后估算结果下降。
+    restored[1].additional_kwargs["reasoning_content"] = "内部推理" * 20
+    with_reasoning = await runtime.tokenize_context(restored)
+    projected = project_reasoning(restored, "")
+    assert (await runtime.tokenize_context(projected)).total < with_reasoning.total
 
 
 async def test_completed_snapshot_includes_reply_text(tmp_path: Path) -> None:
     """请求前估值与包含最终回答的快照估值分别对应各自消息。"""
-    from app.agent.runtime.contracts import RunOutcome, StreamEvent
-    from app.agent.runtime.stream import stream_graph
+    runtime = make_runtime()
+    set_default_model_runtime(runtime)
     question = HumanMessage(content="问题")
     answer = AIMessage(content="完整回答")
-    before = estimate_context([question])
-    before["system"] = 10
-    before["tools"] = 20
+    before = (await runtime.tokenize_context([question])).breakdown
+    before["system"] += 10
+    before["tools"] += 20
 
     class SnapshotGraph:
         """只发出模型请求估值和完整状态的本地事件源。"""
@@ -145,28 +138,30 @@ async def test_completed_snapshot_includes_reply_text(tmp_path: Path) -> None:
                                   "context_breakdown": before}
             yield (), "values", {"messages": [question, answer]}
 
+    from app.core.config import settings
+
     outputs = [item async for item in stream_graph(
         SnapshotGraph(), [question], principal=ChatPrincipal("u", "c", tmp_path, tmp_path / "memory"), cfg=settings,
+        runtime=runtime,
     )]
     outcome = next(item for item in outputs if isinstance(item, RunOutcome))
-    expected = estimate_context([question, answer])
+    expected = (await runtime.tokenize_context([question, answer])).breakdown
     assert outcome.snapshot is not None
     assert outcome.snapshot.breakdown == expected
     assert outcome.snapshot.tokens == sum(expected.values())
     assert next(item.data for item in outputs if isinstance(item, StreamEvent) and item.name == "context")["context_tokens"] == sum(before.values())
 
 
-def test_image_token_extension_receives_only_image_blocks() -> None:
-    """图片按固定 1024 估值，base64 正文不按文本重复统计，纯文本能力不计视觉成本。"""
-    from app.agent.harness.context import tokens
+async def test_image_token_extension_receives_only_image_blocks() -> None:
+    """图片由 ModelGate 按固定 1024 估算，纯文本模型能力不计视觉成本且不扫描 Base64 文本。"""
     block = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 1000000}}
-    assert tokens.estimate_image_tokens() == tokens.IMAGE_TOKEN_ESTIMATE == 1024
-    baseline = tokens.count_context_tokens([HumanMessage(content="文字")])
+    text = HumanMessage(content="文字")
     message = HumanMessage(content=[{"type": "text", "text": "文字"}, block])
-    assert tokens.count_context_tokens([message]) == baseline + 1024
-    assert tokens.count_context_tokens([message], image_inputs=False) == baseline
-
-
+    multimodal = make_runtime(supports_vision=True)
+    text_only = make_runtime(supports_vision=False)
+    baseline = await multimodal.tokenize_context([text])
+    assert (await multimodal.tokenize_context([message])).total == baseline.total + 1024
+    assert (await text_only.tokenize_context([message])).total == baseline.total
 
 
 async def test_tool_clear_projects_history_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -194,25 +189,22 @@ async def test_tool_clear_projects_history_once(monkeypatch: pytest.MonkeyPatch)
         assert prepared is request
         return ModelResponse(result=[])
 
-    await context.ToolHistoryMiddleware(trigger=10000).awrap_model_call(request, receive)
+    await context.ToolHistoryMiddleware(trigger=10000, runtime=make_runtime()).awrap_model_call(request, receive)
     assert calls == 1
-
-
 
 
 async def test_checkpoint_and_final_snapshot_tokens_exact_and_zero_vs_multi_image_estimate(
     tmp_path: Path,
 ) -> None:
-    """验收 4：检查点与最终提交快照估值与重新加载独立全算严格一致；0 图与多图请求文本估值一致。"""
+    """检查点与最终提交快照重新独立估算一致；纯文本模型下 0 图与多图文本基数一致。"""
     from dataclasses import replace
     from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
     from langchain_core.messages import AIMessageChunk
     from langchain_core.outputs import ChatGenerationChunk
     from langchain_core.tools import tool
-    from app.agent.runtime.contracts import AgentRunContext, RunCheckpoint, RunOutcome
-    from app.agent.harness.context.tokens import TEXT_TOKEN_CACHE
+    from app.agent.runtime.contracts import AgentRunContext
     from app.agent.roles.tutor import build_tutor_agent
-    from app.agent.runtime.stream import stream_graph
+    from app.core.config import settings
 
     skills = tmp_path / "skills"
     skills.mkdir()
@@ -253,16 +245,6 @@ async def test_checkpoint_and_final_snapshot_tokens_exact_and_zero_vs_multi_imag
                 generation_info={"finish_reason": "tool_calls" if reply.tool_calls else "stop"},
             )
 
-    def strip_token_caches(raw_msgs: list[dict[str, Any]]) -> list[Any]:
-        """从序列化消息深拷贝并清除所有估值缓存以进行独立全量重算。"""
-        reloaded = load_messages(json.loads(json.dumps(raw_msgs)))
-        for m in reloaded:
-            if TEXT_TOKEN_CACHE in m.response_metadata:
-                m.response_metadata = {
-                    k: v for k, v in m.response_metadata.items() if k != TEXT_TOKEN_CACHE
-                }
-        return reloaded
-
     def make_msg(num_images: int) -> HumanMessage:
         """构造相同文字附带不同数量图片的提问消息。"""
         blocks: list[dict[str, Any]] = [{"type": "text", "text": "同一段提问文字用于比较本地文本估值"}]
@@ -285,8 +267,10 @@ async def test_checkpoint_and_final_snapshot_tokens_exact_and_zero_vs_multi_imag
         agent=replace(settings.agent, tutor_mcp_tools=("quick_tool",)),
     )
 
-    request_estimates: dict[int, tuple[int, dict[str, int]]] = {}
+    context_snapshots: dict[int, tuple[int, dict[str, int]]] = {}
     for count in (0, 1, 3):
+        runtime = make_runtime(supports_vision=True)
+        set_default_model_runtime(runtime)
         model = Scripted(
             messages=iter([]),
             script=[
@@ -297,26 +281,22 @@ async def test_checkpoint_and_final_snapshot_tokens_exact_and_zero_vs_multi_imag
         graph = build_tutor_agent(model, AgentRunContext(principal=principal, cfg=cfg, mcp_tools=(quick_tool,)))
         checkpoints: list[RunCheckpoint] = []
         outcome: RunOutcome | None = None
-        async for item in stream_graph(graph, [make_msg(count)], principal=principal, cfg=cfg):
+        async for item in stream_graph(graph, [make_msg(count)], principal=principal, cfg=cfg, runtime=runtime):
             if isinstance(item, RunCheckpoint):
                 checkpoints.append(item)
             elif isinstance(item, RunOutcome):
                 outcome = item
         assert checkpoints and outcome is not None and outcome.status == "completed" and outcome.snapshot is not None
-        # 检查点快照重新加载独立全算 == 检查点保存计数
         cp = checkpoints[-1]
-        cp_recount = estimate_context(strip_token_caches(dump_messages(cp.snapshot.messages)))
-        assert cp.snapshot.breakdown == cp_recount
-        assert cp.snapshot.tokens == sum(cp_recount.values())
-        # 最终提交快照重新加载独立全算 == 最终提交计数
-        final_recount = estimate_context(strip_token_caches(dump_messages(outcome.snapshot.messages)))
-        assert outcome.snapshot.breakdown == final_recount
-        assert outcome.snapshot.tokens == sum(final_recount.values())
-        # 记录首步请求（发往模型前的纯文本估算）：未插入身份说明前，0 图 / 1 图 / 3 图像素本身计零
-        first_req = estimate_context([make_msg(count)], image_inputs=False)
-        request_estimates[count] = (sum(first_req.values()), first_req)
-        assert estimate_context([make_msg(count)]) == first_req or count > 0
+        fresh = make_runtime(supports_vision=True)
+        cp_recount = await fresh.tokenize_context(cp.snapshot.messages)
+        assert cp.snapshot.breakdown == cp_recount.breakdown
+        assert cp.snapshot.tokens == cp_recount.total
+        final_recount = await fresh.tokenize_context(outcome.snapshot.messages)
+        assert outcome.snapshot.breakdown == final_recount.breakdown
+        assert outcome.snapshot.tokens == final_recount.total
+        text_only = make_runtime(supports_vision=False)
+        first_req = (await text_only.tokenize_context([make_msg(count)])).breakdown
+        context_snapshots[count] = (sum(first_req.values()), first_req)
 
-    assert request_estimates[0] == request_estimates[1] == request_estimates[3]
-
-
+    assert context_snapshots[0] == context_snapshots[1] == context_snapshots[3]

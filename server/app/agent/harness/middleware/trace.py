@@ -32,15 +32,14 @@ from app.agent.harness.context.messages import (
     extract_message_text,
     redact_data_url,
 )
-from app.agent.harness.context.tokens import estimate_context
 from app.agent.harness.metrics import (
     emit_context_metrics,
-    emit_usage_metrics,
-    extract_cached_tokens,
+    emit_usage_refresh,
     publish_event,
 )
 from app.agent.runtime.contracts import ChatPrincipal
 from app.agent.runtime.model import ACTIVE_MODEL_STREAM, ModelStreamState
+from app.agent.runtime.model_gate import ModelRuntime, get_default_model_runtime
 from app.core.logger import CURRENT_CALL_ID, error_reason, log_exception, redact_log
 
 # 长耗时调用每 15 秒输出一次运行中心跳；模型静默超过 3 秒向前端推送阶段提示。
@@ -77,22 +76,8 @@ def compact_tail(text: str, limit: int = 300) -> str:
     return combined if len(combined) <= limit else combined[:limit]
 
 
-def _format_usage(usage: dict[str, Any] | None) -> str:
-    """将模型真实用量压成单行摘要（含缓存命中量），无用量时返回空串。"""
-    if not isinstance(usage, dict):
-        return ""
-    inp = usage.get("input_tokens")
-    out = usage.get("output_tokens")
-    if inp is None and out is None:
-        return ""
-    # 缓存命中量单独拼接，只有确实大于 0 时才展示，避免日志出现无意义的 cached=0。
-    cached = extract_cached_tokens(usage)
-    summary = f"usage={inp}/{out}"
-    return f"{summary} (cached={cached})" if cached > 0 else summary
-
-
 def model_result(message: AIMessage) -> str:
-    """汇总单行的结束原因、工具调用与实际用量，不输出正文。"""
+    """汇总单行的结束原因与工具调用，不输出正文与 Usage。"""
     parts = [f"finish={message.response_metadata.get('finish_reason', '未提供')}"]
     if message.tool_calls:
         # 工具摘要只列名称与参数键名，不输出参数值，避免日志泄露文件内容。
@@ -103,8 +88,6 @@ def model_result(message: AIMessage) -> str:
                 for call in message.tool_calls
             )
         )
-    if usage_text := _format_usage(message.usage_metadata):
-        parts.append(usage_text)
     return " · ".join(parts)
 
 
@@ -438,11 +421,12 @@ class ModelTraceMiddleware(AgentMiddleware):
         agent_name: str,
         *,
         principal: ChatPrincipal,
-        input_budget: int = 0,
+        runtime: ModelRuntime | None = None,
     ) -> None:
-        """初始化模型生命周期记录器。"""
+        """初始化模型生命周期记录器，输入预算只读取 ModelGate 模型规格。"""
         self.agent_name = agent_name
-        self._input_budget = input_budget
+        self._runtime = runtime or get_default_model_runtime()
+        self._input_budget = self._runtime.spec.input_budget
         self._trace = _TraceEmitter(agent_name, principal=principal)
 
     async def abefore_agent(self, state: AgentState, runtime: Runtime) -> None:
@@ -458,18 +442,18 @@ class ModelTraceMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
-        """观测每次物理调用的模型输入估值、流式进度、响应与真实用量，不修改消息。"""
-        profile = getattr(request.model, "profile", None) or {}
-        image_inputs = profile.get("image_inputs") is not False
-        details: dict[str, int] = {}
-        breakdown = estimate_context(
+        """观测每次物理调用的模型输入估值、流式进度与响应，并在调用结束后通知刷新 Run Usage。"""
+        counts = await self._runtime.tokenize_context(
             request.messages,
             system_message=request.system_message,
             tools=request.tools,
-            details=details,
-            image_inputs=image_inputs,
         )
-        input_tokens = sum(breakdown.values())
+        details: dict[str, int] = {}
+        if counts.media_tokens:
+            details["media_tokens"] = counts.media_tokens
+        if counts.media_images:
+            details["images"] = counts.media_images
+        input_tokens = counts.total
 
         # 每次物理调用生成独立 call_id，用于关联 context / usage / 终态事件。
         call_id = uuid4().hex
@@ -495,25 +479,19 @@ class ModelTraceMiddleware(AgentMiddleware):
             stream_state=stream_state,
         ) as outcome:
             emit_context_metrics(
-                self.agent_name, breakdown, call_id=call_id,
+                self.agent_name, counts, call_id=call_id,
                 attempt=outcome["attempt"], details=details,
             )
-            if hasattr(model, "effective_request_summary"):
-                self._trace.log(
-                    "模型请求参数",
-                    model.effective_request_summary(),
-                    level="DEBUG",
-                    phase="model",
-                    name="model",
-                    call_id=call_id,
-                )
             # 将流状态挂到当前异步上下文，供 ReasoningChatOpenAI 实时写入分片进度。
             stream_token = ACTIVE_MODEL_STREAM.set(stream_state)
             try:
                 response = await handler(request)
             except Exception as exc:
-                # 请求异常时仍可能有部分用量，尽早上报后再继续抛出。
-                emit_usage_metrics(self.agent_name, getattr(exc, "usage_metadata", None), call_id=call_id)
+                # 异常同样对应一次已发生的物理调用，按实际 call_id 通知刷新后再抛出。
+                emit_usage_refresh(
+                    self.agent_name,
+                    call_id=getattr(exc, "call_id", None) or call_id,
+                )
                 raise
             finally:
                 ACTIVE_MODEL_STREAM.reset(stream_token)
@@ -528,8 +506,17 @@ class ModelTraceMiddleware(AgentMiddleware):
                 )
                 summaries.append(f"ttft={ttft:.1f}s chunks={stream_state.chunks}")
             messages = [message for message in response.result if isinstance(message, AIMessage)]
+            # 一次物理调用只通知一次；优先使用响应上标注的物理 call_id，缺失时回退到本次生成的 call_id。
+            refresh_call_id = next(
+                (
+                    str(message.response_metadata["call_id"])
+                    for message in messages
+                    if message.response_metadata.get("call_id")
+                ),
+                call_id,
+            )
+            emit_usage_refresh(self.agent_name, call_id=refresh_call_id)
             for message in messages:
-                emit_usage_metrics(self.agent_name, message.usage_metadata, call_id=call_id)
                 summaries.append(model_result(message))
             outcome["detail"] = " · ".join(summaries)
             return response

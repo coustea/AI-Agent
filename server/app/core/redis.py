@@ -40,7 +40,8 @@ async def init_redis(url: str | None = None) -> Redis:
     try:
         await client.ping()
     except Exception:
-        await client.aclose()
+        with contextlib.suppress(Exception):
+            await client.aclose()
         raise
     _client = client
     return client
@@ -51,7 +52,7 @@ async def close_redis() -> None:
     global _client
     client, _client = _client, None
     if client is not None:
-        with contextlib.suppress(RuntimeError):
+        with contextlib.suppress(Exception):
             await client.aclose()
 
 

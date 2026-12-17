@@ -1,23 +1,12 @@
-"""上报模型请求估值及供应商实际用量，不参与消息准备。"""
+"""上报网关上下文计量快照与模型调用结束通知，不参与消息准备，也不解析或本地累计 Usage。"""
 
 from typing import Any
 
 from langgraph.config import get_config, get_stream_writer
 from loguru import logger
 
-def extract_cached_tokens(usage: dict[str, Any] | None) -> int:
-    """从各供应商不同命名的 input_token_details 字段中统一提取缓存命中 Token 数。"""
-    if not isinstance(usage, dict):
-        return 0
-    details = usage.get("input_token_details")
-    if not isinstance(details, dict):
-        return 0
-    # 不同供应商缓存字段命名不一致，按优先级取第一个正整数值。
-    for key in ("cache_read", "cached_tokens", "cache_read_input_tokens"):
-        value = details.get(key)
-        if isinstance(value, int) and value > 0:
-            return value
-    return 0
+from app.agent.runtime.model_gate import ContextTokenCount
+from app.core.logger import CURRENT_CALL_ID
 
 
 def publish_event(event: dict[str, Any]) -> None:
@@ -32,18 +21,18 @@ def publish_event(event: dict[str, Any]) -> None:
 
 def emit_context_metrics(
     agent_name: str,
-    breakdown: dict[str, int],
+    counts: ContextTokenCount,
     *,
     call_id: str,
     parent_call_id: str | None = None,
     details: dict[str, int],
     attempt: int | None = None,
 ) -> None:
-    """只上报已定稿的请求估值，禁止观测层重新计算消息。"""
+    """只上报已定稿的网关上下文计量快照（非调用 Usage），禁止观测层重新计算消息。"""
     logger.bind(agent=agent_name, call_id=call_id, parent_call_id=parent_call_id).debug(
-        "模型输入估算 tokens={} breakdown={} subsets={}",
-        sum(breakdown.values()),
-        breakdown,
+        "网关上下文计量快照 tokens={} breakdown={} subsets={}",
+        counts.total,
+        counts.breakdown,
         details,
     )
     metadata = get_config().get("metadata", {})
@@ -54,9 +43,9 @@ def emit_context_metrics(
         "call_id": call_id,
         "parent_call_id": parent_call_id or metadata.get("lc_subagent_tool_call_id"),
         "attempt": attempt,
-        "estimated": True,
-        "context_tokens": sum(breakdown.values()),
-        "context_breakdown": breakdown,
+        "estimated": counts.estimated,
+        "context_tokens": counts.total,
+        "context_breakdown": counts.breakdown,
     }
     if details:
         # 附件文本是子项，已包含在所属消息分类中，不重复计入总量。
@@ -64,28 +53,18 @@ def emit_context_metrics(
     publish_event(payload)
 
 
-def emit_usage_metrics(
-    agent_name: str,
-    usage: dict[str, Any] | None,
-    *,
-    call_id: str,
-    parent_call_id: str | None = None,
-) -> None:
-    """原样上报供应商真实 usage；没有 usage 时不伪造实际消耗。"""
-    if usage is None:
-        # 没有真实 usage 时不发送事件，流归并层据此保持累计值为“未提供”。
+def emit_usage_refresh(agent_name: str, *, call_id: str) -> None:
+    """通知运行层某次物理模型调用已结束，由服务层向 ModelGate 刷新该 Run 的权威 Usage。"""
+    if not call_id:
+        # 没有物理调用标识就无法与网关记录关联，宁可不通知也不推送无法归属的事件。
         return
-    logger.bind(agent=agent_name, call_id=call_id, parent_call_id=parent_call_id).debug(
-        "模型实际 usage input={} output={}",
-        usage.get("input_tokens"),
-        usage.get("output_tokens"),
-    )
+    logger.bind(
+        agent=agent_name, call_id=call_id, parent_call_id=CURRENT_CALL_ID.get(),
+    ).debug("模型调用结束，触发 Run Usage 刷新")
     publish_event({
         "type": "usage",
         "agent": agent_name,
         "call_id": call_id,
-        "parent_call_id": parent_call_id,
-        "usage": dict(usage),
     })
 
 

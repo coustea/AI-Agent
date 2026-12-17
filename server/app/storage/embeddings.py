@@ -1,4 +1,7 @@
-"""可选 OpenAI 兼容向量编码与本地 NumPy 余弦相似度计算。"""
+"""可选 OpenAI 兼容向量编码与本地 NumPy 余弦相似度计算。
+
+默认未配置；启用时直连外部 /embeddings，不属于聊天 Run Usage，也不经过 ModelGate。
+"""
 
 from __future__ import annotations
 

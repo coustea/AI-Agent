@@ -209,7 +209,8 @@ export function useRunCoordinator({
               scheduleChunk({ kind: "message", data });
             },
             onUsage(data) {
-              updateAssistant((m) => ({ ...m, usage: data.cumulative_usage }));
+              // 事件载荷直接是 ModelGate 按 run_id 聚合的 RunUsage，不再保留单次调用副本。
+              updateAssistant((m) => ({ ...m, usage: data.usage }));
             },
             onContext(data) {
               patchConversationContext(convId, data);
@@ -250,7 +251,10 @@ export function useRunCoordinator({
                     total_tokens: data.total_tokens ?? null,
                     cached_tokens: data.cached_tokens ?? null,
                     model_calls: data.model_calls ?? null,
+                    pending_calls: data.pending_calls ?? null,
+                    unknown_calls: data.unknown_calls ?? null,
                     complete: data.usage_complete,
+                    usage_source: data.usage_source,
                   },
                   localOnly: false,
                   progress: undefined,

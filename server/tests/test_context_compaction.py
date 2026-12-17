@@ -33,13 +33,13 @@ from app.agent.harness.context.messages import (
     snapshot_messages,
     validate_messages,
 )
-from app.agent.harness.context.tokens import count_context_tokens
 from app.agent.runtime.contracts import ChatPrincipal, RunCheckpoint, RunOutcome
 from app.agent.runtime.stream import stream_graph
 from app.agent.runtime.backend import build_backend
 from app.core.config import settings
 from app.core.database import init_db
 from app.models import Conversation
+from tests.token_support import fake_tokenize_total, install_runtime
 
 
 class BoundModel(FakeMessagesListChatModel):
@@ -155,15 +155,8 @@ async def test_official_summary_snapshot_roundtrips_across_runs(
     backend = build_backend(principal, skills_dir=tmp_path / 'skills', shell_timeout=2, role='tutor')
     (principal.memory_dir / "AGENTS.md").write_text("学习者")
     # 固定 Prompt 与工具 Schema 约占 1.1 万 Token，预算必须明显高于它才能压缩历史。
-    cfg = replace(
-        settings,
-        skills_dir=tmp_path / "skills",
-        agent=replace(
-            settings.agent,
-            context=replace(settings.agent.context, context_window=32768),
-            llm=replace(settings.agent.llm, max_output_tokens=8192),
-        ),
-    )
+    install_runtime(context_window=32768, max_output_tokens=8192)
+    cfg = replace(settings, skills_dir=tmp_path / "skills")
     history = [HumanMessage(content="最初约束")]
     for i in range(4):
         history.extend(
@@ -214,11 +207,8 @@ async def test_compaction_budget_failure_closes_engine_progress(tmp_path: Path) 
     from app.agent.harness.middleware.summary import build_summary_middleware
     from app.agent.runtime.contracts import StreamEvent
 
-    cfg = replace(settings, agent=replace(
-        settings.agent,
-        context=replace(settings.agent.context, context_window=4096),
-        llm=replace(settings.agent.llm, max_output_tokens=256),
-    ))
+    install_runtime(context_window=4096, max_output_tokens=256)
+    cfg = replace(settings)
     principal = ChatPrincipal("u", "c", tmp_path, tmp_path / "memory")
     model = BoundModel(responses=[AIMessage(content="超出预算的摘要" * 4000)])
     history = [
@@ -268,11 +258,8 @@ async def test_compaction_commits_once_during_provider_overflow_recovery(tmp_pat
                 raise ContextOverflowError("context length exceeded")
             return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
-    cfg = replace(settings, agent=replace(
-        settings.agent,
-        context=replace(settings.agent.context, context_window=4096),
-        llm=replace(settings.agent.llm, max_output_tokens=256),
-    ))
+    install_runtime(context_window=4096, max_output_tokens=256)
+    cfg = replace(settings)
     principal = ChatPrincipal("u", "c", tmp_path, tmp_path / "memory")
     model = OverflowOnceModel(responses=[AIMessage(content="任务摘要"), AIMessage(content="任务完成")])
     history = [
@@ -414,11 +401,8 @@ async def test_http_multimodal_summary_is_restored_from_database(
     monkeypatch.setattr(tutor, "build_chat_model", build_model)
     skills = tmp_path / "skills"
     skills.mkdir()
-    cfg = replace(settings, skills_dir=skills, agent=replace(
-        settings.agent,
-        llm=replace(settings.agent.llm, max_output_tokens=8192, image_inputs=True),
-        context=replace(settings.agent.context, context_window=32768),
-    ))
+    install_runtime(context_window=32768, max_output_tokens=8192, supports_vision=True)
+    cfg = replace(settings, skills_dir=skills)
     image = BytesIO()
     Image.new("RGB", (4, 4), "white").save(image, format="PNG")
     data = image.getvalue()
@@ -513,7 +497,7 @@ def test_token_counter_ignores_inline_base64_text() -> None:
         {"type": "text", "text": "分析图片"},
         {"type": "image_url", "image_url": {"url": huge_data_url}},
     ])
-    tokens = count_context_tokens([msg])
+    tokens = fake_tokenize_total([msg])
     assert tokens < 2000
 
 
@@ -535,7 +519,7 @@ async def test_tool_history_edit_changes_request_only_and_keeps_protocol() -> No
                 status="error" if index == 0 else "success", artifact={"details": "原始附件"},
             ),
         ])
-    count_context_tokens(history)
+    fake_tokenize_total(history)
     before = dump_messages(history)
     captured: list[BaseMessage] = []
 
@@ -582,15 +566,8 @@ async def test_summary_preserves_attachment_index_without_base64_or_vision_calls
             captured_prompts.append(str(messages[-1].content))
             return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
-    cfg = replace(
-        settings,
-        skills_dir=skills,
-        agent=replace(
-            settings.agent,
-            context=replace(settings.agent.context, context_window=32768),
-            llm=replace(settings.agent.llm, max_output_tokens=8192),
-        ),
-    )
+    install_runtime(context_window=32768, max_output_tokens=8192)
+    cfg = replace(settings, skills_dir=skills)
     model = _SummarySpyModel(responses=[
         AIMessage(content="## 当前目标\n求解函数极值。\n## 文件附件\n已知分析：待补充。"),
         AIMessage(content="最终回复"),

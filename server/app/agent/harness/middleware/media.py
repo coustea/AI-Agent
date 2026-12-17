@@ -18,12 +18,12 @@ from langgraph.types import Command
 
 from app.agent.harness.context.images import (
     CONTENT_REFERENCE,
+    DEEPAGENTS_BLOB_KEY,
     attachment_reference_block,
     blob_image_block,
     persist_image_blob,
 )
 from app.agent.harness.context.messages import extract_command_messages
-from app.agent.harness.context.tokens import replace_message
 from app.storage.workspace import safe_join, write_atomic
 
 
@@ -35,6 +35,17 @@ async def store_tool_media[MessageT: BaseMessage](
     if isinstance(content, list):
         storage = FilesystemBackend(root_dir=workspace_dir)
         blocks: list[str | dict[str, Any]] = []
+
+        def image_refs(meta: dict[str, Any], digest: str, stored: str) -> list[dict[str, Any]]:
+            """生成 Blob 图片块与配套的工作区文本引用。"""
+            return [
+                blob_image_block(meta, digest),
+                attachment_reference_block(
+                    {**meta, "content_state": CONTENT_REFERENCE},
+                    text=f"图片：{meta['filename']}；原件：/{stored}。",
+                ),
+            ]
+
         for block in content:
             if not isinstance(block, dict):
                 blocks.append(block)
@@ -57,7 +68,7 @@ async def store_tool_media[MessageT: BaseMessage](
 
             encoded = block.get("base64")
             ref = block.get("extras") if isinstance(block.get("extras"), dict) else {}
-            if kind == "image" and (block.get("deepagents_blob") or ref.get("stored")):
+            if kind == "image" and (block.get(DEEPAGENTS_BLOB_KEY) or ref.get("stored")):
                 blocks.append(block)
                 continue
             if encoded is None and not source.startswith("data:"):
@@ -69,7 +80,7 @@ async def store_tool_media[MessageT: BaseMessage](
                         "extras": {"stored": source, "filename": Path(source).name or source, "kind": "image", "mime": str(block.get("mime_type") or "image/png"), "content_state": CONTENT_REFERENCE},
                     })
                     continue
-                if encoded is None and source and kind == "image" and not source.startswith(("http://", "https://")):
+                if source and kind == "image":
                     local_path = safe_join(workspace_dir, source.lstrip("/"))
                     if local_path.is_file():
                         raw_bytes = await asyncio.to_thread(local_path.read_bytes)
@@ -78,15 +89,10 @@ async def store_tool_media[MessageT: BaseMessage](
                         if digest is not None:
                             stored = source.lstrip("/")
                             meta = {"stored": stored, "filename": Path(stored).name, "kind": "image", "mime": mime}
-                            blocks.append(blob_image_block(meta, digest))
-                            blocks.append(attachment_reference_block(
-                                {**meta, "content_state": CONTENT_REFERENCE},
-                                text=f"图片：{meta['filename']}；原件：/{stored}。",
-                            ))
+                            blocks.extend(image_refs(meta, digest, stored))
                             continue
                 if not source:
-                    blocks.append(block)
-                    continue
+                    raise ToolException("工具媒体块缺少地址与内联数据")
             mime = str(block.get("mime_type") or "application/octet-stream").split(";", 1)[0].strip()
             mime = mime or "application/octet-stream"
             if source.startswith("data:"):
@@ -114,11 +120,12 @@ async def store_tool_media[MessageT: BaseMessage](
             if kind == "image":
                 digest = await persist_image_blob(storage, raw_bytes, mime) if encoded is not None else None
                 if digest is not None:
-                    blocks.append(blob_image_block(meta, digest))
-                blocks.append(attachment_reference_block(
-                    {**meta, "content_state": CONTENT_REFERENCE},
-                    text=f"图片：{meta['filename']}；原件：/{stored}。",
-                ))
+                    blocks.extend(image_refs(meta, digest, stored))
+                else:
+                    blocks.append(attachment_reference_block(
+                        {**meta, "content_state": CONTENT_REFERENCE},
+                        text=f"图片：{meta['filename']}；原件：/{stored}。",
+                    ))
             else:
                 blocks.append({
                     "type": "text",
@@ -132,7 +139,7 @@ async def store_tool_media[MessageT: BaseMessage](
     if (isinstance(message, ToolMessage) and isinstance(message.artifact, dict)
             and "structured_content" in message.artifact):
         updates["artifact"] = None
-    return replace_message(message, **updates) if updates else message
+    return message.model_copy(update=updates) if updates else message
 
 
 class ToolMediaMiddleware(AgentMiddleware):

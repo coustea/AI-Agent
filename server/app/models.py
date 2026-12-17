@@ -138,7 +138,7 @@ class Conversation(SQLModel, table=True):
 
 
 class Message(SQLModel, table=True):
-    """可见问答消息；内容块只保存文字和附件引用。"""
+    """可见问答消息；内容块只保存文字和附件引用，Usage 不落库。"""
 
     __tablename__ = "messages"
     __table_args__ = (Index("idx_messages_conversation", "conversation_id", "id"),)
@@ -159,7 +159,6 @@ class Message(SQLModel, table=True):
     status: str = Field(
         default="completed", sa_column=Column(String(16), nullable=False, default="completed")
     )
-    tokens: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
     created_at: datetime = Field(
         default_factory=utcnow,
         sa_column=Column(UtcDateTime(), nullable=False),
@@ -167,7 +166,7 @@ class Message(SQLModel, table=True):
 
 
 class AgentRun(SQLModel, table=True):
-    """独立于连接的 Agent 轮次；active_key 保证每个会话最多一个活动任务。"""
+    """独立于连接的 Agent 轮次；Usage 由 ModelGate 唯一持有，本地只记录运行指标。"""
 
     __tablename__ = "agent_runs"
     id: str = Field(
@@ -203,12 +202,13 @@ class AgentRun(SQLModel, table=True):
         sa_column=Column(Boolean, nullable=False, default=False),
     )
     error: str = Field(default="", sa_column=Column(Text, nullable=False))
-    usage: dict[str, Any] | None = Field(default=None, sa_column=Column(JSON, nullable=True))
     timeline: list[dict[str, Any]] = Field(
         default_factory=list, sa_column=Column(JSON, nullable=False),
     )
     elapsed_ms: int = Field(default=0, sa_column=Column(Integer, nullable=False))
     thinking_ms: int = Field(default=0, sa_column=Column(Integer, nullable=False))
+    # 独立运行指标：本轮实际并发工具峰值，不属于 Usage 聚合。
+    peak_concurrency: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
     created_at: datetime = Field(default_factory=utcnow, sa_column=Column(UtcDateTime(), nullable=False))
     finished_at: datetime | None = Field(default=None, sa_column=Column(UtcDateTime()))
 

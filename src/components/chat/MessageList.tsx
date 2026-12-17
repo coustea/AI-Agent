@@ -230,8 +230,12 @@ const MessageRow = memo(function MessageRow({
     canRetry && !showErrorActions && (Boolean(copyText) || isIncomplete);
 
   const usageTooltipParts = [
-    "供应商已返回的累计消耗，包含主代理、子代理和摘要；缺失 usage 的调用未计入",
+    "ModelGate 返回的本任务累计消耗，包含主代理、子代理、摘要和视觉调用",
   ];
+  const source = msg.usage?.usage_source;
+  if (source === "mixed") usageTooltipParts.push("累计用量包含供应商实测与网关估算");
+  if (source === "estimated") usageTooltipParts.push("累计用量来自网关估算");
+  if (source === "provider") usageTooltipParts.push("累计用量来自供应商实测");
   const cachedTokens = msg.usage?.cached_tokens ?? 0;
   const modelCalls = msg.usage?.model_calls ?? 0;
   if (cachedTokens > 0) {
@@ -240,6 +244,10 @@ const MessageRow = memo(function MessageRow({
   if (modelCalls > 1) {
     usageTooltipParts.push(`共 ${modelCalls} 次模型调用`);
   }
+  const pendingCalls = msg.usage?.pending_calls ?? 0;
+  const unknownCalls = msg.usage?.unknown_calls ?? 0;
+  if (pendingCalls > 0) usageTooltipParts.push(`进行中调用 ${pendingCalls} 次`);
+  if (unknownCalls > 0) usageTooltipParts.push(`未取得用量调用 ${unknownCalls} 次`);
 
   return (
     <article

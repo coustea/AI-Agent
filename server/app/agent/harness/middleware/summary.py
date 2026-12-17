@@ -1,4 +1,4 @@
-"""官方滚动摘要装配；保留当前轮用户问题，固定关闭思考。"""
+"""官方滚动摘要装配；保留当前轮用户问题，固定关闭思考，Token 估算统一走 ModelGate。"""
 
 from __future__ import annotations
 
@@ -36,13 +36,7 @@ from app.agent.harness.context.messages import (
     redact_data_url,
     shrink_document_excerpts,
 )
-from app.agent.harness.context.tokens import (
-    count_context_tokens,
-    estimate_context,
-    estimate_text_tokens,
-    reconcile_message,
-)
-from app.agent.harness.metrics import emit_context_metrics, emit_usage_metrics, publish_event
+from app.agent.harness.metrics import emit_context_metrics, emit_usage_refresh, publish_event
 from app.agent.prompts.loader import load_prompt
 from app.agent.runtime.model import (
     MODEL_RETRY_OBSERVER,
@@ -50,6 +44,7 @@ from app.agent.runtime.model import (
     configure_model_thinking,
     validate_model_response,
 )
+from app.agent.runtime.model_gate import ModelGateError, ModelRuntime, get_default_model_runtime
 from app.core.config import AppSettings
 from app.core.logger import error_reason, log_exception
 
@@ -60,45 +55,110 @@ _SUMMARY_KEEP_FACTOR = 0.5
 
 def _has_unsummarized_earlier_history(messages: Sequence[BaseMessage], current_user: int) -> bool:
     """判断当前轮用户提问之前是否仍有尚未被折叠为单条摘要的更早对话历史。"""
-    # 当前提问位于 1 且唯一前序消息就是摘要时，历史已压缩完毕，可允许压缩本轮工具链。
     return current_user > 1 or (
         current_user == 1 and messages[0].additional_kwargs.get("lc_source") != "summarization"
     )
 
 
-class BudgetedSummary(SummarizationMiddleware):
-    """使用 Harness 配置的硬上限执行官方压缩，任何轮次均保护当前轮用户完整图文顺序。"""
+def _unused_sync_counter(*_args: Any, **_kwargs: Any) -> int:
+    """保留框架构造签名；任何同步 Token 计数调用都明确失败，必须走异步 ModelGate 运行时。"""
+    raise ModelGateError("同步 Token 计数已移除，请使用 ModelRuntime 异步估算")
 
-    def __init__(self, *, budget: int, agent_name: str = "tutor", **kwargs: Any) -> None:
-        """保存 Harness 输入预算，避免依赖外部模型 profile。"""
+
+class BudgetedSummary(SummarizationMiddleware):
+    """使用 ModelGate 规格推导的输入预算执行官方压缩，任何轮次均保护当前轮用户完整图文顺序。"""
+
+    def __init__(
+        self,
+        *,
+        budget: int,
+        runtime: ModelRuntime,
+        agent_name: str = "tutor",
+        **kwargs: Any,
+    ) -> None:
+        """保存 Harness 输入预算与 ModelGate 运行时。"""
+        kwargs.setdefault("token_counter", _unused_sync_counter)
         super().__init__(**kwargs)
         self.budget = budget
+        self.runtime = runtime
         self.agent_name = agent_name
 
     def _get_effective_messages(self, request: ModelRequest) -> list[BaseMessage]:
-        """恢复官方摘要投影并使框架修改过的消息成本失效。"""
+        """恢复官方摘要投影。"""
         return effective_messages(request.messages, request.state.get(SUMMARIZATION_EVENT_KEY))
 
-    def _determine_cutoff_index(self, messages: list[BaseMessage]) -> int:
-        """存在更早未摘要历史时优先在当前用户提问前截断，否则允许对本轮旧工具链分段压缩。"""
-        cutoff = super()._determine_cutoff_index(messages)
-        current_user = find_last_user_index(messages)
-        # 官方可能给出晚于当前提问的分界；有更早历史时强制截断点前移到当前提问之前。
-        if _has_unsummarized_earlier_history(messages, current_user) and cutoff > current_user:
-            return current_user
-        return cutoff
+    async def _count_request(
+        self,
+        request: ModelRequest,
+        messages: list[BaseMessage] | None = None,
+    ) -> int:
+        """通过 ModelGate 批量估算消息、系统提示词与工具定义的总输入 Token。"""
+        counts = await self.runtime.tokenize_context(
+            request.messages if messages is None else messages,
+            system_message=request.system_message,
+            tools=request.tools,
+        )
+        return counts.total
+
+    async def _count_messages(self, messages: list[BaseMessage]) -> tuple[int, tuple[int, ...]]:
+        """只统计消息序列并返回逐条消息 Token，供摘要分界计算。"""
+        return await self.runtime.tokenize_messages(messages)
+
+    def _base_cutoff_with_counts(
+        self,
+        messages: list[BaseMessage],
+        message_tokens: Sequence[int],
+    ) -> int:
+        """按 keep 策略和已有逐条 Token 计算分界，避免同步 Token 回调。"""
+        if not messages:
+            return 0
+        kind, value = self._lc_helper.keep
+        if kind == "tokens":
+            target = int(value)
+        elif kind == "fraction":
+            target = int(self.budget * float(value))
+        elif kind == "messages":
+            keep_count = int(value)
+            if len(messages) <= keep_count:
+                return 0
+            return self._lc_helper._find_safe_cutoff_point(
+                messages, len(messages) - keep_count,
+            )
+        else:
+            return 0
+        if target <= 0:
+            target = 1
+        prefix = [0]
+        for tokens in message_tokens:
+            prefix.append(prefix[-1] + tokens)
+        if prefix[-1] <= target:
+            return 0
+        left, right = 0, len(messages)
+        candidate = len(messages)
+        while left < right:
+            mid = (left + right) // 2
+            suffix = prefix[-1] - prefix[mid]
+            if suffix <= target:
+                candidate = mid
+                right = mid
+            else:
+                left = mid + 1
+        if candidate == len(messages):
+            candidate = left
+        if candidate >= len(messages):
+            if len(messages) == 1:
+                return 0
+            candidate = len(messages) - 1
+        return self._lc_helper._find_safe_cutoff_point(messages, candidate)
 
     def _partition_messages(
-        self, messages: list[BaseMessage], cutoff_index: int,
+        self,
+        messages: list[BaseMessage],
+        cutoff_index: int,
     ) -> tuple[list[BaseMessage], list[BaseMessage]]:
-        """在摘要分界处校正保留消息的估值，让后续溢出判断使用实际发送的正文。"""
+        """在摘要分界处切分消息，并对保留消息清理已绑定的推理字段。"""
         covered, kept = super()._partition_messages(messages, cutoff_index)
-        # 官方会对保留消息做 bound reasoning 清理，清理后需同步校正 token 缓存。
-        return covered, [reconcile_message(_drop_bound_reasoning(msg), msg) for msg in kept]
-
-    def _input_budget(self, request: ModelRequest) -> int:
-        """返回配置中的输入预算，兼容没有模型 profile 的本地供应商。"""
-        return self.budget
+        return covered, [_drop_bound_reasoning(msg) for msg in kept]
 
     def _resolve_state_cutoff(
         self,
@@ -110,7 +170,6 @@ class BudgetedSummary(SummarizationMiddleware):
     ) -> int:
         """将有效消息序列的分界索引精确映射回原始图状态索引。"""
         if cutoff_index < len(effective) and effective[cutoff_index].id:
-            # 优先按消息稳定 ID 在原始状态中定位分界，摘要投影增删消息后仍能精确映射。
             target_id = effective[cutoff_index].id
             matched = next(
                 (idx for idx, msg in enumerate(state_messages) if msg.id == target_id),
@@ -120,10 +179,29 @@ class BudgetedSummary(SummarizationMiddleware):
                 return matched
         if previous_event is None:
             return cutoff_index
-        # 无 ID 时按官方公式偏移：旧事件前缀（摘要 + 可选的受保护用户消息）不参与有效序列。
         prefix_count = 2 if previous_event.get("preserved_user_id") else 1
         prior_cutoff = _resolve_cutoff_index(state_messages, previous_event)
         return max(0, prior_cutoff + cutoff_index - prefix_count)
+
+    async def _over_budget_async(self, request: ModelRequest, total_tokens: int | None = None) -> bool:
+        """基于 ModelGate 估算判断请求是否超出输入预算。"""
+        count = total_tokens if total_tokens is not None else await self._count_request(request)
+        return count > self.budget
+
+    async def _check_reduction_async(
+        self,
+        original: ModelRequest,
+        reduced: ModelRequest,
+        error: Exception | None,
+    ) -> None:
+        """确认降级确实释放了上下文，且仍不超过硬预算。"""
+        reduced_count = await self._count_request(reduced)
+        if error is not None and reduced_count >= await self._count_request(original):
+            self._raise_recovery_exhausted(error)
+        if reduced_count > self.budget:
+            raise ContextOverflowError(
+                "Context remains above the input budget after compaction; reduce input, tools, or configured output tokens."
+            )
 
     async def _acall_with_budget(
         self,
@@ -136,80 +214,75 @@ class BudgetedSummary(SummarizationMiddleware):
         """超预算时依次卸载尾部工具结果、缩减本轮文档片段，仍超限时明确抛出溢出错误。"""
         original = rejected if rejected is not None else request
         replacements: list[BaseMessage] = []
-        if error is not None or self._over_budget(request):
-            # 第一层降级：卸载早期大工具结果（保留最近 1 条），比缩减用户文档正文代价更小。
+        if error is not None or await self._over_budget_async(request):
+            # keep=("tokens", 1)：非空工具回执按 ModelGate 口径至少 1 Token，等价于全部卸载尾部工具结果。
             messages, tail_replacements = await _aclip_overflow_tail(
                 request.messages,
                 self._backend,
                 keep=("tokens", 1),
                 max_input_tokens=self._get_profile_limits(),
-                token_counter=self.token_counter,
+                token_counter=lambda _messages: 1,
                 large_tool_results_prefix=self._large_tool_results_prefix,
             )
             if tail_replacements:
-                # 官方卸载函数替换了消息对象，需要按 ID 校正估值缓存。
-                by_id = {msg.id: msg for msg in request.messages if msg.id}
-                messages = [reconcile_message(msg, by_id.get(msg.id)) for msg in messages]
-                tail_replacements = [
-                    reconcile_message(msg, by_id.get(msg.id)) for msg in tail_replacements
-                ]
                 replacements.extend(tail_replacements)
                 request = request.override(messages=messages)
-            if self._over_budget(request) or (error is not None and not tail_replacements):
-                # 第二层降级：仍超预算时把文档摘录片段收敛为全文引用；同时保留用户原始文字与图片顺序。
+            if await self._over_budget_async(request) or (error is not None and not tail_replacements):
                 shrunk, doc_replacements = shrink_document_excerpts(request.messages)
                 if doc_replacements:
                     replacements.extend(doc_replacements)
                     request = request.override(messages=shrunk)
-            # 确认确实释放了上下文，否则直接抛出溢出错误，避免无限递归重试。
-            self._check_reduction(original, request, error)
+            await self._check_reduction_async(original, request, error)
         try:
             return await handler(request), replacements
         except Exception as exc:
             if not _is_context_overflow(exc):
                 raise
-            # 上游仍报上下文溢出：若尚未做过任何降级，允许再执行一轮完整降级；否则耗尽恢复手段。
             if error is not None or replacements:
                 self._raise_recovery_exhausted(exc)
             return await self._acall_with_budget(request, handler, error=exc)
 
-    def _select_summary_partition(
+    async def _select_summary_partition(
         self,
         truncated_messages: list[BaseMessage],
+        message_tokens: Sequence[int],
         request: ModelRequest,
         overflow_error: Exception | None,
     ) -> tuple[int, BaseMessage | None, list[BaseMessage], list[BaseMessage], list[BaseMessage]]:
         """计算摘要分界点并切分待归档、待摘要与受保护保留消息，始终保护当前轮用户提问。"""
         current_user = find_last_user_index(truncated_messages)
-        cutoff_index = self._determine_cutoff_index(truncated_messages)
-        # 若更早历史已切完但当前轮自身仍超硬预算，进一步允许压缩当前轮内更早的工具配对。
+        base_cutoff = self._base_cutoff_with_counts(truncated_messages, message_tokens)
+        cutoff_index = base_cutoff
+        if (
+            _has_unsummarized_earlier_history(truncated_messages, current_user)
+            and cutoff_index > current_user
+        ):
+            cutoff_index = current_user
         if (
             current_user >= 0
             and cutoff_index == current_user
             and (
                 overflow_error is not None
-                or self._count_tokens(
-                    truncated_messages[current_user:], request.system_message, request.tools,
-                )
-                >= self.budget
+                or await self._count_request(
+                    request.override(messages=truncated_messages[current_user:]),
+                ) >= self.budget
             )
         ):
-            cutoff_index = super()._determine_cutoff_index(truncated_messages)
+            cutoff_index = base_cutoff
 
         if current_user >= 0 and cutoff_index > current_user:
-            # 分界点落在当前提问之后：把当前提问单独保护，只压缩其前后的历史与本轮旧工具步骤。
-            cutoff_index = self._lc_helper._find_safe_cutoff_point(truncated_messages, cutoff_index)
+            cutoff_index = self._lc_helper._find_safe_cutoff_point(
+                truncated_messages, cutoff_index,
+            )
             prefix_before_user = truncated_messages[:current_user]
             older_turn_steps = truncated_messages[current_user + 1 : cutoff_index]
             if older_turn_steps or _has_unsummarized_earlier_history(truncated_messages, current_user):
                 preserved_user = truncated_messages[current_user]
                 to_offload = [*prefix_before_user, *older_turn_steps]
-                # 摘要正文会附带当前提问作为上下文，但受保护消息不进摘要、只保留在有效序列中。
                 to_summarize = [*prefix_before_user, preserved_user, *older_turn_steps]
                 _, preserved_messages = self._partition_messages(truncated_messages, cutoff_index)
                 return cutoff_index, preserved_user, to_offload, to_summarize, preserved_messages
         elif cutoff_index > 0:
-            # 分界点在当前提问之前：按官方分段，截断点前的消息进摘要，之后原样保留。
             to_offload, preserved_messages = self._partition_messages(truncated_messages, cutoff_index)
             return cutoff_index, None, to_offload, to_offload, preserved_messages
 
@@ -222,16 +295,19 @@ class BudgetedSummary(SummarizationMiddleware):
     ) -> ModelResponse | ExtendedModelResponse:
         """执行带预算摘要：即使首轮长工具链压缩，也完整保留当前提问图文顺序与工具配对。"""
         effective = self._get_effective_messages(request)
-        total_tokens = self._count_tokens(effective, request.system_message, request.tools)
-        # 官方先截断超长工具参数；截断后真实 token 减少，需重新计数用于后续阈值判断。
+        counts = await self.runtime.tokenize_context(
+            effective, system_message=request.system_message, tools=request.tools,
+        )
+        total_tokens = counts.total
+        message_tokens = counts.message_tokens
         truncated_messages, truncate_modified = self._truncate_args(effective, total_tokens)
         if truncate_modified:
-            total_tokens = self._count_tokens(truncated_messages, request.system_message, request.tools)
-        # 达到摘要触发比例或超过硬预算时触发摘要，否则直接请求并在溢出异常时再降级。
-        should_summarize = (
-            self._should_summarize(truncated_messages, total_tokens)
-            or self._over_budget(request, total_tokens)
-        )
+            counts = await self.runtime.tokenize_context(
+                truncated_messages, system_message=request.system_message, tools=request.tools,
+            )
+            total_tokens = counts.total
+            message_tokens = counts.message_tokens
+        should_summarize = self._should_summarize(truncated_messages, total_tokens) or total_tokens > self.budget
 
         overflow_error: Exception | None = None
         if not should_summarize:
@@ -240,14 +316,14 @@ class BudgetedSummary(SummarizationMiddleware):
             except Exception as exc:
                 if not _is_context_overflow(exc):
                     raise
-                # 上游判定超窗：记录原因后继续走摘要与降级路径。
                 overflow_error = exc
 
         cutoff_index, preserved_user, to_offload, to_summarize, preserved_messages = (
-            self._select_summary_partition(truncated_messages, request, overflow_error)
+            await self._select_summary_partition(
+                truncated_messages, message_tokens, request, overflow_error,
+            )
         )
         if not to_summarize:
-            # 没有可摘要内容（例如仅超预算但未到分界点），直接降级路径。
             response, replacements = await self._acall_with_budget(
                 request.override(messages=truncated_messages), handler, error=overflow_error,
             )
@@ -306,10 +382,7 @@ class BudgetedSummary(SummarizationMiddleware):
                 *preserved_messages,
             ]
             modified_request = request.override(messages=modified_messages)
-            modified_tokens = self._count_tokens(
-                modified_messages, request.system_message, request.tools,
-            )
-            # 摘要已显著缩减且回到预算内时先直接请求，不无条件丢弃当前轮文档正文；若仍溢出再由异常分支降级。
+            modified_tokens = await self._count_request(modified_request)
             retry_error = (
                 None
                 if modified_tokens < total_tokens and modified_tokens <= self.budget
@@ -322,11 +395,10 @@ class BudgetedSummary(SummarizationMiddleware):
                 """保存预算校验后的快照，仅首次交接时提交摘要终态，再继续主模型。"""
                 publish_event({"type": "context_checkpoint", "messages": ready_request.messages})
                 if progress["state"] == "running":
+                    after_tokens = await self._count_request(ready_request)
                     progress.update(
                         state="completed", summary=summary,
-                        after_tokens=self._count_tokens(
-                            ready_request.messages, ready_request.system_message, ready_request.tools,
-                        ),
+                        after_tokens=after_tokens,
                         elapsed_ms=int((time.monotonic() - started) * 1000),
                     )
                     publish_event(dict(progress))
@@ -343,7 +415,6 @@ class BudgetedSummary(SummarizationMiddleware):
                 SUMMARIZATION_SESSION_ID_KEY: session_id,
             }
             if new_state_tail:
-                # 降级路径产生的消息替换也要写回图状态，保证下一轮不会再次读取超大工具结果。
                 update["messages"] = list(new_state_tail)
             return ExtendedModelResponse(model_response=response, command=Command(update=update))
         except asyncio.CancelledError:
@@ -365,19 +436,16 @@ def _render_messages_for_summary(messages: Sequence[BaseMessage]) -> str:
     for message in messages:
         role = message.type.upper()
         parts: list[str] = []
-        # 图片与文档片段先转成稳定引用并脱敏 Base64，摘要模型只看到文本与路径。
         text = redact_data_url(extract_message_text(reference_images(message.content))).strip()
         if text:
             parts.append(text)
         if isinstance(message, AIMessage) and message.tool_calls:
-            # 工具调用参数保留结构但截短并脱敏，帮助摘要理解历史动作而不泄露密钥。
             calls = ", ".join(
                 f"{call.get('name', '?')}({compact_tool_args(call['args'], text_limit=300)})"
                 for call in message.tool_calls
             )
             parts.append(f"[工具调用] {calls}")
         if isinstance(message, ToolMessage):
-            # 工具结果正文已被压缩或替换为引用，这里仅标注工具名与调用 ID 维持配对语义。
             tool_name = message.name or "tool"
             parts.append(f"[工具结果 name={tool_name} id={message.tool_call_id}]")
         body = "\n".join(part for part in parts if part) or "（空消息）"
@@ -385,30 +453,26 @@ def _render_messages_for_summary(messages: Sequence[BaseMessage]) -> str:
     return "\n\n".join(lines)
 
 
-def _fit_summary_text(text: str, max_tokens: int) -> str:
-    """将过长的待摘要正文裁剪至目标预算内，保留开头背景与末尾最新进展。"""
-    if max_tokens <= 0 or estimate_text_tokens(text) <= max_tokens:
+async def _fit_summary_text(runtime: ModelRuntime, text: str, max_tokens: int) -> str:
+    """通过 ModelGate 估算裁剪过长摘要输入，保留开头背景与末尾最新进展。"""
+    if await runtime.tokenize_text(text) <= max_tokens:
         return text
     marker = "\n\n[...中间内容因超出摘要输入预算已省略...]\n\n"
-    marker_tokens = estimate_text_tokens(marker)
-    available_tokens = max(64, max_tokens - marker_tokens)
-    current = text
-    # 迭代按当前估算比例收缩保留字符数，最多 4 轮；保留 40% 开头背景与 60% 末尾进展。
-    for _ in range(4):
-        current_tokens = estimate_text_tokens(current)
-        if current_tokens <= available_tokens:
-            return current
-        keep_chars = max(128, int(len(current) * (available_tokens / current_tokens) * 0.92))
-        head_chars = int(keep_chars * 0.4)
-        tail_chars = max(64, keep_chars - head_chars)
-        candidate = f"{current[:head_chars].rstrip()}{marker}{current[-tail_chars:].lstrip()}"
-        if estimate_text_tokens(candidate) <= max_tokens:
-            return candidate
-        current = candidate
-    # 估算仍超限时的硬截断兜底，始终基于原文取首尾，避免多轮省略标记叠加。
-    hard_chars = max(128, int(max_tokens * 0.6))
-    half = hard_chars // 2
-    return f"{text[:half].rstrip()}{marker}{text[-half:].lstrip()}"
+    if await runtime.tokenize_text(marker) > max_tokens:
+        raise ContextOverflowError("摘要预算不足以保留截断标记")
+    # 每个候选都由网关计量，保存最后一个合格候选。
+    best = marker
+    left, right = 1, len(text) - 1
+    while left <= right:
+        length = (left + right) // 2
+        head = length * 2 // 5
+        candidate = text[:head] + marker + text[-(length - head):]
+        if await runtime.tokenize_text(candidate) <= max_tokens:
+            best = candidate
+            left = length + 1
+        else:
+            right = length - 1
+    return best
 
 
 def build_summary_middleware(
@@ -417,59 +481,61 @@ def build_summary_middleware(
     name: str,
     backend: CompositeBackend,
     cfg: AppSettings,
+    runtime: ModelRuntime | None = None,
 ) -> AgentMiddleware:
-    """按配置装配官方摘要的输入预算，并固定关闭摘要思考。"""
-    budget = cfg.agent.input_budget
-    # 摘要请求固定关闭思考：既减少额外 token，也避免推理字段污染摘要正文。
+    """按 ModelGate 模型规格装配摘要中间件，并固定关闭摘要思考。"""
+    active_runtime = runtime or get_default_model_runtime()
+    budget = active_runtime.input_budget
     summary_model = configure_model_thinking(
         model,
         enable_thinking=False,
     )
     summary_prompt = load_prompt("middleware/summary", variables=("messages",)).body
     summary_agent = f"{name}_summary"
-    image_inputs = (getattr(model, "profile", None) or {}).get("image_inputs") is not False
-
-    def token_counter(messages: Any, system_message: Any = None, tools: Any = None) -> int:
-        """使用统一 Harness 能力感知估值口径计数。"""
-        return count_context_tokens(
-            messages, system_message=system_message, tools=tools or (), image_inputs=image_inputs,
-        )
-    # 触发阈值按输入预算比例换算为 token 数，至少为 1。
     trigger = (
         "tokens",
         max(1, int(budget * cfg.agent.context.summary_trigger_ratio)),
     )
 
-    # 预留提示词模板与安全余量，剩余额度才是可渲染历史正文的上限。
-    summary_prompt_overhead = estimate_text_tokens(summary_prompt.format(messages=""))
-    summary_input_budget = max(512, budget - summary_prompt_overhead - 256)
-
     async def summarize_messages(messages: Sequence[BaseMessage]) -> str:
         """约束摘要输入并以非流式调用生成摘要，传输重试由共享模型客户端负责。"""
-        rendered = _fit_summary_text(_render_messages_for_summary(messages), summary_input_budget)
+        summary_prompt_overhead = await active_runtime.tokenize_text(
+            summary_prompt.format(messages="")
+        )
+        summary_input_budget = max(512, budget - summary_prompt_overhead - 256)
+        rendered = await _fit_summary_text(
+            active_runtime,
+            _render_messages_for_summary(messages),
+            summary_input_budget,
+        )
         prompt = HumanMessage(content=summary_prompt.format(messages=rendered))
         run_id = uuid4()
         call_id = str(run_id)
+        counts = await active_runtime.tokenize_context([prompt])
+        if counts.total > budget:
+            raise ContextOverflowError("完整摘要请求超过模型输入预算")
         details: dict[str, int] = {}
-        breakdown = estimate_context([prompt], details=details)
-        emit_context_metrics(summary_agent, breakdown, call_id=call_id, details=details)
+        if counts.media_tokens:
+            details["media_tokens"] = counts.media_tokens
+        emit_context_metrics(summary_agent, counts, call_id=call_id, details=details)
         try:
             response = await summary_model.ainvoke(
                 [prompt], config={"run_id": run_id, "tags": ["nostream"]}, stream=False,
             )
             if isinstance(response, AIMessage):
-                # 先上报真实 usage，再校验响应完整性；即使校验失败也不丢失已产生的消耗记录。
-                emit_usage_metrics(summary_agent, response.usage_metadata, call_id=call_id)
+                emit_usage_refresh(
+                    summary_agent,
+                    call_id=str(response.response_metadata.get("call_id") or call_id),
+                )
                 validate_model_response(response)
             text = extract_message_text(response.content).strip()
             if not text:
                 raise ModelProtocolError("摘要模型未返回有效摘要")
         except Exception as exc:
-            # 失败时同样尝试上报异常附带的 usage，并记录可诊断日志后抛出。
-            emit_usage_metrics(
+            # 失败同样对应一次物理调用，按实际 call_id 通知运行层刷新 Run Usage。
+            emit_usage_refresh(
                 summary_agent,
-                getattr(exc, "usage_metadata", None),
-                call_id=call_id,
+                call_id=str(getattr(exc, "call_id", None) or call_id),
             )
             log_exception(
                 exc, "摘要请求失败；原因：{}", error_reason(exc),
@@ -487,36 +553,29 @@ def build_summary_middleware(
         handler: Callable[[ModelRequest], Awaitable[ModelResponse | ExtendedModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
         """按请求计算保留量，隔离并发摘要。"""
-        # 系统提示词与工具定义是固定开销，从总预算中扣除后才能得到可用历史额度。
-        fixed_tokens = count_context_tokens(
+        fixed_tokens = await active_runtime.tokenize_context(
             [],
             system_message=request.system_message,
             tools=request.tools,
-            image_inputs=image_inputs,
         )
-        available_history = budget - fixed_tokens
+        available_history = budget - fixed_tokens.total
         if available_history <= 0:
-            # 固定开销本身已超预算，摘要历史无济于事，直接明确报溢出。
             raise ContextOverflowError(
                 "System Prompt 与工具定义已超过 Agent 输入预算，无法通过历史摘要解决"
             )
-
-        # 摘要后保留的近期原文自动按触发阈值的一半推导，兼顾上下文完整度与防频繁摘要抖动。
         keep_ratio = cfg.agent.context.summary_trigger_ratio * _SUMMARY_KEEP_FACTOR
         keep_tokens = max(1, int(available_history * keep_ratio))
-        # 每次请求创建独立的摘要中间件实例，避免并发请求共享可变状态。
         middleware = BudgetedSummary(
             model=summary_model,
             backend=backend,
             budget=budget,
+            runtime=active_runtime,
             agent_name=name,
             trigger=trigger,
             keep=("tokens", keep_tokens),
-            token_counter=token_counter,
             trim_tokens_to_summarize=None,
             summarizer=summarize_messages,
         )
-
         return await middleware.awrap_model_call(request, handler)
 
     return summarize
