@@ -1,11 +1,25 @@
+// VisualBlockFrame.tsx 提供 HTML / Mermaid / SVG 共用的静谧编辑风卡片外壳与源码高亮视图。
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
-import { Code2, Download, Eye, Maximize2 } from "lucide-react";
+import { createCodePlugin } from "@streamdown/code";
+import { Code2, Download, Eye, Maximize2, PanelRightOpen } from "lucide-react";
 import type { HighlightResult } from "streamdown";
 
 import { CopyButton } from "@/components/chat/CopyButton";
-import { useDocumentDarkMode } from "@/hooks/useTheme";
-import { CODE_HIGHLIGHT_THEMES, sharedCodePlugin } from "@/lib/codeHighlighter";
+import { Button } from "@/components/ui/button";
+import { Separator } from "@/components/ui/separator";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useTheme } from "@/hooks/useTheme";
 import { cn } from "@/lib/utils";
+
+/** 全局共享 Shiki 双主题配置与高亮实例，供 Streamdown 代码块与图解源码视图共用。 */
+export const CODE_HIGHLIGHT_THEMES: ["github-light", "github-dark"] = [
+  "github-light",
+  "github-dark",
+];
+
+export const sharedCodePlugin = createCodePlugin({
+  themes: CODE_HIGHLIGHT_THEMES,
+});
 
 export type VisualBlockMode = "preview" | "code";
 type VisualHighlightLanguage = "html" | "mermaid" | "xml";
@@ -24,7 +38,7 @@ export function HighlightedCodeView({
   isIncomplete = false,
   className,
 }: HighlightedCodeViewProps) {
-  const isDark = useDocumentDarkMode();
+  const { isDark } = useTheme();
   const [result, setResult] = useState<HighlightResult | null>(() =>
     sharedCodePlugin.highlight({
       code,
@@ -48,26 +62,22 @@ export function HighlightedCodeView({
     };
   }, [code, language, isIncomplete]);
 
+  const baseClass = cn(
+    "m-0 max-h-[28rem] overflow-auto bg-card p-4 font-mono text-[12.5px] leading-[1.68] thin-scrollbar",
+    result ? "text-foreground" : "text-foreground/90",
+    className,
+  );
+
   if (!result) {
     return (
-      <pre
-        className={cn(
-          "m-0 max-h-[28rem] overflow-auto bg-card p-3.5 font-mono text-[12.5px] leading-[1.65] text-foreground/90 thin-scrollbar",
-          className,
-        )}
-      >
+      <pre className={baseClass}>
         <code>{code}</code>
       </pre>
     );
   }
 
   return (
-    <pre
-      className={cn(
-        "m-0 max-h-[28rem] overflow-auto bg-card p-3.5 font-mono text-[12.5px] leading-[1.65] text-foreground thin-scrollbar",
-        className,
-      )}
-    >
+    <pre className={baseClass}>
       <code>
         {result.tokens.map((line, lineIdx) => (
           <span key={lineIdx} className="block">
@@ -95,16 +105,15 @@ export function HighlightedCodeView({
 }
 
 interface VisualBlockFrameProps {
-  /** 左上角显示的类型标签，如 HTML / Mermaid / SVG。 */
   label: string;
+  /** 从图解源码提取的语义标题（展示在顶栏主位）。 */
+  title?: string | null;
   ariaLabel: string;
   code: string;
-  /** 传给 Shiki 的高亮语言标识，如 html / mermaid / xml。 */
   highlightLanguage: VisualHighlightLanguage;
   mode: VisualBlockMode;
   onModeChange: (mode: VisualBlockMode) => void;
   isIncomplete?: boolean;
-  /** 流式生成时的状态说明，显示在顶栏左侧。 */
   statusText?: string;
   previewDisabled?: boolean;
   copyLabel: string;
@@ -113,18 +122,18 @@ interface VisualBlockFrameProps {
   downloadTitle?: string;
   downloadDisabled?: boolean;
   extraActions?: ReactNode;
-  onFullscreen?: () => void;
-  fullscreenDisabled?: boolean;
+  /** 主展开动作：默认居中展开；仅当用户主动开启画布模式时展示「画布」展开形态。 */
+  onExpand?: () => void;
+  expandVariant?: "centered" | "canvas";
+  expandDisabled?: boolean;
   bodyClassName?: string;
   children: ReactNode;
 }
 
-/**
- * 所有可预览代码块（HTML / Mermaid / SVG）的统一卡片外壳：
- * 集成式不遮挡顶栏 + 右上角「预览 | 代码」分段切换 + Shiki 语法高亮源码 + 复制/下载/全屏。
- */
+/** 统一可视化卡片外壳：轻顶栏、语义标题、按需浮现次级工具与「展开 / 画布」入口。 */
 export function VisualBlockFrame({
   label,
+  title,
   ariaLabel,
   code,
   highlightLanguage,
@@ -139,95 +148,102 @@ export function VisualBlockFrame({
   downloadTitle = "下载",
   downloadDisabled = false,
   extraActions,
-  onFullscreen,
-  fullscreenDisabled = false,
+  onExpand,
+  expandVariant = "centered",
+  expandDisabled = false,
   bodyClassName,
   children,
 }: VisualBlockFrameProps) {
+  const isCanvasExpand = expandVariant === "canvas";
+
   return (
     <figure
       aria-label={ariaLabel}
-      className="not-prose my-4 overflow-hidden rounded-xl border border-border bg-card shadow-2xs"
+      className="group/visual not-prose my-5 overflow-hidden rounded-2xl bg-card shadow-card ring-1 ring-foreground/[0.055] transition-shadow duration-200 hover:ring-foreground/[0.09] dark:ring-white/[0.07] dark:hover:ring-white/[0.11]"
     >
-      <div className="flex h-9 items-center justify-between gap-2 border-b border-border/80 bg-sidebar/85 px-3">
+      <div className="flex min-h-10 flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 border-b border-foreground/[0.045] bg-card px-3.5 py-2 dark:border-white/[0.05]">
         <div className="flex min-w-0 items-center gap-2">
-          <span className="font-mono text-[11px] font-medium tracking-wide text-muted-foreground">
-            {label}
-          </span>
+          <span
+            className={cn(
+              "size-1.5 shrink-0 rounded-full",
+              isIncomplete ? "animate-pulse bg-primary" : "bg-primary/75",
+            )}
+            aria-hidden="true"
+          />
+          {title ? (
+            <>
+              <span className="truncate font-serif text-[13.5px] font-medium tracking-[-0.01em] text-foreground">
+                {title}
+              </span>
+              <span className="hidden shrink-0 rounded-md bg-secondary/80 px-1.5 py-0.5 text-[10.5px] font-medium text-muted-foreground sm:inline">
+                {label}
+              </span>
+            </>
+          ) : (
+            <span className="truncate text-[12.5px] font-medium text-foreground/90">{label}</span>
+          )}
           {statusText && (
-            <span className="truncate text-[11px] text-muted-foreground/85">{statusText}</span>
+            <span className="truncate text-[11.5px] text-muted-foreground">{statusText}</span>
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
-          <div
-            role="tablist"
-            aria-label="切换预览与代码"
-            className="inline-flex h-6.5 items-center rounded-lg border border-border/80 bg-background/80 p-0.5 text-[11.5px]"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === "preview"}
-              disabled={previewDisabled}
-              onClick={() => onModeChange("preview")}
-              className={cn(
-                "inline-flex h-5.5 items-center gap-1 rounded-md px-2 transition-colors disabled:opacity-40",
-                mode === "preview"
-                  ? "bg-card font-medium text-foreground shadow-2xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              <Eye className="size-3" aria-hidden="true" />
-              <span>预览</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === "code"}
-              onClick={() => onModeChange("code")}
-              className={cn(
-                "inline-flex h-5.5 items-center gap-1 rounded-md px-2 transition-colors",
-                mode === "code"
-                  ? "bg-card font-medium text-foreground shadow-2xs"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-            >
-              <Code2 className="size-3" aria-hidden="true" />
-              <span>代码</span>
-            </button>
+        <div className="flex max-w-full flex-wrap items-center gap-0.5 sm:gap-1">
+          <div className="flex items-center gap-0.5 transition-opacity duration-150 sm:opacity-0 sm:group-hover/visual:opacity-100 sm:group-focus-within/visual:opacity-100">
+            {extraActions}
+            <CopyButton text={code} label={copyLabel} iconOnly />
+            {onDownload && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                disabled={downloadDisabled}
+                onClick={onDownload}
+                aria-label={downloadLabel}
+                title={downloadTitle}
+                className="text-muted-foreground hover:text-foreground"
+              >
+                <Download className="size-3.5" aria-hidden="true" />
+              </Button>
+            )}
           </div>
 
-          <span className="mx-0.5 h-3.5 w-px bg-border/80" aria-hidden="true" />
+          <Separator orientation="vertical" className="mx-0.5 hidden h-3.5 sm:inline-block" />
 
-          <CopyButton text={code} label={copyLabel} iconOnly />
+          <Tabs value={mode} onValueChange={(v) => onModeChange(v as VisualBlockMode)}>
+            <TabsList aria-label="切换预览与代码" className="h-7 rounded-lg bg-secondary/80 p-[2px]">
+              <TabsTrigger
+                value="preview"
+                disabled={previewDisabled}
+                className="h-6 gap-1 rounded-md px-2 text-[11.5px]"
+              >
+                <Eye className="size-3" aria-hidden="true" />
+                <span>预览</span>
+              </TabsTrigger>
+              <TabsTrigger value="code" className="h-6 gap-1 rounded-md px-2 text-[11.5px]">
+                <Code2 className="size-3" aria-hidden="true" />
+                <span>代码</span>
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
 
-          {onDownload && (
-            <button
+          {onExpand && (
+            <Button
               type="button"
-              disabled={downloadDisabled}
-              onClick={onDownload}
-              aria-label={downloadLabel}
-              title={downloadTitle}
-              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
+              variant="ghost"
+              size="xs"
+              disabled={expandDisabled}
+              onClick={onExpand}
+              aria-label={isCanvasExpand ? "在画布中展开" : "居中展开查看"}
+              title={isCanvasExpand ? "在画布中展开" : "居中展开查看"}
+              className="h-7 gap-1 rounded-lg px-2 text-[11.5px] text-muted-foreground hover:bg-accent-soft hover:text-accent"
             >
-              <Download className="size-3.5" aria-hidden="true" />
-            </button>
-          )}
-
-          {extraActions}
-
-          {onFullscreen && (
-            <button
-              type="button"
-              disabled={fullscreenDisabled}
-              onClick={onFullscreen}
-              aria-label="全屏查看"
-              title="全屏查看"
-              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
-            >
-              <Maximize2 className="size-3.5" aria-hidden="true" />
-            </button>
+              {isCanvasExpand ? (
+                <PanelRightOpen className="size-3.5" aria-hidden="true" />
+              ) : (
+                <Maximize2 className="size-3.5" aria-hidden="true" />
+              )}
+              <span className="hidden sm:inline">{isCanvasExpand ? "画布" : "展开"}</span>
+            </Button>
           )}
         </div>
       </div>

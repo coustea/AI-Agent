@@ -1,0 +1,136 @@
+"""Agent 单轮运行契约：只读工具桥、实时事件、待落盘消息与最终状态。"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.tools import BaseTool
+
+from app.agent.model.runtime import ModelRuntime
+from app.core.config import AppSettings
+from app.storage.files import AttachmentMeta
+
+if TYPE_CHECKING:
+    from app.agent.sandbox import ProcessTracker
+    from app.agent.mcp.runtime import MCPSession
+
+RunStatus = Literal["completed", "failed", "cancelled"]
+STATUS_COMPLETED: RunStatus = "completed"
+STATUS_FAILED: RunStatus = "failed"
+STATUS_CANCELLED: RunStatus = "cancelled"
+
+
+@dataclass(frozen=True)
+class ChatPrincipal:
+    """由服务层提供的用户、会话及授权目录快照。"""
+
+    user_id: str
+    conversation_id: str
+    workspace_dir: Path
+    memory_dir: Path
+
+
+@dataclass(frozen=True)
+class AttachmentMention:
+    """按发送顺序定位的历史附件条目，仅携带模型决策所需字段。"""
+
+    send_index: int
+    message_index: int
+    attachment_id: str
+    filename: str
+    kind: str
+    path: str
+
+
+class AgentToolBridge(Protocol):
+    """Service 绑定当前用户与会话后提供的只读工具能力。"""
+
+    attachments: dict[str, AttachmentMeta]
+
+    async def list_attachments(self) -> tuple[AttachmentMention, ...]:
+        """按发送顺序列出当前会话截至本轮已发送的全部附件。"""
+
+
+@dataclass(frozen=True)
+class LiveEvent:
+    """只推送到当前连接的瞬态事件，调用方不得将其写入数据库。"""
+
+    name: str
+    data: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class PersistMessage:
+    """一次已完成模型响应或完整工具结果，由服务剥离思考后立即落盘。"""
+
+    message: AIMessage | ToolMessage
+
+
+@dataclass(frozen=True)
+class RunResult:
+    """Agent 流的唯一终态；不携带快照、用量或持久化数据。"""
+
+    status: RunStatus
+    error: str = ""
+
+
+AgentOutput = LiveEvent | PersistMessage | RunResult
+
+
+@dataclass(frozen=True)
+class AgentRunContext:
+    """单轮 Agent 装配共用的不可变依赖集合。"""
+
+    principal: ChatPrincipal
+    cfg: AppSettings
+    reasoning: str
+    mcp_session: "MCPSession | None" = None
+    extra_tools: tuple[BaseTool, ...] = ()
+    tools: AgentToolBridge | None = None
+    process_tracker: "ProcessTracker | None" = None
+    runtime: ModelRuntime | None = None
+
+
+_RUN_CONTEXT: ContextVar[AgentRunContext | None] = ContextVar(
+    "agent_run_context", default=None,
+)
+_TOOL_ROLE: ContextVar[str | None] = ContextVar("agent_tool_role", default=None)
+
+
+@contextmanager
+def tool_scope(role: str, run_ctx: AgentRunContext | None = None) -> Iterator[None]:
+    """为单次工具调用绑定受信上下文与当前角色。"""
+    tokens: list[tuple[ContextVar[Any], Any]] = [
+        (_TOOL_ROLE, _TOOL_ROLE.set(role)),
+    ]
+    if run_ctx is not None:
+        tokens.append((_RUN_CONTEXT, _RUN_CONTEXT.set(run_ctx)))
+    try:
+        yield
+    finally:
+        for variable, token in reversed(tokens):
+            variable.reset(token)
+
+
+def current_run_context() -> AgentRunContext | None:
+    """返回当前工具调用绑定的受信运行上下文；未在 Agent 执行中时返回 None。"""
+    return _RUN_CONTEXT.get()
+
+
+def require_run_context() -> AgentRunContext:
+    """获取必需的单轮运行上下文；缺失说明工具脱离了受信 Agent 调用链。"""
+    run_ctx = current_run_context()
+    if run_ctx is None:
+        raise RuntimeError("当前未绑定 Agent 运行上下文")
+    return run_ctx
+
+
+def current_role() -> str | None:
+    """返回当前工具调用所属角色，用于按角色解析授权路径与 MCP 权限。"""
+    return _TOOL_ROLE.get()

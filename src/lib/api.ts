@@ -6,8 +6,7 @@ import type {
   KnowledgeDocument,
   KnowledgeOverview,
   KnowledgeSearchHit,
-  LearnerProfile,
-  LearnerProfileUpdatePayload,
+  LearnerProfileResponse,
   LoginResp,
   Message,
   ModelCatalog,
@@ -142,7 +141,7 @@ export async function fetchAuthenticatedText(url: string, signal?: AbortSignal):
   return (await fetchAuthenticated(url, signal)).text();
 }
 
-/** 在浏览器支持 Web Crypto 时计算文件 SHA-256 十六进制摘要，供上传去重与完整性校验共用。 */
+/** 在浏览器支持 Web Crypto 时计算文件 SHA-256 十六进制摘要，供上传前查重复用。 */
 async function computeFileSha256(file: File): Promise<string | null> {
   if (!globalThis.crypto?.subtle) return null;
   const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
@@ -171,25 +170,15 @@ export const api = {
   },
 
   getLearnerProfile(signal?: AbortSignal) {
-    return requestJson<LearnerProfile>("/api/v1/learner-profile", { signal });
-  },
-
-  updateLearnerProfile(payload: LearnerProfileUpdatePayload) {
-    return requestJson<LearnerProfile>("/api/v1/learner-profile", {
-      method: "PUT",
-      body: JSON.stringify(payload),
-    });
+    return requestJson<LearnerProfileResponse>("/api/v1/learner-profile", { signal });
   },
 
   listConversations(limit = 50) {
     return requestJson<Conversation[]>(`/api/v1/conversations?limit=${limit}`);
   },
 
-  createConversation(title = "") {
-    return requestJson<Conversation>("/api/v1/conversations", {
-      method: "POST",
-      body: title ? JSON.stringify({ title }) : undefined,
-    });
+  createConversation() {
+    return requestJson<Conversation>("/api/v1/conversations", { method: "POST" });
   },
 
   renameConversation(id: string, title: string) {
@@ -230,13 +219,12 @@ export const api = {
     }
     const found = await requestJson<{ attachment: Attachment | null }>("/api/v1/attachments/lookup", {
       method: "POST",
-      body: JSON.stringify({ conversation_id: conversationId, sha256, size: file.size }),
+      body: JSON.stringify({ conversation_id: conversationId, sha256 }),
     });
     if (found.attachment) return found.attachment;
     const form = new FormData();
     form.append("conversation_id", conversationId);
     form.append("file", file);
-    form.append("sha256", sha256);
     return requestJson<Attachment>("/api/v1/attachments", {
       method: "POST",
       body: form,
@@ -285,11 +273,9 @@ export const api = {
     );
   },
 
-  async uploadKnowledgeDocument(collectionId: string, file: File): Promise<KnowledgeDocument> {
-    const sha256 = await computeFileSha256(file);
+  uploadKnowledgeDocument(collectionId: string, file: File): Promise<KnowledgeDocument> {
     const form = new FormData();
     form.append("file", file);
-    if (sha256) form.append("sha256", sha256);
     return requestJson<KnowledgeDocument>(
       `/api/v1/knowledge-bases/${encodeURIComponent(collectionId)}/documents`,
       { method: "POST", body: form },

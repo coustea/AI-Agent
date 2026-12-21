@@ -1,5 +1,5 @@
 # Mentorly 计算机专业本地知识库数据源清单（标准 CS 本科全栈包）
-# 新增或调整资料源只需修改此文件并重新运行：uv run python knowledge_base/sync.py
+# 记录公共知识库的数据来源、协议与排除规则；运行时读取本地 manifest.json 与 corpus/。
 
 sources:
   - id: hello-algo

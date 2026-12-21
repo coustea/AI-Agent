@@ -1,194 +1,144 @@
+// ChatHeader.tsx 渲染极简对话顶部栏：仅保留导航、对话标题、主题切换与工作区产物面板入口。
 import { memo } from "react";
 import {
-  Loader2,
   Menu,
   Moon,
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
-  Shuffle,
   SquarePen,
   Sun,
 } from "lucide-react";
 
-import { ContextUsageBadge } from "@/components/chat/ContextUsageBadge";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useTheme } from "@/hooks/useTheme";
 import { cn } from "@/lib/utils";
-import type { ContextBreakdown } from "@/types/api";
 
 interface ChatHeaderProps {
   title: string;
   hasMessages: boolean;
   streaming: boolean;
-  contextTokens: number;
-  contextWindow: number;
-  contextBreakdown?: ContextBreakdown | null;
   workspaceCount: number;
   hasNewFiles: boolean;
-  modelName: string;
-  modelProvider: string;
-  modelCount: number;
-  modelLoading: boolean;
-  modelSwitching: boolean;
-  modelError: string | null;
   sidebarOpen: boolean;
   workspaceOpen: boolean;
-  isDark: boolean;
-  onToggleTheme: () => void;
   onOpenMobileSidebar: () => void;
   onOpenDesktopSidebar: () => void;
   onCreateConversation: () => void;
   onToggleWorkspace: () => void;
-  onRandomModel: () => void;
-  onReloadModels: () => void;
 }
 
+/** 顶部极简导航栏：将模型与画布等创作控制交还输入框，避免窄分屏下挤压对话标题。 */
 export const ChatHeader = memo(function ChatHeader({
   title,
   hasMessages,
   streaming,
-  contextTokens,
-  contextWindow,
-  contextBreakdown,
   workspaceCount,
   hasNewFiles,
-  modelName,
-  modelProvider,
-  modelCount,
-  modelLoading,
-  modelSwitching,
-  modelError,
   sidebarOpen,
   workspaceOpen,
-  isDark,
-  onToggleTheme,
   onOpenMobileSidebar,
   onOpenDesktopSidebar,
   onCreateConversation,
   onToggleWorkspace,
-  onRandomModel,
-  onReloadModels,
 }: ChatHeaderProps) {
-  const displayTitle = hasMessages ? title : "新对话";
-  const modelBusy = modelLoading || modelSwitching;
-  const modelTitle = modelError
-    ? `模型目录不可用：${modelError}。点击重试`
-    : modelLoading
-      ? "正在加载模型目录"
-      : modelSwitching
-        ? "正在切换模型…"
-        : streaming
-          ? "生成结束前不能切换模型"
-          : modelCount < 2
-            ? "当前只有一个可用模型"
-            : `当前模型：${modelProvider || "未知厂商"} · ${modelName}\n点击随机切换到其他可用模型`;
-  const visibleModelName =
-    modelName || (modelLoading ? "加载模型…" : modelError ? "模型目录不可用" : "无可用模型");
+  const { isDark, setTheme } = useTheme();
 
   return (
-    <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/60 bg-background/85 px-3 backdrop-blur-md sm:px-5">
+    <header
+      className={cn(
+        "flex h-13 shrink-0 items-center justify-between gap-3 bg-background/90 px-3 backdrop-blur-md sm:px-5",
+        hasMessages && "border-b border-foreground/[0.05] dark:border-white/[0.06]",
+      )}
+    >
       <div className="flex min-w-0 items-center gap-1.5">
         <Button
           type="button"
           variant="ghost"
-          size="icon"
+          size="icon-sm"
           aria-label="打开对话列表"
           onClick={onOpenMobileSidebar}
-          className="size-8 text-muted-foreground hover:text-foreground lg:hidden"
+          className="text-muted-foreground hover:text-foreground lg:hidden"
         >
           <Menu className="size-4" aria-hidden="true" />
         </Button>
 
         {!sidebarOpen && (
           <div className="hidden items-center gap-1 lg:flex">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              aria-label="展开侧边栏"
-              onClick={onOpenDesktopSidebar}
-              className="size-8 text-muted-foreground hover:text-foreground"
-            >
-              <PanelLeftOpen className="size-4" aria-hidden="true" />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              aria-label="新建对话"
-              onClick={onCreateConversation}
-              className="size-8 text-muted-foreground hover:text-foreground"
-            >
-              <SquarePen className="size-4" aria-hidden="true" />
-            </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="展开侧边栏"
+                  onClick={onOpenDesktopSidebar}
+                  className="text-muted-foreground hover:text-foreground"
+                >
+                  <PanelLeftOpen className="size-4" aria-hidden="true" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>展开侧边栏</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="新建对话"
+                  onClick={onCreateConversation}
+                  className="text-muted-foreground hover:text-foreground"
+                >
+                  <SquarePen className="size-4" aria-hidden="true" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>新建对话</TooltipContent>
+            </Tooltip>
           </div>
         )}
 
         <div className="flex min-w-0 items-center gap-2 pl-1">
-          <h1
-            title={displayTitle}
-            className="truncate text-[14px] font-medium tracking-[-0.01em] text-foreground"
-          >
-            {displayTitle}
-          </h1>
+          {hasMessages && (
+            <h1
+              title={title}
+              className="truncate text-[14px] font-medium tracking-[-0.01em] text-foreground"
+            >
+              {title}
+            </h1>
+          )}
 
           {streaming && (
-            <span
-              role="status"
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-accent-soft px-2.5 py-0.5 text-[11px] font-medium text-accent"
-            >
-              <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+            <Badge role="status" variant="accent" className="shrink-0 gap-1.5 rounded-full px-2.5">
+              <span className="size-1.5 animate-pulse rounded-full bg-primary" aria-hidden="true" />
               <span>研习中…</span>
-            </span>
+            </Badge>
           )}
         </div>
       </div>
 
       <div className="flex shrink-0 items-center gap-1">
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          onClick={modelError ? onReloadModels : onRandomModel}
-          disabled={streaming || modelBusy || (!modelError && modelCount < 2)}
-          aria-label={modelError ? "重试加载模型目录" : "随机切换模型"}
-          title={modelTitle}
-          className="h-8 max-w-[44vw] gap-1.5 rounded-lg px-2 text-xs font-medium text-muted-foreground hover:text-foreground md:max-w-[28rem]"
-        >
-          {modelBusy ? (
-            <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
-          ) : (
-            <Shuffle className="size-3.5 shrink-0" aria-hidden="true" />
-          )}
-          {modelProvider && (
-            <span className="shrink-0 font-semibold uppercase tracking-[0.04em] text-accent">
-              {modelProvider}
-            </span>
-          )}
-          <span className="min-w-0 truncate">{visibleModelName}</span>
-        </Button>
-
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          aria-label={isDark ? "切换到浅色模式" : "切换到深色模式"}
-          title={isDark ? "切换到浅色模式" : "切换到深色模式"}
-          onClick={onToggleTheme}
-          className="size-8 text-muted-foreground hover:text-foreground"
-        >
-          {isDark ? (
-            <Sun className="size-3.5" aria-hidden="true" />
-          ) : (
-            <Moon className="size-3.5" aria-hidden="true" />
-          )}
-        </Button>
-
-        <ContextUsageBadge
-          tokens={contextTokens}
-          windowSize={contextWindow}
-          breakdown={contextBreakdown}
-        />
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label={isDark ? "切换到浅色模式" : "切换到深色模式"}
+              onClick={() => setTheme(isDark ? "light" : "dark")}
+              className="text-muted-foreground hover:text-foreground"
+            >
+              {isDark ? (
+                <Sun className="size-4" aria-hidden="true" />
+              ) : (
+                <Moon className="size-4" aria-hidden="true" />
+              )}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{isDark ? "切换到浅色模式" : "切换到深色模式"}</TooltipContent>
+        </Tooltip>
 
         <Button
           type="button"
@@ -198,26 +148,29 @@ export const ChatHeader = memo(function ChatHeader({
           aria-pressed={workspaceOpen}
           aria-label={workspaceOpen ? "收起工作区产物面板" : "展开工作区产物面板"}
           className={cn(
-            "relative h-8 gap-1.5 rounded-lg px-2.5 text-xs font-medium",
+            "relative gap-1.5 rounded-xl px-2.5",
             workspaceOpen
-              ? "bg-accent-soft text-accent"
+              ? "bg-accent-soft text-accent hover:bg-accent-soft/90"
               : "text-muted-foreground hover:text-foreground",
           )}
         >
           {workspaceOpen ? (
-            <PanelRightClose className="size-3.5" aria-hidden="true" />
+            <PanelRightClose className="size-4" aria-hidden="true" />
           ) : (
-            <PanelRightOpen className="size-3.5" aria-hidden="true" />
+            <PanelRightOpen className="size-4" aria-hidden="true" />
           )}
           <span className="hidden sm:inline">产物</span>
           {workspaceCount > 0 && (
-            <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-md bg-background/85 px-1 font-mono text-[10px] tabular-nums text-foreground ring-1 ring-border">
+            <Badge
+              variant={workspaceOpen ? "default" : "secondary"}
+              className="h-4 min-w-4 justify-center px-1 font-mono text-[10px] tabular-nums"
+            >
               {workspaceCount}
-            </span>
+            </Badge>
           )}
           {hasNewFiles && !workspaceOpen && (
             <span
-              className="size-1.5 rounded-full bg-accent"
+              className="size-1.5 rounded-full bg-primary"
               aria-label="有新生成的工作区文件"
             />
           )}

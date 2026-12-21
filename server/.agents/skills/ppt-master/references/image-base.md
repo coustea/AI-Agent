@@ -4,30 +4,30 @@
 
 Shared baseline for both acquisition paths and for prepared derivatives.
 
-**Trigger**: at least one resource row has `Acquire Via: ai` / `web` / `slice`, or any §VIII / Quick active-context resource is a pending prepared derivative (`user` / `placeholder` rows are tracked but skipped) — in Default Generate from `design_spec.md §VIII`, in Quick from the main agent's active-context decisions plus required operational manifests, or standalone against an existing project.
+**Trigger**: at least one resource row has `Acquire Via: ai` / `web_fetch.py` / `slice`, or any §VIII / Quick active-context resource is a pending prepared derivative (`user` / `placeholder` rows are tracked but skipped) — in Default Generate from `design_spec.md §VIII`, in Quick from the main agent's active-context decisions plus required operational manifests, or standalone against an existing project.
 
 ## 1. Resource Row and Path Dispatch
 
-Status enum: [`svg-image-embedding.md`](svg-image-embedding.md). Per non-skipped row `Acquire Via` and `Status` are required; `Reference` is required for every `web` / `slice` row, every newly authored `ai` row, and every derivative (an existing `ai` row with a blank `Reference` continues only through [`image-generator.md`](./image-generator.md) §8's declared inference). Quick: explicit user assets, URLs, and path instructions win; otherwise the agent chooses `user` / `ai` / `web` / `slice` rows and AI path `auto` without interaction.
+Status enum: [`svg-image-embedding.md`](svg-image-embedding.md). Per non-skipped row `Acquire Via` and `Status` are required; `Reference` is required for every `web_fetch.py` / `slice` row, every newly authored `ai` row, and every derivative (an existing `ai` row with a blank `Reference` continues only through [`image-generator.md`](./image-generator.md) §8's declared inference). Quick: explicit user assets, URLs, and path instructions win; otherwise the agent chooses `user` / `ai` / `web_fetch.py` / `slice` rows and AI path `auto` without interaction.
 
 | Filename | Dimensions | Purpose / Type | Image pattern | Crop Policy | Acquire Via | Status | Reference |
 |---|---|---|---|---|---|---|---|
-| `<planned file>` | `<planned size>` | `<planned role>` | `<owner-resolved recommendation>` | `adaptive` / `no-crop` | `ai` / `web` / `slice` | Pending | `<acquisition brief>` |
+| `<planned file>` | `<planned size>` | `<planned role>` | `<owner-resolved recommendation>` | `adaptive` / `no-crop` | `ai` / `web_fetch.py` / `slice` | Pending | `<acquisition brief>` |
 
 Name an opaque `ai` image `.jpg`; a row that needs alpha or a key — an illustration sheet and its slices, a keyed plate, a transparent layer — stays `.png`.
 
-Classify `Reference: Derived from <canonical bare filename>; treatment=<operation>; …` before `Acquire Via`: the parent must be a distinct non-derived `user`, `web`, `ai`, or `slice` row (no placeholder parents, chains, cycles, or self-reference). Then for each Pending row:
+Classify `Reference: Derived from <canonical bare filename>; treatment=<operation>; …` before `Acquire Via`: the parent must be a distinct non-derived `user`, `web_fetch.py`, `ai`, or `slice` row (no placeholder parents, chains, cycles, or self-reference). Then for each Pending row:
 
 | Row kind / Acquire Via | Load | Run | Success status |
 |---|---|---|---|
 | Deterministic prepared derivative | this reference | after the parent is usable, `image_treat.py` to a distinct `.png`; preserve the source | inherits the parent: `user → Existing`, `web → Sourced`, `ai/slice → Generated` |
 | Registered-layer derivative | [`image-generator.md`](./image-generator.md) §4.4 | after the parent is usable, §4.4 | supplied final `user → Existing`; generated `ai → Generated` |
 | `ai` | [`image-generator.md`](./image-generator.md) | `image_gen.py` | `Generated` |
-| `web` | [`image-searcher.md`](./image-searcher.md) | `image_search.py`; with vision, bounded thumbnail pages then one selected original; without vision, strict metadata-ranked best-only | `Sourced` (`Needs-Selection` is intermediate) |
+| `web_fetch.py` | [`image-searcher.md`](./image-searcher.md) | `image_search.py`; with vision, bounded thumbnail pages then one selected original; without vision, strict metadata-ranked best-only | `Sourced` (`Needs-Selection` is intermediate) |
 | `slice` | [`image-generator.md`](./image-generator.md) §4.3 | `slice_images.py` after the parent sheet is `Generated` | `Generated` |
 | `user` / `placeholder` | — | — | already `Existing` / `Placeholder` |
 
-An all-`web` deck never reads `image-generator.md`, and vice versa.
+An all-`web_fetch.py` deck never reads `image-generator.md`, and vice versa.
 
 **Mandatory — consume the resolved treatment path**: this phase never adds or reselects a treatment. `none` uses the canonical bitmap; `native` creates no file (SVG owns crop/clip, transform, opacity, frame/shadow/scrim/vignette, overlap); `prepared derivative` is a separate file only for pixel blur, desaturation/grayscale, duotone, brightness/contrast, downscaling to the planned on-slide size (`image_treat.py --fit WxH`, never upscaling; for a cropped placement `WxH` is the uncropped image scaled to cover the slot, not the slot), or existing cutout/registered-layer preparation. Never bake a native treatment into a derivative.
 
@@ -38,7 +38,7 @@ An all-`web` deck never reads `image-generator.md`, and vice versa.
 ## 2. Procedure
 
 1. Read the Design Spec/lock or reuse Quick's active-context decisions; separate derivatives, group canonical rows by `Acquire Via`; ensure `project/images/` exists.
-2. Finish `user` and triggered `ai` / `web` / `slice` canonical preparation.
+2. Finish `user` and triggered `ai` / `web_fetch.py` / `slice` canonical preparation.
 3. Materialize only declared derivatives from usable parents, preserving originals, then run `analyze_images.py` once before SVG.
 4. Verify: every non-skipped row has `project/images/<filename>` or is `Needs-Manual`; each derivative has its distinct file and usable parent, with web provenance copied in `image_sources.json`; every `slice` row has its element file or is `Needs-Manual` because its sheet is unavailable; no `Pending`, `Failed`, or `Needs-Selection` remains — write each resource row's terminal `Status` back yourself, since the tools update only their own manifests; `image_prompts.json` exists when an active `ai` row remains, every entry `Generated` or `Needs-Manual`; `image_sources.json` exists when a web row was processed, every entry with `license_tier ∈ {no-attribution, attribution-required, manual}`.
 

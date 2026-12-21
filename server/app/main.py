@@ -23,9 +23,8 @@ try:
 
     setup_logger(settings.logs_dir, settings.logging)
     from app.agent.roles.tutor import TutorAgent
-    from app.agent.runtime.mcp import MCPRuntime
-    from app.agent.runtime.model import close_model_clients
-    from app.agent.runtime.model_gate import close_model_runtime
+    from app.agent.mcp.runtime import MCPRuntime
+    from app.agent.model.runtime import ModelGateError
     from app.api.middleware.jwt import JWTAuthMiddleware, RequestLogMiddleware
     from app.api.response import fail
     from app.api.router import api_router
@@ -33,21 +32,15 @@ try:
     from app.core.redis import close_redis, init_redis
     from app.core.security import AuthError, validate_jwt_secret
     from app.repositories import chat as chat_repo
-    from app.services.auth import (
+    from app.services.account import (
         EmailTakenError,
         InvalidCredentialsError,
         UserDisabledError,
         UserNotFoundError,
     )
-    from app.services.knowledge import KnowledgeNotFoundError
-    from app.services.maintenance import maintenance_loop
-    from app.services.runs import (
-        AgentUnavailableError,
-        ConversationBusyError,
-        EmptyQuestionError,
-        RegenerateUnavailableError,
-        RunService,
-    )
+    from app.rag.service import KnowledgeNotFoundError
+    from app.services.learner_profile import LearnerProfileUpdater
+    from app.services.runs import RunNotLocalError, RunService
     from app.storage.files import InvalidUploadError
     from app.storage.workspace import UnsafePathError
 except Exception as exc:
@@ -57,14 +50,14 @@ except Exception as exc:
 
 
 _DOMAIN_ERRORS = {
-    AgentUnavailableError: 503,
-    ConversationBusyError: 409,
+    ModelGateError: 503,
+    RunNotLocalError: 409,
+    chat_repo.ConversationBusyError: 409,
     EmailTakenError: 409,
     InvalidCredentialsError: 401,
     UserDisabledError: 403,
     UserNotFoundError: 404,
-    EmptyQuestionError: 400,
-    RegenerateUnavailableError: 400,
+    chat_repo.RegenerateUnavailableError: 400,
     InvalidUploadError: 400,
     UnsafePathError: 400,
     KnowledgeNotFoundError: 404,
@@ -128,6 +121,7 @@ def _check_runtime_dirs(cfg: object) -> None:
         ("chat_workspace_dir", cfg.chat_workspace_dir),
         ("memory_dir", cfg.memory_dir),
         ("personal_kb_dir", cfg.personal_kb_dir),
+        ("chroma_dir", cfg.chroma_dir),
         ("logs_dir", cfg.logs_dir),
     )
     for name, path in writable:
@@ -146,11 +140,14 @@ def create_app() -> FastAPI:
     cfg = settings
     mcp_runtime = MCPRuntime.load()
     tutor = TutorAgent(cfg=cfg, mcp=mcp_runtime)
-    run_service = RunService(agent=tutor)
+    run_service = RunService(
+        agent=tutor,
+        profile_updater=LearnerProfileUpdater(cfg),
+    )
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        """管理密钥校验、数据库、后台运行与维护任务的启动与优雅关闭。"""
+        """管理密钥校验、数据库与后台运行的启动与优雅关闭。"""
         try:
             validate_jwt_secret(cfg.jwt_secret)
             async with AsyncExitStack() as stack:
@@ -159,28 +156,11 @@ def create_app() -> FastAPI:
                 await init_db()
                 stack.push_async_callback(close_redis)
                 await init_redis(cfg.redis.url)
-                stack.push_async_callback(close_model_clients)
-                if tutor.enabled and hasattr(tutor, "ensure_runtime"):
-                    runtime = await tutor.ensure_runtime()
-                    stack.push_async_callback(close_model_runtime, runtime)
-                    logger.info(
-                        "ModelGate 模型规格 model={} context_window={} max_output_tokens={} tokenizer={} supports_vision={}",
-                        runtime.spec.model,
-                        runtime.spec.context_window,
-                        runtime.spec.max_output_tokens,
-                        runtime.spec.tokenizer,
-                        runtime.spec.supports_vision,
-                    )
                 if mcp_runtime is not None:
                     stack.push_async_callback(mcp_runtime.aclose)
                 stack.push_async_callback(run_service.close)
                 await run_service.start()
-                await stack.enter_async_context(maintenance_loop(cfg))
-                logger.info(
-                    "服务启动 app={} model={}",
-                    cfg.app_name,
-                    cfg.agent.llm.model,
-                )
+                logger.info("服务启动 app={}", cfg.app_name)
                 yield
         except Exception as exc:
             log_exception(exc, "应用生命周期失败；原因：{}", error_reason(exc))

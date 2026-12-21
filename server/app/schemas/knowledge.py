@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 
 class CreateKnowledgeCollectionReq(BaseModel):
     """创建个人知识库集合请求体。"""
 
-    name: str = Field(min_length=1, max_length=120)
-    description: str = Field(default="", max_length=500)
+    name: str
+    description: str = ""
 
 
 class KnowledgeCollectionResp(BaseModel):
@@ -56,9 +56,9 @@ class KnowledgeDocumentResp(BaseModel):
 class KnowledgeSearchReq(BaseModel):
     """个人知识库即时检索请求体。"""
 
-    query: str = Field(min_length=1, max_length=200)
-    collection_id: str = Field(default="", max_length=36)
-    limit: int = Field(default=5, ge=1, le=10)
+    query: str
+    collection_id: str = ""
+    limit: int = 5
 
 
 class KnowledgeSearchHitResp(BaseModel):

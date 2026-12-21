@@ -1,13 +1,18 @@
-import { createElement } from "react";
+// display.test.ts 以 SSR 渲染验证消息流、错误卡片、思考控件与工具账本展示。
+import { createElement, type ReactElement } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
-import { ContextUsageBadge } from "@/components/chat/ContextUsageBadge";
 import { Composer } from "@/components/chat/Composer";
-import { CompactionCard } from "@/components/chat/CompactionCard";
 import { MarkdownContent } from "@/components/chat/MarkdownContent";
+import { MessageErrorCard } from "@/components/chat/MessageErrorCard";
 import { MessageList } from "@/components/chat/MessageList";
+import { ThinkingControl } from "@/components/chat/ThinkingControl";
 import { ToolExecutionLedger } from "@/components/chat/ToolExecutionLedger";
+import { VisualBlockFrame } from "@/components/chat/VisualBlockFrame";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { useWorkspaceStore } from "@/stores/workspaceStore";
 import {
   applySessionUpdate,
   createEmptySession,
@@ -25,37 +30,33 @@ import {
   removeDraftBlock,
   updateDraftTextBlock,
 } from "@/lib/draftBlocks";
-import { blocksFromApiMessage } from "@/lib/messageTimeline";
 import type { Attachment, ChatMessageItem, ComposerDraftBlock, ToolStep } from "@/types/api";
 
-describe("display components SSR rendering", () => {
-  it("shows compaction progress with retries and the completed expandable summary", () => {
-    const progress = { type: "progress" as const, phase: "summary" as const, agent: "tutor",
-      call_id: "c1", name: "自动压缩上下文", state: "running" as const,
-      attempt: 2, attempts: 9, elapsed_ms: 1000, before_tokens: 28000 };
-    const running = renderToStaticMarkup(createElement(CompactionCard, { progress }));
-    expect(running).toContain("正在压缩上下文");
-    expect(running).toContain("第 2/9 次尝试");
-    expect(running).not.toContain("查看摘要");
-    const done = renderToStaticMarkup(createElement(CompactionCard, {
-      progress: { ...progress, state: "completed", after_tokens: 12000, summary: "当前目标已经确认" },
-    }));
-    expect(done).toContain("上下文已压缩");
-    expect(done).toContain("查看摘要");
-    expect(done).toContain("当前目标已经确认");
-    expect(done).toContain("估算");
-  });
+/** 为依赖 QueryClient 与 Tooltip 上下文的组件提供独立 SSR 测试包装。 */
+function renderWithProviders(element: ReactElement): string {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return renderToStaticMarkup(
+    createElement(
+      QueryClientProvider,
+      { client },
+      createElement(TooltipProvider, null, element),
+    ),
+  );
+}
 
-  it("keeps the draft editable while compaction replaces the send action with stop", () => {
-    const html = renderToStaticMarkup(createElement(Composer, {
+describe("display components SSR rendering", () => {
+  it("keeps the draft editable while streaming replaces the send action with stop", () => {
+    const html = renderWithProviders(createElement(Composer, {
       conversationId: "c1", blocks: [{ id: "draft", type: "text", text: "保留的草稿" }],
-      onChangeBlocks: vi.fn(), onInsertAttachment: () => "", streaming: true, compacting: true,
-      enableThinking: false, onToggleThinking: vi.fn(), ensureConversationId: async () => "c1",
-      onSend: async () => true, onStop: vi.fn(),
+      onChangeBlocks: vi.fn(), onInsertAttachment: () => "", streaming: true,
+      enableThinking: false, reasoningEffort: "medium",
+      onEnableThinkingChange: vi.fn(), onReasoningEffortChange: vi.fn(),
+      ensureConversationId: async () => "c1", onSend: async () => true, onStop: vi.fn(),
     }));
-    expect(html).toContain("正在压缩上下文，可继续编辑草稿");
     expect(html).toContain("保留的草稿");
     expect(html).toContain('aria-label="停止生成"');
+    expect(html).toContain('aria-label="开启画布模式"');
+    expect(html).toContain('aria-label="选择模型"');
     expect(html).not.toContain('type="submit"');
     expect(html.match(/<textarea[^>]*>/)?.[0]).not.toContain("disabled");
   });
@@ -76,7 +77,36 @@ describe("display components SSR rendering", () => {
     expect(html).not.toContain("复制回答");
   });
 
-  it("renders backend-pushed progress detail in StreamingStatusPill", () => {
+  it("summarizes permission failures and keeps diagnostics expandable", () => {
+    const html = renderToStaticMarkup(createElement(MessageErrorCard, {
+      message: "生成失败：OpenAIPermissionDeniedError: Error code: 403\n模型调用最终失败：attempt=1/9",
+      runId: "run-test",
+      showActions: true,
+      onContinue: vi.fn(),
+      onRegenerate: vi.fn(),
+    }));
+    expect(html).toContain("模型调用被拒绝");
+    expect(html).toContain("模型鉴权失败");
+    expect(html).toContain("查看错误详情");
+    expect(html).toContain("OpenAIPermissionDeniedError: Error code: 403");
+    expect(html).toContain("复制错误信息");
+    expect(html).toContain("继续执行");
+    expect(html).toContain("重新生成");
+  });
+
+  it("classifies over-budget errors before numeric permission or rate-limit patterns", () => {
+    const html = renderToStaticMarkup(createElement(MessageErrorCard, {
+      message: "input tokens 4032 exceed input budget 115000",
+      runId: null,
+      showActions: false,
+      onContinue: vi.fn(),
+      onRegenerate: vi.fn(),
+    }));
+    expect(html).toContain("输入超过上下文预算");
+    expect(html).not.toContain("模型鉴权失败");
+  });
+
+  it("renders backend-pushed model progress in StreamingStatusPill", () => {
     const messages: ChatMessageItem[] = [
       { id: 1, clientId: "u", role: "user", status: "completed", created_at: "", content: "写文档" },
       {
@@ -96,7 +126,6 @@ describe("display components SSR rendering", () => {
             name: "model",
             state: "running",
             elapsed_ms: 4200,
-            detail: "正在生成工具参数或后续内容",
           },
         },
       },
@@ -104,8 +133,9 @@ describe("display components SSR rendering", () => {
     const html = renderToStaticMarkup(createElement(MessageList, {
       messages, loading: false, streaming: true, onRetry: vi.fn(), onPreviewAttachment: vi.fn(),
     }));
-    expect(html).toContain("正在生成工具参数或后续内容");
+    expect(html).toContain("等待模型响应");
     expect(html).toContain("4.2 s");
+    expect(html).toContain("等待模型");
   });
 
   it.each(["image", "text"])("allows a %s attachment without a text question", (kind) => {
@@ -117,18 +147,40 @@ describe("display components SSR rendering", () => {
       { id: "att-1", type: kind === "image" ? "image" : "file", attachment },
       { id: "text-1", type: "text", text: "" },
     ];
-    const html = renderToStaticMarkup(createElement(Composer, {
+    const html = renderWithProviders(createElement(Composer, {
       conversationId: "c1",
       blocks,
       onChangeBlocks: () => undefined,
       onInsertAttachment: () => "",
       streaming: false,
-      compacting: false, enableThinking: false, onToggleThinking: () => undefined,
+      enableThinking: false, reasoningEffort: "high",
+      onEnableThinkingChange: () => undefined, onReasoningEffortChange: () => undefined,
       ensureConversationId: async () => "c1", onSend: async () => true, onStop: () => undefined,
     }));
     const sendButton = html.match(/<button[^>]*type="submit"[^>]*>/)?.[0];
     expect(sendButton).toContain('aria-label="发送消息"');
     expect(sendButton).not.toMatch(/\sdisabled(?:=|[ >])/);
+  });
+
+  it("renders the thinking toggle and only reveals effort selector when enabled", () => {
+    const off = renderWithProviders(createElement(ThinkingControl, {
+      enableThinking: false,
+      reasoningEffort: "medium",
+      onEnableThinkingChange: vi.fn(),
+      onReasoningEffortChange: vi.fn(),
+    }));
+    expect(off).toContain("深度思考");
+    expect(off).not.toContain('aria-label="思考强度：中"');
+    const on = renderWithProviders(createElement(ThinkingControl, {
+      enableThinking: true,
+      reasoningEffort: "xhigh",
+      onEnableThinkingChange: vi.fn(),
+      onReasoningEffortChange: vi.fn(),
+    }));
+    expect(on).toContain('aria-pressed="true"');
+    expect(on).toContain('aria-label="思考强度：很高"');
+    expect(on).toContain("很高");
+    expect(on).not.toMatch(/<button[^>]*disabled[^>]*aria-label="思考强度：很高"/);
   });
 
   it("preserves interleaved text/image order across draft editing, payload serialization, and message rendering", () => {
@@ -208,25 +260,23 @@ describe("display components SSR rendering", () => {
     expect(idxImgB).toBeGreaterThan(idxTextB);
   });
 
-  it("restores the actual knowledge sources even if the answer omits links", () => {
-    const event = {
-      type: "progress", agent: "tutor", phase: "tool", name: "search_knowledge",
-      call_id: "k1", elapsed_ms: 0,
-    } as const;
+  it("renders the actual knowledge sources even if the answer omits links", () => {
     const url = "https://github.com/owner/repo/blob/abc/search.md";
-    const blocks = blocksFromApiMessage({
-      id: 55, role: "assistant", status: "completed", created_at: "2026-12-14T00:00:00Z",
-      content: [{ type: "text", text: "需要有序输入。" }],
-      events: [
-        { name: "progress", data: { ...event, state: "running", args: { query: "查找前提" } } },
-        { name: "progress", data: {
-          ...event, state: "completed", result: "检索到 1 篇资料",
-          sources: [{ title: "二分查找", heading: "使用条件", url, license: "MIT" }],
-        } },
-      ],
-    });
-    const tools = blocks.find((block) => block.type === "tools");
-    const html = renderToStaticMarkup(createElement(ToolExecutionLedger, { steps: tools!.steps }));
+    const html = renderToStaticMarkup(
+      createElement(ToolExecutionLedger, {
+        steps: [
+          {
+            callId: "k1",
+            agent: "tutor",
+            name: "search_knowledge",
+            args: { query: "查找前提" },
+            status: "completed",
+            result: "检索到 1 篇资料",
+            sources: [{ title: "二分查找", heading: "使用条件", url, license: "MIT" }],
+          },
+        ],
+      }),
+    );
     expect(html).toContain("检索本地知识库");
     expect(html).toContain("查找前提");
     expect(html).toContain("二分查找 · 使用条件");
@@ -326,6 +376,8 @@ describe("display components SSR rendering", () => {
     expect(html).toContain("已完成任务");
     expect(html).toContain("进行中任务");
     expect(html).toContain("待办任务");
+    expect(html).toContain("任务进度");
+    expect(html).toContain("1 / 3");
     expect(html).toContain('aria-expanded="true"');
     expect(html).not.toContain('disabled=""');
   });
@@ -396,6 +448,42 @@ describe("display components SSR rendering", () => {
     expect(completeVisualHtml).toContain('sandbox="allow-scripts"');
     expect(completeVisualHtml).toContain("HTML 图解");
     expect(completeVisualHtml).toContain('aria-label="切换预览与代码"');
+    expect(completeVisualHtml).toContain('aria-label="重置 HTML 沙箱"');
+    expect(completeVisualHtml).toContain('aria-label="在新标签页中打开 HTML"');
+    expect(completeVisualHtml).toContain('aria-label="居中展开查看"');
+    expect(completeVisualHtml).not.toContain('aria-label="在画布中展开"');
+
+    // 验证 workspaceStore 画布模式开关与展开形态切换，以及画布模式下的顶栏展开入口
+    const store = useWorkspaceStore.getState();
+    expect(store.canvasEnabled).toBe(false);
+    store.openHtmlArtifact({ title: "交互图解", code: "<div>A</div>" });
+    expect(useWorkspaceStore.getState().canvasPresentation).toBe("centered");
+    store.toggleCanvasMode();
+    expect(useWorkspaceStore.getState().canvasEnabled).toBe(true);
+    store.openHtmlArtifact({ title: "交互图解", code: "<div>A</div>" });
+    expect(useWorkspaceStore.getState().canvasPresentation).toBe("sidecar");
+    store.toggleCanvasMode();
+    expect(useWorkspaceStore.getState().canvasEnabled).toBe(false);
+    expect(useWorkspaceStore.getState().canvasArtifact).toBeNull();
+
+    const canvasModeHtml = renderToStaticMarkup(
+      createElement(VisualBlockFrame, {
+        label: "HTML 图解",
+        title: "交互图解",
+        ariaLabel: "HTML 图解",
+        code: "<div>A</div>",
+        highlightLanguage: "html",
+        mode: "preview",
+        onModeChange: vi.fn(),
+        copyLabel: "复制 HTML 源码",
+        onExpand: vi.fn(),
+        expandVariant: "canvas",
+        children: createElement("div", null, "A"),
+      }),
+    );
+    expect(canvasModeHtml).toContain("交互图解");
+    expect(canvasModeHtml).toContain('aria-label="在画布中展开"');
+    expect(canvasModeHtml).not.toContain('aria-label="居中展开查看"');
 
     // 纯标签 HTML 教学片段：默认代码态，不自动挂载 iframe，但保留右上角「预览 | 代码」切换
     const snippetHtml = renderToStaticMarkup(
@@ -487,16 +575,5 @@ describe("display components SSR rendering", () => {
     ]);
     // 未知块 ID 不得降级修改第一个文本块。
     expect(updateDraftTextBlock(editedMid, "non-existent-id", "误改")).toBe(editedMid);
-  });
-
-  it("renders ContextUsageBadge with aligned 72% / 85% thresholds", () => {
-    const html = renderToStaticMarkup(
-      createElement(ContextUsageBadge, {
-        tokens: 92_000,
-        windowSize: 128_000,
-      }),
-    );
-    expect(html).toContain("92K");
-    expect(html).toContain("128K");
   });
 });

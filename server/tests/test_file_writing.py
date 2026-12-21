@@ -18,15 +18,13 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
+from tests.token_support import get_default_model_runtime
 from app.agent.roles.tutor import TutorAgent
-from app.agent.harness.context.messages import dump_messages, load_messages
-from app.agent.harness.middleware.filesystem import WorkspaceFilesystemMiddleware
-from app.agent.harness.middleware.filesystem import FileMutationMiddleware
-from app.agent.harness.middleware.tool_guard import check_command
+from deepagents.middleware.filesystem import FilesystemMiddleware
+from app.agent.sandbox import check_shell_command, build_backend
 from langchain.agents.middleware import ToolErrorMiddleware
-from app.agent.runtime.errors import format_tool_error
-from app.agent.runtime.contracts import ChatPrincipal, RunOutcome
-from app.agent.runtime.backend import build_backend
+from app.agent.execution.errors import format_tool_error
+from app.agent.execution.contracts import ChatPrincipal, RunResult
 from app.core.config import settings
 
 
@@ -45,19 +43,24 @@ def backend(tmp_path: Path) -> CompositeBackend:
                          skills_dir=tmp_path / "skills", shell_timeout=2, role="tutor")
 
 
-def filesystem(backend: CompositeBackend, role: str = "tutor") -> WorkspaceFilesystemMiddleware:
-    """按生产契约创建实际文件中间件。"""
-    return WorkspaceFilesystemMiddleware(backend=backend, role=role, max_execute_timeout=2,
-                                         tool_token_limit_before_evict=4096)
+def filesystem(backend: CompositeBackend, role: str = "tutor") -> FilesystemMiddleware:
+    """按生产契约创建原生文件中间件，权限由后端负责执行。"""
+    del role
+    return FilesystemMiddleware(
+        backend=backend,
+        tools=["ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep", "execute"],
+        max_execute_timeout=2,
+        tool_token_limit_before_evict=4096,
+        offload_binary_content=True,
+    )
 
 
 async def run_tools(
     backend: CompositeBackend, calls: list[AIMessage], *, role: str = "tutor",
 ) -> list[ToolMessage]:
-    """经由原生 Schema、权限、冲突保护和文件工具执行测试决策。"""
+    """经由原生 Schema、权限与文件工具执行测试决策。"""
     graph = create_agent(FileModel(responses=[*calls, AIMessage(content="完成")]), middleware=[
         ToolErrorMiddleware(on_error=format_tool_error), filesystem(backend, role),
-        FileMutationMiddleware(backend=backend),
     ])
     output = await graph.ainvoke({"messages": [HumanMessage(content="操作文件")]})
     return [m for m in output["messages"] if isinstance(m, ToolMessage)]
@@ -106,27 +109,20 @@ async def test_existing_file_can_be_overwritten_and_edited(backend: CompositeBac
 
 @pytest.mark.parametrize("same_file", [False, True])
 async def test_independent_files_can_be_created_together(backend: CompositeBackend, same_file: bool) -> None:
-    """同一响应的路径别名冲突全部拒绝，不同文件并发创建。"""
+    """不同文件并发创建；同一文件的并行写入由后端物理路径锁串行执行。"""
     calls = [
         {"id": "a", "name": "write_file", "args": {"file_path": "/a.txt", "content": "A"}},
         {"id": "b", "name": "write_file", "args": {"file_path": "a.txt" if same_file else "/b.txt", "content": "B"}},
     ]
     messages = await run_tools(backend, [AIMessage(content="", tool_calls=calls)])
     assert {m.tool_call_id for m in messages} == {"a", "b"}
-    assert all((m.status == "error") == same_file for m in messages)
-    assert (backend.default.cwd / "a.txt").exists() != same_file
-
-
-async def test_write_delete_alias_conflict(backend: CompositeBackend) -> None:
-    """写入与删除的规范化路径相同也属于同响应冲突。"""
-    await backend.awrite("a.txt", "保留")
-    calls = [
-        {"id": "w", "name": "write_file", "args": {"file_path": "/./a.txt", "content": "改写"}},
-        {"id": "d", "name": "delete", "args": {"file_path": "a.txt"}},
-    ]
-    result = await run_tools(backend, [AIMessage(content="", tool_calls=calls)])
-    assert all(m.status == "error" for m in result)
-    assert (backend.default.cwd / "a.txt").read_text() == "保留"
+    if same_file:
+        assert sorted(m.status for m in messages) == ["error", "success"]
+    else:
+        assert all(m.status != "error" for m in messages)
+    assert (backend.default.cwd / "a.txt").exists()
+    if not same_file:
+        assert (backend.default.cwd / "b.txt").read_text() == "B"
 
 
 async def test_concurrent_edits_share_file_lock_across_backends(
@@ -157,21 +153,20 @@ async def test_concurrent_edits_share_file_lock_across_backends(
     assert (backend.default.cwd / "shared.txt").read_text() == "\n".join(t.replace("old", "new") for t in tokens)
 
 
-async def test_memory_mount_supports_native_edit(backend: CompositeBackend) -> None:
-    """Tutor 通过虚拟挂载更新长期记忆，物理目录没有复制件。"""
-    await run_tools(backend, [call("write_file", {"file_path": "/memory/AGENTS.md", "content": "目标"}),
-                              call("edit_file", {"file_path": "/memory/AGENTS.md", "old_string": "目标", "new_string": "新目标"}, "edit")])
-    assert (backend.routes["/memory/"].cwd / "AGENTS.md").read_text() == "新目标"
+async def test_memory_mount_is_readonly(backend: CompositeBackend) -> None:
+    """Tutor 只能读取系统生成的画像文件，写入、编辑和删除都被拒绝。"""
+    memory_dir = backend.routes["/memory/"].cwd
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    memory_file = memory_dir / "AGENTS.md"
+    memory_file.write_text("# 学习者画像", encoding="utf-8")
+    read = await run_tools(backend, [call("read_file", {"file_path": "/memory/AGENTS.md"})])
+    assert read[0].status == "success" and "学习者画像" in str(read[0].content)
+    write = await run_tools(backend, [call("write_file", {"file_path": "/memory/AGENTS.md", "content": "篡改"})])
+    edit = await run_tools(backend, [call("edit_file", {"file_path": "/memory/AGENTS.md", "old_string": "画像", "new_string": "篡改"})])
+    delete = await run_tools(backend, [call("delete", {"file_path": "/memory/AGENTS.md"})])
+    assert all(item[0].status == "error" for item in (write, edit, delete))
+    assert memory_file.read_text(encoding="utf-8") == "# 学习者画像"
     assert not (backend.default.cwd / "memory").exists()
-
-
-async def test_roundtrip_keeps_native_tool_contents_and_artifacts(backend: CompositeBackend) -> None:
-    """原生轨迹序列化保留执行 artifact 和工具调用配对。"""
-    decision = call("execute", {"command": "printf ok"})
-    results = await run_tools(backend, [decision])
-    restored = load_messages(dump_messages([decision, *results]))
-    assert restored[1].artifact["exit_code"] == 0
-    assert restored[0].tool_calls == decision.tool_calls
 
 
 @pytest.mark.parametrize("delegate", [False, True])
@@ -183,15 +178,15 @@ async def test_production_agents_write_and_edit(backend: CompositeBackend, deleg
     if delegate:
         responses = [call("task", {"subagent_type": "worker", "description": "编写局部文件"}, "task"), *responses, AIMessage(content="验收完成")]
     cfg = replace(settings, skills_dir=backend.routes["/skills/"].cwd)
-    with patch("app.agent.roles.tutor.build_chat_model", return_value=FileModel(responses=responses)):
+    with patch("app.agent.roles.tutor.build_model", return_value=FileModel(responses=responses)):
         agent = TutorAgent(cfg=cfg)
     principal = ChatPrincipal("u", "c", backend.default.cwd, backend.routes["/memory/"].cwd)
-    outcome: RunOutcome | None = None
-    async for item in agent.stream_run([HumanMessage(content="编写文件")], principal=principal):
-        if isinstance(item, RunOutcome):
-            outcome = item
+    result: RunResult | None = None
+    async for item in agent.stream_run([HumanMessage(content="编写文件")], principal=principal, runtime=get_default_model_runtime(), reasoning="off"):
+        if isinstance(item, RunResult):
+            result = item
     assert (backend.default.cwd / "output/a.txt").read_text() == "完成"
-    assert outcome is not None and outcome.tool_calls.count("write_file") == outcome.tool_calls.count("edit_file") == 1
+    assert result is not None and result.status == "completed"
 
 
 def test_exported_schemas_are_native(backend: CompositeBackend) -> None:
@@ -202,13 +197,12 @@ def test_exported_schemas_are_native(backend: CompositeBackend) -> None:
 
 
 @pytest.mark.parametrize("command,denied", [
-    ("echo ok > /dev/null", False), ("echo ok > /dev/null; echo bad > /dev/sda", True),
-    ("echo '/dev/sda > x'", False), ("echo ok > /dev/nullish", True),
+    ("echo ok > /dev/null", False), ("echo bad > /dev/sda", True),
     ("rm -rf ./build", False), ("sudo ls", True),
 ])
-def test_device_precheck_respects_shell_words(command: str, denied: bool) -> None:
-    """轻量命令预检不会误判引号内的普通文本。"""
-    assert (check_command(command) is not None) == denied
+def test_device_precheck_respects_shell_words(tmp_path: Path, command: str, denied: bool) -> None:
+    """极简命令预检拦截块设备与宿主机高危命令，工作区内删除放行。"""
+    assert (check_shell_command(command, workspace_dir=tmp_path) is not None) == denied
 
 
 async def test_explicit_bash_pipefail_keeps_failed_install_status(backend: CompositeBackend) -> None:

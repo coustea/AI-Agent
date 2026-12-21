@@ -1,3 +1,4 @@
+// api.test.ts 覆盖前后端模型目录、运行内容与注册默认 Key 的 HTTP 契约。
 import { describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -7,9 +8,9 @@ import type { StartRunPayload } from "@/types/api";
 
 describe("chat run content contract", () => {
   it.each<StartRunPayload>([
-    { action: "send", content: [{ type: "image", attachment_id: "image-1" }] },
-    { action: "send", content: [{ type: "text", text: "对比附件" }, { type: "file", attachment_id: "file-1" }, { type: "image", attachment_id: "image-1" }] },
-    { action: "regenerate", enable_thinking: false },
+    { action: "send", content: [{ type: "image", attachment_id: "image-1" }], reasoning: "off" },
+    { action: "send", content: [{ type: "text", text: "对比附件" }, { type: "file", attachment_id: "file-1" }, { type: "image", attachment_id: "image-1" }], reasoning: "high" },
+    { action: "regenerate", reasoning: "off" },
   ])("submits the explicit action and ordered content: $action", async (payload) => {
     const run = { id: "r1", conversation_id: "c1", status: "queued" };
     const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: 0, data: run })));
@@ -24,14 +25,30 @@ describe("chat run content contract", () => {
   });
 });
 
+describe("auth registration contract", () => {
+  it("returns the one-time default API key from registration", async () => {
+    const payload = {
+      token: "jwt-token",
+      user: { id: "user-1", username: "alice", email: "alice@example.edu" },
+      default_api_key: "mg_test-key",
+    };
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: 0, data: payload })));
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      expect(await api.register({
+        username: "alice", email: "alice@example.edu", password: "password123",
+      })).toEqual(payload);
+      expect(fetcher.mock.calls[0][0]).toBe("/api/v1/auth/register");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe("model catalog contract", () => {
   it("lists ModelGate models with providers and posts the selected model", async () => {
     const catalog = {
-      models: [{
-        model: "nvidia/model-a", provider: "nvidia", context_window: 131072,
-        max_output_tokens: 8192, input_budget: 115000, supports_vision: true,
-        supports_tools: true, supports_thinking: true,
-      }],
+      models: [{ model: "nvidia/model-a", provider: "nvidia" }],
       current: "nvidia/model-a",
     };
     const fetcher = vi.fn()

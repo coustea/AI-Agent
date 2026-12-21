@@ -3,63 +3,52 @@ import { describe, expect, it } from "vitest";
 import {
   appendText,
   appendThinking,
-  blocksFromApiMessage,
-  clearModelProgress,
+  clearTutorModelProgress,
   extractCopyText,
   finalizeBlocks,
   updateProgress,
   updateTimelineProgress,
 } from "@/lib/messageTimeline";
 import { toClientMessages } from "@/lib/chatSession";
-import type { Message, MessageBlock, ProgressEventData } from "@/types/api";
+import type { ChatMessageItem, Message, MessageBlock, ProgressEventData } from "@/types/api";
 
 function toolEvent(call_id: string, name: string, state: ProgressEventData["state"], result?: string, elapsed_ms = 0): ProgressEventData {
   return { type: "progress", agent: "tutor", phase: "tool", call_id, name, state, result, elapsed_ms };
 }
 
+function userRow(id: number, content: string, overrides: Partial<Message> = {}): Message {
+  return {
+    id,
+    role: "user",
+    content,
+    attachments: [],
+    tool_calls: [],
+    tool_call_id: "",
+    tool_name: "",
+    status: "completed",
+    run_id: "run-1",
+    created_at: "2026-12-15T00:00:00Z",
+    ...overrides,
+  };
+}
+
+function assistantRow(id: number, content: string, overrides: Partial<Message> = {}): Message {
+  return {
+    id,
+    role: "assistant",
+    content,
+    attachments: [],
+    tool_calls: [],
+    tool_call_id: "",
+    tool_name: "",
+    status: "completed",
+    run_id: "run-1",
+    created_at: "2026-12-15T00:00:01Z",
+    ...overrides,
+  };
+}
+
 describe("messageBlocks chronological timeline reducer", () => {
-  it("keeps automatic compaction in order through retries, replay, and copying", () => {
-    const progress: ProgressEventData = {
-      type: "progress", phase: "summary", agent: "tutor", call_id: "compact-1",
-      name: "自动压缩上下文", state: "running", attempt: 1, before_tokens: 28000, elapsed_ms: 0,
-    };
-    let blocks = appendText([], { text: "已完成检查", call_id: "m1" }, 100);
-    blocks = updateTimelineProgress(blocks, progress, 200);
-    blocks = updateTimelineProgress(blocks, { ...progress, attempt: 2, attempts: 3, elapsed_ms: 50 }, 250);
-    const completed = { ...progress, state: "completed" as const, attempt: 2,
-      after_tokens: 12000, summary: "## 当前目标\n继续执行任务", elapsed_ms: 100 };
-    blocks = updateTimelineProgress(blocks, completed, 300);
-    blocks = appendText(blocks, { text: "最终回答", call_id: "m2" }, 400);
-    expect(blocks.map((block) => block.type)).toEqual(["text", "compaction", "text"]);
-    expect(blocks[1]).toMatchObject({ type: "compaction", progress: { ...completed, startedAt: 200 } });
-    expect(extractCopyText(blocks)).toBe("已完成检查\n\n最终回答");
-    const replay = blocksFromApiMessage({ id: 99, role: "assistant", status: "completed",
-      created_at: "", content: [{ type: "text", text: "最终回答" }], events: [
-        { name: "message", data: { text: "已完成检查", call_id: "m1" } },
-        { name: "progress", data: completed },
-        { name: "message", data: { text: "最终回答", call_id: "m2" } },
-      ] });
-    expect(replay.map((block) => block.type)).toEqual(["text", "compaction", "text"]);
-    expect(replay[1]).toMatchObject({ type: "compaction", progress: completed });
-    const second = updateTimelineProgress(blocks, { ...progress, call_id: "compact-2" }, 500);
-    expect(second.filter((block) => block.type === "compaction")).toHaveLength(2);
-    const restored = updateTimelineProgress([], { ...progress, elapsed_ms: 5000 }, 10000);
-    expect(restored[0]).toMatchObject({ type: "compaction", progress: { startedAt: 5000 } });
-  });
-
-  it("closes an interrupted compaction without inventing a successful summary", () => {
-    const blocks = updateTimelineProgress([], {
-      type: "progress", phase: "summary", agent: "tutor", call_id: "c1",
-      name: "自动压缩上下文", state: "running", elapsed_ms: 0,
-    }, 100);
-    expect(finalizeBlocks(blocks, 200, { status: "interrupted" })[0]).toMatchObject({
-      type: "compaction", progress: { state: "failed" },
-    });
-    expect(finalizeBlocks(blocks, 200, { status: "cancelled" })[0]).toMatchObject({
-      type: "compaction", progress: { state: "cancelled" },
-    });
-  });
-
   it("preserves interleaved text and merges only adjacent tool calls", () => {
     let blocks: MessageBlock[] = [];
     blocks = appendText(blocks, { text: "我先检查工作区并读资料。" }, 100);
@@ -92,20 +81,12 @@ describe("messageBlocks chronological timeline reducer", () => {
     );
   });
 
-  it("tracks per-step thinking blocks and resets only the retried step", () => {
+  it("tracks per-step thinking blocks and closes them when text arrives", () => {
     let blocks: MessageBlock[] = [];
     blocks = appendThinking(blocks, { text: "步1思考" }, 1000);
     blocks = appendText(blocks, { text: "先查一下目录" }, 1400);
     blocks = updateTimelineProgress(blocks, toolEvent("c1", "ls", "running"));
     blocks = updateTimelineProgress(blocks, toolEvent("c1", "ls", "completed", "ok", 5));
-
-    // 步 2 发出残片后发生同一步模型重试（后端按 LIFO 发 message reset -> thinking reset）
-    blocks = appendThinking(blocks, { text: "残片思路", call_id: "retry" }, 2000);
-    blocks = appendText(blocks, { text: "残片正文", call_id: "retry" }, 2300);
-    blocks = appendText(blocks, { text: "", reset: true, call_id: "retry" }, 2400);
-    blocks = appendThinking(blocks, { text: "", reset: true, call_id: "retry" }, 2400);
-
-    // 步 2 重试成功
     blocks = appendThinking(blocks, { text: "完整思路" }, 2500);
     blocks = appendText(blocks, { text: "最终回答" }, 3100);
     blocks = finalizeBlocks(blocks, 3200);
@@ -146,53 +127,6 @@ describe("messageBlocks chronological timeline reducer", () => {
     expect(finalizeBlocks(finished)).toEqual(finished);
   });
 
-  it("restores ordered history blocks without thinking from API messages", () => {
-    const msg: Message = {
-      id: 42,
-      role: "assistant",
-      content: [{ type: "text", text: "最终结论" }],
-      status: "completed",
-      created_at: "2026-11-27T00:00:00Z",
-      events: [
-        { name: "message", data: { text: "先检索资料", call_id: "m1" } },
-        { name: "progress", data: { ...toolEvent("t1", "web_search", "running"), args: { query: "gdp" } } },
-        { name: "progress", data: toolEvent("t1", "web_search", "completed", "135万亿", 120) },
-        { name: "message", data: { text: "失效残片", call_id: "m2" } },
-        { name: "message", data: { text: "", reset: true, call_id: "m2" } },
-        { name: "message", data: { text: "最终结论", call_id: "m2" } },
-      ],
-    };
-
-    expect(blocksFromApiMessage(msg)).toMatchObject([
-      { type: "text", text: "先检索资料", callId: "m1" },
-      {
-        type: "tools",
-        steps: [{ agent: "tutor", callId: "t1", name: "web_search", args: {query: "gdp"}, result: "135万亿", elapsedMs: 120, status: "completed" }],
-      },
-      { type: "text", text: "最终结论", callId: "m2" },
-    ]);
-  });
-
-  it("restores cancelled tool states and text content when no model chunks arrived", () => {
-    const msg: Message = {
-      id: 43,
-      role: "assistant",
-      content: [{ type: "text", text: "[本轮生成已停止]" }],
-      status: "cancelled",
-      created_at: "2026-12-04T00:00:00Z",
-      events: [{ name: "progress", data: toolEvent("t1", "execute", "running") }],
-    };
-    expect(blocksFromApiMessage(msg)).toMatchObject([
-      { type: "tools", steps: [{ callId: "t1", status: "cancelled" }] },
-    ]);
-    expect(blocksFromApiMessage({ ...msg, status: "interrupted" })).toMatchObject([
-      { type: "tools", steps: [{ callId: "t1", status: "failed" }] },
-    ]);
-    expect(blocksFromApiMessage({ ...msg, events: [] })).toEqual([
-      { type: "text", text: "[本轮生成已停止]" },
-    ]);
-  });
-
   it("tracks startedAt and parentCallId across live tool updates", () => {
     let blocks = updateTimelineProgress([], {
       type: "progress",
@@ -200,7 +134,6 @@ describe("messageBlocks chronological timeline reducer", () => {
       call_id: "task-1",
       phase: "tool",
       name: "task",
-      args: { subagent_type: "explorer", description: "检查目录" },
       state: "running",
       elapsed_ms: 0,
     }, 1000);
@@ -211,7 +144,6 @@ describe("messageBlocks chronological timeline reducer", () => {
       call_id: "glob-1",
       phase: "tool",
       name: "glob",
-      args: { pattern: "**/*.ts" },
       state: "completed",
       result: "src/App.tsx",
       elapsed_ms: 25,
@@ -227,56 +159,141 @@ describe("messageBlocks chronological timeline reducer", () => {
     ]);
   });
 
-  it("retains completed prepare detail for checkpoint resume until first content arrives", () => {
+  it("tracks and clears model progress without removing other callers", () => {
     let progress = updateProgress(undefined, {
-      type: "progress",
-      agent: "tutor",
-      call_id: "prepare",
-      phase: "prepare",
-      name: "准备上下文与附件",
-      state: "completed",
-      detail: "已从断点恢复，继续执行（保留前序 2 次工具结果）",
-      elapsed_ms: 42,
+      type: "progress", agent: "tutor", call_id: "m1", phase: "model",
+      name: "model", state: "running", elapsed_ms: 0,
     }, 1000);
-    expect(Object.values(progress)).toHaveLength(1);
-    expect(Object.values(progress)[0].detail).toContain("已从断点恢复");
+    progress = updateProgress(progress, {
+      type: "progress", agent: "worker", parent_call_id: "t1", call_id: "m2", phase: "model",
+      name: "model", state: "running", elapsed_ms: 0,
+    }, 1000);
+    expect(Object.values(progress)).toHaveLength(2);
+    expect(clearTutorModelProgress(progress)?.["worker:t1:m2"]).toBeDefined();
+    expect(clearTutorModelProgress(progress)?.["tutor::m1"]).toBeUndefined();
+  });
+});
 
-    progress = clearModelProgress(progress, "m1") ?? {};
-    expect(Object.values(progress)).toHaveLength(0);
+describe("backend fact message conversion", () => {
+  it("converts user attachments and assistant/tool rows into ordered timeline blocks", () => {
+    const rows: Message[] = [
+      userRow(1, "说明 A\n说明 B", {
+        attachments: [{
+          block_index: 2,
+          text_offset: 4,
+          attachment: {
+            id: "img-1", filename: "shot.png", kind: "image",
+            mime: "image/png", size: 120, download_url: "/download",
+          },
+        }],
+      }),
+      assistantRow(2, "先查资料", {
+        tool_calls: [{ id: "c1", name: "ls", args: { path: "/" }, type: "tool_call" }],
+      }),
+      {
+        id: 3,
+        role: "tool",
+        content: "a.md",
+        attachments: [],
+        tool_calls: [],
+        tool_call_id: "c1",
+        tool_name: "ls",
+        status: "completed",
+        run_id: "run-1",
+        created_at: "2026-12-15T00:00:02Z",
+      },
+      assistantRow(4, "最终结论"),
+    ];
+
+    const converted = toClientMessages(rows);
+    expect(converted).toHaveLength(2);
+    const [user, assistant] = converted;
+    expect(user.role).toBe("user");
+    expect(user.contentBlocks).toMatchObject([
+      { type: "text", text: "说明 A" },
+      { type: "image", attachment_id: "img-1", attachment: { id: "img-1" } },
+      { type: "text", text: "\n说明 B" },
+    ]);
+    expect(assistant.role).toBe("assistant");
+    expect(assistant.id).toBe(4);
+    expect(assistant.run_id).toBe("run-1");
+    expect(assistant.content).toBe("先查资料\n\n最终结论");
+    expect(assistant.blocks).toMatchObject([
+      { type: "text", text: "先查资料" },
+      {
+        type: "tools",
+        steps: [{
+          agent: "tutor",
+          callId: "c1",
+          name: "ls",
+          args: { path: "/" },
+          result: "a.md",
+          status: "completed",
+        }],
+      },
+      { type: "text", text: "最终结论" },
+    ]);
   });
 
-  it("preserves elapsedMs and live ThinkingBlock when reconciling loaded messages for the same run_id", () => {
-    const livePrev = [
+  it("keeps local thinking and elapsed time when reconciling the same run_id", () => {
+    const livePrev: ChatMessageItem[] = [
       {
         id: 2,
         clientId: "msg-2",
-        role: "assistant" as const,
-        status: "completed" as const,
+        role: "assistant",
+        status: "completed",
         content: "最终回答",
         run_id: "run-9",
-        elapsedMs: 3450,
         created_at: "2026-12-15T00:00:00Z",
         blocks: [
-          { type: "thinking" as const, callId: "c1", text: "先推理再回答", elapsedMs: 1200, streaming: false },
-          { type: "text" as const, callId: "c1", text: "最终回答" },
+          { type: "thinking", callId: "c1", text: "先推理再回答", elapsedMs: 1200, streaming: false },
+          { type: "text", callId: "c1", text: "最终回答" },
         ],
       },
     ];
     const rows: Message[] = [
-      {
-        id: 2,
-        role: "assistant",
-        status: "completed",
-        content: [{ type: "text", text: "最终回答" }],
-        events: [{ name: "message", data: { text: "最终回答", call_id: "c1" } }],
-        elapsed_ms: 3450,
-        run_id: "run-9",
-        created_at: "2026-12-15T00:00:00Z",
-      },
+      userRow(1, "问题", { run_id: "run-9" }),
+      assistantRow(2, "最终回答", { run_id: "run-9" }),
     ];
     const merged = toClientMessages(rows, livePrev);
-    expect(merged[0].elapsedMs).toBe(3450);
-    expect(merged[0].blocks?.[0]).toMatchObject({ type: "thinking", text: "先推理再回答", elapsedMs: 1200 });
-    expect(merged[0].blocks?.[1]).toMatchObject({ type: "text", text: "最终回答" });
+    expect(merged).toHaveLength(2);
+    expect(merged[1].blocks?.[0]).toMatchObject({ type: "thinking", text: "先推理再回答", elapsedMs: 1200 });
+    expect(merged[1].blocks?.[1]).toMatchObject({ type: "text", text: "最终回答" });
+  });
+
+  it("pairs regenerate answers with the existing user row and preserves failed tool states", () => {
+    const rows: Message[] = [
+      userRow(1, "问题", { run_id: "run-old" }),
+      assistantRow(2, "", {
+        run_id: "run-new",
+        status: "failed",
+        tool_calls: [{ id: "call-1", name: "execute", args: { command: "ls" }, type: "tool_call" }],
+      }),
+      {
+        id: 3,
+        role: "tool",
+        content: "Permission denied",
+        attachments: [],
+        tool_calls: [],
+        tool_call_id: "call-1",
+        tool_name: "execute",
+        status: "failed",
+        run_id: "run-new",
+        created_at: "2026-12-15T00:00:02Z",
+      },
+    ];
+    const converted = toClientMessages(rows);
+    expect(converted.map((item) => item.role)).toEqual(["user", "assistant"]);
+    expect(converted[1].run_id).toBe("run-new");
+    expect(converted[1].status).toBe("failed");
+    expect(converted[1].blocks).toMatchObject([
+      { type: "tools", steps: [{ name: "execute", args: { command: "ls" }, result: "Permission denied", status: "failed" }] },
+    ]);
+  });
+
+  it("returns only the user item while an active run has no assistant rows yet", () => {
+    const converted = toClientMessages([userRow(1, "问题")]);
+    expect(converted).toHaveLength(1);
+    expect(converted[0].role).toBe("user");
   });
 });

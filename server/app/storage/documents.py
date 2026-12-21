@@ -1,4 +1,7 @@
-"""按提问检索上传时提取的文档正文。"""
+"""共享文档文本处理：中英文检索词切分、标题感知分块与附件正文摘录。
+
+附件和知识库共用正文分块，附件摘录使用本地词法排序。
+"""
 
 from __future__ import annotations
 
@@ -8,49 +11,24 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.storage.workspace import open_verified_regular
+
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 _KB_WORDS_RE = re.compile(r"b\+树|[a-z0-9_]+(?:\+\+|#)?|[\u4e00-\u9fff]+")
-_QUESTION_STOP_RE = re.compile(r"请问|帮我|解释一下|为什么|是什么|什么是|怎么|如何|需要|有哪些")
-
-
-def tokenize_search_terms(text: str, *, include_single_cjk: bool = False) -> list[str]:
-    """统一中英文技术词切分（保留 B+树、C++、C#），并支持单字中文避免词法检索落空。"""
-    tokens: list[str] = []
-    for word in _KB_WORDS_RE.findall(text.lower().replace("b+ 树", "b+树")):
-        if word[0].isascii():
-            tokens.append(word)
-        elif len(word) == 1:
-            tokens.append(word)
-        else:
-            if include_single_cjk:
-                tokens.extend(word)
-            tokens.extend(word[index:index + 2] for index in range(len(word) - 1))
-    return tokens
-
-
-def extract_query_terms(query: str, *, limit: int = 20) -> set[str]:
-    """清洗常见提问虚词并切分检索词元，供公共库与个人库共用。"""
-    cleaned = _QUESTION_STOP_RE.sub(" ", query[:200])
-    return set(list(dict.fromkeys(tokenize_search_terms(cleaned)))[:limit])
-
-
-def extract_knowledge_chunks(text: str, *, chunk_chars: int = 800) -> list[DocumentChunk]:
-    """按标题与段落切分知识库正文，剥离重复 Markdown 标题行与 [TOC] 占位块。"""
-    chunks: list[DocumentChunk] = []
-    for chunk in split_document(text, chunk_chars=chunk_chars):
-        excerpt = re.sub(r"^#{1,6}\s+[^\n]+", "", chunk.body).strip()
-        if not excerpt or excerpt == "[TOC]":
-            continue
-        chunks.append(DocumentChunk(len(chunks) + 1, chunk.heading, excerpt))
-    return chunks
+READ_PAGE_BYTES = 8 * 1024
 
 
 def _tokenize(text: str) -> list[str]:
-    """切分文档正文检索词，中文同时保留单字和双字词。"""
-    return [
-        tok for tok in tokenize_search_terms(text, include_single_cjk=True)
-        if not tok[0].isascii() or len(tok) > 1
-    ]
+    """附件检索保留技术词，以及中文单字和相邻双字。"""
+    tokens: list[str] = []
+    for word in _KB_WORDS_RE.findall(text.lower().replace("b+ 树", "b+树")):
+        if word[0].isascii():
+            if len(word) > 1:
+                tokens.append(word)
+        else:
+            tokens.extend(word)
+            tokens.extend(word[index:index + 2] for index in range(len(word) - 1))
+    return tokens
 
 
 @dataclass(frozen=True)
@@ -74,7 +52,7 @@ def split_document(text: str, chunk_chars: int = 1500) -> list[DocumentChunk]:
             if any(item.strip() for item in lines):
                 sections.append((heading, "\n".join(lines).strip()))
             heading = match.group(2).strip()[:80]
-            lines = [line]
+            lines = []
         else:
             lines.append(line)
 
@@ -157,8 +135,36 @@ def read_document_excerpt(path: Path, question: str, budget: int) -> str:
     """在同一工作线程读取正文，按预算返回全文或相关片段。"""
     if budget <= 0:
         return ""
-    text = path.read_text(encoding="utf-8")
+    with open_verified_regular(path) as (source, _info):
+        text = source.read().decode("utf-8")
     if len(text) <= budget:
         return text
     selected = select_chunks(split_document(text), question, budget)
     return "\n\n".join(f"[C{chunk.chunk_id}] {chunk.heading}\n{chunk.body}" for chunk in selected)[:budget]
+
+
+def read_document_page(path: Path, offset: int) -> tuple[str, int | None, int]:
+    """按 UTF-8 字节游标读取一页完整字符，返回正文、下一页游标与总字节数。
+
+    页大小固定为 ``READ_PAGE_BYTES``：既控制单次工具结果体积，又保证
+    8 KiB 正文加纯文本头低于框架的 16,384 字符驱逐阈值。
+    """
+    if offset < 0:
+        raise ValueError("续读位置不能为负数")
+    with open_verified_regular(path) as (source, info):
+        total_bytes = info.st_size
+        if offset and offset >= total_bytes:
+            raise ValueError("续读位置超出正文范围")
+        source.seek(offset)
+        data = source.read(READ_PAGE_BYTES + 1)
+    # 偏移落在多字节字符中间时明确报错，避免后续解码错误误导为文件损坏。
+    if offset and data and data[0] & 0xC0 == 0x80:
+        raise ValueError("续读位置不是字符边界")
+    if len(data) <= READ_PAGE_BYTES:
+        return data.decode("utf-8"), None, total_bytes
+    end = READ_PAGE_BYTES
+    while end > 0 and data[end] & 0xC0 == 0x80:
+        end -= 1
+    if end == 0:
+        raise ValueError("正文不是有效的 UTF-8 文本")
+    return data[:end].decode("utf-8"), offset + end, total_bytes

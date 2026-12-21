@@ -5,6 +5,7 @@ import { cn } from "@/lib/utils";
 
 export const DropdownMenu = DropdownPrimitive.Root;
 export const DropdownMenuTrigger = DropdownPrimitive.Trigger;
+export const DropdownMenuGroup = DropdownPrimitive.Group;
 export const DropdownMenuRadioGroup = DropdownPrimitive.RadioGroup;
 
 export function DropdownMenuContent({
@@ -15,9 +16,10 @@ export function DropdownMenuContent({
   return (
     <DropdownPrimitive.Portal>
       <DropdownPrimitive.Content
+        data-slot="dropdown-menu-content"
         sideOffset={sideOffset}
         className={cn(
-          "menu-pop-in z-50 min-w-40 overflow-hidden rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-lg",
+          "z-50 min-w-40 overflow-hidden rounded-xl border-0 bg-popover p-1 text-popover-foreground shadow-floating ring-1 ring-foreground/[0.07] dark:ring-white/[0.09] data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95",
           className,
         )}
         {...props}
@@ -61,7 +63,7 @@ export function DropdownMenuSeparator({
 }: React.ComponentProps<typeof DropdownPrimitive.Separator>) {
   return (
     <DropdownPrimitive.Separator
-      className={cn("-mx-1 my-1 h-px bg-border", className)}
+      className={cn("-mx-1 my-1 h-px bg-foreground/[0.06] dark:bg-white/[0.08]", className)}
       {...props}
     />
   );

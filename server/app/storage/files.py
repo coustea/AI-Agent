@@ -1,21 +1,18 @@
-"""附件格式校验、原件存储和文档文本提取。"""
+"""附件类型分派、原件存储和文档文本提取。"""
 
 from __future__ import annotations
 
-import hashlib
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from zipfile import BadZipFile, ZipFile
 
 import fitz
 from docx import Document as DocxDocument
 from docx.table import Table
-from PIL import Image, UnidentifiedImageError
 
-from app.core.config import settings
 from app.core.logger import error_reason, log_exception
 from app.storage.workspace import write_atomic
 
@@ -27,16 +24,9 @@ _TEXT_EXTS = {
     ".txt", ".md", ".log", ".csv", ".json", ".yaml", ".yml",
     ".toml", ".ini", ".xml", ".py", ".go", ".js", ".ts", ".sql",
 }
-_IMAGE_FORMATS = {
-    ".png": "PNG",
-    ".jpg": "JPEG",
-    ".jpeg": "JPEG",
-    ".webp": "WEBP",
-    ".gif": "GIF",
-}
 _ATTACHMENT_KINDS = {
     **{ext: "text" for ext in _TEXT_EXTS},
-    **{ext: KIND_IMAGE for ext in _IMAGE_FORMATS},
+    **{ext: KIND_IMAGE for ext in (".png", ".jpg", ".jpeg", ".webp", ".gif")},
     ".doc": "doc",
     ".docx": "docx",
     ".pdf": KIND_PDF,
@@ -45,7 +35,22 @@ SUPPORTED_EXTS = frozenset(_ATTACHMENT_KINDS)
 
 
 class InvalidUploadError(ValueError):
-    """附件格式、大小或摘要校验失败。"""
+    """附件格式或大小不符合要求。"""
+
+
+@dataclass(slots=True)
+class AttachmentMeta:
+    """仓储、Service、消息组装与 Agent 工具共用的附件元数据，不携带 ORM 会话与数据库对象。"""
+
+    attachment_id: str
+    filename: str
+    kind: str
+    mime: str
+    stored: str
+    sha256: str
+    extracted_path: str | None = None
+    text_length: int = 0
+    extract_error: str | None = None
 
 
 def get_attachment_kind(ext: str) -> str:
@@ -72,49 +77,6 @@ def _decode_text(data: bytes) -> str:
         except UnicodeDecodeError:
             continue
     raise InvalidUploadError("文本编码无法识别，请使用 UTF-8 或 GB18030")
-
-
-def _validate_content(ext: str, data: bytes) -> None:
-    """确认上传内容与声明的图片或文档格式一致。"""
-    if ext in _IMAGE_FORMATS:
-        try:
-            with Image.open(BytesIO(data)) as image:
-                if image.format != _IMAGE_FORMATS[ext]:
-                    raise InvalidUploadError(f"图片内容与扩展名 {ext} 不匹配")
-                image.verify()
-        except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
-            if isinstance(exc, InvalidUploadError):
-                raise
-            raise InvalidUploadError("图片文件损坏或格式不受支持") from exc
-        return
-
-    if ext == ".pdf":
-        if b"%PDF-" not in data[:1024]:
-            raise InvalidUploadError("文件内容不是有效的 PDF")
-        try:
-            with fitz.open(stream=data, filetype="pdf") as document:
-                if document.page_count == 0:
-                    raise InvalidUploadError("PDF 文件没有页面")
-        except (fitz.FileDataError, fitz.EmptyFileError) as exc:
-            raise InvalidUploadError("PDF 文件损坏或格式不正确") from exc
-        return
-
-    if ext == ".docx":
-        try:
-            with ZipFile(BytesIO(data)) as archive:
-                if "word/document.xml" not in archive.namelist():
-                    raise InvalidUploadError("文件内容不是有效的 DOCX")
-        except BadZipFile as exc:
-            raise InvalidUploadError("DOCX 文件损坏或格式不正确") from exc
-        return
-
-    if ext == ".doc":
-        if not data.startswith(bytes.fromhex("D0CF11E0A1B11AE1")):
-            raise InvalidUploadError("文件内容不是有效的 DOC")
-        return
-
-    if ext in _TEXT_EXTS:
-        _decode_text(data)
 
 
 def extract_document_text(
@@ -206,36 +168,18 @@ def extract_document_to_file(
 def validate_upload(
     filename: str,
     data: bytes,
-    sha256: str,
     *,
-    max_bytes: int | None = None,
+    max_bytes: int,
 ) -> str:
-    """校验扩展名、大小、真实内容和客户端 SHA-256，返回规范化扩展名。"""
+    """按扩展名分派附件类型并限制字节上限，返回规范化扩展名。"""
     ext = Path(filename).suffix.lower()
     if ext not in SUPPORTED_EXTS:
         raise InvalidUploadError(
             f"不支持的文件类型 {ext!r}，支持：{', '.join(sorted(SUPPORTED_EXTS))}"
         )
 
-    limit = settings.chat.max_attachment_bytes if max_bytes is None else max_bytes
-    if not data:
-        raise InvalidUploadError("附件内容为空")
-    if len(data) > limit:
-        limit_text = f"{limit >> 20} MB" if limit >= (1 << 20) else f"{limit} B"
+    if len(data) > max_bytes:
+        limit_text = f"{max_bytes >> 20} MB" if max_bytes >= (1 << 20) else f"{max_bytes} B"
         raise InvalidUploadError(f"附件超过大小上限 {limit_text}")
-    if hashlib.sha256(data).hexdigest() != sha256:
-        raise InvalidUploadError("附件 SHA-256 校验失败，请重新选择文件")
 
-    _validate_content(ext, data)
     return ext
-
-
-def file_matches_sha256(path: Path, *, expected_size: int, expected_sha256: str) -> bool:
-    """确认磁盘原件存在、字节长度与 SHA-256 摘要均与预期一致。"""
-    try:
-        if not path.is_file() or path.stat().st_size != expected_size:
-            return False
-        with path.open("rb") as file:
-            return hashlib.file_digest(file, "sha256").hexdigest() == expected_sha256
-    except OSError:
-        return False

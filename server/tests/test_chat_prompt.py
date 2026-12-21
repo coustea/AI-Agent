@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import os
-import platform
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -12,12 +11,12 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 import app.core.config as config_mod
+from tests.token_support import get_default_model_runtime
 from app.agent.roles.tutor import TutorAgent
 from deepagents.middleware.filesystem import EXECUTE_TOOL_DESCRIPTION
 from app.agent.prompts.loader import build_xml_block, join_blocks, load_prompt
-from app.agent.harness.context.messages import extract_message_text
-from app.agent.runtime.contracts import ChatPrincipal
-from app.agent.runtime.backend import build_backend
+from app.agent.execution.contracts import ChatPrincipal
+from app.agent.sandbox import build_backend
 
 
 def test_xml_block_and_compose_blocks() -> None:
@@ -51,20 +50,19 @@ def test_xml_block_and_compose_blocks() -> None:
 
 def test_static_prompt_loading_and_tutor_environment() -> None:
     """校验角色元数据、精简指令与明确报错，不接受旧路径或旧 XML 模板。"""
-    for name in ("agents/tutor", "agents/explorer", "agents/worker", "workspace", "local_shell",
-                 "middleware/summary", "middleware/todo", "middleware/skills",
-                 "middleware/memory"):
+    for name in ("roles/tutor", "roles/explorer", "roles/worker", "workspace", "local_shell",
+                 "middleware/todo", "middleware/skills", "middleware/memory"):
         prompt = load_prompt(name)
         assert prompt.name == Path(name).name and prompt.description and prompt.body
         assert "<identity>" not in prompt.body
     with pytest.raises(FileNotFoundError):
         load_prompt("tutor")
-    tutor = load_prompt("agents/tutor").body
+    tutor = load_prompt("roles/tutor").body
     assert "同一次模型响应" in tutor and "并行委派" in tutor
     assert "禁止调用任何工具" not in tutor and "<action_policy>" not in tutor
     assert "`write_todos`" in tutor and "`task`" in tutor
     assert "验收条件" in tutor and "子智能体只收到委派内容" in tutor
-    worker = load_prompt("agents/worker")
+    worker = load_prompt("roles/worker")
     assert "工作包" in worker.description and "验收证据" in worker.description
     assert "局部模块" not in worker.description
     workspace = load_prompt("workspace").body
@@ -87,35 +85,13 @@ def test_static_prompt_loading_and_tutor_environment() -> None:
     assert "`task`" not in todo
 
 
-def test_summary_prompt_supports_deepagents_format() -> None:
-    """摘要模板保留动态消息分隔及后续执行所需信息。"""
-    prompt = load_prompt("middleware/summary", variables=("messages",))
-    rendered = prompt.body.format(messages="用户：你好\n助手：你好")
-    assert "<messages>\n用户：你好\n助手：你好\n</messages>" in rendered
-    assert "真实写入进度" in rendered and "子任务" in rendered
+def test_summary_prompt_supports_framework_format() -> None:
+    """摘要模板由 LangChain 官方提供，保留动态消息分隔与后续执行所需信息。"""
+    from langchain.agents.middleware.summarization import DEFAULT_SUMMARY_PROMPT
 
-
-@pytest.mark.parametrize("text,variables", [
-    ("# 没有元数据", ()),
-    ("---\nname: sample\ndescription: []\n---\n正文", ()),
-    ("---\nname: wrong\ndescription: 描述\n---\n正文", ()),
-    ("---\nname: sample\ndescription: 描述\n---\n{unknown}", ("messages",)),
-    ("---\nname: sample\ndescription: 描述\n---\n{messages}", ("messages", "extra")),
-])
-def test_prompt_rejects_invalid_metadata_and_template_variables(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str, variables: tuple[str, ...],
-) -> None:
-    """错误模板在装配时明确失败，不返回空提示词或使用旧格式。"""
-    from app.agent.prompts import loader as module
-
-    (tmp_path / "sample.md").write_text(text)
-    monkeypatch.setattr(module, "_PROMPTS_DIR", tmp_path)
-    load_prompt.cache_clear()
-    try:
-        with pytest.raises(ValueError):
-            load_prompt("sample", variables=variables)
-    finally:
-        load_prompt.cache_clear()
+    rendered = DEFAULT_SUMMARY_PROMPT.format(messages="用户：你好\n助手：你好")
+    assert "<messages>\nMessages to summarize:\n用户：你好\n助手：你好\n</messages>" in rendered
+    assert "## SESSION INTENT" in rendered and "## NEXT STEPS" in rendered
 
 
 @pytest.mark.asyncio
@@ -146,24 +122,31 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(
     mem.mkdir()
     (mem / "AGENTS.md").write_text("# 学习者画像\n- 目标：掌握 Go 并发\n", encoding="utf-8")
 
-    def build_model(cfg: Any) -> _CapturingModel:
+    def build_model(runtime: Any, **kwargs: Any) -> _CapturingModel:
         """替换实际客户端创建入口，保持生产构造函数不变。"""
         return _CapturingModel(messages=iter([AIMessage(content="ok")]))
 
-    monkeypatch.setattr("app.agent.roles.tutor.build_chat_model", build_model)
+    monkeypatch.setattr("app.agent.roles.tutor.build_model", build_model)
     cfg = config_mod.settings
     agent = TutorAgent(cfg=cfg)
     principal = ChatPrincipal("u1", "c1", ws, mem)
     build_backend(principal, skills_dir=agent.cfg.skills_dir, shell_timeout=2, role="tutor")
-    async for _ in agent.stream_run([HumanMessage(content="解释一下 goroutine")], principal=principal):
+    bridge = SimpleNamespace(attachments={})
+    async for _ in agent.stream_run(
+        [HumanMessage(content="解释一下 goroutine")],
+        principal=principal,
+        runtime=get_default_model_runtime(),
+        reasoning="off",
+        tools=bridge,
+    ):
         pass
 
     sys_msgs = [m for m in captured["messages"] if isinstance(m, SystemMessage)]
     assert len(sys_msgs) == 1
-    sys_text = extract_message_text(sys_msgs[0].content)
+    sys_text = str(sys_msgs[0].text)
     assert "# 协调子任务" in sys_text
     assert "# 任务进度" in sys_text
-    assert "# 长期记忆" in sys_text
+    assert "# 长期学习画像" in sys_text
     assert "# 技能" in sys_text
     assert "当前会话工作目录内完整的任务执行权限" in sys_text
     assert 'files_temp="/.temp/"' in sys_text
@@ -191,42 +174,12 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(
     assert execute.description == EXECUTE_TOOL_DESCRIPTION
     assert "# 本地 Shell" in sys_text
     assert "# 视频制作固定技术栈" not in sys_text
-    assert load_prompt("agents/tutor").body in sys_text
+    assert load_prompt("roles/tutor").body in sys_text
     assert any(t.name == "task" for t in captured["tools"])
-
-
-def test_unknown_execution_field_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
-    """AgentSection 拒绝未声明配置字段，包括已移除的 allow_local_shell。"""
-    monkeypatch.setattr(config_mod, "_RAW", {"agent": {"execution": {"allow_local_shell": True}}})
-    with pytest.raises(ValueError, match="allow_local_shell"):
-        config_mod.load_settings()
-
-
-@pytest.mark.parametrize("section,field", [
-    ("context", "context_window"),
-    ("llm", "max_output_tokens"),
-    ("llm", "image_inputs"),
-    ("vision", "max_output_tokens"),
-])
-def test_config_rejects_removed_duplicate_model_capabilities(
-    monkeypatch: pytest.MonkeyPatch, section: str, field: str,
-) -> None:
-    """模型上下文窗口、输出上限与视觉能力由 ModelGate 规格提供，旧重复配置被严格拒绝。"""
-    monkeypatch.setattr(config_mod, "_RAW", {"agent": {section: {field: 1}}})
-    with pytest.raises(ValueError, match=field):
-        config_mod.load_settings()
-
-
-@pytest.mark.parametrize("override,match", [
-    ({"max_tokens": 16, "max_completion_tokens": 16}, "max_tokens"),
-    ({"extra_body": {"tools": []}}, "extra_body"),
-    ({"thinking_extra_body": {"max_tokens": 1}}, "extra_body"),
-    ({"protocol": {}}, "protocol"),
-])
-def test_agent_llm_rejects_conflicting_request_fields(
-    monkeypatch: pytest.MonkeyPatch, override: dict[str, Any], match: str,
-) -> None:
-    """在构造客户端前拒绝冲突预算、旧协议段和覆盖受保护字段的参数。"""
-    monkeypatch.setattr(config_mod, "_RAW", {"agent": {"llm": override}})
-    with pytest.raises(ValueError, match=match):
-        config_mod.load_settings()
+    # 附件工具只保留列出与分页阅读两个，避免提示词再次指向已删除的检索工具。
+    attachment_tools = {t.name for t in captured["tools"]} & {
+        "list_attachments", "read_document", "find_attachments", "search_document",
+    }
+    assert attachment_tools == {"list_attachments", "read_document"}
+    assert "list_attachments" in sys_text and "read_document" in sys_text
+    assert "search_document" not in sys_text and "find_attachments" not in sys_text

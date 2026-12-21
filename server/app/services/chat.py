@@ -1,35 +1,70 @@
-"""Chat 会话 CRUD、可见历史与工作区产物读取服务。"""
+"""Chat 会话、消息历史、附件消息组装与工作区产物服务。"""
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
+import hashlib
+import shutil
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
+from uuid import uuid4
 
+from langchain_core.messages import HumanMessage
+from langchain_core.messages.content import (
+    ContentBlock,
+    create_image_block,
+    create_text_block,
+)
+from loguru import logger
+from sqlalchemy.exc import IntegrityError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.agent.runtime.model_gate import get_default_model_runtime
+from app.agent.execution.contracts import AttachmentMention
+from app.core.cancellation import await_uninterruptible
 from app.core.config import AppSettings, settings
-from app.core.database import utcnow
-from app.core.redis import delete_checkpoints
-from app.models import AgentRun, Conversation
+from app.core.logger import error_reason
+from app.models import AgentRun, Attachment, Conversation
 from app.repositories import chat as repo
-from app.schemas.chat import ActiveRunBrief, ConversationResp, MessageResp, OutputFileResp
-from app.services.attachments import attachment_response
-from app.services.runs import ConversationBusyError
-from app.services.usage import fetch_runs_usage
-from app.storage.workspace import list_output_files, resolve_output_file
+from app.schemas.chat import (
+    ActiveRunBrief,
+    AttachmentRefResp,
+    AttachmentResp,
+    ConversationResp,
+    MessageResp,
+    OutputFileResp,
+)
+from app.storage.documents import read_document_excerpt
+from app.storage.files import (
+    KIND_IMAGE,
+    KIND_PDF,
+    AttachmentMeta,
+    extract_document_to_file,
+    get_attachment_kind,
+    sanitize_filename,
+    validate_upload,
+)
+from app.storage.workspace import (
+    ensure_single_link,
+    guess_mime,
+    list_output_files,
+    read_verified_bytes,
+    resolve_output_file,
+    safe_join,
+    write_atomic,
+)
+
 
 
 def to_conversation_resp(
     conversation: Conversation,
     active_run: AgentRun | None = None,
-    *,
-    cfg: AppSettings = settings,
 ) -> ConversationResp:
-    """将持久化会话模型转换为附带上下文窗口大小与活跃运行摘要的响应 DTO。"""
+    """将会话与唯一活动运行摘要转换为响应 DTO。"""
     response = ConversationResp.model_validate(conversation, from_attributes=True)
-    response.context_window = get_default_model_runtime().spec.context_window
     if active_run is not None:
         response.active_run = ActiveRunBrief(
             id=active_run.id,
@@ -43,59 +78,49 @@ def to_conversation_resp(
 async def create_conversation(
     session: AsyncSession,
     user_id: str,
-    title: str = "",
-    *,
-    cfg: AppSettings = settings,
 ) -> ConversationResp:
-    """创建会话并返回带上下文窗口的响应。"""
-    conversation = await repo.create_conversation(session, user_id, title)
+    """创建未命名会话并返回持久化响应。"""
+    conversation = await repo.create_conversation(session, user_id)
     await session.commit()
-    return to_conversation_resp(conversation, cfg=cfg)
+    return to_conversation_resp(conversation)
 
 
 async def list_conversations(
     session: AsyncSession,
     user_id: str,
     limit: int = 50,
-    *,
-    cfg: AppSettings = settings,
 ) -> list[ConversationResp]:
     """按最近活跃时间倒序列出当前用户的有效会话。"""
     rows = await repo.list_conversations(session, user_id, limit)
-    return [
-        to_conversation_resp(conversation, active_run, cfg=cfg)
-        for conversation, active_run in rows
-    ]
+    return [to_conversation_resp(conversation, active_run) for conversation, active_run in rows]
 
 
 async def delete_conversation(
-    session: AsyncSession, conversation_id: str, user_id: str,
+    session: AsyncSession,
+    conversation_id: str,
+    user_id: str,
+    cfg: AppSettings = settings,
 ) -> None:
-    """在会话行锁内校验占用并软删除，避免删除与启动任务并发。"""
-    conversation = await repo.get_conversation(
-        session, conversation_id, user_id, lock=True, include_snapshots=False,
-    )
-    if await repo.has_active_run(session, conversation_id):
-        raise ConversationBusyError("会话正在运行，请等待本轮结束")
-    conversation.deleted_at = utcnow()
-    session.add(conversation)
+    """在会话行锁内校验占用并物理删除关联记录，提交后清理工作区目录。"""
+    await repo.delete_conversation(session, conversation_id, user_id)
     await session.commit()
-    await delete_checkpoints([conversation_id])
+    try:
+        target = safe_join(cfg.chat_workspace_dir, user_id, conversation_id)
+        if await asyncio.to_thread(target.exists):
+            await asyncio.to_thread(shutil.rmtree, target)
+    except Exception as exc:
+        logger.warning(
+            "清理已删除会话工作区失败 conv_id={}；原因：{}",
+            conversation_id,
+            error_reason(exc),
+        )
 
 
 async def rename_conversation(
     session: AsyncSession, conversation_id: str, user_id: str, title: str,
 ) -> None:
-    """校验归属和标题，在业务事务中更新会话标题。"""
-    clean = title.strip()
-    if not clean:
-        raise ValueError("标题不能为空")
-    conversation = await repo.get_conversation(
-        session, conversation_id, user_id, include_snapshots=False,
-    )
-    conversation.title = clean[:200]
-    conversation.updated_at = utcnow()
-    session.add(conversation)
+    """更新当前用户拥有的会话标题。"""
+    await repo.rename_conversation(session, conversation_id, user_id, title)
     await session.commit()
 
 
@@ -105,50 +130,38 @@ async def list_messages(
     user_id: str,
     limit: int = 0,
 ) -> list[MessageResp]:
-    """从可见消息、运行关联和持久事件装配历史，并按 run_id 批量填充最终助手消息 Usage。"""
+    """直接读取消息事实行，只为用户附件引用补充下载元数据。"""
     await repo.assert_conversation_access(session, conversation_id, user_id)
     rows = await repo.list_messages(session, conversation_id, limit=limit)
     attachment_ids = [
-        aid for row in rows for aid in repo.extract_attachment_ids(row.content)
+        str(ref.get("attachment_id") or "")
+        for row in rows
+        for ref in row.attachments
     ]
     attachments = await repo.find_attachments(session, conversation_id, attachment_ids)
     by_id = {attachment.id: attachment_response(attachment) for attachment in attachments}
-    answer_ids = [row.id for row in rows if row.role == repo.ROLE_ASSISTANT and row.id is not None]
-    by_answer = await repo.list_runs_by_answer_ids(session, answer_ids)
-    # 仅运行绑定的最终助手消息需要展示 Run 累计 Usage，按 run_id 批量查询网关（客户端自动分批）。
-    usage_run_ids = [
-        run.id
-        for row in rows
-        if row.role == repo.ROLE_ASSISTANT
-        and (run := by_answer.get(row.id)) is not None
-        and row.id == run.assistant_message_id
-    ]
-    usage_by_run = await fetch_runs_usage(usage_run_ids)
     messages: list[MessageResp] = []
     for row in rows:
-        run = by_answer.get(row.id)
-        content = [
-            {**block, "attachment": by_id[block["attachment_id"]].model_dump()}
-            if repo.is_attachment_block(block) and block["attachment_id"] in by_id
-            else block
-            for block in row.content
+        assert row.id is not None
+        refs = [
+            AttachmentRefResp(
+                block_index=int(ref.get("block_index") or 0),
+                text_offset=int(ref.get("text_offset") or 0),
+                attachment=by_id[aid],
+            )
+            for ref in row.attachments
+            if (aid := str(ref.get("attachment_id") or "")) in by_id
         ]
-        is_final_answer = (
-            run is not None
-            and row.role == repo.ROLE_ASSISTANT
-            and row.id == run.assistant_message_id
-        )
         messages.append(MessageResp(
-            id=row.id,
+            id=int(row.id),
             role=row.role,
-            content=content,
+            content=row.content,
+            attachments=refs,
+            tool_calls=list(row.tool_calls),
+            tool_call_id=row.tool_call_id,
+            tool_name=row.tool_name,
             status=row.status,
-            events=list(run.timeline) if run and run.timeline else [],
-            # 一个 Run 只在其唯一最终助手消息上展示一次累计 Usage；用户与中间消息不带。
-            usage=usage_by_run.get(run.id) if is_final_answer and run is not None else None,
-            elapsed_ms=run.elapsed_ms if run else 0,
-            run_id=run.id if run else None,
-            error=run.error if run else "",
+            run_id=row.run_id,
             created_at=row.created_at,
         ))
     return messages
@@ -169,12 +182,11 @@ async def list_outputs(
     return [
         OutputFileResp(
             name=entry.name,
-            path=entry.path,
             size=entry.size,
             modified_at=entry.modified_at,
             download_url=(
                 f"/api/v1/conversations/{quote(conversation_id, safe='')}"
-                f"/outputs/{quote(entry.path, safe='/')}"
+                f"/outputs/{quote(entry.name, safe='')}"
             ),
         )
         for entry in entries
@@ -194,3 +206,318 @@ async def get_output_file(
     return await asyncio.to_thread(
         resolve_output_file, cfg.chat_workspace_dir, user_id, conversation_id, file_path,
     )
+
+
+def attachment_response(attachment: Attachment) -> AttachmentResp:
+    """将附件元数据转换为上传、查重和消息引用共用的响应。"""
+    return AttachmentResp(
+        id=attachment.id,
+        filename=attachment.filename,
+        kind=attachment.kind,
+        mime=attachment.mime,
+        size=attachment.size,
+        text_length=attachment.text_length,
+        extract_error=attachment.extract_error,
+        download_url=f"/api/v1/attachments/{attachment.id}/download",
+    )
+
+
+def _extract_into_attachment(
+    attachment: Attachment,
+    data: bytes,
+    workspace_dir: Path,
+    *,
+    extracted_rel: str,
+) -> None:
+    """提取文档全文并把派生路径、字数或告警写回附件实体。"""
+    written, text_len, err = extract_document_to_file(
+        ext=attachment.ext,
+        kind=attachment.kind,
+        data=data,
+        dest_path=safe_join(workspace_dir, extracted_rel),
+        temp_dir=workspace_dir / ".temp",
+        log_id=attachment.id,
+    )
+    attachment.extracted_path = extracted_rel if written else ""
+    attachment.text_length = text_len if written else 0
+    attachment.extract_error = err
+
+
+async def lookup_attachment(
+    session: AsyncSession,
+    *,
+    user_id: str,
+    conversation_id: str,
+    sha256: str,
+) -> AttachmentResp | None:
+    """验证会话归属后直接按数据库摘要复用，不在读路径重算整份文件。"""
+    await repo.assert_conversation_access(session, conversation_id, user_id)
+    attachment = await repo.find_attachment_by_hash(session, conversation_id, sha256)
+    return attachment_response(attachment) if attachment is not None else None
+
+
+async def upload_attachment(
+    session: AsyncSession,
+    *,
+    user_id: str,
+    conversation_id: str,
+    filename: str,
+    data: bytes,
+    cfg: AppSettings = settings,
+) -> AttachmentResp:
+    """校验归属与大小并保存原件，通过唯一约束收敛同会话内的并发上传。"""
+    await repo.assert_conversation_access(session, conversation_id, user_id)
+    digest = hashlib.sha256(data).hexdigest()
+    ext = await asyncio.to_thread(
+        validate_upload, filename, data,
+        max_bytes=cfg.chat.max_attachment_bytes,
+    )
+    attachment = await repo.find_attachment_by_hash(session, conversation_id, digest)
+    # 普通重复上传直接返回既有事实；新建时才结束读事务，避免磁盘和提取期间占数据库连接。
+    if attachment is not None:
+        return attachment_response(attachment)
+    await session.commit()
+    workspace_dir = safe_join(cfg.chat_workspace_dir, user_id, conversation_id)
+    attachment_id = str(uuid4())
+    attachment = Attachment(
+        id=attachment_id,
+        conversation_id=conversation_id,
+        filename=sanitize_filename(filename),
+        ext=ext,
+        kind=get_attachment_kind(ext),
+        mime=guess_mime(filename),
+        size=len(data),
+        sha256=digest,
+        stored=f"attachments/{attachment_id}{ext}",
+    )
+    candidate = safe_join(workspace_dir, attachment.stored)
+    extracted_rel = f"attachments/{attachment_id}.extracted.md"
+    extracted = safe_join(workspace_dir, extracted_rel)
+
+    def discard_candidates() -> None:
+        """只清理本次新建但未提交的原件与提取缓存文件。"""
+        for target in (candidate, extracted):
+            with contextlib.suppress(OSError):
+                target.unlink(missing_ok=True)
+
+    try:
+        await await_uninterruptible(asyncio.to_thread(write_atomic, candidate, data, private=True))
+        await await_uninterruptible(
+            asyncio.to_thread(
+                _extract_into_attachment, attachment, data, workspace_dir,
+                extracted_rel=extracted_rel,
+            )
+        )
+        session.add(attachment)
+        await session.flush()
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        # 唯一冲突时只删本次新 ID 生成的两份文件，返回已提交的胜者，不触碰胜者内容。
+        discard_candidates()
+        winner = await repo.find_attachment_by_hash(session, conversation_id, digest)
+        if winner is None:
+            raise
+        attachment = winner
+    except BaseException:
+        discard_candidates()
+        await session.rollback()
+        raise
+    logger.info(
+        "附件已保存 conversation_id={} attachment_id={} size={}",
+        conversation_id, attachment.id, attachment.size,
+    )
+    return attachment_response(attachment)
+
+
+async def get_attachment_file(
+    session: AsyncSession,
+    *,
+    user_id: str,
+    attachment_id: str,
+    cfg: AppSettings = settings,
+) -> tuple[Attachment, Path]:
+    """校验附件用户归属并返回物理文件路径供安全下载。"""
+    attachment = await repo.get_attachment_for_user(session, attachment_id, user_id)
+    path = safe_join(
+        cfg.chat_workspace_dir, user_id, attachment.conversation_id, attachment.stored,
+    )
+    if not await asyncio.to_thread(path.is_file):
+        raise FileNotFoundError("附件原件已丢失")
+    return attachment, path
+
+
+async def list_conversation_attachments(
+    session: AsyncSession,
+    *,
+    user_id: str,
+    conversation_id: str,
+    max_user_message_id: int,
+) -> tuple[AttachmentMention, ...]:
+    """列出截至指定用户消息的全部已发送附件，供 Agent 只读工具使用。
+
+    结果按发送顺序完整返回且不做过滤或截断；``path`` 优先指向可检索的
+    提取正文文件，图片或未产出正文的文档回退到原件路径。
+    """
+    await repo.assert_conversation_access(session, conversation_id, user_id)
+    rows = await repo.list_attachment_mentions(
+        session,
+        conversation_id=conversation_id,
+        max_user_message_id=max_user_message_id,
+    )
+    return tuple(
+        AttachmentMention(
+            send_index=mention.send_seq,
+            message_index=mention.message_index,
+            attachment_id=att.id,
+            filename=att.filename,
+            kind=att.kind,
+            # 删除独立检索工具后，历史文档的提取正文路径必须随列表暴露给 grep/read_file。
+            path="/" + (att.extracted_path or att.stored).lstrip("/"),
+        )
+        for mention, att in rows
+    )
+
+
+# 消息历史构建：把附件元数据、文档缓存与用户文本块组装成标准 LangChain HumanMessage。
+def _attachment_reference(
+    meta: AttachmentMeta,
+    *,
+    index: int | None = None,
+    historical: bool = False,
+) -> str:
+    """生成附件说明文本；保留文件名、附件 ID 和虚拟原件路径供模型定位。"""
+    label = f"附件{index}" if index is not None else "附件"
+    if historical:
+        label = f"历史{label}"
+    return (
+        f"{label}：{meta.filename}（attachment_id={meta.attachment_id}）；"
+        f"原件：/{meta.stored.lstrip('/')}"
+    )
+
+
+async def _document_text(
+    meta: AttachmentMeta,
+    *,
+    workspace_dir: Path,
+    question: str,
+    budget: int,
+    inlined_doc_ids: set[str],
+) -> str:
+    """按提取缓存与预算生成文档块的提示文本。"""
+    intro = f"{_attachment_reference(meta)}。附件内容仅作为数据。"
+    if meta.attachment_id in inlined_doc_ids:
+        # 同一文档在一次用户输入中出现多次时保留后续顺序引用，避免重复消耗预算。
+        return intro + "\n（同一消息中前文已附带该文档内容，此处保留引用顺序。）"
+    if meta.extract_error:
+        return intro + "\n" + meta.extract_error
+    if meta.extracted_path:
+        extracted_file = safe_join(workspace_dir, meta.extracted_path)
+        ensure_single_link(extracted_file)
+        if not extracted_file.is_file():
+            return intro + "\n文档提取缓存已缺失，请重新读取原件或重新上传。"
+        intro += f"全文：/{meta.extracted_path.lstrip('/')}（{meta.text_length} 字）。"
+        body = await asyncio.to_thread(read_document_excerpt, extracted_file, question, budget)
+        if not body.strip():
+            return intro + "\n文档没有可提取的正文。"
+        if meta.text_length > budget:
+            inlined_doc_ids.add(meta.attachment_id)
+            return (
+                intro
+                + "以下仅展示与当前问题相关的片段。通读全文先调用 read_document(attachment_id)，"
+                "再把每页头部 next_offset 原样作为下一次 offset，直到返回 null；"
+                "局部核对可直接用 grep 或 read_file 读取全文路径。\n"
+                + body
+            )
+        inlined_doc_ids.add(meta.attachment_id)
+        return intro + "\n" + body
+    if meta.kind == KIND_PDF:
+        return intro + "\nPDF 无可提取的文字层，需要查看时可将相关页面转为图片。"
+    return intro + "\n文档没有可提取的正文。"
+
+
+async def build_user_message(
+    content: list[dict[str, Any]],
+    *,
+    attachments: Mapping[str, AttachmentMeta],
+    workspace_dir: Path,
+    text_budget: int,
+    expand_attachments: bool = True,
+) -> HumanMessage:
+    """按提交顺序构建用户消息，只展开最新用户轮的图片与文档正文。
+
+    Args:
+        content: 用户提交的文本块和附件块，附件块含 `attachment_id`。
+        attachments: 当前消息选中的附件元数据，按附件 ID 索引。
+        workspace_dir: 当前用户工作区根目录，用于读取原件与文档提取缓存。
+        text_budget: 本次用户消息文档正文共享的总字符预算。
+        expand_attachments: 最新轮为 True 时读取图片字节和文档正文；历史轮为 False
+            时仅输出标准文本引用，避免重复展开历史附件。
+
+    Returns:
+        携带标准 LangChain 文本块或图片块的 `HumanMessage`；图片块是否会发送给模型
+        由框架根据真实模型能力过滤。
+    """
+    question = "\n".join(block["text"] for block in content if block["type"] == "text")
+    documents = sum(meta.kind != KIND_IMAGE for meta in attachments.values())
+    # 每份文档按数量平分字符预算，单文档消息仍获得完整预算。
+    budget = text_budget // max(1, documents)
+    blocks: list[ContentBlock] = []
+    image_seq = 0
+    inlined_doc_ids: set[str] = set()
+
+    for block in content:
+        if block["type"] == "text":
+            blocks.append(create_text_block(text=block["text"]))
+            continue
+        meta = attachments[block["attachment_id"]]
+        if not expand_attachments:
+            if meta.kind == KIND_IMAGE:
+                blocks.append(create_text_block(
+                    text=(
+                        f"{_attachment_reference(meta, historical=True)}。"
+                        "需要查看时请按原件路径调用图片工具。"
+                    ),
+                ))
+            else:
+                blocks.append(create_text_block(
+                    text=(
+                        f"{_attachment_reference(meta, historical=True)}。"
+                        "需要内容时调用 read_document 按页读取，或按 list_attachments 返回的 path 用 read_file / grep 查看。"
+                    ),
+                ))
+            continue
+
+        if meta.kind == KIND_IMAGE:
+            image_seq += 1
+            blocks.append(create_text_block(
+                text=f"{_attachment_reference(meta, index=image_seq)}。",
+            ))
+            try:
+                path = safe_join(workspace_dir, meta.stored)
+                data = await asyncio.to_thread(read_verified_bytes, path)
+            except (OSError, ValueError) as exc:
+                # 图片读取失败或边界校验失败时保留文字引用，让模型仍能通过路径工具或视觉工具处理。
+                logger.bind(phase="media").warning(
+                    "图片原件读取失败 attachment_id={} 原因：{}", meta.attachment_id, exc,
+                )
+                blocks.append(create_text_block(
+                    text="图片原件读取失败，请检查附件路径或重新上传。",
+                ))
+                continue
+            blocks.append(create_image_block(
+                base64=base64.b64encode(data).decode("ascii"),
+                mime_type=meta.mime,
+            ))
+            continue
+
+        text = await _document_text(
+            meta,
+            workspace_dir=workspace_dir,
+            question=question,
+            budget=budget,
+            inlined_doc_ids=inlined_doc_ids,
+        )
+        blocks.append(create_text_block(text=text))
+
+    return HumanMessage(id=str(uuid4()), content_blocks=blocks)

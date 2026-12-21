@@ -1,12 +1,10 @@
-"""真实 stdio MCP 测试服务器：提供成功、业务错误、超时、崩溃、音频与结构化结果工具。"""
+"""真实 stdio MCP 测试服务器：提供成功、业务错误、超时、崩溃、音频与图片工具。"""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import os
-from typing import Any
-
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.utilities.types import Audio, Image
@@ -44,12 +42,6 @@ async def crash() -> str:
 async def audio() -> Audio:
     """返回音频内容块，触发 LangChain Adapter 的内容转换失败。"""
     return Audio(data=b"RIFF....WAVEfmt ", format="wav")
-
-
-@mcp.tool
-async def structured(value: int) -> dict[str, Any]:
-    """返回结构化结果。"""
-    return {"value": value, "ok": True}
 
 
 _PNG_1X1 = base64.b64decode(

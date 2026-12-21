@@ -1,320 +1,567 @@
-"""Harness 架构重构回归测试：覆盖中间件顺序、状态隔离、摘要、守卫、有界流与 API DTO。"""
+"""Agent 执行回归：框架上下文中间件、作用域解耦、有界 Shell 与模型能力过滤。"""
 
 from __future__ import annotations
 
-import asyncio
 import base64
-from dataclasses import replace
-from io import BytesIO
+import hashlib
 from pathlib import Path
 from typing import Any
 
 import pytest
+from deepagents.middleware.filesystem import FilesystemMiddleware
+from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
+from deepagents.middleware.unsupported_content import UnsupportedContentMiddleware
 from langchain.agents import create_agent
-from langchain.agents.middleware import ToolErrorMiddleware
-from langchain.agents.middleware.types import ModelRequest, ModelResponse, ToolCallRequest
-from langchain_core.exceptions import ContextOverflowError
+from langchain.agents.middleware import (
+    ClearToolUsesEdit,
+    ContextEditingMiddleware,
+    SummarizationMiddleware,
+)
+from langchain.agents.middleware.types import (
+    ExtendedModelResponse,
+    ModelRequest,
+    ModelResponse,
+    ToolCallRequest,
+)
+from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, ToolMessage
-from PIL import Image
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, RemoveMessage, ToolMessage
+from langchain_core.messages.content import create_image_block, create_text_block
+from langchain_core.outputs import ChatResult
+from langgraph.errors import GraphBubbleUp
+from pydantic import Field
 
-from app.agent.harness.context.images import (
-    CONTENT_FULL,
-    TURN_ATTACHMENT_STATE,
-    TurnAttachmentState,
-)
-from app.agent.harness.middleware.context import ToolHistoryMiddleware
-from app.agent.harness.middleware.filesystem import FileMutationMiddleware
-from app.agent.harness.middleware.media import ToolMediaMiddleware, store_tool_media
-from app.agent.harness.middleware.response import ModelResponseMiddleware
-from app.agent.harness.middleware.summary import _fit_summary_text, build_summary_middleware
-from app.agent.harness.middleware.tool_guard import (
-    ShellGuardMiddleware,
-    check_command,
-)
-from app.agent.harness.middleware.trace import ModelTraceMiddleware
+from app.agent.execution.middleware.tool_scope import ToolScopeMiddleware
+from app.agent.execution.middleware.observability import ObservabilityMiddleware
 from app.agent.prompts.loader import load_prompt
-from app.agent.runtime.backend import AsyncLocalShellBackend
-from app.agent.runtime.contracts import ChatPrincipal
-from app.agent.runtime.errors import format_tool_error
-from app.agent.runtime.model import ReasoningChatOpenAI
+from app.agent.sandbox import AsyncLocalShellBackend
+from app.agent.execution.contracts import (
+    AgentRunContext,
+    ChatPrincipal,
+    LiveEvent,
+    PersistMessage,
+    RunResult,
+    current_role,
+)
+from app.agent.model.client import (
+    ReasoningChatOpenAI,
+    build_model,
+    close_model_client,
+    model_gate_context_counter,
+)
+from app.agent.model.runtime import ModelRuntime
+from app.agent.execution.stream import stream_graph
 from app.core.config import settings
-from app.core.logger import CURRENT_CALL_ID
-from tests.conftest import make_test_client, workspace_backend
-from tests.token_support import install_runtime
-from tests.test_chat_api_sse import ScriptAgent, login
+from tests.conftest import workspace_backend
+from tests.token_support import make_capabilities, make_runtime
 
 
 class _BoundFakeModel(GenericFakeChatModel):
-    """支持 bind_tools 的轻量测试模型。"""
+    """支持语义工具绑定并记录模型输入消息的轻量测试模型。"""
+
+    captured: list[list[Any]] = Field(default_factory=list)
 
     def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
-        """原样返回自身以配合 create_agent 绑定工具。"""
         return self
 
-
-def _png_bytes() -> bytes:
-    """生成最小合法 PNG 字节流。"""
-    buf = BytesIO()
-    Image.new("RGB", (4, 4), "red").save(buf, format="PNG")
-    return buf.getvalue()
-
-
-async def test_tool_error_wraps_tool_media_and_strips_mime_params(tmp_path: Path) -> None:
-    """ToolMediaMiddleware 置于 ToolErrorMiddleware 内侧：坏媒体转为错误回执，MIME 参数正确剥离。"""
-    good_b64 = base64.b64encode(_png_bytes()).decode("ascii")
-    good_msg = ToolMessage(
-        content=[{"type": "image_url", "image_url": {"url": f"data:image/png;charset=utf-8;base64,{good_b64}"}}],
-        tool_call_id="c-good",
-        name="chart",
-    )
-    stored = await store_tool_media(good_msg, tmp_path)
-    assert isinstance(stored.content, list)
-    block = stored.content[0]
-    assert isinstance(block, dict)
-    assert block["mime_type"] == "image/png"
-    assert block["extras"]["stored"].endswith(".png")
-
-    # 损坏的 base64 在 ToolErrorMiddleware + ToolMediaMiddleware 组合下转换为错误 ToolMessage，不崩溃。
-    err_mw = ToolErrorMiddleware(on_error=format_tool_error)
-    media_mw = ToolMediaMiddleware(tmp_path)
-    request = ToolCallRequest(
-        tool_call={"id": "c-bad", "name": "chart", "args": {}},
-        tool=None,
-        state={},
-        runtime=None,  # type: ignore[arg-type]
-    )
-
-    async def bad_tool(_req: ToolCallRequest) -> ToolMessage:
-        """返回无法解码的内联媒体块。"""
-        return ToolMessage(
-            content=[{"type": "image_url", "image_url": {"url": "data:image/png;base64,!!!not-base64!!!"}}],
-            tool_call_id="c-bad",
-            name="chart",
-        )
-
-    async def run_media(req: ToolCallRequest) -> ToolMessage:
-        """经 ToolMediaMiddleware 处理工具输出。"""
-        result = await media_mw.awrap_tool_call(req, bad_tool)
-        assert isinstance(result, ToolMessage)
-        return result
-
-    handled = await err_mw.awrap_tool_call(request, run_media)
-    assert isinstance(handled, ToolMessage)
-    assert handled.status == "error"
-    assert "base64" in str(handled.content)
+    def _generate(
+        self,
+        messages: list[Any],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        """记录本轮模型实际收到的上下文，供上下文与持久化边界断言。"""
+        self.captured.append(list(messages))
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
 
-async def test_shell_guard_handles_empty_quotes_and_mutation_lock_survives_double_cancel(
+@pytest.mark.asyncio
+async def test_framework_filesystem_offloads_and_rehydrates_inline_image(
     tmp_path: Path,
 ) -> None:
-    """空引号重定向不触发 IndexError；FileMutationMiddleware 连续二次取消时仍等待写入完成再释锁。"""
-    assert check_command('echo hi > ""') is None
-    assert check_command('echo hi > "unclosed') is None
-    assert check_command("echo hi > /dev/sda") is not None
-
-    guard_mw = ShellGuardMiddleware()
-    req = ToolCallRequest(
-        tool_call={"id": "c-sh", "name": "execute", "args": {"command": 'echo hi > ""'}},
-        tool=None,
-        state={},
-        runtime=None,  # type: ignore[arg-type]
-    )
-
-    async def ok_handler(_r: ToolCallRequest) -> ToolMessage:
-        """模拟正常命令返回。"""
-        return ToolMessage(content="ok", tool_call_id="c-sh", name="execute")
-
-    res = await guard_mw.awrap_tool_call(req, ok_handler)
-    assert isinstance(res, ToolMessage) and res.content == "ok"
-
+    """deepagents 文件系统中间件把内联图片卸载为内容寻址 Blob，并将原图交给模型。"""
     backend = workspace_backend(tmp_path)
-    mutation_mw = FileMutationMiddleware(backend=backend)
-    started = asyncio.Event()
-    finish_write = asyncio.Event()
-    write_finished = False
-
-    async def slow_write(_r: ToolCallRequest) -> ToolMessage:
-        """模拟不可中断的原子写入过程。"""
-        nonlocal write_finished
-        started.set()
-        await finish_write.wait()
-        write_finished = True
-        return ToolMessage(content="written", tool_call_id="c-w", name="write_file")
-
-    write_req = ToolCallRequest(
-        tool_call={"id": "c-w", "name": "write_file", "args": {"file_path": "/a.txt", "content": "x"}},
-        tool=None,
-        state={},
-        runtime=None,  # type: ignore[arg-type]
+    middleware = FilesystemMiddleware(
+        backend=backend,
+        tools=["ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep", "execute"],
+        max_execute_timeout=10,
+        offload_binary_content=True,
     )
-    task = asyncio.create_task(mutation_mw.awrap_tool_call(write_req, slow_write))
-    await started.wait()
-    # 连续发起两次取消，验证锁不会被提前释放。
-    task.cancel()
-    await asyncio.sleep(0.01)
-    assert not task.done()
-    task.cancel()
-    await asyncio.sleep(0.01)
-    assert not task.done()
-    assert not write_finished
-    finish_write.set()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert write_finished
-
-
-
-
-async def test_model_response_emits_pre_strip_reasoning_and_post_strip_text(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """非流式最终回复同时带 reasoning_content 与尾标时，model_response 保留完整思考且正文已剥离尾标。"""
-    emitted: list[dict[str, Any]] = []
-    monkeypatch.setattr("app.agent.harness.metrics.publish_event", emitted.append)
-
-    reply = AIMessage(
-        content="最终结论。\n<attachment_analyses>[]</attachment_analyses>",
-        additional_kwargs={"reasoning_content": "完整内部推理步骤"},
+    payload = _tiny_png_b64()
+    raw = base64.b64decode(payload)
+    digest = hashlib.sha256(raw).hexdigest()
+    human = HumanMessage(
+        id="user-image",
+        content_blocks=[
+            create_text_block(text="附件1：a.png。"),
+            create_image_block(base64=payload, mime_type="image/png"),
+        ],
     )
-    mw = ModelResponseMiddleware(source_id="src", agent_name="tutor", emit_response=True)
-    req = ModelRequest(model=_BoundFakeModel(messages=iter([])), messages=[HumanMessage(content="问")], tools=[], state={})
+    seen: list[list[Any]] = []
 
-    async def _handler(_req: ModelRequest) -> ModelResponse:
-        """返回非流式带思考和尾标的回复。"""
-        return ModelResponse(result=[reply])
+    async def handler(request: ModelRequest) -> ModelResponse:
+        seen.append(list(request.messages))
+        return ModelResponse(result=[AIMessage(content="ok")])
 
-    call_token = CURRENT_CALL_ID.set("call-nonstream-1")
-    try:
-        res = await mw.awrap_model_call(req, _handler)
-    finally:
-        CURRENT_CALL_ID.reset(call_token)
-
-    cleaned = res.result[0]
-    assert isinstance(cleaned, AIMessage)
-    assert cleaned.content == "最终结论。"
-    assert "reasoning_content" not in cleaned.additional_kwargs
-    resp_events = [e for e in emitted if e.get("type") == "model_response"]
-    assert len(resp_events) == 1
-    assert resp_events[0]["call_id"] == "call-nonstream-1"
-    assert resp_events[0]["text"] == "最终结论。"
-    assert resp_events[0]["reasoning"] == "完整内部推理步骤"
-
-    # ModelTraceMiddleware 在无 LangGraph 流环境下直接调用也不应因 get_stream_writer 报错。
-    principal = ChatPrincipal("u", "c", tmp_path / "ws", tmp_path / "mem")
-    trace_mw = ModelTraceMiddleware("tutor", principal=principal)
-    assert trace_mw.agent_name == "tutor"
-
-
-async def test_overflow_summarization_preserves_current_doc_and_caps_summary_input(
-    tmp_path: Path,
-) -> None:
-    """溢出触发摘要成功缩减后不无条件丢弃当前轮文档正文，且超长摘要输入被严格裁剪至预算内。"""
-    doc_ref = {
-        "attachment_id": "doc-1",
-        "filename": "notes.md",
-        "kind": "text",
-        "stored": "attachments/doc-1.md",
-        "extracted_path": "attachments/doc-1.extracted.md",
-        "content_state": CONTENT_FULL,
-    }
-    doc_text = "关键文档正文内容 " * 40
-    current_user = HumanMessage(
-        id="u-cur",
-        content=[{"type": "text", "text": doc_text, "extras": doc_ref}],
+    request = ModelRequest(
+        model=_BoundFakeModel(messages=iter([])),
+        messages=[human],
+        tools=[],
+        state={"messages": [human]},
     )
-    history: list[BaseMessage] = [
-        HumanMessage(id="u0", content="旧问题 " * 140),
-        AIMessage(id="a0", content="旧回答 " * 140),
-        current_user,
+    response = await middleware.awrap_model_call(request, handler)
+    assert isinstance(response, ExtendedModelResponse)
+    assert seen[0][0].content_blocks[-1]["base64"] == payload
+    assert (tmp_path / "blobs" / digest).read_bytes() == raw
+    assert response.command is not None
+    state_message = response.command.update["messages"][0]
+    assert state_message.id == "user-image"
+    assert state_message.content_blocks[-1]["deepagents_blob"] == digest
+    assert "base64" not in state_message.content_blocks[-1]
+
+
+@pytest.mark.asyncio
+async def test_framework_unsupported_content_filters_image_blocks_for_text_models() -> None:
+    """文本模型由框架按 profile 移除图片块并保留应用层附件说明文字。"""
+    model = ReasoningChatOpenAI(
+        model="text-only",
+        api_key="k",
+        base_url="http://127.0.0.1:9999/v1",
+        profile={"image_inputs": False, "image_tool_message": False},
+    )
+    middleware = UnsupportedContentMiddleware()
+    human = HumanMessage(
+        content_blocks=[
+            create_text_block(text="附件1：a.png；原件：/attachments/a.png。"),
+            create_image_block(base64=_tiny_png_b64(), mime_type="image/png"),
+        ],
+    )
+    seen: list[list[Any]] = []
+
+    async def handler(request: ModelRequest) -> ModelResponse:
+        seen.append(list(request.messages))
+        return ModelResponse(result=[AIMessage(content="ok")])
+
+    request = ModelRequest(model=model, messages=[human], tools=[], state={})
+    response = await middleware.awrap_model_call(request, handler)
+    assert isinstance(response, ModelResponse)
+    blocks = seen[0][0].content_blocks
+    assert blocks[0]["type"] == "text" and "/attachments/a.png" in blocks[0]["text"]
+    assert all(block.get("type") != "image" for block in blocks)
+    assert any(
+        block.get("type") == "text" and "does not support image content" in block.get("text", "")
+        for block in blocks
+    )
+
+
+@pytest.mark.asyncio
+async def test_framework_patch_does_not_persist_synthetic_tool_message(tmp_path: Path) -> None:
+    """真实 Graph 中框架补齐的中断工具回执只进入模型请求，不产生新的落库消息。"""
+    model = _BoundFakeModel(messages=iter([AIMessage(content="修复完成")]))
+    graph = create_agent(
+        model=model,
+        tools=[],
+        middleware=[PatchToolCallsMiddleware()],
+    )
+    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
+    history = [
+        HumanMessage(content="继续", id="user-1"),
+        AIMessage(
+            id="assistant-1",
+            content="",
+            tool_calls=[{"id": "call-1", "name": "read_file", "args": {}}],
+        ),
     ]
-    runtime = install_runtime(context_window=4096, max_output_tokens=256)
-    cfg = replace(
-        settings,
-        agent=replace(
-            settings.agent,
-            context=replace(
-                settings.agent.context,
-                summary_trigger_ratio=0.80,
-            ),
+    outputs = [
+        output async for output in stream_graph(
+            graph,
+            history,
+            principal=principal,
+            cfg=settings,
+        )
+    ]
+    repaired = [message for message in model.captured[-1] if isinstance(message, ToolMessage)]
+    assert repaired and repaired[-1].tool_call_id == "call-1"
+    assert repaired[-1].status == "error"
+    persisted = [
+        output.message for output in outputs if isinstance(output, PersistMessage)
+    ]
+    assert all(not isinstance(message, ToolMessage) for message in persisted)
+    assert persisted and isinstance(persisted[-1], AIMessage)
+    assert persisted[-1].content == "修复完成"
+    assert any(isinstance(output, RunResult) and output.status == "completed" for output in outputs)
+
+
+@pytest.mark.asyncio
+async def test_framework_patch_tool_calls_repairs_dangling_call_in_memory() -> None:
+    """deepagents PatchToolCallsMiddleware 为中断遗留调用补错误回执，不修改原始历史。"""
+    middleware = PatchToolCallsMiddleware()
+    original = [
+        HumanMessage(content="读文件"),
+        AIMessage(
+            id="ai-call",
+            content="",
+            tool_calls=[{"id": "call-1", "name": "read_file", "args": {"file_path": "/a"}}],
+        ),
+    ]
+    result = middleware.before_agent({"messages": list(original)}, None)
+    assert result is not None
+    patched = result["messages"]
+    tool_message = next(message for message in patched if isinstance(message, ToolMessage))
+    assert tool_message.tool_call_id == "call-1"
+    assert tool_message.status == "error"
+    assert "did not complete" in str(tool_message.text)
+    assert len(original) == 2
+
+
+@pytest.mark.asyncio
+async def test_build_model_profile_and_tools_follow_catalog_capabilities() -> None:
+    """模型 profile、工具开关与视觉覆盖均从同一目录能力快照生成。"""
+    text_only = make_runtime(
+        model="text-only",
+        capabilities=make_capabilities(
+            inputs=("text",),
+            supports_tools=False,
+            context_window=8192,
+            max_output_tokens=1024,
         ),
     )
-    summary_model = _BoundFakeModel(messages=iter([AIMessage(content="简短历史摘要")]))
-    backend = workspace_backend(tmp_path)
-    summary_mw = build_summary_middleware(
-        summary_model, name="tutor", backend=backend, cfg=cfg, runtime=runtime,
-    )
+    model = build_model(text_only, streaming=False)
+    try:
+        assert model.profile["image_inputs"] is False
+        assert model.profile["max_input_tokens"] == 8192
+        assert model.profile["max_output_tokens"] == 1024
+        assert model.supports_tools is False
+    finally:
+        await close_model_client(model)
 
-    calls: list[list[BaseMessage]] = []
+    vision_caps = make_capabilities(
+        inputs=("text", "image"),
+        supports_tools=True,
+        context_window=65536,
+        max_output_tokens=4096,
+    )
+    catalog_runtime = ModelRuntime(
+        model="text-only",
+        api_key="test-only",
+        catalog={
+            "text-only": make_capabilities(inputs=("text",)),
+            "vision-model": vision_caps,
+        },
+    )
+    vision_model = build_model(catalog_runtime, model="vision-model", streaming=False)
+    try:
+        assert vision_model.profile["image_inputs"] is True
+        assert vision_model.profile["max_input_tokens"] == 65536
+        assert vision_model.profile["max_output_tokens"] == 4096
+        assert vision_model.supports_tools is True
+    finally:
+        await close_model_client(vision_model)
+
+
+def _tiny_png_b64() -> str:
+    """返回最小合法 PNG Base64（不依赖 Pillow）。"""
+    return base64.b64encode(
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x00IEND\xaeB`\x82"
+    ).decode("ascii")
+
+
+def test_model_gate_context_counter_uses_gateway_budget_ratio() -> None:
+    """Token 水位只读取 ModelGate 返回的 input_tokens/input_budget，不做本地估算。"""
+    message = AIMessage(
+        content="完成",
+        response_metadata={
+            "model_gate_context": {"input_tokens": 720, "input_budget": 1000, "context_window": 2048},
+        },
+    )
+    assert model_gate_context_counter([HumanMessage(content="问题"), message]) == 720_000
+    assert model_gate_context_counter([HumanMessage(content="问题")]) == 0
+    assert model_gate_context_counter(
+        [AIMessage(content="无上下文", response_metadata={"model_gate_context": {"input_tokens": 1}})]
+    ) == 0
+
+
+@pytest.mark.asyncio
+async def test_framework_context_editing_clears_old_tool_results_without_rewriting_state() -> None:
+    """框架 ContextEditingMiddleware 按网关水位清理旧工具结果与参数，保留最近工具结果和原始历史。"""
+    model = _BoundFakeModel(messages=iter([AIMessage(content="完成")]))
+    middleware = ContextEditingMiddleware(
+        edits=[
+            ClearToolUsesEdit(
+                trigger=720_000,
+                keep=1,
+                clear_tool_inputs=True,
+                placeholder="[早先工具结果已清理]",
+            ),
+        ],
+        token_counter=model_gate_context_counter,
+    )
+    history: list[Any] = [
+        HumanMessage(content="旧问题"),
+        AIMessage(content="", tool_calls=[{"id": "t1", "name": "read_file", "args": {"file_path": "/a"}}]),
+        ToolMessage(content="旧工具结果", tool_call_id="t1", name="read_file"),
+        AIMessage(
+            content="",
+            tool_calls=[{"id": "t2", "name": "read_file", "args": {"file_path": "/b"}}],
+            response_metadata={
+                "model_gate_context": {"input_tokens": 800, "input_budget": 1000, "context_window": 2048},
+            },
+        ),
+        ToolMessage(content="新工具结果", tool_call_id="t2", name="read_file"),
+        HumanMessage(content="当前问题"),
+    ]
+    seen: list[list[Any]] = []
 
     async def handler(req: ModelRequest) -> ModelResponse:
-        """首次调用模拟供应商上下文溢出，摘要缩减后的第二次调用成功返回。"""
-        calls.append(list(req.messages))
-        if len(calls) == 1:
-            raise ContextOverflowError("context length exceeded")
-        return ModelResponse(result=[AIMessage(content="基于完整文档的回答")])
+        seen.append(list(req.messages))
+        return ModelResponse(result=[AIMessage(content="完成")])
 
-    req = ModelRequest(model=summary_model, messages=history, tools=[], state={"messages": history})
-    result = await summary_mw.awrap_model_call(req, handler)
-    assert len(calls) == 2
-    # 第二次请求中当前轮文档正文应完整保留（未被无条件降级为 CONTENT_REFERENCE）。
-    sent_doc_msg = next(m for m in calls[1] if m.id == "u-cur")
-    assert doc_text in str(sent_doc_msg.content)
-    assert result is not None
-
-    # 验证 _fit_summary_text 严格将超长待摘要文本裁剪进预算内，并保留首尾。
-    huge = "头部背景" + ("中间冗余段落" * 5000) + "尾部最新进展"
-    fitted = await _fit_summary_text(runtime, huge, 400)
-    assert await runtime.tokenize_text(fitted) <= 400
-    assert "头部背景" in fitted and "尾部最新进展" in fitted
+    request = ModelRequest(model=model, messages=history, tools=[], state={})
+    response = await middleware.awrap_model_call(request, handler)
+    assert isinstance(response, ModelResponse)
+    assert seen
+    sent = seen[0]
+    assert sent[2].content == "[早先工具结果已清理]"
+    assert sent[4].content == "新工具结果"
+    assert sent[1].tool_calls[0]["args"] == {}
+    assert sent[3].tool_calls[0]["args"] == {"file_path": "/b"}
+    assert history[2].content == "旧工具结果"
+    assert history[1].tool_calls[0]["args"] == {"file_path": "/a"}
 
 
+@pytest.mark.asyncio
+async def test_framework_summarization_projects_summary_and_preserves_tool_pair() -> None:
+    """LangChain 官方摘要中间件按网关水位生成摘要，保持工具调用配对与原始历史不变。"""
+    summary_model = _BoundFakeModel(messages=iter([AIMessage(content="旧历史摘要")]))
+    middleware = SummarizationMiddleware(
+        model=summary_model,
+        trigger=("tokens", 850_000),
+        keep=("messages", 3),
+        token_counter=model_gate_context_counter,
+        trim_tokens_to_summarize=None,
+    )
+    history: list[Any] = [
+        HumanMessage(content="很久以前的问题"),
+        AIMessage(content="", tool_calls=[{"id": "t1", "name": "read_file", "args": {"file_path": "/a"}}]),
+        ToolMessage(content="旧工具结果", tool_call_id="t1", name="read_file"),
+        HumanMessage(content="当前问题"),
+        AIMessage(
+            content="本轮已有回答",
+            response_metadata={
+                "model_gate_context": {"input_tokens": 900, "input_budget": 1000, "context_window": 2048},
+            },
+        ),
+    ]
+    result = await middleware.abefore_model({"messages": history}, None)
+    assert result is not None and "messages" in result
+    messages = result["messages"]
+    assert isinstance(messages[0], RemoveMessage)
+    summary = messages[1]
+    assert isinstance(summary, HumanMessage)
+    assert "旧历史摘要" in summary.content
+    assert summary.additional_kwargs.get("lc_source") == "summarization"
+    assert any(isinstance(message, AIMessage) and message.tool_calls and message.tool_calls[0]["id"] == "t1" for message in messages)
+    assert any(isinstance(message, ToolMessage) and message.tool_call_id == "t1" for message in messages)
+    assert history[0].content == "很久以前的问题"
+    assert history[2].content == "旧工具结果"
 
 
-async def test_shell_backend_bounded_output_and_subagent_prompt_and_http_contracts(
-    tmp_path: Path, test_engine: Any, temp_roots: tuple[Path, Path],
+@pytest.mark.asyncio
+async def test_framework_summarization_waits_without_gateway_context() -> None:
+    """没有 ModelGate 上下文事实时不触发摘要，避免 Mentorly 退化为本地 Token 估算。"""
+    summary_model = _BoundFakeModel(messages=iter([AIMessage(content="不应生成")]))
+    middleware = SummarizationMiddleware(
+        model=summary_model,
+        trigger=("tokens", 850_000),
+        keep=("messages", 1),
+        token_counter=model_gate_context_counter,
+        trim_tokens_to_summarize=None,
+    )
+    history = [
+        HumanMessage(content="旧问题" * 100),
+        AIMessage(content="旧回答" * 100),
+        HumanMessage(content="新问题"),
+    ]
+    assert await middleware.abefore_model({"messages": history}, None) is None
+
+
+@pytest.mark.asyncio
+async def test_tool_scope_is_independent_from_observability(tmp_path: Path) -> None:
+    """工具上下文由 ToolScopeMiddleware 提供，与只读观测中间件完全解耦。"""
+    run_ctx = AgentRunContext(
+        principal=ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory"),
+        cfg=settings,
+        reasoning="off",
+    )
+    request = ToolCallRequest(
+        tool_call={"id": "call-1", "name": "lookup", "args": {}},
+        tool=None,
+        state={},
+        runtime=None,  # type: ignore[arg-type]
+    )
+
+    async def handler(_req: ToolCallRequest) -> ToolMessage:
+        assert current_role() == "tutor"
+        return ToolMessage(content="ok", tool_call_id="call-1", name="lookup")
+
+    async def observe_handler(_req: ToolCallRequest) -> ToolMessage:
+        assert current_role() is None
+        return ToolMessage(content="ok", tool_call_id="call-1", name="lookup")
+
+    result = await ToolScopeMiddleware("tutor", run_ctx).awrap_tool_call(request, handler)
+    assert isinstance(result, ToolMessage) and result.status == "success"
+    assert current_role() is None
+
+    # Observability 只透传结果，不设置或清理上下文变量。
+    observed = await ObservabilityMiddleware("tutor").awrap_tool_call(request, observe_handler)
+    assert isinstance(observed, ToolMessage) and observed.status == "success"
+
+
+@pytest.mark.asyncio
+async def test_observability_projects_redacted_terminal_tool_progress(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Shell 有界流截断生效、subagent 提示词可加载、HTTP RunResp 隐藏 active_key 且 UnsafePathError 返回 400。"""
-    shell = AsyncLocalShellBackend(root_dir=tmp_path, timeout=10, max_output_bytes=256)
-    res = await shell.aexecute("python3 -c \"print('X' * 5000)\"")
-    assert res.truncated is True
-    assert res.exit_code == 0
-    assert len(res.output.encode("utf-8")) < 512
+    """观测层直接发布脱敏有界的最终字段，显式来源才映射为 sources。"""
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "app.agent.execution.middleware.observability.get_stream_writer",
+        lambda: events.append,
+    )
+    search_request = ToolCallRequest(
+        tool_call={"id": "call-search", "name": "search_knowledge", "args": {}},
+        tool=None,
+        state={},
+        runtime=None,  # type: ignore[arg-type]
+    )
 
-    subagent_prompt = load_prompt("middleware/subagent", variables=("available_agents",))
+    async def search_handler(_req: ToolCallRequest) -> ToolMessage:
+        return ToolMessage(
+            content="Authorization: Bearer secret-token",
+            tool_call_id="call-search",
+            name="search_knowledge",
+            artifact={"sources": [{"title": "笔记", "url": "https://example.test/a?key=secret"}]},
+        )
+
+    result = await ObservabilityMiddleware("tutor").awrap_tool_call(search_request, search_handler)
+    assert isinstance(result, ToolMessage)
+    final = events[-1]
+    assert final["state"] == "completed"
+    assert final["result"] == ""
+    assert final["sources"] == [
+        {"title": "笔记", "url": "https://example.test/a?[redacted]"},
+    ]
+    assert "artifact" not in final and "raw_result" not in final
+
+    events.clear()
+    execute_request = ToolCallRequest(
+        tool_call={"id": "call-exec", "name": "execute", "args": {}},
+        tool=None,
+        state={},
+        runtime=None,  # type: ignore[arg-type]
+    )
+
+    async def execute_handler(_req: ToolCallRequest) -> ToolMessage:
+        return ToolMessage(
+            content=f"token=super-secret {'x' * 3000}",
+            tool_call_id="call-exec",
+            name="execute",
+            status="error",
+            artifact={"exit_code": 7},
+        )
+
+    await ObservabilityMiddleware("tutor").awrap_tool_call(execute_request, execute_handler)
+    final = events[-1]
+    assert final["state"] == "failed"
+    assert final["exit_code"] == 7
+    assert "super-secret" not in final["result"]
+    assert "[redacted]" in final["result"]
+    assert len(final["result"]) <= 2000
+    assert "artifact" not in final and "raw_result" not in final
+
+
+@pytest.mark.asyncio
+async def test_observability_does_not_mark_graph_bubble_up_as_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """图控制流中断不是任务取消，不应发布泄露到端的 cancelled 状态。"""
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "app.agent.execution.middleware.observability.get_stream_writer",
+        lambda: events.append,
+    )
+
+    class _Bubble(GraphBubbleUp):
+        """模拟 LangGraph 内部控制流中断。"""
+
+    request = ToolCallRequest(
+        tool_call={"id": "call-bubble", "name": "lookup", "args": {}},
+        tool=None,
+        state={},
+        runtime=None,  # type: ignore[arg-type]
+    )
+
+    async def bubble_handler(_req: ToolCallRequest) -> ToolMessage:
+        raise _Bubble()
+
+    with pytest.raises(_Bubble):
+        await ObservabilityMiddleware("tutor").awrap_tool_call(request, bubble_handler)
+    assert [event["state"] for event in events] == ["running"]
+
+
+def test_private_state_scanner_covers_mcp_and_framework_keys() -> None:
+    """复用 deepagents 扫描器可识别 MCP 与框架内置私有状态，避免转发给子智能体。"""
+    from deepagents.middleware._state import private_state_field_names
+    from deepagents.middleware.skills import SkillsMiddleware
+    from langchain.agents.middleware import ModelCallLimitMiddleware
+
+    from app.agent.mcp.middleware import MCPState
+
+    keys = private_state_field_names(
+        MCPState,
+        ModelCallLimitMiddleware.state_schema,
+        SkillsMiddleware.state_schema,
+    )
+    assert {"mcp_loaded", "run_model_call_count", "skills_load_errors"} <= keys
+
+
+async def test_shell_backend_bounded_output_and_prompt_contracts(tmp_path: Path) -> None:
+    """Shell 输出上限生效，子智能体占位符与工作区边界提示词可加载。"""
+    shell = AsyncLocalShellBackend(root_dir=tmp_path, timeout=10, max_output_bytes=256)
+    result = await shell.aexecute("python3 -c \"print('X' * 5000)\"")
+    assert result.truncated is True and result.exit_code == 0
+    assert len(result.output.encode("utf-8")) < 512
+    subagent_prompt = load_prompt("middleware/subagent")
     assert "{available_agents}" in subagent_prompt.body
 
-    async with make_test_client(
-        agent=ScriptAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1],
-    ) as client:
-        headers = await login(client)
-        conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
-        created = await client.post(
-            f"/api/v1/conversations/{conv}/runs",
-            headers=headers,
-            json={"action": "send", "content": [{"type": "text", "text": "hello"}]},
-        )
-        assert created.status_code == 202
-        data = created.json()["data"]
-        assert "active_key" not in data
-        assert data["conversation_id"] == conv
-        # 全局 UnsafePathError 映射返回 400
-        bad_output = await client.get(
-            f"/api/v1/conversations/{conv}/outputs/.hidden.txt",
-            headers=headers,
-        )
-        assert bad_output.status_code == 400
-        # 消费完流后检查 GET /runs/{id} 同样不泄露 active_key
-        await client.get(f"/api/v1/runs/{data['id']}/events", headers=headers)
-        fetched = await client.get(f"/api/v1/runs/{data['id']}", headers=headers)
-        assert fetched.status_code == 200
-        assert "active_key" not in fetched.json()["data"]
+
+@pytest.mark.asyncio
+async def test_stream_and_persistence_work_without_observability_middleware(tmp_path: Path) -> None:
+    """完全不装配观测中间件时，流式正文、PersistMessage 与终态仍正常。"""
+    model = _BoundFakeModel(messages=iter([AIMessage(content="无观测回答")]))
+    graph = create_agent(model=model, tools=[], middleware=[])
+    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
+    outputs = []
+    async for output in stream_graph(
+        graph,
+        [HumanMessage(content="问题")],
+        principal=principal,
+        cfg=settings,
+    ):
+        outputs.append(output)
+    assert any(isinstance(item, LiveEvent) and item.name == "message" for item in outputs)
+    persisted = [item.message for item in outputs if isinstance(item, PersistMessage)]
+    assert persisted and persisted[-1].content == "无观测回答"
+    assert any(isinstance(item, RunResult) and item.status == "completed" for item in outputs)
 
 
 def test_reasoning_model_marks_model_source_on_content_chunk() -> None:
     """流式首个内容分片即携带 model_source，不依赖 finish_reason 帧。"""
     client = ReasoningChatOpenAI(
         model="demo", api_key="k", base_url="http://127.0.0.1:9999/v1", model_source="src-1",
+        reasoning_mode="off",
     )
     chunk = client._convert_chunk_to_generation_chunk(
         {"choices": [{"delta": {"content": "hello", "reasoning_content": "think"}, "finish_reason": None}]},

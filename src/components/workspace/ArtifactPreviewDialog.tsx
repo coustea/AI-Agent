@@ -89,13 +89,13 @@ export function ArtifactPreviewDialog({
           if (document.fullscreenElement) event.preventDefault();
         }}
         className={cn(
-          "flex flex-col gap-0 overflow-hidden p-0 transition-[width,height,max-width] duration-150",
+          "flex flex-col gap-0 overflow-hidden bg-card p-0 transition-[width,height,max-width] duration-150",
           fullscreen
             ? "h-[95dvh] w-[98vw] max-w-none"
-            : "h-[86dvh] w-full max-w-[min(94vw,1160px)]",
+            : "h-[min(84dvh,780px)] w-full max-w-[min(94vw,1120px)]",
         )}
       >
-        <DialogHeader className="flex shrink-0 flex-row items-center justify-between gap-3 border-b border-border/70 px-4 py-3">
+        <DialogHeader className="flex shrink-0 flex-row items-center justify-between gap-3 border-b border-foreground/[0.05] bg-card px-4 py-3 dark:border-white/[0.06]">
           <div className="flex min-w-0 items-center gap-2.5">
             {file && <FileIcon filename={file.name} className="size-5 shrink-0" />}
             <div className="min-w-0">
@@ -104,7 +104,6 @@ export function ArtifactPreviewDialog({
               </DialogTitle>
               {file && (
                 <p className="mt-0.5 truncate font-mono text-[11px] tabular-nums text-muted-foreground">
-                  {file.path && file.path !== file.name ? `${file.path} · ` : ""}
                   {fileFormatLabel(file.name)} · {formatBytes(file.size)}
                 </p>
               )}
@@ -113,7 +112,7 @@ export function ArtifactPreviewDialog({
 
           <div className="flex shrink-0 items-center gap-1.5">
             {currentIndex >= 0 && onSelectFile && (
-              <div className="mr-1 flex items-center gap-0.5 rounded-lg border border-border bg-sidebar p-0.5">
+              <div className="mr-1 flex items-center gap-0.5 rounded-lg bg-secondary/80 p-0.5">
                 <Button
                   type="button"
                   size="icon"
@@ -189,7 +188,7 @@ export function ArtifactPreviewDialog({
 
             <DialogClose
               aria-label="关闭预览"
-              className="flex size-8 items-center justify-center rounded-lg border border-transparent text-muted-foreground transition-colors hover:border-border hover:bg-muted hover:text-foreground"
+              className="flex size-8 cursor-pointer items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
             >
               <X className="size-4" aria-hidden="true" />
             </DialogClose>

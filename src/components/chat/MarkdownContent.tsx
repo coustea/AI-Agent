@@ -38,7 +38,7 @@ import {
   MermaidDiagramBlock,
   SvgDiagramBlock,
 } from "@/components/chat/DiagramBlock";
-import { sharedCodePlugin } from "@/lib/codeHighlighter";
+import { sharedCodePlugin } from "@/components/chat/VisualBlockFrame";
 
 const mathPlugin = createMathPlugin({
   singleDollarTextMath: true,

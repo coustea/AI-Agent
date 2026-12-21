@@ -3,13 +3,13 @@ import FileViewer from "@file-viewer/react";
 import { registerFileViewerRtfLoader } from "@file-viewer/renderer-word";
 import "virtual:file-viewer-renderers";
 
-import { useDocumentDarkMode } from "@/hooks/useTheme";
+import { useTheme } from "@/hooks/useTheme";
 
 registerFileViewerRtfLoader(() => import("rtf.js"));
 
-/** Office 文件交给同一预览库解析，原件不上传到第三方服务。 */
+/** Office（Word / Excel / PPT / PPTX / CSV / RTF 等）统一交由 @file-viewer/react 本地解析渲染。 */
 export default function OfficePreview({ file }: { file: File }) {
-  const dark = useDocumentDarkMode();
+  const { isDark: dark } = useTheme();
   const options = useMemo(
     () => ({
       theme: dark ? ("dark" as const) : ("light" as const),
@@ -25,7 +25,7 @@ export default function OfficePreview({ file }: { file: File }) {
       },
       ui: {
         density: "compact" as const,
-        surfaceBackground: dark ? "#131312" : "#F3F2EE",
+        surfaceBackground: dark ? "#1F1E1D" : "#F5F4EE",
       },
     }),
     [dark],

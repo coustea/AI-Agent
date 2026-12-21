@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "tw-animate-css";
 @import "katex/dist/katex.min.css";
 @plugin "@tailwindcss/typography";
 
@@ -9,93 +10,111 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* Claude / Gemini / ChatGPT 现代工作台双主题：素雅暖白 / 深炭夜读，克制赤陶陶土强调色 */
+/* Claude 风格暖羊皮纸与赤陶双主题（搭配 shadcn/ui 语义令牌） */
 :root {
   color-scheme: light;
-  --background: #FAF9F6;
-  --foreground: #1A1917;
-  --sidebar: #F3F2EE;
+  --background: #FAF9F5;
+  --foreground: #141413;
+  --sidebar: #F5F4EE;
   --card: #FFFFFF;
+  --card-foreground: #141413;
   --elevated: #FFFFFF;
-  --file-card: #F4F3EF;
+  --file-card: #F3F1E9;
   --popover: #FFFFFF;
-  --popover-foreground: #1A1917;
-  --primary: #B54B2A;
+  --popover-foreground: #141413;
+  --primary: #D97757;
   --primary-foreground: #FFFFFF;
-  --accent: #B54B2A;
-  --accent-soft: #FBF0EC;
-  --secondary: #EEEDE9;
-  --secondary-foreground: #1A1917;
-  --muted: #ECEBE6;
-  --muted-foreground: #66635C;
-  --destructive: #B42318;
+  --accent: #C15F3C;
+  --accent-foreground: #141413;
+  --accent-soft: #F9EFEA;
+  --secondary: #F0EEE6;
+  --secondary-foreground: #141413;
+  --muted: #ECEAE1;
+  --muted-foreground: #5E5D59;
+  --success: #2C7A4B;
+  --success-soft: #EBF6EF;
+  --warning: #A35B14;
+  --warning-soft: #FDF4E7;
+  --destructive: #C43E32;
   --destructive-foreground: #FFFFFF;
-  --destructive-subtle: #FDF2F1;
-  --border: #E5E3DC;
-  --input: #D4D1C8;
-  --ring: #B54B2A;
-  --composer-shadow: 0 2px 14px -3px rgba(26, 25, 23, 0.07), 0 1px 2px rgba(26, 25, 23, 0.04);
-  --radius: 0.625rem;
-  --scrollbar-thumb: #928F87;
+  --destructive-subtle: #FDF1F0;
+  --border: #E5E3DA;
+  --input: #D5D2C6;
+  --ring: #D97757;
+  --shadow-control: 0 1px 2px rgba(20, 20, 19, 0.08), 0 1px 1px rgba(20, 20, 19, 0.04);
+  --shadow-card: 0 1px 2px rgba(20, 20, 19, 0.04), 0 8px 24px -12px rgba(20, 20, 19, 0.1);
+  --shadow-floating: 0 24px 64px -16px rgba(20, 20, 19, 0.2), 0 8px 20px -8px rgba(20, 20, 19, 0.08);
+  --composer-shadow: 0 4px 20px -6px rgba(20, 20, 19, 0.09), 0 1px 3px rgba(20, 20, 19, 0.04);
+  --radius: 0.75rem;
+  --scrollbar-thumb: #C5C2B7;
   --scrollbar-track: transparent;
-  --callout-note-border: #B8CADE;
-  --callout-note-bg: #F1F6FA;
-  --callout-note-fg: #244F7A;
-  --callout-tip-border: #DFC896;
-  --callout-tip-bg: #FBF6EA;
-  --callout-tip-fg: #8A5309;
-  --callout-important-border: #E6BEB0;
-  --callout-important-bg: #FBF0EC;
-  --callout-important-fg: #9F3D1E;
-  --callout-warning-border: #E1BE8F;
-  --callout-warning-bg: #FDF3E6;
-  --callout-warning-fg: #944A0B;
-  --callout-caution-border: #E3B8B4;
-  --callout-caution-bg: #FCF2F1;
-  --callout-caution-fg: #9F251B;
+  --callout-note-border: #DDD7C7;
+  --callout-note-bg: #F5F3EB;
+  --callout-note-fg: #5A5346;
+  --callout-tip-border: #B7DEC5;
+  --callout-tip-bg: #EDF7F1;
+  --callout-tip-fg: #22663D;
+  --callout-important-border: #E8C4B4;
+  --callout-important-bg: #FBF1EC;
+  --callout-important-fg: #9E492B;
+  --callout-warning-border: #E6C994;
+  --callout-warning-bg: #FEF6E9;
+  --callout-warning-fg: #8C4E0E;
+  --callout-caution-border: #E9BAB6;
+  --callout-caution-bg: #FDF1F0;
+  --callout-caution-fg: #A33026;
 }
 
 .dark {
   color-scheme: dark;
-  --background: #1A1A18;
-  --foreground: #ECECE8;
-  --sidebar: #131312;
-  --card: #222220;
-  --elevated: #262624;
-  --file-card: #242422;
-  --popover: #222220;
-  --popover-foreground: #ECECE8;
-  --primary: #E07D5C;
-  --primary-foreground: #141413;
-  --accent: #E07D5C;
-  --accent-soft: #30201A;
-  --secondary: #2B2B28;
-  --secondary-foreground: #ECECE8;
-  --muted: #2B2B28;
-  --muted-foreground: #9D9B93;
-  --destructive: #F07167;
-  --destructive-foreground: #141413;
-  --destructive-subtle: #2D1917;
-  --border: #2F2F2B;
-  --input: #42413C;
-  --ring: #E07D5C;
-  --composer-shadow: 0 10px 28px -8px rgba(0, 0, 0, 0.48), 0 1px 2px rgba(0, 0, 0, 0.3);
-  --scrollbar-thumb: #76746D;
-  --callout-note-border: #31485E;
-  --callout-note-bg: #1A222B;
-  --callout-note-fg: #93BCE0;
-  --callout-tip-border: #5A4824;
-  --callout-tip-bg: #262115;
-  --callout-tip-fg: #E5BC72;
-  --callout-important-border: #5E3629;
-  --callout-important-bg: #2B1C17;
-  --callout-important-fg: #ECA085;
-  --callout-warning-border: #5E4122;
-  --callout-warning-bg: #271E14;
-  --callout-warning-fg: #E8AF6A;
-  --callout-caution-border: #5D302C;
-  --callout-caution-bg: #291918;
-  --callout-caution-fg: #EE958D;
+  --background: #262624;
+  --foreground: #FAF9F5;
+  --sidebar: #1F1E1D;
+  --card: #30302E;
+  --card-foreground: #FAF9F5;
+  --elevated: #30302E;
+  --file-card: #2B2A28;
+  --popover: #2C2B29;
+  --popover-foreground: #FAF9F5;
+  --primary: #D97757;
+  --primary-foreground: #FFFFFF;
+  --accent: #E58C6D;
+  --accent-foreground: #FAF9F5;
+  --accent-soft: #3A2922;
+  --secondary: #363532;
+  --secondary-foreground: #FAF9F5;
+  --muted: #353431;
+  --muted-foreground: #A6A49B;
+  --success: #4ADE80;
+  --success-soft: #1B2E22;
+  --warning: #FBBF24;
+  --warning-soft: #332714;
+  --destructive: #F87171;
+  --destructive-foreground: #1C1312;
+  --destructive-subtle: #351E1D;
+  --border: #3E3D39;
+  --input: #4D4C47;
+  --ring: #D97757;
+  --shadow-control: 0 1px 3px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --shadow-card: 0 2px 6px rgba(0, 0, 0, 0.26), 0 12px 30px -14px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --shadow-floating: 0 28px 72px -16px rgba(0, 0, 0, 0.68), 0 10px 26px -8px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --composer-shadow: 0 10px 30px -10px rgba(0, 0, 0, 0.5), 0 1px 2px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --scrollbar-thumb: #595750;
+  --callout-note-border: #4A4842;
+  --callout-note-bg: #2D2C29;
+  --callout-note-fg: #D4D1C6;
+  --callout-tip-border: #2B593E;
+  --callout-tip-bg: #1B2C22;
+  --callout-tip-fg: #7EE0A8;
+  --callout-important-border: #6D4131;
+  --callout-important-bg: #36251F;
+  --callout-important-fg: #F0A387;
+  --callout-warning-border: #664C21;
+  --callout-warning-bg: #2E2415;
+  --callout-warning-fg: #F5C369;
+  --callout-caution-border: #6B322E;
+  --callout-caution-bg: #311D1C;
+  --callout-caution-fg: #F59A96;
 }
 
 @theme inline {
@@ -103,6 +122,7 @@
   --color-foreground: var(--foreground);
   --color-sidebar: var(--sidebar);
   --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
   --color-elevated: var(--elevated);
   --color-file-card: var(--file-card);
   --color-popover: var(--popover);
@@ -110,23 +130,31 @@
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
   --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
   --color-accent-soft: var(--accent-soft);
   --color-secondary: var(--secondary);
   --color-secondary-foreground: var(--secondary-foreground);
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-foreground);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
   --color-destructive: var(--destructive);
   --color-destructive-foreground: var(--destructive-foreground);
   --color-destructive-subtle: var(--destructive-subtle);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  --shadow-control: var(--shadow-control);
+  --shadow-card: var(--shadow-card);
+  --shadow-floating: var(--shadow-floating);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  --font-serif: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "STSong", Georgia, "Times New Roman", serif;
+  --font-serif: "Newsreader", "Source Serif 4", "Songti SC", "Noto Serif SC", "Source Han Serif SC", Georgia, "Times New Roman", serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
@@ -146,7 +174,7 @@
     background-color: var(--background);
     color: var(--foreground);
     font-family: var(--font-sans);
-    accent-color: var(--accent);
+    accent-color: var(--primary);
     scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
@@ -156,7 +184,7 @@
     margin: 0;
     background-color: var(--background);
     color: var(--foreground);
-    caret-color: var(--accent);
+    caret-color: var(--primary);
   }
 
   ::selection {
@@ -193,29 +221,26 @@
     outline: 2px solid var(--ring);
     outline-offset: 2px;
   }
-
-  input:not([type="range"]):user-invalid,
-  textarea:user-invalid {
-    border-color: var(--destructive);
-  }
 }
 
 .composer-surface {
   box-shadow: var(--composer-shadow);
 }
 
-/* 消除 Streamdown 代码块双层圆角边框套娃，保留单层克制卡片与顶部分隔线 */
+/* Streamdown 代码块：无硬边暖纸面与柔和阴影 */
 [data-streamdown="code-block"] {
   gap: 0;
   padding: 0;
   overflow: hidden;
+  border: 0;
   background-color: var(--card);
+  box-shadow: var(--shadow-card), inset 0 0 0 1px color-mix(in oklab, var(--foreground) 6%, transparent);
 }
 
 [data-streamdown="code-block-header"] {
   height: 2.25rem;
   padding: 0 0.75rem;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid color-mix(in oklab, var(--foreground) 5%, transparent);
   background-color: var(--sidebar);
 }
 
@@ -234,7 +259,7 @@
   background-color: transparent;
 }
 
-/* 消除 Streamdown 表格双层圆角边框套娃与 .prose 上下留白，保持无衬线表头与独立单层卡片 */
+/* Streamdown 表格 */
 [data-streamdown="table-wrapper"] {
   margin: 1rem 0;
   gap: 0.375rem;
@@ -252,7 +277,7 @@
 
 @media (hover: hover) {
   [data-streamdown="table-wrapper"] > div:first-child:not(:last-child) {
-    opacity: 0.72;
+    opacity: 0;
     transition: opacity 150ms ease;
   }
 
@@ -283,10 +308,10 @@
 
 [data-streamdown="table-wrapper"] > div:last-child {
   border-radius: 0.75rem;
-  border: 1px solid var(--border);
+  border: 0;
   background-color: var(--card);
-  overflow-x: auto;
-  overflow-y: auto;
+  box-shadow: var(--shadow-card), inset 0 0 0 1px color-mix(in oklab, var(--foreground) 6%, transparent);
+  overflow: auto;
 }
 
 [data-streamdown="table-fullscreen"] [data-streamdown="table-wrapper"] {
@@ -325,14 +350,6 @@
   background-color: var(--card);
 }
 
-[data-streamdown="table-fullscreen"] [data-streamdown="table-header-cell"]:first-child {
-  border-start-start-radius: calc(0.75rem - 1px);
-}
-
-[data-streamdown="table-fullscreen"] [data-streamdown="table-header-cell"]:last-child {
-  border-start-end-radius: calc(0.75rem - 1px);
-}
-
 [data-streamdown="table-header"] {
   background-color: var(--sidebar);
   border-bottom: 0;
@@ -348,7 +365,6 @@
   font-family: var(--font-sans);
   font-size: 0.8125rem;
   font-weight: 600;
-  letter-spacing: 0.01em;
   color: var(--muted-foreground);
   vertical-align: middle;
   white-space: nowrap;
@@ -360,11 +376,11 @@
 }
 
 [data-streamdown="table-body"] tr:nth-child(even) {
-  background-color: color-mix(in oklab, var(--sidebar) 38%, transparent);
+  background-color: color-mix(in oklab, var(--sidebar) 45%, transparent);
 }
 
 [data-streamdown="table-body"] tr:hover {
-  background-color: color-mix(in oklab, var(--accent-soft) 55%, transparent);
+  background-color: color-mix(in oklab, var(--accent-soft) 60%, transparent);
 }
 
 [data-streamdown="table-cell"] {
@@ -381,129 +397,13 @@
   border-bottom: 0;
 }
 
-/* 专属 PPTX 演示文稿舞台覆写（unlayered 保证覆盖库内样式与 Tailwind 工具类） */
-.pptx-stage .flyfish-pptx-scale-box {
-  max-width: none;
-}
-
-.pptx-stage[data-view="single"] .pptx-mount {
-  margin: auto;
-}
-
-.pptx-stage[data-view="single"] .flyfish-pptx-content > .slide:not([data-active-slide="true"]) {
-  display: none;
-}
-
-.pptx-stage[data-view="single"] .flyfish-pptx-content > .slide[data-active-slide="true"] {
-  margin: 0 !important;
-}
-
-.pptx-stage .flyfish-pptx-content .slide {
-  border-radius: 8px;
-  box-shadow: 0 12px 32px -10px rgba(26, 25, 23, 0.14), 0 1px 3px rgba(26, 25, 23, 0.08);
-  margin-bottom: 28px;
-}
-
-.pptx-stage[data-fullscreen="true"] .flyfish-pptx-content .slide {
-  border-radius: 0;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
-}
-
-.dark .pptx-stage .flyfish-pptx-content .slide {
-  color-scheme: only light;
-  forced-color-adjust: none;
-}
-
-/* 原生音视频进度与音量滑块：优先使用 accent-color，并在不支持时通过 @supports not 精确回退 */
-.media-range {
-  accent-color: var(--accent);
-  cursor: pointer;
-  margin: 0;
-  height: 1rem;
-  background: transparent;
-}
-
-.media-range:focus-visible {
-  outline: 2px solid var(--ring);
-  outline-offset: 2px;
-  border-radius: 9999px;
-}
-
-@supports not (accent-color: auto) {
-  .media-range {
-    -webkit-appearance: none;
-    appearance: none;
-  }
-
-  .media-range::-webkit-slider-runnable-track {
-    height: 4px;
-    border-radius: 9999px;
-    background: linear-gradient(
-      to right,
-      var(--accent) var(--progress, 0%),
-      var(--border) var(--progress, 0%)
-    );
-  }
-
-  .media-range::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    appearance: none;
-    width: 12px;
-    height: 12px;
-    margin-top: -4px;
-    border-radius: 9999px;
-    background: var(--accent);
-    cursor: pointer;
-  }
-
-  .media-range::-moz-range-track {
-    height: 4px;
-    border-radius: 9999px;
-    background: var(--border);
-  }
-
-  .media-range::-moz-range-progress {
-    height: 4px;
-    border-radius: 9999px;
-    background: var(--accent);
-  }
-
-  .media-range::-moz-range-thumb {
-    width: 12px;
-    height: 12px;
-    border: 0;
-    border-radius: 9999px;
-    background: var(--accent);
-    cursor: pointer;
-  }
-}
-
-@media (pointer: coarse) {
-  [role="toolbar"] button {
-    min-inline-size: 2.5rem;
-    min-block-size: 2.5rem;
-  }
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .media-eq-bar[data-playing="true"] {
-    animation: media-eq 780ms ease-in-out infinite alternate;
-  }
-
-  @keyframes media-eq {
-    from {
-      transform: scaleY(0.38);
-    }
-    to {
-      transform: scaleY(1);
-    }
-  }
-}
-
 @supports not (scrollbar-color: auto) {
+  .thin-scrollbar {
+    scrollbar-width: auto;
+  }
   .thin-scrollbar::-webkit-scrollbar {
-    width: 10px;
-    height: 10px;
+    width: 8px;
+    height: 8px;
   }
   .thin-scrollbar::-webkit-scrollbar-track {
     background: var(--scrollbar-track);
@@ -515,46 +415,6 @@
 }
 
 @layer components {
-  details.disclosure > summary {
-    list-style: none;
-    cursor: pointer;
-  }
-
-  details.disclosure > summary::-webkit-details-marker {
-    display: none;
-  }
-
-  details.disclosure > summary .disclosure-chevron {
-    transition: transform 150ms ease;
-  }
-
-  details.disclosure[open] > summary .disclosure-chevron {
-    transform: rotate(90deg);
-  }
-
-  @supports (interpolate-size: allow-keywords) {
-    details.disclosure {
-      interpolate-size: allow-keywords;
-    }
-
-    details.disclosure::details-content {
-      block-size: 0;
-      opacity: 0;
-      overflow: clip;
-      contain: layout;
-      transition:
-        block-size 180ms ease,
-        opacity 180ms ease,
-        content-visibility 180ms allow-discrete;
-    }
-
-    details.disclosure[open]::details-content {
-      block-size: auto;
-      opacity: 1;
-    }
-  }
-
-
   .katex-display {
     overflow-x: auto;
     overflow-y: hidden;
@@ -617,7 +477,6 @@
     scroll-margin-top: 3.5rem;
   }
 
-  /* 仅美化正文行内代码，避免污染代码块内的 pre > code */
   .prose :not(pre) > code {
     border-radius: 0.375rem;
     border: 1px solid color-mix(in oklab, var(--border) 80%, transparent);
@@ -629,79 +488,9 @@
     color: var(--foreground);
   }
 
-  /* 仅用于长对话中远离底部的历史已定稿消息：延迟离屏布局与绘制并记住实际高度防跳动 */
   .message-deferred {
     content-visibility: auto;
     contain-intrinsic-size: auto none auto 180px;
-  }
-
-  @keyframes overlay-fade-in {
-    from { opacity: 0; }
-    to { opacity: 1; }
-  }
-
-  @keyframes dialog-pop-in {
-    from {
-      opacity: 0;
-      transform: translate(-50%, -48.5%) scale(0.985);
-    }
-    to {
-      opacity: 1;
-      transform: translate(-50%, -50%) scale(1);
-    }
-  }
-
-  @keyframes sheet-slide-right {
-    from {
-      opacity: 0.6;
-      transform: translateX(16px);
-    }
-    to {
-      opacity: 1;
-      transform: translateX(0);
-    }
-  }
-
-  @keyframes sheet-slide-left {
-    from {
-      opacity: 0.6;
-      transform: translateX(-16px);
-    }
-    to {
-      opacity: 1;
-      transform: translateX(0);
-    }
-  }
-
-  @keyframes menu-pop-in {
-    from {
-      opacity: 0;
-      transform: translateY(-2px) scale(0.985);
-    }
-    to {
-      opacity: 1;
-      transform: translateY(0) scale(1);
-    }
-  }
-
-  .overlay-fade-in[data-state="open"] {
-    animation: overlay-fade-in 150ms ease-out;
-  }
-
-  .dialog-pop-in[data-state="open"] {
-    animation: dialog-pop-in 160ms cubic-bezier(0.16, 1, 0.3, 1);
-  }
-
-  .sheet-slide-right[data-state="open"] {
-    animation: sheet-slide-right 180ms cubic-bezier(0.16, 1, 0.3, 1);
-  }
-
-  .sheet-slide-left[data-state="open"] {
-    animation: sheet-slide-left 180ms cubic-bezier(0.16, 1, 0.3, 1);
-  }
-
-  .menu-pop-in[data-state="open"] {
-    animation: menu-pop-in 140ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   .prose kbd {
@@ -719,28 +508,8 @@
 
   .diagram-light-surface {
     color-scheme: light;
-    background-color: #FAF9F6;
-    color: #1A1917;
-  }
-
-  .interactive-press {
-    transition:
-      transform 120ms cubic-bezier(0.2, 0.8, 0.2, 1),
-      background-color 150ms ease,
-      border-color 150ms ease,
-      color 150ms ease;
-  }
-
-  @media (hover: hover) and (pointer: fine) {
-    .interactive-press:not(:disabled):hover {
-      transform: translateY(-1px);
-      transition-duration: 150ms;
-    }
-  }
-
-  .interactive-press:not(:disabled):active {
-    transform: translateY(0.5px) scale(0.985);
-    transition-duration: 90ms;
+    background-color: #FFFFFF;
+    color: #141413;
   }
 
   @media (hover: hover) {

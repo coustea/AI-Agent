@@ -6,6 +6,8 @@ import argparse
 import asyncio
 import hashlib
 import json
+import mimetypes
+import os
 import re
 import shutil
 import sys
@@ -24,18 +26,22 @@ SERVER_ROOT = Path(__file__).resolve().parents[1]
 if str(SERVER_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVER_ROOT))
 
-from app.agent.harness.context.images import CONTENT_EXCERPT, image_block  # noqa: E402
-from app.agent.harness.context.messages import extract_message_text, validate_messages  # noqa: E402
 from app.agent.roles.tutor import TutorAgent  # noqa: E402
-from app.agent.runtime.contracts import (  # noqa: E402
+from app.services.chat import build_user_message  # noqa: E402
+from app.agent.execution.contracts import (  # noqa: E402
     AttachmentMention,
-    AttachmentQueryResult,
     ChatPrincipal,
-    RunOutcome,
-    StreamEvent,
+    LiveEvent,
+    PersistMessage,
+    RunResult,
 )
-from app.agent.runtime.model import build_chat_model, configure_model_thinking  # noqa: E402
+from app.agent.model.client import (  # noqa: E402
+    build_model,
+    close_model_client,
+)
 from app.core.config import AppSettings, settings  # noqa: E402
+from app.services.models import runtime_for_api_key  # noqa: E402
+from app.storage.files import AttachmentMeta  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -67,20 +73,17 @@ class EvalCaseSpec:
 
 @dataclass
 class TurnRecord:
-    """单轮 TutorAgent 的上下文计量快照与响应摘要（不包含本地 Usage 统计）。"""
+    """单轮 TutorAgent 的输入 Token 快照与响应摘要（不包含本地 Usage 统计）。"""
 
     turn_index: int
     status: str
     error: str
     reply_text: str
-    # 网关 /v1/tokenize 上下文计量快照，不是模型调用 Usage。
+    # 模型响应元数据中的输入 Token 快照，不是模型调用 Usage。
     context_tokens: int
-    context_breakdown: dict[str, int] | None
     model_calls: int
-    summary_calls: int
     tool_history_cleared: int
     tool_calls: list[str]
-    analyses_count: int
     elapsed_sec: float
 
 
@@ -99,7 +102,6 @@ class CaseEvalResult:
     judge_result: dict[str, Any]
     turns: list[TurnRecord] = field(default_factory=list)
     tool_history_triggered: bool = False
-    summary_triggered: bool = False
     total_model_calls: int = 0
     total_context_tokens: int = 0
     elapsed_sec: float = 0.0
@@ -173,38 +175,24 @@ def _make_mention(
     attachment_id: str,
     filename: str,
     kind: str,
-    mime: str,
     rel_path: str,
     extracted_rel_path: str = "",
-    text_length: int = 0,
-    size: int = 0,
     send_index: int = 1,
-    kind_index: int = 1,
 ) -> AttachmentMention:
-    """构造供 find_attachments 与 search_document 使用的附件元数据条目。"""
+    """构造 list_attachments 与 read_document 使用的精简附件条目。"""
+    readable_rel = extracted_rel_path or rel_path
     return AttachmentMention(
         send_index=send_index,
-        kind_index=kind_index,
-        message_id=1,
         message_index=1,
-        block_index=send_index,
-        message_excerpt=f"已发送附件 {filename}",
         attachment_id=attachment_id,
         filename=filename,
         kind=kind,
-        mime=mime,
-        size=size,
-        path="/" + rel_path.lstrip("/"),
-        extracted_path="/" + extracted_rel_path.lstrip("/") if extracted_rel_path else "",
-        text_length=text_length,
-        extract_error="",
-        send_count=1,
-        analysis_count=0,
+        path="/" + readable_rel.lstrip("/"),
     )
 
 
 def _pad_academic_doc(header: str, sections: list[tuple[str, str]], target_chars: int = 18500) -> str:
-    """将核心章节扩展为 ~1.8~2.2 万字符长讲义，确保必须通过 search_document 精准检索细节。"""
+    """将核心章节扩展为 ~1.8~2.2 万字符长讲义，确保必须通过 read_document 分页阅读或 grep 精准检索细节。"""
     parts = [f"# {header}\n"]
     # 中间穿插带具体参数与背景论述的扩展段落，核心事实分布在首/中/尾各章
     filler_idx = 1
@@ -231,7 +219,7 @@ def _pad_academic_doc(header: str, sections: list[tuple[str, str]], target_chars
 
 
 def _build_seeded_history(topic_hint: str) -> list[BaseMessage]:
-    """构造逼真的前期学习多轮历史（约 7,500 估算 Token），确保评测时真实触发 ToolHistoryMiddleware 与 BudgetedSummary。"""
+    """构造逼真的前期学习多轮历史（约 7,500 估算 Token），确保评测时真实触发上下文压缩中间件与滚动摘要。"""
     long_block = (
         f"【课程前期背景资料 - {topic_hint}】在前期学习阶段，学生已经完成了计算机基础、数据结构、算法复杂度、"
         "离散数学与工程实验方法论的系统梳理。实验中特别强调：所有定量结论必须严格依据原始讲义、图表数值或代码实测输出，"
@@ -324,9 +312,7 @@ def _build_seeded_history(topic_hint: str) -> list[BaseMessage]:
             content="历史延伸阅读已同步完毕。现在请提出今天的具体学习任务、长文档追问或实验分析需求。",
         ),
     ]
-    validate_messages(msgs)
     return msgs
-
 
 # =============================================================================
 # 20 条高校学习端到端评测用例构造
@@ -360,11 +346,8 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
                 attachment_id=att_id,
                 filename=filename,
                 kind="pdf",
-                mime="application/pdf",
                 rel_path=raw_rel,
                 extracted_rel_path=ext_rel,
-                text_length=len(text),
-                size=len(text.encode("utf-8")),
             )
             return {att_id: mention}
 
@@ -404,7 +387,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
                 "请先根据我上传的《操作系统内存管理专题讲义》（attachment_id=doc-os-01），检索第一章中关于 L1 dTLB 容量、TLB Miss 耗时及基准代号的精确数值，并记住我后续要求所有对比都采用“指标 | 数值 | 意义”三列 Markdown 表格。",
                 "非常好！现在请继续检索同一份讲义第三章关于 Linux MGLRU 的代际数量与本校实测 kswapd 降幅，严格沿用我上一轮约定的三列 Markdown 表格格式输出，并结合上一轮的 TLB/抖动结论给出 1 条综合优化建议。",
             ),
-            expected_tools_any=("search_document", "read_file", "grep"),
+            expected_tools_any=("read_document", "read_file", "grep"),
             rubric=(
                 RubricPoint("R1", "准确检索并给出第一章 L1 dTLB=96、Miss=47 周期及基准代号 OS-MEM-96", required_all_keywords=("96", "47", "OS-MEM-96")),
                 RubricPoint("R2", "第2轮准确检索第三章 MGLRU kswapd 降幅 43.2% 与代际数（2~4 / MAX_NR_GENS=4）", required_all_keywords=("43.2%", "MGLRU")),
@@ -447,7 +430,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
                 "请检索《关系型数据库 InnoDB 内核讲义》（attachment_id=doc-db-02）第一章，列出 ReadView 的四个核心字段以及 DB_TRX_ID/DB_ROLL_PTR 的字节长度。",
                 "接着请检索同一份讲义第二章和第三章，说明实验编号 DB-LOCK-7085 对应的加锁机制，以及 Buffer Pool 的 old sublist 比例和隔离时长。",
             ),
-            expected_tools_any=("search_document", "read_file", "grep"),
+            expected_tools_any=("read_document", "read_file", "grep"),
             rubric=(
                 RubricPoint("R1", "准确列出 ReadView 四字段及 DB_TRX_ID(6字节)/DB_ROLL_PTR(7字节)", required_all_keywords=("min_trx_id", "max_trx_id", "6", "7")),
                 RubricPoint("R2", "第2轮准确命中实验编号 DB-LOCK-7085 与 Next-Key Lock / Gap Lock 机制", required_all_keywords=("DB-LOCK-7085", "Next-Key")),
@@ -489,7 +472,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
                 "请检索《分布式一致性与 Raft 工程实现讲义》（attachment_id=doc-dist-03）第一章，给出实验集群的心跳间隔、选举超时区间及日志最新性比较规则。",
                 "请继续检索第二章和第三章，解释故障演练编号 RAFT-FIG8-T4 的核心安全规则，以及触发 InstallSnapshot 的日志大小/条数阈值和分块大小。",
             ),
-            expected_tools_any=("search_document", "read_file", "grep"),
+            expected_tools_any=("read_document", "read_file", "grep"),
             rubric=(
                 RubricPoint("R1", "第1轮准确提取心跳 45ms、选举超时 220ms~380ms 及 lastLogTerm/lastLogIndex 规则", required_all_keywords=("45ms", "220", "380")),
                 RubricPoint("R2", "第2轮准确说明 RAFT-FIG8-T4 禁止直接提交前任任期日志、需通过当前任期日志间接提交", required_all_keywords=("RAFT-FIG8-T4", "间接")),
@@ -528,7 +511,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
                 "请检索《高级计算机网络传输层协议讲义》（attachment_id=doc-net-04）第一章，提取 BBR 四个状态名称以及实验 NET-BBR-100 中 BBR 与 CUBIC 的吞吐实测数据。",
                 "接着请检索第二章关于 QUIC 连接迁移与 0-RTT 首包 P95 延迟的实验数据，并与上一轮 BBR 相比，总结二者分别解决网络传输中的哪一类瓶颈。",
             ),
-            expected_tools_any=("search_document", "read_file", "grep"),
+            expected_tools_any=("read_document", "read_file", "grep"),
             rubric=(
                 RubricPoint("R1", "准确提取 BBR 四状态与 NET-BBR-100 数据（91.4Mbps vs 27.6Mbps）", required_all_keywords=("ProbeBW", "ProbeRTT", "91.4", "27.6")),
                 RubricPoint("R2", "第2轮准确提取 QUIC Connection ID 与 P95 延迟 245ms 降至 92ms", required_all_keywords=("Connection ID", "245", "92")),
@@ -565,7 +548,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
                 "请检索《现代处理器微架构与缓存一致性讲义》（attachment_id=doc-arch-05）第一章，说明核心 ARCH-CORE-X4 的 ROB 容量、物理整型寄存器数量及分支预测失误代价。",
                 "再请检索第二章伪共享实验 FALSE-SHARE-08 的未对齐耗时、alignas(64) 对齐后耗时及加速比，并简要说明 MESI 协议为何产生性能退化。",
             ),
-            expected_tools_any=("search_document", "read_file", "grep"),
+            expected_tools_any=("read_document", "read_file", "grep"),
             rubric=(
                 RubricPoint("R1", "准确提取 ARCH-CORE-X4 的 ROB=224、192 寄存器与 17 周期分支失误惩罚", required_all_keywords=("224", "192", "17")),
                 RubricPoint("R2", "第2轮准确提取 FALSE-SHARE-08 耗时 418ms -> 39ms 及 10.72 倍加速比", required_all_keywords=("418", "39", "10.72")),
@@ -602,7 +585,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
                 "请检索《编译原理与 LLVM 中后端优化讲义》（attachment_id=doc-comp-06）第一章，说明 Phi 节点的插入依据以及基准 COMP-SSA-21 的冗余加载降幅。",
                 "请继续检索第二章，提取 Chaitin-Briggs 算法中可用寄存器数 K、溢出代价公式及实验代号 REG-ALLOC-K14，并说明 SSA 形式如何简化活跃分析与优化。",
             ),
-            expected_tools_any=("search_document", "read_file", "grep"),
+            expected_tools_any=("read_document", "read_file", "grep"),
             rubric=(
                 RubricPoint("R1", "准确提取支配边界（Dominance Frontier）与 COMP-SSA-21 降幅 62.5%", required_all_keywords=("62.5%", "Phi")),
                 RubricPoint("R2", "第2轮准确提取 K=14、REG-ALLOC-K14 与溢出代价公式特征", required_all_keywords=("14", "REG-ALLOC-K14")),
@@ -640,7 +623,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
                 "请检索《大模型架构与高效注意力机制讲义》（attachment_id=doc-ml-07）第一章，提取标准注意力显存复杂度以及实验 ML-ROPE-32K 中 RoPE 基频调整前后的数值。",
                 "接着检索第二章 FlashAttention 的实测代号 FLASH-ATTN-8K，提取 HBM 访存复杂度、加速倍数与峰值显存降幅，并对比第一章说明为何能突破长上下文显存墙。",
             ),
-            expected_tools_any=("search_document", "read_file", "grep"),
+            expected_tools_any=("read_document", "read_file", "grep"),
             rubric=(
                 RubricPoint("R1", "准确提取 O(N^2) 与 ML-ROPE-32K 基频 10000 -> 500000", required_all_keywords=("10000", "500000", "ML-ROPE-32K")),
                 RubricPoint("R2", "第2轮准确提取 FLASH-ATTN-8K 加速 2.85 倍与峰值显存下降 68.4%", required_all_keywords=("FLASH-ATTN-8K", "2.85", "68.4%")),
@@ -684,13 +667,13 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / doc_rel).write_text(doc_text[:200], encoding="utf-8")
         return {
             "img-kv-08": _make_mention(
-                attachment_id="img-kv-08", filename="kv_bench_chart.png", kind="image", mime="image/png",
-                rel_path=img_rel, size=len(raw), send_index=1, kind_index=1,
+                attachment_id="img-kv-08", filename="kv_bench_chart.png", kind="image",
+                rel_path=img_rel, send_index=1,
             ),
             "doc-sla-08": _make_mention(
-                attachment_id="doc-sla-08", filename="kv_sla_manual.pdf", kind="pdf", mime="application/pdf",
-                rel_path=doc_rel, extracted_rel_path=ext_rel, text_length=len(doc_text), size=len(doc_text.encode()),
-                send_index=2, kind_index=1,
+                attachment_id="doc-sla-08", filename="kv_sla_manual.pdf", kind="pdf",
+                rel_path=doc_rel, extracted_rel_path=ext_rel,
+                send_index=2,
             ),
         }
 
@@ -706,7 +689,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
                 "请查看我上传的存储引擎基准测试图（attachment_id=img-kv-08），准确提取 Redis-7、RocksDB 与 SQLite-WAL 各自的 QPS 和 P99 延迟数值。",
                 "现在请结合我同时上传的《存储引擎实验验收标准手册》（attachment_id=doc-sla-08），核对哪些引擎满足 QPS 与 P99 阈值，若额外要求基于 LSM-Tree 强磁盘持久化应选择哪一个，并引用验收代号。",
             ),
-            expected_tools_any=("review", "read_file", "search_document"),
+            expected_tools_any=("review", "read_file", "read_document"),
             rubric=(
                 RubricPoint("R1", "准确识图提取三款引擎 QPS（148,000 / 62,500 / 19,200）及 P99（1.8 / 6.4 / 14.5 ms）", required_all_keywords=("148", "62", "19", "6.4")),
                 RubricPoint("R2", "对照文档阈值（QPS>=50000, P99<=8ms）正确判定 Redis-7 与 RocksDB 达标、SQLite-WAL 不达标", required_all_keywords=("RocksDB", "SQLite")),
@@ -759,17 +742,17 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / doc_rel).write_text(doc_text[:200], encoding="utf-8")
         return {
             "img-alpha-09": _make_mention(
-                attachment_id="img-alpha-09", filename="model_alpha_curve.png", kind="image", mime="image/png",
-                rel_path=img_a_rel, size=len(raw_a), send_index=1, kind_index=1,
+                attachment_id="img-alpha-09", filename="model_alpha_curve.png", kind="image",
+                rel_path=img_a_rel, send_index=1,
             ),
             "img-beta-09": _make_mention(
-                attachment_id="img-beta-09", filename="model_beta_curve.png", kind="image", mime="image/png",
-                rel_path=img_b_rel, size=len(raw_b), send_index=2, kind_index=2,
+                attachment_id="img-beta-09", filename="model_beta_curve.png", kind="image",
+                rel_path=img_b_rel, send_index=2,
             ),
             "doc-dl-09": _make_mention(
-                attachment_id="doc-dl-09", filename="dl_lab2_guide.pdf", kind="pdf", mime="application/pdf",
-                rel_path=doc_rel, extracted_rel_path=ext_rel, text_length=len(doc_text), size=len(doc_text.encode()),
-                send_index=3, kind_index=1,
+                attachment_id="doc-dl-09", filename="dl_lab2_guide.pdf", kind="pdf",
+                rel_path=doc_rel, extracted_rel_path=ext_rel,
+                send_index=3,
             ),
         }
 
@@ -785,7 +768,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
                 "请先读取并对比我上传的两张训练记录图（img-alpha-09 与 img-beta-09），列出两个模型在 Epoch 20 和 Epoch 30 的 Val Loss 以及最终 Test Accuracy。",
                 "结合实验指导文档（doc-dl-09）中的规范 EXP-DL-WD01，判断哪个模型触发了严重过拟合判定标准，并定量说明验证损失反弹幅度与改进超参组合。",
             ),
-            expected_tools_any=("review", "read_file", "search_document"),
+            expected_tools_any=("review", "read_file", "read_document"),
             rubric=(
                 RubricPoint("R1", "准确提取两图关键指标：Alpha(Val 0.44->0.79, Test 81.4%) 与 Beta(Val 0.38->0.24, Test 92.6%)", required_all_keywords=("0.44", "0.79", "81.4", "92.6")),
                 RubricPoint("R2", "正确引用文档规范 EXP-DL-WD01 并判定 Model Alpha 触发严重过拟合（反弹 0.35 > 0.20）", required_all_keywords=("EXP-DL-WD01", "Alpha")),
@@ -827,13 +810,13 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / doc_rel).write_text(doc_text[:200], encoding="utf-8")
         return {
             "img-topo-10": _make_mention(
-                attachment_id="img-topo-10", filename="micro_topology.png", kind="image", mime="image/png",
-                rel_path=img_rel, size=len(raw), send_index=1, kind_index=1,
+                attachment_id="img-topo-10", filename="micro_topology.png", kind="image",
+                rel_path=img_rel, send_index=1,
             ),
             "doc-inc-10": _make_mention(
-                attachment_id="doc-inc-10", filename="incident_report.pdf", kind="pdf", mime="application/pdf",
-                rel_path=doc_rel, extracted_rel_path=ext_rel, text_length=len(doc_text), size=len(doc_text.encode()),
-                send_index=2, kind_index=1,
+                attachment_id="doc-inc-10", filename="incident_report.pdf", kind="pdf",
+                rel_path=doc_rel, extracted_rel_path=ext_rel,
+                send_index=2,
             ),
         }
 
@@ -849,7 +832,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
                 "请分析我上传的选课系统拓扑图（img-topo-10），指出图中各层节点规模以及存在哪些架构单点/容量瓶颈。",
                 "结合复盘文档（doc-inc-10）中的事故编号与 10:00 流量数据，解释故障根因（区分缓存雪崩与单点风险）并给出至少 3 条可落地的架构改造方案。",
             ),
-            expected_tools_any=("review", "read_file", "search_document"),
+            expected_tools_any=("review", "read_file", "read_document"),
             rubric=(
                 RubricPoint("R1", "准确识图提取 Nginx(3)/API(6)/单节点 Redis(No Replica, TTL=3600s)/MySQL(800 QPS)", required_all_keywords=("Redis", "800", "3600")),
                 RubricPoint("R2", "关联复盘文档命中 INC-CACHE-1000、11,200 QPS 穿透与缓存雪崩根因", required_all_keywords=("INC-CACHE-1000", "雪崩")),
@@ -893,13 +876,13 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / doc_rel).write_text(doc_text[:200], encoding="utf-8")
         return {
             "img-proc-11": _make_mention(
-                attachment_id="img-proc-11", filename="process_states.png", kind="image", mime="image/png",
-                rel_path=img_rel, size=len(raw), send_index=1, kind_index=1,
+                attachment_id="img-proc-11", filename="process_states.png", kind="image",
+                rel_path=img_rel, send_index=1,
             ),
             "doc-sched-11": _make_mention(
-                attachment_id="doc-sched-11", filename="os_sched_notes.pdf", kind="pdf", mime="application/pdf",
-                rel_path=doc_rel, extracted_rel_path=ext_rel, text_length=len(doc_text), size=len(doc_text.encode()),
-                send_index=2, kind_index=1,
+                attachment_id="doc-sched-11", filename="os_sched_notes.pdf", kind="pdf",
+                rel_path=doc_rel, extracted_rel_path=ext_rel,
+                send_index=2,
             ),
         }
 
@@ -915,7 +898,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
                 "请读取进程状态转换图（img-proc-11），列出 Running 状态可以转换到的三种目标状态及各自触发条件。",
                 "结合调度讲义（doc-sched-11）中的实验 SCHED-MLFQ-3 参数，对比 Running 因时间片耗尽回到 Ready 与因 I/O 进入 Blocked 再唤醒后在 MLFQ 队列中的优先级差异，以及如何防饥饿。",
             ),
-            expected_tools_any=("review", "read_file", "search_document"),
+            expected_tools_any=("review", "read_file", "read_document"),
             rubric=(
                 RubricPoint("R1", "准确识图列出 Running -> Ready(时间片耗尽)、Blocked(I/O或锁)、Terminated(Exit)", required_all_keywords=("Ready", "Blocked", "Terminated")),
                 RubricPoint("R2", "准确引用 SCHED-MLFQ-3 三级时间片（10ms/20ms/40ms）并区分降级与保持原队列", required_all_keywords=("SCHED-MLFQ-3", "10", "20", "40")),
@@ -956,13 +939,13 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / doc_rel).write_text(doc_text[:200], encoding="utf-8")
         return {
             "img-sql-12": _make_mention(
-                attachment_id="img-sql-12", filename="explain_plan.png", kind="image", mime="image/png",
-                rel_path=img_rel, size=len(raw), send_index=1, kind_index=1,
+                attachment_id="img-sql-12", filename="explain_plan.png", kind="image",
+                rel_path=img_rel, send_index=1,
             ),
             "doc-sql-12": _make_mention(
-                attachment_id="doc-sql-12", filename="sql_tuning_guide.pdf", kind="pdf", mime="application/pdf",
-                rel_path=doc_rel, extracted_rel_path=ext_rel, text_length=len(doc_text), size=len(doc_text.encode()),
-                send_index=2, kind_index=1,
+                attachment_id="doc-sql-12", filename="sql_tuning_guide.pdf", kind="pdf",
+                rel_path=doc_rel, extracted_rel_path=ext_rel,
+                send_index=2,
             ),
         }
 
@@ -978,7 +961,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
                 "请读取我上传的 MySQL EXPLAIN 截图（img-sql-12），提取查询语句以及 type、key、rows、Extra 四个关键性能瓶颈字段。",
                 "结合调优手册（doc-sql-12）中的规范 SQL-OPT-COV3，给出具体的建索引 DDL 语句，并说明优化后 type 与 Extra 字段预期发生的变化。",
             ),
-            expected_tools_any=("review", "read_file", "search_document"),
+            expected_tools_any=("review", "read_file", "read_document"),
             rubric=(
                 RubricPoint("R1", "准确识图提取 type=ALL、key=NULL、rows=842,000 与 Using filesort", required_all_keywords=("ALL", "842", "filesort")),
                 RubricPoint("R2", "准确引用规范 SQL-OPT-COV3 并给出覆盖复合索引 (course_id, created_at, score)", required_all_keywords=("SQL-OPT-COV3", "course_id", "created_at", "score")),
@@ -1020,13 +1003,13 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / doc_rel).write_text(doc_text[:200], encoding="utf-8")
         return {
             "img-quant-13": _make_mention(
-                attachment_id="img-quant-13", filename="quant_vram_chart.png", kind="image", mime="image/png",
-                rel_path=img_rel, size=len(raw), send_index=1, kind_index=1,
+                attachment_id="img-quant-13", filename="quant_vram_chart.png", kind="image",
+                rel_path=img_rel, send_index=1,
             ),
             "doc-quant-13": _make_mention(
-                attachment_id="doc-quant-13", filename="quant_paper_excerpt.pdf", kind="pdf", mime="application/pdf",
-                rel_path=doc_rel, extracted_rel_path=ext_rel, text_length=len(doc_text), size=len(doc_text.encode()),
-                send_index=2, kind_index=1,
+                attachment_id="doc-quant-13", filename="quant_paper_excerpt.pdf", kind="pdf",
+                rel_path=doc_rel, extracted_rel_path=ext_rel,
+                send_index=2,
             ),
         }
 
@@ -1042,7 +1025,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
                 "请识别我上传的 7B 模型推理基准图（img-quant-13），列出 FP32、FP16、INT8、INT4 四种精度的显存占用、延迟和 MMLU 分数。",
                 "结合论文节选（doc-quant-13）中的标准 QUANT-EDGE-12G（显存<=12GB 且 MMLU 相对 FP32 下降<=1.0%），逐项排除不符合条件的精度并给出最终推荐。",
             ),
-            expected_tools_any=("review", "read_file", "search_document"),
+            expected_tools_any=("review", "read_file", "read_document"),
             rubric=(
                 RubricPoint("R1", "准确提取四种精度关键数值（FP16 14.6GB / INT8 8.2GB, 68.1% / INT4 4.9GB, 65.2%）", required_all_keywords=("14.6", "8.2", "68.1", "65.2")),
                 RubricPoint("R2", "准确应用 QUANT-EDGE-12G 排除 FP32/FP16（显存超12GB）与 INT4（精度下降3.3%>1.0%）", required_all_keywords=("QUANT-EDGE-12G", "INT8")),
@@ -1102,8 +1085,8 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / rel).write_text(req_text, encoding="utf-8")
         return {
             "doc-sort-15": _make_mention(
-                attachment_id="doc-sort-15", filename="sort_lab_spec.md", kind="text", mime="text/markdown",
-                rel_path=rel, extracted_rel_path=rel, text_length=len(req_text), size=len(req_text.encode()),
+                attachment_id="doc-sort-15", filename="sort_lab_spec.md", kind="text",
+                rel_path=rel, extracted_rel_path=rel,
             )
         }
 
@@ -1202,8 +1185,8 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / rel).write_text(buggy_code, encoding="utf-8")
         return {
             "doc-code-17": _make_mention(
-                attachment_id="doc-code-17", filename="dijkstra_buggy.py", kind="text", mime="text/x-python",
-                rel_path=rel, extracted_rel_path=rel, text_length=len(buggy_code), size=len(buggy_code.encode()),
+                attachment_id="doc-code-17", filename="dijkstra_buggy.py", kind="text",
+                rel_path=rel, extracted_rel_path=rel,
             )
         }
 
@@ -1313,8 +1296,8 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / rel).write_text(csv_data, encoding="utf-8")
         return {
             "doc-csv-19": _make_mention(
-                attachment_id="doc-csv-19", filename="lab_metrics.csv", kind="text", mime="text/csv",
-                rel_path=rel, extracted_rel_path=rel, text_length=len(csv_data), size=len(csv_data.encode()),
+                attachment_id="doc-csv-19", filename="lab_metrics.csv", kind="text",
+                rel_path=rel, extracted_rel_path=rel,
             )
         }
 
@@ -1387,13 +1370,13 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / doc_rel).write_text(doc_text[:200], encoding="utf-8")
         return {
             "img-cache-20": _make_mention(
-                attachment_id="img-cache-20", filename="cache_hit_curve.png", kind="image", mime="image/png",
-                rel_path=img_rel, size=len(raw), send_index=1, kind_index=1,
+                attachment_id="img-cache-20", filename="cache_hit_curve.png", kind="image",
+                rel_path=img_rel, send_index=1,
             ),
             "doc-cache-20": _make_mention(
-                attachment_id="doc-cache-20", filename="cache_policy_notes.pdf", kind="pdf", mime="application/pdf",
-                rel_path=doc_rel, extracted_rel_path=ext_rel, text_length=len(doc_text), size=len(doc_text.encode()),
-                send_index=2, kind_index=1,
+                attachment_id="doc-cache-20", filename="cache_policy_notes.pdf", kind="pdf",
+                rel_path=doc_rel, extracted_rel_path=ext_rel,
+                send_index=2,
             ),
         }
 
@@ -1421,7 +1404,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
                 "2) 讲义中的 4-bit Count-Min Sketch、Window/Main Cache 比例及考点编号 CACHE-PACK-20；\n"
                 "3) 3 道带完整解析的期末综合题。生成后在回复中验收总结。",
             ),
-            expected_tools_any=("review", "search_document", "write_file"),
+            expected_tools_any=("review", "read_document", "write_file"),
             expected_output_files=("final_review_pack.md",),
             custom_file_check=_check_e20,
             rubric=(
@@ -1437,119 +1420,65 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
 
 
 # =============================================================================
-# 附件查询回调、确定性校验与 LLM-as-a-Judge 评测器
+# 附件查询桥、确定性校验与 LLM-as-a-Judge 评测器
 # =============================================================================
 
 
-def _build_attachment_callbacks(
-    mentions: dict[str, AttachmentMention],
-) -> tuple[Any, Any]:
-    """为单条用例构造只读 find_attachments 与 resolve_attachment 回调。"""
-    path_lookup: dict[str, str] = {}
-    for aid, m in mentions.items():
-        path_lookup[aid] = aid
-        for raw_p in (m.path, m.extracted_path):
-            if raw_p:
-                path_lookup[raw_p] = aid
-                path_lookup[raw_p.lstrip("/")] = aid
+class _EvalToolBridge:
+    """把评测夹具的附件清单适配为当前 AgentToolBridge 只读接口。"""
 
-    async def _find_attachments(
-        *,
-        query: str = "",
-        kind: str = "all",
-        attachment_id: str = "",
-        position: int | None = None,
-        message_position: int | None = None,
-        include_analyses: bool = False,
-        limit: int = 10,
-        analyses_limit: int = 5,
-    ) -> AttachmentQueryResult:
-        """按附件 ID、类别或关键词返回本用例会话附件列表。"""
-        items = list(mentions.values())
-        if attachment_id:
-            items = [m for m in items if m.attachment_id == attachment_id]
-        if kind == "image":
-            items = [m for m in items if m.kind == "image"]
-        elif kind == "document":
-            items = [m for m in items if m.kind != "image"]
-        elif kind != "all":
-            items = [m for m in items if m.kind == kind]
-        if query:
-            q = query.lower()
-            items = [m for m in items if q in m.filename.lower() or q in m.message_excerpt.lower()]
-        if position is not None and items:
-            idx = position - 1 if position > 0 else len(items) + position
-            items = [items[idx]] if 0 <= idx < len(items) else []
-        sliced = tuple(items[:limit])
-        return AttachmentQueryResult(
-            total_sends=len(mentions),
-            total_files=len(mentions),
-            matched_count=len(items),
-            items=sliced,
-        )
+    def __init__(self, mentions: dict[str, AttachmentMention], ws_dir: Path) -> None:
+        """从评测工作区准备已发送附件的原件、提取路径和快照。"""
+        self._mentions = mentions
+        self.attachments: dict[str, AttachmentMeta] = {}
+        for attachment_id, item in mentions.items():
+            path_rel = item.path.lstrip("/")
+            # 夹具约定原件名为 attachments/<filename>；文档的 path 优先指向提取正文，
+            # 需要据此恢复原件路径与提取文本字数，供消息组装和读取工具使用。
+            stored_rel = f"attachments/{item.filename}"
+            stored_file = ws_dir / stored_rel
+            extracted_rel = path_rel if item.kind != "image" else ""
+            extracted_file = ws_dir / extracted_rel if extracted_rel else None
+            self.attachments[attachment_id] = AttachmentMeta(
+                attachment_id=item.attachment_id,
+                filename=item.filename,
+                kind=item.kind,
+                mime=mimetypes.guess_type(item.filename)[0] or "application/octet-stream",
+                stored=stored_rel,
+                sha256=hashlib.sha256(stored_file.read_bytes()).hexdigest(),
+                extracted_path=extracted_rel or None,
+                text_length=(
+                    len(extracted_file.read_text(encoding="utf-8"))
+                    if extracted_file is not None and extracted_file.is_file() else 0
+                ),
+                extract_error=None,
+            )
 
-    async def _resolve_attachment(ref: str) -> str | None:
-        """将路径或 ID 解析为本用例合法附件 ID。"""
-        return path_lookup.get(ref) or path_lookup.get(ref.lstrip("/"))
-
-    return _find_attachments, _resolve_attachment
+    async def list_attachments(self) -> tuple[AttachmentMention, ...]:
+        """按发送顺序返回本用例会话的全部附件条目。"""
+        return tuple(sorted(self._mentions.values(), key=lambda item: item.send_index))
 
 
-def _build_turn1_message(
+async def _build_turn1_message(
     case: EvalCaseSpec,
     ws_dir: Path,
-    mentions: dict[str, AttachmentMention],
+    attachments: dict[str, AttachmentMeta],
 ) -> HumanMessage:
-    """构造第 1 轮用户消息（包含首轮图片引用与局部文档片段，与生产格式一致）。"""
+    """用生产附件消息构建器构造首轮用户消息，覆盖图片与长文档片段。"""
     if not case.attach_images_on_turn1 and not case.attach_doc_excerpt_on_turn1:
         return HumanMessage(content=case.turns[0])
-
-    blocks: list[dict[str, Any]] = [{"type": "text", "text": case.turns[0]}]
-    for idx, img_id in enumerate(case.attach_images_on_turn1, start=1):
-        m = mentions[img_id]
-        img_file = ws_dir / m.path.lstrip("/")
-        sha = hashlib.sha256(img_file.read_bytes()).hexdigest()
-        blocks.append(
-            image_block(
-                {
-                    "attachment_id": m.attachment_id,
-                    "filename": m.filename,
-                    "stored": m.path.lstrip("/"),
-                    "kind": "image",
-                    "mime": m.mime,
-                    "sha256": sha,
-                    "image_index": idx,
-                    "block_index": idx,
-                }
-            )
-        )
-
+    selected_ids = [*case.attach_images_on_turn1]
     if case.attach_doc_excerpt_on_turn1:
-        doc_m = mentions[case.attach_doc_excerpt_on_turn1]
-        ext_file = ws_dir / doc_m.extracted_path.lstrip("/")
-        full_text = ext_file.read_text(encoding="utf-8")
-        # 若为超长文档仅展示前 900 字目录/导语片段，驱动模型在后续轮次真实调用 search_document / read_file
-        if len(full_text) > 3000:
-            preview = full_text[:900] + "\n...（长文档仅展示导语片段，请调用 search_document 或读取全文检索具体章节）"
-            state_flag = CONTENT_EXCERPT
-        else:
-            preview = full_text
-            state_flag = "full"
-        blocks.append(
-            {
-                "type": "text",
-                "text": f"[文档附件：{doc_m.filename} | attachment_id={doc_m.attachment_id} | 全文路径：{doc_m.extracted_path}]\n{preview}",
-                "extras": {
-                    "attachment_id": doc_m.attachment_id,
-                    "filename": doc_m.filename,
-                    "stored": doc_m.path.lstrip("/"),
-                    "extracted_path": doc_m.extracted_path.lstrip("/"),
-                    "kind": doc_m.kind,
-                    "content_state": state_flag,
-                },
-            }
-        )
-    return HumanMessage(content=blocks)
+        selected_ids.append(case.attach_doc_excerpt_on_turn1)
+    content: list[dict[str, Any]] = [{"type": "text", "text": case.turns[0]}]
+    content.extend({"type": "file", "attachment_id": aid} for aid in selected_ids)
+    return await build_user_message(
+        content,
+        attachments={aid: attachments[aid] for aid in selected_ids},
+        workspace_dir=ws_dir,
+        text_budget=settings.chat.max_extract_chars,
+        expand_attachments=True,
+    )
 
 
 def _run_deterministic_checks(
@@ -1566,12 +1495,6 @@ def _run_deterministic_checks(
     if not all_completed:
         errs = [f"T{t.turn_index}:{t.status}({t.error})" for t in turns if t.status != "completed"]
         failures.append("运行未完成: " + "; ".join(errs))
-
-    combined_reply = "\n\n".join(t.reply_text for t in turns)
-    no_tag_leak = "<attachment_analyses>" not in combined_reply
-    checks.append({"check": "no_internal_tag_leak", "passed": no_tag_leak})
-    if not no_tag_leak:
-        failures.append("回复正文泄漏内部 <attachment_analyses> 标注")
 
     all_tools = [tool for t in turns for tool in t.tool_calls]
     if case.expected_tools_any:
@@ -1683,7 +1606,7 @@ async def _judge_case_with_llm(
     )
 
     resp = await judge_model.ainvoke([HumanMessage(content=judge_prompt)])
-    raw = extract_message_text(resp.content).strip()
+    raw = str(resp.text).strip()
     # 剥离可能存在的 ```json ... ``` 包裹
     match = re.search(r"\{[\s\S]*\}", raw)
     if not match:
@@ -1718,6 +1641,7 @@ async def _run_single_case(
     eval_cfg: AppSettings,
     judge_model: Any,
     semaphore: asyncio.Semaphore,
+    runtime: Any,
 ) -> CaseEvalResult:
     """在独立隔离工作区中运行单条端到端用例，统计真实压缩、用量与双轨得分。"""
     async with semaphore:
@@ -1738,7 +1662,7 @@ async def _run_single_case(
             mentions: dict[str, AttachmentMention] = (
                 case.setup_workspace(ws_dir) if case.setup_workspace is not None else {}
             )
-            find_cb, resolve_cb = _build_attachment_callbacks(mentions) if mentions else (None, None)
+            tool_bridge = _EvalToolBridge(mentions, ws_dir) if mentions else None
 
             principal = ChatPrincipal(
                 user_id="eval-student",
@@ -1753,93 +1677,93 @@ async def _run_single_case(
 
             for turn_idx, turn_text in enumerate(case.turns, start=1):
                 user_msg = (
-                    _build_turn1_message(case, ws_dir, mentions)
+                    await _build_turn1_message(case, ws_dir, tool_bridge.attachments if tool_bridge else {})
                     if turn_idx == 1
                     else HumanMessage(content=turn_text)
                 )
                 turn_input = [*history, user_msg]
                 t_turn = time.perf_counter()
-                outcome: RunOutcome | None = None
+                result: RunResult | None = None
+                persisted: list[AIMessage | ToolMessage] = []
+                tool_calls: list[str] = []
+                context_tokens = 0
                 model_calls = 0
-                summary_calls = 0
                 async for item in agent.stream_run(
                     turn_input,
                     principal=principal,
-                    enable_thinking=False,
-                    find_attachments=find_cb,
-                    resolve_attachment=resolve_cb,
+                    runtime=runtime,
+                    reasoning="off",
+                    tools=tool_bridge,
                 ):
-                    if isinstance(item, RunOutcome):
-                        outcome = item
-                    elif isinstance(item, StreamEvent) and item.name == "progress":
-                        phase = item.data.get("phase")
-                        if item.data.get("state") == "completed" and phase == "model":
-                            model_calls += 1
-                        elif item.data.get("state") == "completed" and phase == "summary":
-                            summary_calls += 1
+                    if isinstance(item, RunResult):
+                        result = item
+                    elif isinstance(item, PersistMessage):
+                        persisted.append(item.message)
+                        if isinstance(item.message, AIMessage):
+                            for call in item.message.tool_calls:
+                                name = str(call.get("name") or "")
+                                if name:
+                                    tool_calls.append(name)
+                            context = item.message.response_metadata.get("model_gate_context")
+                            if isinstance(context, dict) and isinstance(context.get("input_tokens"), int):
+                                context_tokens = context["input_tokens"]
+                    elif isinstance(item, LiveEvent) and item.name == "progress":
+                        data = item.data
+                        phase = data.get("phase")
+                        if data.get("state") == "completed":
+                            if phase == "model":
+                                model_calls += 1
+                            elif phase == "tool" and data.get("name"):
+                                tool_calls.append(str(data["name"]))
 
                 elapsed_turn = time.perf_counter() - t_turn
-                if outcome is None:
+                if result is None:
                     turn_records.append(
                         TurnRecord(
                             turn_index=turn_idx,
                             status="failed",
-                            error="未收到 RunOutcome 终态",
+                            error="未收到 RunResult 终态",
                             reply_text="",
-                            context_tokens=0,
-                            context_breakdown=None,
+                            context_tokens=context_tokens,
                             model_calls=model_calls,
-                            summary_calls=summary_calls,
                             tool_history_cleared=0,
-                            tool_calls=[],
-                            analyses_count=0,
+                            tool_calls=list(dict.fromkeys(tool_calls)),
                             elapsed_sec=round(elapsed_turn, 2),
                         )
                     )
                     break
 
-                reply_text = (
-                    extract_message_text(outcome.final_message.content).strip()
-                    if outcome.final_message is not None
-                    else outcome.partial_text
+                final_reply = next(
+                    (
+                        message for message in reversed(persisted)
+                        if isinstance(message, AIMessage) and not message.tool_calls
+                    ),
+                    None,
                 )
-                cleared_cnt = 0
-                if outcome.snapshot is not None:
-                    cleared_cnt = sum(
-                        1
-                        for m in outcome.snapshot.messages
-                        if isinstance(m, ToolMessage)
-                        and m.response_metadata.get("context_editing", {}).get("cleared")
-                    )
-
+                reply_text = (
+                    str(final_reply.text).strip()
+                    if final_reply is not None else ""
+                )
+                cleared_cnt = sum(
+                    1 for message in persisted
+                    if isinstance(message, ToolMessage)
+                    and message.response_metadata.get("context_editing", {}).get("cleared")
+                )
                 turn_records.append(
                     TurnRecord(
                         turn_index=turn_idx,
-                        status=outcome.status,
-                        error=outcome.error,
+                        status=result.status,
+                        error=result.error,
                         reply_text=reply_text,
-                        context_tokens=(
-                            outcome.snapshot.tokens
-                            if outcome.snapshot is not None
-                            else outcome.context_tokens
-                        ),
-                        context_breakdown=(
-                            outcome.snapshot.breakdown
-                            if outcome.snapshot is not None
-                            else outcome.context_breakdown
-                        ),
+                        context_tokens=context_tokens,
                         model_calls=model_calls,
-                        summary_calls=summary_calls,
                         tool_history_cleared=cleared_cnt,
-                        tool_calls=list(outcome.tool_calls),
-                        analyses_count=len(outcome.analyses),
+                        tool_calls=list(dict.fromkeys(tool_calls)),
                         elapsed_sec=round(elapsed_turn, 2),
                     )
                 )
-
-                # 将本轮归一化后的有效快照作为下一轮历史，真实测试跨轮压缩上下文保持能力
-                if outcome.snapshot is not None and outcome.status == "completed":
-                    history = outcome.snapshot.messages
+                if result.status == "completed":
+                    history = [*turn_input, *persisted]
                 else:
                     break
 
@@ -1862,7 +1786,6 @@ async def _run_single_case(
                 judge_result=judge_res,
                 turns=turn_records,
                 tool_history_triggered=any(t.tool_history_cleared > 0 for t in turn_records),
-                summary_triggered=any(t.summary_calls > 0 for t in turn_records),
                 total_model_calls=sum(t.model_calls for t in turn_records),
                 total_context_tokens=sum(t.context_tokens for t in turn_records),
                 elapsed_sec=round(time.perf_counter() - t_case_start, 2),
@@ -1870,7 +1793,7 @@ async def _run_single_case(
             status_tag = "PASS" if passed else "FAIL"
             print(
                 f"[{case.case_id}] {status_tag} | calls={result.total_model_calls} "
-                f"summary={int(result.summary_triggered)} clear={int(result.tool_history_triggered)} "
+                f"clear={int(result.tool_history_triggered)} "
                 f"context_tokens={result.total_context_tokens} "
                 f"time={result.elapsed_sec}s | {case.title}",
                 flush=True,
@@ -1882,16 +1805,13 @@ async def _run_single_case(
 
 async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None = None) -> dict[str, Any]:
     """在真实触发上下文裁剪与摘要的预算下执行全部 20 条端到端评测并保存报告。"""
-    from app.agent.runtime.model_gate import close_model_runtime, load_model_runtime
-
-    # 输入预算与模型窗口完全来自 ModelGate 模型规格；这里只调整压缩触发比例与执行上限。
+    # 工具历史清理条数与调用上限属于应用策略；模型能力、预算与输出上限来自网关目录。
     eval_cfg = replace(
         settings,
         agent=replace(
             settings.agent,
             context=replace(
                 settings.agent.context,
-                summary_trigger_ratio=0.78,
                 tool_results_keep=2,
             ),
             execution=replace(
@@ -1901,31 +1821,27 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
             ),
         ),
     )
-    runtime = await load_model_runtime(eval_cfg)
-
-    base_model = build_chat_model(settings)
-    if base_model is None:
-        await close_model_runtime(runtime)
-        raise RuntimeError("当前 config.yaml 未配置有效的主对话模型，无法执行端到端评测")
-    judge_model = configure_model_thinking(
-        base_model.model_copy(update={"temperature": 0.0, "max_tokens": 2048}),
-        enable_thinking=False,
-    )
-
+    # 评测用量归属实际账号，凭据由调用者从 ModelGate 签发的用户默认 API Key 提供。
+    api_key = os.environ.get("MODELGATE_EVAL_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("请设置由 ModelGate 签发的 MODELGATE_EVAL_API_KEY")
+    runtime = await runtime_for_api_key(api_key)
+    judge_model = build_model(runtime, streaming=False, reasoning="off")
     all_cases = _build_eval_cases()
     cases = [c for c in all_cases if selected_ids is None or c.case_id in selected_ids]
-
     t_start = time.perf_counter()
     sem = asyncio.Semaphore(max(1, concurrency))
     try:
         results: list[CaseEvalResult] = await asyncio.gather(
             *(
-                _run_single_case(c, eval_cfg=eval_cfg, judge_model=judge_model, semaphore=sem)
+                _run_single_case(
+                    c, eval_cfg=eval_cfg, judge_model=judge_model, semaphore=sem, runtime=runtime,
+                )
                 for c in cases
             )
         )
     finally:
-        await close_model_runtime(runtime)
+        await close_model_client(judge_model)
     results.sort(key=lambda r: r.case_id)
     total_elapsed = round(time.perf_counter() - t_start, 2)
 
@@ -1964,14 +1880,13 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
 
     report: dict[str, Any] = {
         "meta": {
-            "model": eval_cfg.agent.llm.model,
+            "model": runtime.model,
             "vision_model": eval_cfg.agent.vision.model,
-            "budget_config": {
-                "context_window": runtime.spec.context_window,
-                "max_output_tokens": runtime.spec.max_output_tokens,
-                "input_budget": runtime.spec.input_budget,
-                "tokenizer": runtime.spec.tokenizer,
-                "summary_trigger_ratio": eval_cfg.agent.context.summary_trigger_ratio,
+            "model_capabilities": {
+                "inputs": sorted(runtime.capabilities.inputs),
+                "supports_tools": runtime.capabilities.supports_tools,
+                "context_window": runtime.capabilities.context_window,
+                "max_output_tokens": runtime.capabilities.max_output_tokens,
                 "tool_results_keep": eval_cfg.agent.context.tool_results_keep,
             },
             "concurrency": concurrency,
@@ -1990,8 +1905,6 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
             "avg_model_calls_per_turn": avg_model_calls_per_turn,
             "total_context_tokens": total_context_tokens,
             "cases_with_tool_history_cleared": sum(1 for r in results if r.tool_history_triggered),
-            "cases_with_summary_triggered": sum(1 for r in results if r.summary_triggered),
-            "total_summary_calls": sum(sum(t.summary_calls for t in r.turns) for r in results),
         },
         "failed_cases": failed_cases,
         "cases": [asdict(r) for r in results],

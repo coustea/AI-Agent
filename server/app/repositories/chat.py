@@ -1,13 +1,15 @@
-"""Chat 数据库查询和写入；事务提交由 Service 决定。"""
+"""Chat 唯一数据库访问层：会话、消息、运行状态迁移与附件检索。"""
 
 from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
-from sqlalchemy import and_, case, delete, func, or_
-from sqlalchemy.orm import defer, load_only
+from sqlalchemy import and_, case, delete, func, update
+from sqlalchemy.orm import load_only
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -15,48 +17,95 @@ from app.core.database import utcnow
 from app.models import (
     AgentRun,
     Attachment,
-    AttachmentAnalysis,
-    AttachmentAnalysisItem,
     Conversation,
     Message,
     MessageAttachment,
 )
+from app.storage.files import AttachmentMeta
 
 ROLE_USER = "user"
 ROLE_ASSISTANT = "assistant"
-
-
-def is_attachment_block(block: Any) -> bool:
-    """判断单个消息内容块是否为合法的附件引用块（image 或 file 且含字符串 attachment_id）。"""
-    return (
-        isinstance(block, dict)
-        and block.get("type") in {"image", "file"}
-        and isinstance(block.get("attachment_id"), str)
-    )
-
-
-def extract_attachment_ids(content: Sequence[dict[str, Any]]) -> list[str]:
-    """按首次出现顺序提取消息内容块中的附件 ID。"""
-    return list(dict.fromkeys(
-        block["attachment_id"]
-        for block in content
-        if is_attachment_block(block)
-    ))
+ROLE_TOOL = "tool"
 
 
 class ConversationNotFoundError(Exception):
-    """会话不存在、已软删除或不属于当前用户异常。"""
+    """会话不存在或不属于当前用户。"""
 
 
 class AttachmentNotFoundError(Exception):
-    """附件不存在或不属于当前用户与会话异常。"""
+    """附件不存在或不属于当前会话。"""
 
 
-async def create_conversation(session: AsyncSession, user_id: str, title: str = "") -> Conversation:
-    """创建新会话记录。"""
-    clean_title = (title.strip() or "新会话")[:200]
+class ConversationBusyError(Exception):
+    """同一会话已有活动运行，或该用户正在运行中切换模型。"""
+
+
+class RegenerateUnavailableError(Exception):
+    """会话缺少可重新生成或继续执行的最后一轮用户记录。"""
+
+
+@dataclass(frozen=True)
+class StoredMessage:
+    """一条历史事实消息的只读快照，不携带 ORM 实体。"""
+
+    id: int
+    role: str
+    content: str
+    attachments: tuple[dict[str, Any], ...]
+    tool_calls: tuple[dict[str, Any], ...]
+    tool_call_id: str
+    tool_name: str
+    status: str
+
+
+@dataclass(frozen=True)
+class RunExecution:
+    """单次运行领取后加载的完整输入、历史和附件视图。"""
+
+    run_id: str
+    user_id: str
+    conversation_id: str
+    action: str
+    created_at: datetime
+    messages: tuple[StoredMessage, ...]
+    attachments: dict[str, AttachmentMeta]
+    latest_user_message_id: int | None
+
+
+def _stored_message(row: Message) -> StoredMessage:
+    """将消息实体复制为纯数据对象，边界外不再触碰 ORM 属性。"""
+    assert row.id is not None
+    return StoredMessage(
+        id=int(row.id),
+        role=row.role,
+        content=row.content,
+        attachments=tuple(row.attachments),
+        tool_calls=tuple(row.tool_calls),
+        tool_call_id=row.tool_call_id,
+        tool_name=row.tool_name,
+        status=row.status,
+    )
+
+
+def _attachment_meta(row: Attachment) -> AttachmentMeta:
+    """将附件行复制为脱离会话的元数据快照，供 Chat 消息组装使用。"""
+    return AttachmentMeta(
+        attachment_id=row.id,
+        filename=row.filename,
+        kind=row.kind,
+        mime=row.mime,
+        stored=row.stored,
+        sha256=row.sha256,
+        extracted_path=row.extracted_path or None,
+        text_length=row.text_length,
+        extract_error=row.extract_error or None,
+    )
+
+
+async def create_conversation(session: AsyncSession, user_id: str) -> Conversation:
+    """创建未命名会话；首轮提问自动生成标题或通过重命名接口设置。"""
     now = utcnow()
-    conversation = Conversation(user_id=user_id, title=clean_title, created_at=now, updated_at=now)
+    conversation = Conversation(user_id=user_id, created_at=now, updated_at=now)
     session.add(conversation)
     await session.flush()
     return conversation
@@ -67,13 +116,12 @@ async def assert_conversation_access(
     conversation_id: str,
     user_id: str,
 ) -> None:
-    """仅查询主键列校验未软删除会话的用户归属，不读取 context_messages 与 input_context 快照。"""
+    """仅查询主键列校验会话归属，避免读取整行会话数据。"""
     statement = (
         select(Conversation.id)
         .where(
             Conversation.id == conversation_id,
             Conversation.user_id == user_id,
-            col(Conversation.deleted_at).is_(None),
         )
         .limit(1)
     )
@@ -87,19 +135,12 @@ async def get_conversation(
     user_id: str,
     *,
     lock: bool = False,
-    include_snapshots: bool = True,
 ) -> Conversation:
-    """按 ID 与归属用户查询未软删除的会话；不存在或无权访问时抛出 `ConversationNotFoundError`。"""
+    """按归属查询会话；需要建立运行或删除时加行锁串行化同会话写入。"""
     statement = select(Conversation).where(
         Conversation.id == conversation_id,
         Conversation.user_id == user_id,
-        col(Conversation.deleted_at).is_(None),
     )
-    if not include_snapshots:
-        statement = statement.options(
-            defer(Conversation.context_messages),
-            defer(Conversation.input_context),
-        )
     if lock:
         statement = statement.with_for_update().execution_options(populate_existing=True)
     conversation = (await session.exec(statement)).first()
@@ -108,10 +149,39 @@ async def get_conversation(
     return conversation
 
 
+async def delete_conversation(
+    session: AsyncSession, conversation_id: str, user_id: str,
+) -> None:
+    """在会话行锁内确认无活动运行后，物理删除会话及其全部关联记录。"""
+    conversation = await get_conversation(session, conversation_id, user_id, lock=True)
+    if await has_active_run(session, conversation_id):
+        raise ConversationBusyError("会话正在运行，请等待本轮结束")
+    # 显式按外键依赖顺序删除子表，避免依赖数据库级联行为；删除与建运行共用会话行锁。
+    await session.exec(
+        delete(MessageAttachment).where(MessageAttachment.conversation_id == conversation_id)
+    )
+    await session.exec(delete(Message).where(Message.conversation_id == conversation_id))
+    await session.exec(delete(Attachment).where(Attachment.conversation_id == conversation_id))
+    await session.exec(delete(AgentRun).where(AgentRun.conversation_id == conversation_id))
+    await session.delete(conversation)
+    await session.flush()
+
+
+async def rename_conversation(
+    session: AsyncSession, conversation_id: str, user_id: str, title: str,
+) -> None:
+    """校验归属后更新会话标题与活跃时间。"""
+    conversation = await get_conversation(session, conversation_id, user_id)
+    conversation.title = title
+    conversation.updated_at = utcnow()
+    session.add(conversation)
+    await session.flush()
+
+
 async def list_conversations(
     session: AsyncSession, user_id: str, limit: int = 50
 ) -> Sequence[tuple[Conversation, AgentRun | None]]:
-    """按最近活跃时间读取一页会话，并关联每个会话当前唯一的活跃运行摘要。"""
+    """按最近活跃时间读取会话，并关联每个会话当前唯一的活跃运行摘要。"""
     statement = (
         select(Conversation, AgentRun)
         .outerjoin(AgentRun, and_(
@@ -119,21 +189,36 @@ async def list_conversations(
             AgentRun.user_id == Conversation.user_id,
             AgentRun.conversation_id == Conversation.id,
         ))
-        .options(
-            defer(Conversation.context_messages),
-            defer(Conversation.input_context),
-            load_only(AgentRun.id, AgentRun.status, AgentRun.action, AgentRun.created_at),
-        )
-        .where(Conversation.user_id == user_id, col(Conversation.deleted_at).is_(None))
+        .options(load_only(AgentRun.id, AgentRun.status, AgentRun.action, AgentRun.created_at))
+        .where(Conversation.user_id == user_id)
         .order_by(col(Conversation.updated_at).desc())
         .limit(limit)
     )
     return (await session.exec(statement)).all()
 
 
-async def has_active_run(session: AsyncSession, conversation_id: str) -> bool:
-    """仅查询运行主键，检查会话是否被占用。"""
+async def has_active_run(
+    session: AsyncSession,
+    conversation_id: str,
+    *,
+    lock: bool = False,
+) -> bool:
+    """仅查询活动运行主键；建运行时用当前锁定读，避免旧 MVCC 快照漏判。"""
     statement = select(AgentRun.id).where(AgentRun.active_key == conversation_id)
+    if lock:
+        # REPEATABLE READ 下普通 SELECT 可能读事务早先的快照；锁定读会等待并看到
+        # 前一提交释放的 active_key，供同会话提交的 409 业务判断使用。
+        statement = statement.with_for_update()
+    return (await session.exec(statement)).first() is not None
+
+
+async def has_user_active_run(session: AsyncSession, user_id: str) -> bool:
+    """检查用户是否存在任一活动运行，供模型切换并发校验使用。"""
+    statement = (
+        select(AgentRun.id)
+        .where(AgentRun.user_id == user_id, col(AgentRun.active_key).is_not(None))
+        .limit(1)
+    )
     return (await session.exec(statement)).first() is not None
 
 
@@ -150,17 +235,10 @@ async def list_active_runs(session: AsyncSession, user_id: str) -> list[AgentRun
 
 
 async def get_owned_run(session: AsyncSession, user_id: str, run_id: str) -> AgentRun:
-    """查询用户在有效会话中的运行状态，跳过仅供历史回放使用的时间线。"""
-    statement = (
-        select(AgentRun)
-        .join(Conversation, Conversation.id == AgentRun.conversation_id)
-        .where(
-            AgentRun.id == run_id,
-            AgentRun.user_id == user_id,
-            Conversation.user_id == user_id,
-            col(Conversation.deleted_at).is_(None),
-        )
-        .options(defer(AgentRun.timeline))
+    """查询归属当前用户的运行记录。"""
+    statement = select(AgentRun).where(
+        AgentRun.id == run_id,
+        AgentRun.user_id == user_id,
     )
     run = (await session.exec(statement)).first()
     if run is None:
@@ -168,179 +246,332 @@ async def get_owned_run(session: AsyncSession, user_id: str, run_id: str) -> Age
     return run
 
 
-async def find_active_conversation_ids(
-    session: AsyncSession,
-    conversation_ids: Sequence[str],
-) -> set[str]:
-    """批量查询给定会话集合中仍存在活跃运行的会话 ID。"""
-    unique_ids = list(dict.fromkeys(cid for cid in conversation_ids if cid))
-    if not unique_ids:
-        return set()
-    statement = select(AgentRun.active_key).where(col(AgentRun.active_key).in_(unique_ids))
-    return {str(cid) for cid in (await session.exec(statement)).all() if cid is not None}
+async def is_run_active(session: AsyncSession, run_id: str) -> bool:
+    """仅查询活动锁，供事件订阅在无新帧时判断运行是否仍可产生事件。"""
+    statement = select(AgentRun.active_key).where(AgentRun.id == run_id)
+    return (await session.exec(statement)).one_or_none() is not None
 
 
-async def list_runs_by_answer_ids(
-    session: AsyncSession,
-    answer_ids: Sequence[int],
-) -> dict[int, AgentRun]:
-    """按助手消息主键批量查询对应的 AgentRun 映射，供历史消息装配使用。"""
-    unique_ids = list(dict.fromkeys(answer_ids))
-    if not unique_ids:
-        return {}
-    statement = select(AgentRun).where(col(AgentRun.assistant_message_id).in_(unique_ids))
-    return {
-        run.assistant_message_id: run
-        for run in (await session.exec(statement)).all()
-        if run.assistant_message_id is not None
-    }
-
-
-async def get_last_assistant_after(
+async def _write_attachment_projections(
     session: AsyncSession,
     conversation_id: str,
-    after_user_message_id: int,
-) -> Message | None:
-    """查询指定用户消息之后的最后一条助手消息，用于判断续跑前置条件。"""
+    message: Message,
+    excerpt: str,
+    attachments_by_id: dict[str, Attachment],
+) -> None:
+    """为用户消息中的附件写入不可变发送位置索引，与消息处于同一事务。"""
+    if not message.attachments or message.id is None:
+        return
+    msg_count = (await session.exec(
+        select(func.count(col(Message.id))).where(
+            Message.conversation_id == conversation_id,
+            Message.role == ROLE_USER,
+            col(Message.id) <= message.id,
+        )
+    )).one()
+    seq_row = (await session.exec(
+        select(
+            func.coalesce(func.max(MessageAttachment.send_seq), 0),
+            func.coalesce(
+                func.max(case((MessageAttachment.attachment_kind == "image", MessageAttachment.kind_seq), else_=0)),
+                0,
+            ),
+            func.coalesce(
+                func.max(case((MessageAttachment.attachment_kind != "image", MessageAttachment.kind_seq), else_=0)),
+                0,
+            ),
+        ).where(MessageAttachment.conversation_id == conversation_id)
+    )).one()
+    send_seq, image_seq, doc_seq = int(seq_row[0]), int(seq_row[1]), int(seq_row[2])
+    for ref in message.attachments:
+        att = attachments_by_id.get(str(ref.get("attachment_id") or ""))
+        if att is None:
+            continue
+        send_seq += 1
+        if att.kind == "image":
+            image_seq += 1
+            kind_seq = image_seq
+        else:
+            doc_seq += 1
+            kind_seq = doc_seq
+        session.add(MessageAttachment(
+            conversation_id=conversation_id,
+            message_id=int(message.id),
+            message_index=int(msg_count),
+            block_index=int(ref.get("block_index") or 0),
+            send_seq=send_seq,
+            kind_seq=kind_seq,
+            attachment_id=att.id,
+            attachment_kind=att.kind,
+            message_excerpt=excerpt,
+            created_at=utcnow(),
+        ))
+
+
+async def _delete_messages_after(session: AsyncSession, conversation_id: str, after_id: int) -> None:
+    """删除指定用户消息之后的全部助手与工具行及附件投影。"""
+    trailing_ids = select(Message.id).where(
+        Message.conversation_id == conversation_id,
+        col(Message.id) > after_id,
+    )
+    await session.exec(
+        delete(MessageAttachment).where(col(MessageAttachment.message_id).in_(trailing_ids))
+    )
+    await session.exec(
+        delete(Message).where(Message.conversation_id == conversation_id, col(Message.id) > after_id)
+    )
+    await session.flush()
+
+
+async def _latest_user_message(session: AsyncSession, conversation_id: str) -> Message | None:
+    """读取会话最后一条用户消息，作为重新生成或继续执行的事实锚点。"""
     statement = (
         select(Message)
-        .where(
-            Message.conversation_id == conversation_id,
-            Message.role == ROLE_ASSISTANT,
-            col(Message.id) > after_user_message_id,
-        )
+        .where(Message.conversation_id == conversation_id, Message.role == ROLE_USER)
         .order_by(col(Message.id).desc())
         .limit(1)
     )
     return (await session.exec(statement)).first()
 
 
-async def save_user_turn(
+async def create_run_turn(
     session: AsyncSession,
-    conversation: Conversation,
     *,
-    content: list[dict[str, Any]],
-    auto_title: str | None = None,
-    attachments_by_id: dict[str, Attachment] | None = None,
-) -> Message:
-    """保存用户内容块、附件发送位置投影与重生成输入快照，均在同一事务内写入。"""
+    user_id: str,
+    conversation_id: str,
+    action: str,
+    text: str = "",
+    attachment_refs: Sequence[dict[str, Any]] = (),
+) -> AgentRun:
+    """在会话行锁内建立一轮运行，并按动作写入或复用用户消息。
+
+    调用方必须处于事务中；唯一 active_key 约束仍是并发占用的最终保证。
+    """
+    conversation = await get_conversation(session, conversation_id, user_id, lock=True)
+    if await has_active_run(session, conversation_id, lock=True):
+        raise ConversationBusyError("会话正在运行，请等待本轮结束")
+
     now = utcnow()
-    message = Message(
-        conversation_id=conversation.id, role=ROLE_USER, content=content,
+    attachments_by_id: dict[str, Attachment] = {}
+    if action == "send":
+        attachment_ids = list(dict.fromkeys(
+            str(ref.get("attachment_id") or "") for ref in attachment_refs
+        ))
+        if attachment_ids:
+            rows = list((await session.exec(
+                select(Attachment).where(
+                    Attachment.conversation_id == conversation_id,
+                    col(Attachment.id).in_(attachment_ids),
+                )
+            )).all())
+            attachments_by_id = {row.id: row for row in rows}
+            if len(attachments_by_id) != len(attachment_ids):
+                raise AttachmentNotFoundError("附件不存在或不属于当前会话")
+    else:
+        user_message = await _latest_user_message(session, conversation_id)
+        if user_message is None:
+            raise RegenerateUnavailableError("该会话缺少可继续执行的提问记录")
+        if action == "resume":
+            last_answer = (await session.exec(
+                select(Message)
+                .where(
+                    Message.conversation_id == conversation_id,
+                    Message.role == ROLE_ASSISTANT,
+                    col(Message.id) > int(user_message.id or 0),
+                )
+                .order_by(col(Message.id).desc())
+                .limit(1)
+            )).first()
+            if last_answer is not None and last_answer.status == "completed":
+                raise RegenerateUnavailableError("该轮对话已完成，请使用重新生成")
+        if action == "regenerate":
+            await _delete_messages_after(session, conversation_id, int(user_message.id or 0))
+
+    run = AgentRun(
+        user_id=user_id,
+        conversation_id=conversation_id,
+        active_key=conversation_id,
+        action=action,
         created_at=now,
     )
-    conversation.input_context = conversation.context_messages
-    conversation.checkpoint_user_message_id = None
+    session.add(run)
+    if action == "send":
+        excerpt = re.sub(r"\s+", " ", text).strip()[:160]
+        refs = [
+            {
+                "block_index": int(ref.get("block_index") or 0),
+                "text_offset": int(ref.get("text_offset") or 0),
+                "attachment_id": str(ref.get("attachment_id") or ""),
+            }
+            for ref in attachment_refs
+        ]
+        message = Message(
+            conversation_id=conversation_id,
+            run_id=run.id,
+            role=ROLE_USER,
+            content=text,
+            attachments=refs,
+            status="completed",
+            created_at=now,
+        )
+        first_turn = (
+            not conversation.title.strip()
+            and await _latest_user_message(session, conversation_id) is None
+        )
+        session.add(message)
+        if first_turn:
+            first_attachment = next(iter(attachments_by_id.values()), None)
+            title_seed = excerpt or (
+                first_attachment.filename if first_attachment is not None else ""
+            )
+            if title_seed:
+                conversation.title = title_seed[:20]
+        await session.flush()
+        await _write_attachment_projections(
+            session, conversation_id, message, excerpt, attachments_by_id,
+        )
     conversation.updated_at = now
-    if auto_title:
-        conversation.title = auto_title[:200]
-    session.add(message)
     session.add(conversation)
     await session.flush()
+    return run
 
-    attachment_blocks = [
-        (block_index, block["attachment_id"])
-        for block_index, block in enumerate(content, start=1)
-        if is_attachment_block(block)
-    ]
-    if attachment_blocks and message.id is not None:
-        # 仅在含附件的消息上写入不可变位置投影，纯文本聊天零额外查询。
-        lookup = attachments_by_id
-        if lookup is None:
-            loaded = await find_attachments(
-                session, conversation.id, [aid for _, aid in attachment_blocks],
-            )
-            lookup = {item.id: item for item in loaded}
-        msg_count = (await session.exec(
-            select(func.count(col(Message.id))).where(
-                Message.conversation_id == conversation.id,
-                Message.role == ROLE_USER,
-                col(Message.id) <= message.id,
-            )
-        )).one()
-        seq_row = (await session.exec(
-            select(
-                func.coalesce(func.max(MessageAttachment.send_seq), 0),
-                func.coalesce(
-                    func.max(case((MessageAttachment.attachment_kind == "image", MessageAttachment.kind_seq), else_=0)),
-                    0,
-                ),
-                func.coalesce(
-                    func.max(case((MessageAttachment.attachment_kind != "image", MessageAttachment.kind_seq), else_=0)),
-                    0,
-                ),
-            ).where(MessageAttachment.conversation_id == conversation.id)
-        )).one()
-        send_seq, image_seq, doc_seq = int(seq_row[0]), int(seq_row[1]), int(seq_row[2])
-        raw_text = "".join(
-            str(block.get("text") or "")
-            for block in content
-            if isinstance(block, dict) and block.get("type") == "text"
+
+async def claim_run(session: AsyncSession, run_id: str) -> RunExecution | None:
+    """领取仍持有活动锁的运行并读取本轮完整消息与附件快照。"""
+    run = (await session.exec(
+        select(AgentRun).where(AgentRun.id == run_id).with_for_update()
+    )).first()
+    if run is None or run.active_key is None:
+        return None
+    run.status = "running"
+    session.add(run)
+    await session.flush()
+
+    rows = list((await session.exec(
+        select(Message)
+        .where(Message.conversation_id == run.conversation_id)
+        .order_by(col(Message.id))
+    )).all())
+    sent_ids = {
+        ref["attachment_id"]
+        for row in rows if row.role == ROLE_USER
+        for ref in row.attachments if ref.get("attachment_id")
+    }
+    attachments = await find_attachments(session, run.conversation_id, list(sent_ids))
+    latest_user_id = next(
+        (int(row.id) for row in reversed(rows) if row.role == ROLE_USER and row.id is not None),
+        None,
+    )
+    return RunExecution(
+        run_id=run.id,
+        user_id=run.user_id,
+        conversation_id=run.conversation_id,
+        action=run.action,
+        created_at=run.created_at,
+        messages=tuple(_stored_message(row) for row in rows),
+        attachments={item.id: _attachment_meta(item) for item in attachments},
+        latest_user_message_id=latest_user_id,
+    )
+
+
+async def append_message(
+    session: AsyncSession,
+    *,
+    conversation_id: str,
+    run_id: str,
+    role: str,
+    content: str,
+    tool_calls: Sequence[dict[str, Any]] = (),
+    tool_call_id: str = "",
+    tool_name: str = "",
+    status: str = "completed",
+) -> int:
+    """追加一条已完成消息并返回消息 ID；调用方负责在独立短事务中提交。"""
+    row = Message(
+        conversation_id=conversation_id,
+        run_id=run_id,
+        role=role,
+        content=content,
+        tool_calls=list(tool_calls),
+        tool_call_id=tool_call_id,
+        tool_name=tool_name,
+        status=status,
+        created_at=utcnow(),
+    )
+    session.add(row)
+    await session.flush()
+    assert row.id is not None
+    return int(row.id)
+
+
+async def finalize_run(
+    session: AsyncSession,
+    run_id: str,
+    *,
+    status: str,
+    error: str,
+    fallback_text: str | None = None,
+) -> tuple[AgentRun | None, bool]:
+    """原子释放活动锁并写入唯一终态，返回运行与本次是否真正完成转移。
+
+    已有终态时返回 ``(run, False)``，调用方不得再次广播或补帧。fallback_text
+    仅在运行仍活动且尚无最终回答时写入，半成品与终态处于同一事务。
+    """
+    run = (await session.exec(
+        select(AgentRun).where(AgentRun.id == run_id).with_for_update()
+    )).first()
+    if run is None:
+        return None, False
+    if run.active_key is None:
+        return run, False
+    if fallback_text is not None:
+        session.add(Message(
+            conversation_id=run.conversation_id,
+            run_id=run.id,
+            role=ROLE_ASSISTANT,
+            content=fallback_text,
+            status=status,
+            created_at=utcnow(),
+        ))
+    run.status = status
+    run.error = error
+    run.active_key = None
+    run.finished_at = utcnow()
+    session.add(run)
+    await session.flush()
+    return run, True
+
+
+async def mark_orphaned_runs_interrupted(session: AsyncSession) -> int:
+    """服务启动时释放上次进程遗留的活动锁，不重放任何命令。"""
+    result = await session.exec(
+        update(AgentRun)
+        .where(col(AgentRun.active_key).is_not(None))
+        .values(
+            status="interrupted",
+            error="服务已重启；未自动重放命令",
+            active_key=None,
+            finished_at=utcnow(),
         )
-        excerpt = re.sub(r"\s+", " ", raw_text).strip()[:160]
-        for block_index, aid in attachment_blocks:
-            att = lookup.get(aid)
-            if att is None:
-                continue
-            send_seq += 1
-            if att.kind == "image":
-                image_seq += 1
-                kind_seq = image_seq
-            else:
-                doc_seq += 1
-                kind_seq = doc_seq
-            session.add(MessageAttachment(
-                conversation_id=conversation.id,
-                message_id=message.id,
-                message_index=int(msg_count),
-                block_index=block_index,
-                send_seq=send_seq,
-                kind_seq=kind_seq,
-                attachment_id=att.id,
-                attachment_kind=att.kind,
-                message_excerpt=excerpt,
-                created_at=now,
-            ))
-        await session.flush()
-    return message
+    )
+    await session.flush()
+    return int(result.rowcount or 0)
 
 
 async def list_messages(
     session: AsyncSession, conversation_id: str, *, limit: int = 0,
 ) -> list[Message]:
-    """按数据库主键读取可见展示历史，不参与模型上下文恢复。"""
+    """按主键读取完整事实历史；非正数 limit 表示不截断。"""
     statement = select(Message).where(Message.conversation_id == conversation_id).order_by(col(Message.id))
     if limit > 0:
         statement = statement.limit(limit)
     return list((await session.exec(statement)).all())
 
 
-async def get_last_user_message(session: AsyncSession, conversation_id: str) -> Message | None:
-    """查询指定会话最后一条可见用户提问消息。"""
-    statement = (
-        select(Message)
-        .where(
-            Message.conversation_id == conversation_id,
-            Message.role == ROLE_USER,
-        )
-        .order_by(col(Message.id).desc())
-        .limit(1)
-    )
-    return (await session.exec(statement)).first()
-
-
-async def delete_messages_after(session: AsyncSession, conversation_id: str, after_id: int) -> None:
-    """删除重新生成成功后被替换的旧回答，由调用方提交事务。"""
-    statement = delete(Message).where(Message.conversation_id == conversation_id, col(Message.id) > after_id)
-    await session.exec(statement)
-    await session.flush()
-
-
 async def get_attachment_for_user(session: AsyncSession, attachment_id: str, user_id: str) -> Attachment:
     """按附件 ID 与用户归属查询附件，不匹配抛出 `AttachmentNotFoundError`。"""
     statement = select(Attachment).join(Conversation).where(
         Attachment.id == attachment_id, Conversation.user_id == user_id,
-        col(Conversation.deleted_at).is_(None),
     )
     attachment = (await session.exec(statement)).first()
     if attachment is None:
@@ -348,12 +579,36 @@ async def get_attachment_for_user(session: AsyncSession, attachment_id: str, use
     return attachment
 
 
+async def list_profile_source_messages(
+    session: AsyncSession,
+    user_id: str,
+    *,
+    after_id: int,
+    limit: int = 120,
+) -> list[StoredMessage]:
+    """读取用户某条消息之后的已完成对话消息，供画像增量抽取。"""
+    statement = (
+        select(Message)
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(
+            Conversation.user_id == user_id,
+            col(Message.id) > after_id,
+            col(Message.role).in_([ROLE_USER, ROLE_ASSISTANT]),
+            Message.status == "completed",
+        )
+        .order_by(col(Message.id).desc())
+        .limit(limit)
+    )
+    rows = list((await session.exec(statement)).all())
+    return [_stored_message(row) for row in reversed(rows)]
+
+
 async def find_attachments(
     session: AsyncSession,
     conversation_id: str,
     attachment_ids: list[str],
 ) -> list[Attachment]:
-    """在已授权会话内查询附件，保留 ID 首次出现的顺序。"""
+    """在已授权会话内查询附件，并恢复调用方请求的去重顺序。"""
     unique_ids = list(dict.fromkeys(attachment_ids))
     if not unique_ids:
         return []
@@ -363,7 +618,6 @@ async def find_attachments(
     )
     rows = list((await session.exec(statement)).all())
     by_id = {row.id: row for row in rows}
-    # SQL 的 IN 查询不保证顺序，按去重后的请求顺序重建列表，保持附件展示与处理顺序一致。
     return [by_id[aid] for aid in unique_ids if aid in by_id]
 
 
@@ -378,314 +632,24 @@ async def find_attachment_by_hash(
     return (await session.exec(statement)).first()
 
 
-async def resolve_sent_attachment_id(
-    session: AsyncSession,
-    conversation_id: str,
-    max_user_message_id: int,
-    ref_or_id: str,
-) -> str | None:
-    """按索引点查截至当前提问已实际发送的附件 ID（支持附件 ID、原件路径或提取全文路径）。"""
-    key = ref_or_id.strip().lstrip("/")
-    if not key:
-        return None
-    statement = (
-        select(Attachment.id)
-        .join(MessageAttachment, MessageAttachment.attachment_id == Attachment.id)
-        .where(
-            Attachment.conversation_id == conversation_id,
-            MessageAttachment.conversation_id == conversation_id,
-            col(MessageAttachment.message_id) <= max_user_message_id,
-            or_(
-                Attachment.id == key,
-                Attachment.stored == key,
-                Attachment.extracted_path == key,
-            ),
-        )
-        .limit(1)
-    )
-    return (await session.exec(statement)).first()
-
-
-async def filter_sent_attachment_ids(
-    session: AsyncSession,
-    conversation_id: str,
-    max_user_message_id: int,
-    candidate_ids: list[str],
-) -> set[str]:
-    """批量校验候选附件 ID 是否在截至本轮提问的当前会话消息中实际发送过。"""
-    unique_ids = list(dict.fromkeys(aid for aid in candidate_ids if aid))
-    if not unique_ids:
-        return set()
-    statement = (
-        select(MessageAttachment.attachment_id)
-        .where(
-            MessageAttachment.conversation_id == conversation_id,
-            col(MessageAttachment.message_id) <= max_user_message_id,
-            col(MessageAttachment.attachment_id).in_(unique_ids),
-        )
-        .distinct()
-    )
-    return set((await session.exec(statement)).all())
-
-
-async def resolve_user_message_id_by_position(
-    session: AsyncSession,
-    conversation_id: str,
-    max_user_message_id: int,
-    position: int,
-) -> int | None:
-    """按 1 基正序或负序位置单条查询用户消息主键，不加载全会话消息。"""
-    if position == 0:
-        return None
-    order_col = col(Message.id).asc() if position > 0 else col(Message.id).desc()
-    offset = position - 1 if position > 0 else (-position) - 1
-    statement = (
-        select(Message.id)
-        .where(
-            Message.conversation_id == conversation_id,
-            Message.role == ROLE_USER,
-            col(Message.id) <= max_user_message_id,
-        )
-        .order_by(order_col)
-        .offset(offset)
-        .limit(1)
-    )
-    return (await session.exec(statement)).first()
-
-
-async def count_attachment_analyses(
-    session: AsyncSession,
-    conversation_id: str,
-    *,
-    attachment_ids: list[str],
-    before_assistant_message_id: int,
-) -> dict[str, int]:
-    """使用数据库聚合统计各附件在当前轮次之前已完成的有效分析数量，不读取分析正文。"""
-    unique_ids = list(dict.fromkeys(attachment_ids))
-    if not unique_ids:
-        return {}
-    statement = (
-        select(
-            AttachmentAnalysisItem.attachment_id,
-            func.count(func.distinct(AttachmentAnalysis.id)),
-        )
-        .join(AttachmentAnalysis, AttachmentAnalysis.id == AttachmentAnalysisItem.analysis_id)
-        .join(Message, AttachmentAnalysis.assistant_message_id == Message.id)
-        .where(
-            AttachmentAnalysis.conversation_id == conversation_id,
-            col(AttachmentAnalysisItem.attachment_id).in_(unique_ids),
-            col(AttachmentAnalysis.assistant_message_id) < before_assistant_message_id,
-            Message.status == "completed",
-        )
-        .group_by(AttachmentAnalysisItem.attachment_id)
-    )
-    rows = (await session.exec(statement)).all()
-    return {str(aid): int(cnt) for aid, cnt in rows}
-
-
-async def list_completed_analyses_bounded(
-    session: AsyncSession,
-    conversation_id: str,
-    *,
-    attachment_ids: list[str],
-    before_assistant_message_id: int,
-    per_attachment_limit: int = 5,
-) -> list[tuple[str, AttachmentAnalysis]]:
-    """按附件限量读取当前轮次之前最近已完成的有效分析分组，避免单次查询拉取无限正文。"""
-    unique_ids = list(dict.fromkeys(attachment_ids))
-    if not unique_ids or per_attachment_limit <= 0:
-        return []
-    ranked = (
-        select(
-            AttachmentAnalysisItem.attachment_id.label("att_id"),
-            AttachmentAnalysis.id.label("analysis_id"),
-            func.row_number()
-            .over(
-                partition_by=AttachmentAnalysisItem.attachment_id,
-                order_by=col(AttachmentAnalysis.id).desc(),
-            )
-            .label("rn"),
-        )
-        .join(AttachmentAnalysis, AttachmentAnalysis.id == AttachmentAnalysisItem.analysis_id)
-        .join(Message, AttachmentAnalysis.assistant_message_id == Message.id)
-        .where(
-            AttachmentAnalysis.conversation_id == conversation_id,
-            col(AttachmentAnalysisItem.attachment_id).in_(unique_ids),
-            col(AttachmentAnalysis.assistant_message_id) < before_assistant_message_id,
-            Message.status == "completed",
-        )
-        .subquery()
-    )
-    statement = (
-        select(ranked.c.att_id, AttachmentAnalysis)
-        .join(AttachmentAnalysis, AttachmentAnalysis.id == ranked.c.analysis_id)
-        .where(ranked.c.rn <= per_attachment_limit)
-        .order_by(col(AttachmentAnalysis.id).asc())
-    )
-    rows = (await session.exec(statement)).all()
-    return [(str(att_id), analysis) for att_id, analysis in rows]
-
-
-async def list_analysis_item_ids(
-    session: AsyncSession,
-    analysis_ids: list[int],
-) -> dict[int, list[str]]:
-    """按分析分组主键批量读取精确关联的有序附件 ID 列表。"""
-    unique_ids = list(dict.fromkeys(analysis_ids))
-    if not unique_ids:
-        return {}
-    statement = (
-        select(AttachmentAnalysisItem.analysis_id, AttachmentAnalysisItem.attachment_id)
-        .where(col(AttachmentAnalysisItem.analysis_id).in_(unique_ids))
-        .order_by(col(AttachmentAnalysisItem.analysis_id).asc(), col(AttachmentAnalysisItem.position).asc())
-    )
-    grouped: dict[int, list[str]] = {}
-    for analysis_id, attachment_id in (await session.exec(statement)).all():
-        grouped.setdefault(int(analysis_id), []).append(str(attachment_id))
-    return grouped
-
-
-async def list_messages_by_ids(
-    session: AsyncSession,
-    message_ids: Sequence[int],
-) -> list[Message]:
-    """按主键集合批量读取消息记录，避免服务层直写内联 SQL。"""
-    unique_ids = list(dict.fromkeys(message_ids))
-    if not unique_ids:
-        return []
-    statement = select(Message).where(col(Message.id).in_(unique_ids))
-    return list((await session.exec(statement)).all())
-
-
-def _escape_like(value: str) -> str:
-    """转义 SQL LIKE 通配符，避免用户输入 % 或 _ 触发非预期模糊匹配。"""
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
-async def get_attachment_mention_totals(
-    session: AsyncSession,
-    conversation_id: str,
-    max_user_message_id: int,
-) -> tuple[int, int]:
-    """统计截至指定提问的会话附件总发送次数与去重附件数。"""
-    row = (
-        await session.exec(
-            select(
-                func.count(col(MessageAttachment.id)),
-                func.count(func.distinct(MessageAttachment.attachment_id)),
-            ).where(
-                MessageAttachment.conversation_id == conversation_id,
-                col(MessageAttachment.message_id) <= max_user_message_id,
-            )
-        )
-    ).one()
-    return int(row[0]), int(row[1])
-
-
-async def query_attachment_mentions(
+async def list_attachment_mentions(
     session: AsyncSession,
     *,
     conversation_id: str,
     max_user_message_id: int,
-    target_message_id: int | None = None,
-    attachment_id: str = "",
-    kind: str = "all",
-    query: str = "",
-    position: int | None = None,
-    limit: int = 10,
-) -> tuple[int, list[tuple[MessageAttachment, Attachment]]]:
-    """按条件分页或按位置查询截至指定提问的已发送附件明细，返回 (命中总数, 结果行)。"""
-    filters: list[Any] = [
-        MessageAttachment.conversation_id == conversation_id,
-        col(MessageAttachment.message_id) <= max_user_message_id,
-    ]
-    if target_message_id is not None:
-        filters.append(MessageAttachment.message_id == target_message_id)
-    if attachment_id:
-        filters.append(MessageAttachment.attachment_id == attachment_id)
-    if kind == "document":
-        filters.append(MessageAttachment.attachment_kind != "image")
-    elif kind not in {"", "all"}:
-        filters.append(MessageAttachment.attachment_kind == kind)
-    if query:
-        pattern = f"%{_escape_like(query)}%"
-        filters.append(or_(
-            col(Attachment.filename).ilike(pattern, escape="\\"),
-            col(MessageAttachment.message_excerpt).ilike(pattern, escape="\\"),
-        ))
+) -> list[tuple[MessageAttachment, Attachment]]:
+    """按发送顺序全量列出截至当前提问的已发送附件与附件元数据。
 
-    count_stmt = (
-        select(func.count(col(MessageAttachment.id)))
-        .join(Attachment, Attachment.id == MessageAttachment.attachment_id)
-        .where(*filters)
-    )
-    matched_count = int((await session.exec(count_stmt)).one())
-    if matched_count == 0:
-        return 0, []
-
-    rows_stmt = (
+    模型侧列表工具不接收分页或过滤参数，因此这里不能截断结果；
+    较早或重复发送的附件记录必须全部返回，模型才能定位历史材料。
+    """
+    statement = (
         select(MessageAttachment, Attachment)
         .join(Attachment, Attachment.id == MessageAttachment.attachment_id)
-        .where(*filters)
-    )
-    if position is not None and position != 0:
-        if (position > 0 and position > matched_count) or (position < 0 and -position > matched_count):
-            return 0, []
-        order_col = col(MessageAttachment.send_seq).asc() if position > 0 else col(MessageAttachment.send_seq).desc()
-        offset = position - 1 if position > 0 else (-position) - 1
-        rows = list((await session.exec(rows_stmt.order_by(order_col).offset(offset).limit(1))).all())
-        return len(rows), rows
-    rows = list((await session.exec(rows_stmt.order_by(col(MessageAttachment.send_seq).asc()).limit(limit))).all())
-    return matched_count, rows
-
-
-async def count_attachment_sends(
-    session: AsyncSession,
-    conversation_id: str,
-    max_user_message_id: int,
-    attachment_ids: Sequence[str],
-) -> dict[str, int]:
-    """统计指定附件集合在截至当前提问前的各自发送次数。"""
-    unique_ids = list(dict.fromkeys(attachment_ids))
-    if not unique_ids:
-        return {}
-    rows = (
-        await session.exec(
-            select(
-                MessageAttachment.attachment_id,
-                func.count(col(MessageAttachment.id)),
-            )
-            .where(
-                MessageAttachment.conversation_id == conversation_id,
-                col(MessageAttachment.message_id) <= max_user_message_id,
-                col(MessageAttachment.attachment_id).in_(unique_ids),
-            )
-            .group_by(MessageAttachment.attachment_id)
-        )
-    ).all()
-    return {str(aid): int(cnt) for aid, cnt in rows}
-
-
-async def delete_analyses_after(
-    session: AsyncSession,
-    conversation_id: str,
-    user_message_id: int,
-) -> None:
-    """删除重生成成功后被替换的旧回答所关联的分析分组与明细，由调用方提交事务。"""
-    target_ids = (
-        select(AttachmentAnalysis.id)
         .where(
-            AttachmentAnalysis.conversation_id == conversation_id,
-            col(AttachmentAnalysis.assistant_message_id) > user_message_id,
+            MessageAttachment.conversation_id == conversation_id,
+            col(MessageAttachment.message_id) <= max_user_message_id,
         )
+        .order_by(col(MessageAttachment.send_seq).asc())
     )
-    await session.exec(
-        delete(AttachmentAnalysisItem).where(col(AttachmentAnalysisItem.analysis_id).in_(target_ids))
-    )
-    await session.exec(
-        delete(AttachmentAnalysis).where(
-            AttachmentAnalysis.conversation_id == conversation_id,
-            col(AttachmentAnalysis.assistant_message_id) > user_message_id,
-        )
-    )
-    await session.flush()
+    return list((await session.exec(statement)).all())

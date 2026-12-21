@@ -1,4 +1,5 @@
-// Package config 定义网关配置结构，并负责读取和校验服务运行配置。
+// Package config 定义网关配置结构，并负责读取服务运行配置、展开环境变量引用。
+// 模型目录与请求档案的启动不变量也在本包校验，Provider 连接配置由 LoadProviders 从独立 JSON 加载。
 package config
 
 import (
@@ -11,12 +12,20 @@ import (
 	"github.com/spf13/viper"
 )
 
+// ServerConfig 保存 HTTP 服务监听的主机与端口。
 type ServerConfig struct {
 	Host string `mapstructure:"host"`
 	Port int    `mapstructure:"port"`
 }
+
+// APIKeyConfig 保存按用户维度生效的 API Key 请求限流配置。
 type APIKeyConfig struct {
 	UserRequestsPerMinute int `mapstructure:"user_requests_per_minute"`
+}
+
+// JWTConfig 保存管理接口验签所需的外部身份系统 HS256 密钥。
+type JWTConfig struct {
+	SecretKey string `mapstructure:"secret_key"`
 }
 
 // TokenConfig 保存 Token 预算计算所需的全局安全比例。
@@ -29,14 +38,14 @@ type UsageConfig struct {
 	WriteTimeoutSeconds float64 `mapstructure:"write_timeout_seconds"`
 }
 
-// WriteTimeout 返回 Usage 写库超时时间。
+// WriteTimeout 返回 Usage 写库超时时间。配置值按秒换算为 time.Duration，
+// 默认值由 Load 注入。
 func (c UsageConfig) WriteTimeout() time.Duration {
+	// 先按秒转浮点再乘以 time.Second，支持小数秒配置且避免整数截断。
 	return time.Duration(c.WriteTimeoutSeconds * float64(time.Second))
 }
 
-type JWTConfig struct {
-	SecretKey string `mapstructure:"secret_key"`
-}
+// LoggerConfig 控制日志级别、输出文件路径与轮转保留策略。
 type LoggerConfig struct {
 	Level      string `mapstructure:"level"`
 	Path       string `mapstructure:"path"`
@@ -46,6 +55,7 @@ type LoggerConfig struct {
 	Compress   bool   `mapstructure:"compress"`
 }
 
+// MysqlConfig 保存 MySQL 连接字段、连接池参数以及支持 ${NAME} 引用的凭据。
 type MysqlConfig struct {
 	Username        string `mapstructure:"username"`
 	Password        string `mapstructure:"password"`
@@ -58,11 +68,7 @@ type MysqlConfig struct {
 	ConnMaxIdleTime int    `mapstructure:"conn_max_idle_time"`
 }
 
-const (
-	maxMySQLPoolSize      = 1024
-	maxMySQLConnectionAge = 24 * time.Hour
-)
-
+// RedisConfig 保存 Redis 地址、库号与连接池大小。
 type RedisConfig struct {
 	Host     string `mapstructure:"host"`
 	Port     int    `mapstructure:"port"`
@@ -70,6 +76,7 @@ type RedisConfig struct {
 	PoolSize int    `mapstructure:"pool_size"`
 }
 
+// AppConfig 汇总 app 分组下的服务、日志、鉴权、限流、Token 与 Usage 配置。
 type AppConfig struct {
 	Server ServerConfig `mapstructure:"server"`
 	Logger LoggerConfig `mapstructure:"log"`
@@ -79,15 +86,19 @@ type AppConfig struct {
 	Usage  UsageConfig  `mapstructure:"usage"`
 }
 
+// DatabaseConfig 汇总 database 分组下的 MySQL 与 Redis 连接配置。
 type DatabaseConfig struct {
 	Mysql MysqlConfig `mapstructure:"mysql"`
 	Redis RedisConfig `mapstructure:"redis"`
 }
 
 // Config 通过组合直接提供各模块配置，标签保留配置文件中的 app/database 分组。
+// 回答模型与请求档案与运行配置位于同一文件，读一份配置即可知道开放了哪些模型。
 type Config struct {
 	AppConfig      `mapstructure:"app"`
 	DatabaseConfig `mapstructure:"database"`
+	Models         []ModelSpec             `mapstructure:"models"`
+	Profiles       map[string]ModelProfile `mapstructure:"profiles"`
 }
 
 // envReferencePattern 只识别 ${NAME} 形式的显式环境变量引用，避免误改密钥中的普通 "$" 字符。
@@ -95,87 +106,42 @@ var envReferencePattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
 // expandEnvReferences 展开配置值中的 ${NAME} 引用。
 // 已声明的引用必须能解析为非空环境变量；错误只包含变量名，绝不回显配置值或密钥。
+// value 可以混合普通文本与多个引用，不解析 ${} 之外的其他占位语法；
+// 任一引用缺失或为空都会拒绝整个配置值，并把所有缺失变量名聚合到一个错误中返回。
 func expandEnvReferences(value string) (string, error) {
+	// 收集全部缺失变量名后统一报错，便于一次补齐配置而不是逐个试错。
 	var missing []string
 	expanded := envReferencePattern.ReplaceAllStringFunc(value, func(reference string) string {
+		// 表达式固定为 ${NAME}，切片去掉前缀 "${" 与后缀 "}" 得到变量名。
 		name := reference[2 : len(reference)-1]
 		resolved, ok := os.LookupEnv(name)
+		// 未设置与空字符串都视为缺失，防止空凭据绕过启动校验。
 		if !ok || resolved == "" {
 			missing = append(missing, name)
+			// 返回空占位即可：函数随后会因 missing 非空而报错，该替换结果不会被使用。
 			return ""
 		}
 		return resolved
 	})
+	// 任一引用缺失都拒绝整个值，不把不完整的连接串或密钥交给下游连接与鉴权逻辑。
 	if len(missing) > 0 {
 		return "", fmt.Errorf("required environment variable is missing: %s", strings.Join(missing, ", "))
 	}
 	return expanded, nil
 }
 
-// ValidateJWTSecret 拒绝过短、可预测和明显来自示例/模板的 HS256 密钥。
-// 随机性的判断无法从单个字符串证明，这里用长度、字符种类、最小周期和公开占位词做启动期最低门槛。
-func ValidateJWTSecret(secret string) error {
-	if len(secret) < 32 {
-		return fmt.Errorf("jwt secret_key must be at least 32 bytes")
-	}
-	lower := strings.ToLower(secret)
-	for _, marker := range []string{
-		"changeme", "change-me", "change_me", "replace", "example", "default",
-		"placeholder", "your-secret", "your_secret", "your-jwt", "your_jwt",
-		"jwt-secret", "jwt_secret", "secret-key", "secret_key", "password",
-		"local-dev", "local_dev", "development", "dev-secret", "dev_secret",
-		"test-secret", "test_secret", "modelgate",
-	} {
-		if strings.Contains(lower, marker) {
-			return fmt.Errorf("jwt secret_key must be a random secret, not a template or example value")
-		}
-	}
-	distinct := make(map[rune]struct{})
-	classes := 0
-	hasLower, hasUpper, hasDigit, hasOther := false, false, false, false
-	for _, r := range secret {
-		distinct[r] = struct{}{}
-		switch {
-		case r >= 'a' && r <= 'z':
-			hasLower = true
-		case r >= 'A' && r <= 'Z':
-			hasUpper = true
-		case r >= '0' && r <= '9':
-			hasDigit = true
-		default:
-			hasOther = true
-		}
-	}
-	for _, present := range []bool{hasLower, hasUpper, hasDigit, hasOther} {
-		if present {
-			classes++
-		}
-	}
-	if len(distinct) < 8 || classes < 2 {
-		return fmt.Errorf("jwt secret_key has insufficient character diversity")
-	}
-	// 类似 0123456789abcdef0123456789abcdef 的重复模板虽然长度足够，也不具备随机性。
-	for period := 1; period <= len(secret)/2; period++ {
-		if len(secret)%period != 0 {
-			continue
-		}
-		if strings.Repeat(secret[:period], len(secret)/period) == secret {
-			return fmt.Errorf("jwt secret_key must not be a repeated pattern")
-		}
-	}
-	return nil
-}
-
-// validateMySQL 校验连接身份和连接池边界，阻止无上限连接池或缺失凭据到启动连接阶段才失败。
-func validateMySQL(cfg *MysqlConfig) error {
+// resolveMySQL 展开连接凭据中的环境变量并检查必需连接字段。
+// Host 与 Database 只去首尾空白，Username 展开后去空白并要求非空；
+// Password 展开后仅拒绝全空白值，保留原始空白字符。只校验字段完整性，不检查网络可达性。
+func resolveMySQL(cfg *MysqlConfig) error {
+	// 主机与库名去掉首尾空白，避免拼 DSN 时带入不可见字符。
 	cfg.Host = strings.TrimSpace(cfg.Host)
 	cfg.Database = strings.TrimSpace(cfg.Database)
+	// host 是连接必需项，缺失时直接报错，不等待建立连接才失败。
 	if cfg.Host == "" {
 		return fmt.Errorf("mysql host is required")
 	}
-	if cfg.Port < 1 || cfg.Port > 65535 {
-		return fmt.Errorf("mysql port must be between 1 and 65535")
-	}
+	// 用户名支持 ${NAME} 引用，展开后再次去空白并拒绝空用户名。
 	expandedUser, err := expandEnvReferences(cfg.Username)
 	if err != nil {
 		return fmt.Errorf("mysql username: %w", err)
@@ -184,94 +150,70 @@ func validateMySQL(cfg *MysqlConfig) error {
 	if cfg.Username == "" {
 		return fmt.Errorf("mysql username is required")
 	}
+	// 密码支持环境变量引用；错误只带变量名，不回显密码内容。
 	expanded, err := expandEnvReferences(cfg.Password)
 	if err != nil {
 		return fmt.Errorf("mysql password: %w", err)
 	}
+	// 保留展开后的原始空白，仅用 TrimSpace 判定是否为全空白密码。
 	cfg.Password = expanded
 	if strings.TrimSpace(cfg.Password) == "" {
 		return fmt.Errorf("mysql password is required")
 	}
+	// 数据库名为空时拒绝启动，避免连接到默认库导致迁移位置不符预期。
 	if cfg.Database == "" {
 		return fmt.Errorf("mysql database is required")
-	}
-	if cfg.MaxOpenConns < 1 || cfg.MaxOpenConns > maxMySQLPoolSize {
-		return fmt.Errorf("mysql max_open_conns must be between 1 and %d", maxMySQLPoolSize)
-	}
-	if cfg.MaxIdleConns < 0 || cfg.MaxIdleConns > cfg.MaxOpenConns {
-		return fmt.Errorf("mysql max_idle_conns must be between 0 and max_open_conns")
-	}
-	if cfg.ConnMaxLifetime <= 0 || time.Duration(cfg.ConnMaxLifetime)*time.Second > maxMySQLConnectionAge {
-		return fmt.Errorf("mysql conn_max_lifetime must be between 1 and %d seconds", int(maxMySQLConnectionAge/time.Second))
-	}
-	if cfg.ConnMaxIdleTime <= 0 || time.Duration(cfg.ConnMaxIdleTime)*time.Second > maxMySQLConnectionAge {
-		return fmt.Errorf("mysql conn_max_idle_time must be between 1 and %d seconds", int(maxMySQLConnectionAge/time.Second))
 	}
 	return nil
 }
 
-// Load 从指定文件读取配置，严格解码并校验服务器、日志和 Redis 配置。
-// 成功时返回统一配置指针，失败时返回包含具体原因的错误。
+// Load 从指定文件读取配置并展开环境变量引用。
+// 只校验必需配置字段与模型目录启动不变量；配置键集合由 UnmarshalExact 严格校验，
+// 值类型按 viper 弱类型规则转换；不检查数据库、Redis 的外部连通性，也不读取 provider.json。
+// path 由调用方指定，生产入口传入工作目录下的 config.yaml。
 func Load(path string) (*Config, error) {
 	// 每次加载使用独立实例，避免其他配置加载过程污染当前配置状态。
 	v := viper.New()
+	// 路径由调用方传入；默认值只覆盖可选调优项，必需字段仍由后续校验强制。
 	v.SetConfigFile(path)
 	v.SetDefault("app.api_key.user_requests_per_minute", 60)
 	v.SetDefault("app.token.safety_ratio", 0.05)
 	v.SetDefault("app.usage.write_timeout_seconds", 5)
 
+	// viper 负责读取文件并解析基础格式，文件缺失或语法错误在这里返回。
 	if err := v.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
 
+	// UnmarshalExact 要求所有配置键都有对应字段，能尽早暴露拼写错误与过期字段。
 	var cfg Config
-	// 配置项拼错时在启动阶段报错，避免悄悄采用零值。
 	if err := v.UnmarshalExact(&cfg); err != nil {
 		return nil, fmt.Errorf("decode config: %w", err)
 	}
 
-	// 直接修改配置中的服务器字段，确保调用方拿到的是去除首尾空白后的地址。
+	// 规范化供地址拼接使用的服务器字段。
 	server := &cfg.Server
 	server.Host = strings.TrimSpace(server.Host)
-
+	// 监听主机为空会让后续地址拼接与绑定语义不明确，必须在启动阶段拒绝。
 	if server.Host == "" {
 		return nil, fmt.Errorf("server host is required")
 	}
 
-	// 禁止端口 0 的随机监听行为，让实际监听端口始终与配置一致。
-	if server.Port < 1 || server.Port > 65535 {
-		return nil, fmt.Errorf("server port must be between 1 and 65535")
-	}
-
-	jwtCfg := &cfg.JWT
-	expandedSecret, err := expandEnvReferences(jwtCfg.SecretKey)
+	// JWT 密钥支持 ${NAME} 引用；展开后去空白并拒绝空密钥，错误不会回显密钥内容。
+	expandedJWT, err := expandEnvReferences(cfg.JWT.SecretKey)
 	if err != nil {
 		return nil, fmt.Errorf("jwt secret_key: %w", err)
 	}
-	jwtCfg.SecretKey = expandedSecret
-	if secret := strings.TrimSpace(os.Getenv("MODELGATE_JWT_SECRET")); secret != "" {
-		jwtCfg.SecretKey = secret
+	cfg.JWT.SecretKey = strings.TrimSpace(expandedJWT)
+	if cfg.JWT.SecretKey == "" {
+		return nil, fmt.Errorf("jwt secret_key is required")
 	}
-	jwtCfg.SecretKey = strings.TrimSpace(jwtCfg.SecretKey)
-	if err := ValidateJWTSecret(jwtCfg.SecretKey); err != nil {
+	// 在外部资源初始化前校验模型目录与请求档案，配置不完整时直接中止启动。
+	if err := validateModels(&cfg); err != nil {
 		return nil, err
 	}
 
-	apiKeyCfg := &cfg.APIKey
-	if apiKeyCfg.UserRequestsPerMinute <= 0 {
-		return nil, fmt.Errorf("api key user_requests_per_minute must be greater than zero")
-	}
-
-	// 安全比例必须严格位于 (0,1) 区间，否则输入预算公式没有意义。
-	if ratio := cfg.Token.SafetyRatio; !(ratio > 0 && ratio < 1) {
-		return nil, fmt.Errorf("token safety_ratio must be between 0 and 1")
-	}
-	// Usage 写库超时必须有界且为正数，避免同步写库无限阻塞 SSE。
-	if cfg.Usage.WriteTimeoutSeconds <= 0 {
-		return nil, fmt.Errorf("usage write_timeout_seconds must be greater than zero")
-	}
-
-	// 这里检查日志配置的必填值；日志级别名称是否合法由日志初始化时解析。
+	// 日志级别与输出路径是必需项，其余轮转参数缺省时沿用 lumberjack 默认值。
 	logCfg := &cfg.Logger
 	if logCfg.Level == "" {
 		return nil, fmt.Errorf("logger level is required")
@@ -279,39 +221,18 @@ func Load(path string) (*Config, error) {
 	if logCfg.Path == "" {
 		return nil, fmt.Errorf("logger path is required")
 	}
-	// 文件大小必须为正数，备份数量和保留天数允许为 0，但不能使用负数。
-	if logCfg.MaxSize <= 0 {
-		return nil, fmt.Errorf("logger max_size must be greater than zero")
-	}
-	if logCfg.MaxBackups < 0 {
-		return nil, fmt.Errorf("logger max_backups must be greater than or equal to zero")
-	}
-	if logCfg.MaxAge < 0 {
-		return nil, fmt.Errorf("logger max_age must be greater than or equal to zero")
-	}
 
-	if err := validateMySQL(&cfg.Mysql); err != nil {
+	// MySQL 凭据在这里展开并校验完整性，网络连通性留给后续初始化阶段检查。
+	if err := resolveMySQL(&cfg.Mysql); err != nil {
 		return nil, err
 	}
 
-	// 在创建连接池之前验证 Redis 地址和取值范围，让配置错误尽早暴露。
+	// Redis 主机去空白后不可为空，连通性由 Redis 客户端初始化时验证。
 	redisCfg := &cfg.Redis
 	redisCfg.Host = strings.TrimSpace(redisCfg.Host)
 	if redisCfg.Host == "" {
 		return nil, fmt.Errorf("redis host is required")
 	}
-	if redisCfg.Port < 1 || redisCfg.Port > 65535 {
-		return nil, fmt.Errorf("redis port must be between 1 and 65535")
-	}
-	// 数据库编号从 0 开始，此处只检查非负，服务端是否支持该编号由连接检查确认。
-	if redisCfg.DB < 0 {
-		return nil, fmt.Errorf("redis db must be a non-negative integer")
-	}
-	// 连接池大小为 0 时保留客户端默认配置，只有负数被视为配置错误。
-	if redisCfg.PoolSize < 0 {
-		return nil, fmt.Errorf("redis pool_size must be a non-negative integer")
-	}
 
-	// 返回统一配置的指针，初始化其他组件时可直接传递，无需再次取地址。
 	return &cfg, nil
 }

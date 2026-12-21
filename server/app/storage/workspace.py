@@ -7,10 +7,12 @@ import mimetypes
 import os
 import stat
 import weakref
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import BinaryIO
 from uuid import uuid4
 
 MAX_OUTPUT_BYTES = 128 * 1024 * 1024
@@ -37,7 +39,6 @@ class OutputFileEntry:
     """可下载产物的文件信息。"""
 
     name: str
-    path: str
     size: int
     modified_at: datetime
 
@@ -92,6 +93,36 @@ def ensure_single_link(path: Path) -> None:
         raise UnsafePathError("禁止访问不可信的多链接普通文件")
 
 
+@contextmanager
+def open_verified_regular(path: Path) -> Iterator[tuple[BinaryIO, os.stat_result]]:
+    """不跟随符号链接打开普通文件，并对同一文件描述符校验单硬链接。
+
+    校验与读取共享同一个已打开的文件描述符，避免路径校验后再次按路径打开时，
+    文件被并发替换为符号链接或硬链接而绕过访问边界。调用方负责按需捕获
+    ``UnsafePathError`` 与 ``OSError``。
+    """
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise UnsafePathError("仅允许读取工作区普通文件")
+        if info.st_nlink != 1:
+            raise UnsafePathError("禁止访问不可信的多链接普通文件")
+        source = os.fdopen(fd, "rb")
+        fd = -1  # 所有权移交文件对象，后续由 with 关闭
+        with source:
+            yield source, info
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def read_verified_bytes(path: Path) -> bytes:
+    """通过受验证的普通文件描述符读取完整字节内容。"""
+    with open_verified_regular(path) as (source, _info):
+        return source.read()
+
+
 def guess_mime(filename: str) -> str:
     """根据产物扩展名返回下载 MIME 类型。"""
     return mimetypes.guess_type(filename)[0] or "application/octet-stream"
@@ -129,7 +160,6 @@ def list_output_files(
         entries.append(
             OutputFileEntry(
                 name=path.name,
-                path=path.name,
                 size=info.st_size,
                 modified_at=datetime.fromtimestamp(info.st_mtime, tz=timezone.utc),
             )

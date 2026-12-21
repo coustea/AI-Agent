@@ -13,17 +13,17 @@ describe("attachment hash lookup", () => {
     expect(await api.uploadAttachment("conversation", new File(["abc"], "新名.MD"))).toEqual(attachment);
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(fetch.mock.calls[0][0]).toBe("/api/v1/attachments/lookup");
-    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ conversation_id: "conversation", sha256: digest, size: 3 });
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ conversation_id: "conversation", sha256: digest });
   });
 
-  it("uploads bytes and the same hash only after a lookup miss", async () => {
+  it("uploads bytes only after a lookup miss", async () => {
     const fetch = vi.fn().mockResolvedValueOnce(response({ attachment: null })).mockResolvedValueOnce(response(attachment));
     vi.stubGlobal("fetch", fetch);
     await api.uploadAttachment("other-conversation", new File(["abc"], "notes.md"));
     expect(fetch).toHaveBeenCalledTimes(2);
     const [url, init] = fetch.mock.calls[1];
     expect(url).toBe("/api/v1/attachments");
-    expect(init.body.get("sha256")).toBe(digest);
+    expect(init.body.get("sha256")).toBeNull();
     expect(init.body.get("conversation_id")).toBe("other-conversation");
     expect(await init.body.get("file").text()).toBe("abc");
   });

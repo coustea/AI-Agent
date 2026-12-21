@@ -1,4 +1,4 @@
-"""验证个人知识库 CRUD、跨用户隔离、FTS5/向量 RRF 混合检索及 Agent 跨会话调用。"""
+"""验证个人知识库 CRUD、跨用户隔离、Chroma 向量检索及 Agent 跨会话调用。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-import numpy as np
 import pytest
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models import BaseChatModel
@@ -15,12 +14,8 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from app.agent.roles.tutor import TutorAgent
-from app.core.config import EmbeddingSettings, settings
-from app.storage.documents import extract_knowledge_chunks
-from app.storage.personal_kb import (
-    search_personal_knowledge_index,
-    upsert_personal_document,
-)
+from app.core.config import settings
+from app.storage.documents import split_document
 from tests.conftest import make_test_client, run_to_end
 from tests.test_chat_api_sse import parse_sse
 from tests.test_file_writing import call
@@ -36,52 +31,7 @@ async def _auth_headers(client: Any, email: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {resp.json()['data']['token']}"}
 
 
-def _unit_vec(values: list[float]) -> bytes:
-    """构造单位长度 float32 测试向量字节串。"""
-    arr = np.asarray(values, dtype=np.float32)
-    arr = arr / float(np.linalg.norm(arr))
-    return arr.tobytes()
-
-
-def test_personal_knowledge_hybrid_rrf_recalls_semantic_match(tmp_path: Path) -> None:
-    """FTS5 与向量 RRF 混合检索可在无字面重叠时凭借语义向量召回目标片段，无向量时降级纯 FTS5。"""
-    index_path = tmp_path / "index.sqlite3"
-    doc_a = extract_knowledge_chunks("# 事务隔离\n\nInnoDB 通过 MVCC 和 ReadView 避免不可重复读。")
-    doc_b = extract_knowledge_chunks("# 内存分页\n\n多级页表将虚拟地址拆分为页目录索引与页内偏移。")
-    upsert_personal_document(
-        index_path,
-        collection_id="col-1",
-        collection_name="数据库课程",
-        document_id="doc-a",
-        filename="mysql.md",
-        chunks=doc_a,
-        vectors=[_unit_vec([1.0, 0.0, 0.0, 0.0])],
-    )
-    upsert_personal_document(
-        index_path,
-        collection_id="col-1",
-        collection_name="操作系统",
-        document_id="doc-b",
-        filename="os.md",
-        chunks=doc_b,
-        vectors=[_unit_vec([0.0, 1.0, 0.0, 0.0])],
-    )
-
-    # 1. 无向量降级：纯 FTS5 精确召回
-    lexical_hits = search_personal_knowledge_index(index_path, "ReadView 隔离", query_vector=None, limit=3)
-    assert lexical_hits and lexical_hits[0].document_id == "doc-a"
-
-    # 2. 纯语义改写（无共同词元）+ 向量查询：RRF 仍能召回 doc-b
-    semantic_hits = search_personal_knowledge_index(
-        index_path,
-        "virtual address translation hierarchy",
-        query_vector=_unit_vec([0.0, 0.99, 0.1, 0.0]),
-        limit=3,
-    )
-    assert semantic_hits and semantic_hits[0].document_id == "doc-b"
-
-
-@pytest.mark.usefixtures("test_engine")
+@pytest.mark.usefixtures("test_engine", "rag_embeddings")
 async def test_personal_knowledge_api_crud_and_isolation(
     tmp_path: Path, temp_roots: tuple[Path, Path],
 ) -> None:
@@ -89,10 +39,9 @@ async def test_personal_knowledge_api_crud_and_isolation(
     cfg = replace(
         settings,
         skills_dir=tmp_path / "skills",
-        agent=replace(settings.agent, embedding=EmbeddingSettings()),
     )
     cfg.skills_dir.mkdir()
-    with patch("app.agent.roles.tutor.build_chat_model", return_value=None):
+    with patch("app.agent.roles.tutor.build_model", return_value=None):
         agent = TutorAgent(cfg=cfg)
 
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
@@ -145,7 +94,7 @@ async def test_personal_knowledge_api_crud_and_isolation(
         )).json()["data"]
         assert hits_b == []
 
-        # 删除文档后检索为空
+        # 删除后其片段消失，集合中的另一份文档仍可检索
         deleted = await client.delete(
             f"/api/v1/knowledge-bases/{cid}/documents/{doc['id']}",
             headers=headers_a,
@@ -156,7 +105,12 @@ async def test_personal_knowledge_api_crud_and_isolation(
             headers=headers_a,
             json={"query": "银行家算法"},
         )).json()["data"]
-        assert hits_after == []
+        assert [hit["filename"] for hit in hits_after] == ["second.md"]
+        assert (await client.delete(f"/api/v1/knowledge-bases/{cid}", headers=headers_a)).status_code == 200
+        empty = await client.post(
+            "/api/v1/knowledge-bases/search", headers=headers_a, json={"query": "银行家算法"},
+        )
+        assert empty.json()["data"] == []
 
 
 class _PersonalKBModel(BaseChatModel):
@@ -189,7 +143,7 @@ class _PersonalKBModel(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=msg)])
 
 
-@pytest.mark.usefixtures("test_engine")
+@pytest.mark.usefixtures("test_engine", "rag_embeddings")
 async def test_tutor_searches_personal_kb_across_conversations(
     tmp_path: Path, temp_roots: tuple[Path, Path],
 ) -> None:
@@ -199,10 +153,9 @@ async def test_tutor_searches_personal_kb_across_conversations(
         skills_dir=tmp_path / "skills",
         knowledge_base_dir=tmp_path / "empty-public-kb",
         search=replace(settings.search, api_key=""),
-        agent=replace(settings.agent, embedding=EmbeddingSettings()),
     )
     cfg.skills_dir.mkdir()
-    with patch("app.agent.roles.tutor.build_chat_model", return_value=_PersonalKBModel()):
+    with patch("app.agent.roles.tutor.build_model", return_value=_PersonalKBModel()):
         agent = TutorAgent(cfg=cfg)
 
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
@@ -226,33 +179,100 @@ async def test_tutor_searches_personal_kb_across_conversations(
             client,
             f"/api/v1/conversations/{conv_id}/runs",
             headers=headers,
-            json={"action": "send", "content": [{"type": "text", "text": "查一下我讲义里的 Raft 选举超时"}]},
+            json={"action": "send", "content": [{"type": "text", "text": "查一下我讲义里的 Raft 选举超时"}], "reasoning": "off"},
         )
         assert resp.status_code == 200
         events = parse_sse(resp.text)
-        assert events[-1][0] == "done" and events[-1][1]["status"] == "completed"
+        assert "event: end" in resp.text and '"status": "completed"' in resp.text
         tool_done = [
             data for name, data in events
             if name == "progress" and data["phase"] == "tool" and data["state"] == "completed"
         ]
         assert tool_done and tool_done[0]["sources"][0]["source_type"] == "personal"
+        assert tool_done[0]["sources"][0]["license"] == ""
         assert tool_done[0]["sources"][0]["title"] == "raft-notes.md"
         assert tool_done[0]["sources"][0]["collection_name"] == "分布式系统"
 
 
-def test_personal_kb_single_char_cjk_search(tmp_path: Path) -> None:
-    """个人知识库单字中文查询（如“锁”“树”）可正常命中且只读检索不报错。"""
-    index_path = tmp_path / "single_cjk.sqlite3"
-    chunks = extract_knowledge_chunks("# 并发基础\n\n互斥锁与红黑树是高频基础概念。\n")
-    upsert_personal_document(
-        index_path,
-        collection_id="c1",
-        collection_name="并发笔记",
-        document_id="d1",
-        filename="notes.md",
-        chunks=chunks,
+def test_split_document_keeps_heading_out_of_body() -> None:
+    """章节标题只作为 heading 保存，正文与摘录不会重复标题。"""
+    chunks = split_document("# 标题\n\n正文\n\n## 小节\n\n细节")
+    assert [(chunk.heading, chunk.body) for chunk in chunks] == [
+        ("标题", "正文"),
+        ("小节", "细节"),
+    ]
+
+
+def test_explorer_agent_registers_search_knowledge_tool(tmp_path: Path) -> None:
+    """验证 Explorer 子智能体同样挂载 search_knowledge 知识库检索工具。"""
+    from app.agent.execution.contracts import AgentRunContext, ChatPrincipal
+    from app.agent.roles.explorer import build_explorer_agent
+
+    cfg = replace(settings, skills_dir=tmp_path / "skills")
+    cfg.skills_dir.mkdir()
+    run_ctx = AgentRunContext(
+        principal=ChatPrincipal("u", "c", tmp_path / "ws", tmp_path / "mem"),
+        cfg=cfg,
+        reasoning="off",
     )
-    hits_lock = search_personal_knowledge_index(index_path, "锁", limit=3)
-    hits_tree = search_personal_knowledge_index(index_path, "树", limit=3)
-    assert hits_lock and "互斥锁" in hits_lock[0].body
-    assert hits_tree and "红黑树" in hits_tree[0].body
+    spec = build_explorer_agent(_PersonalKBModel(), run_ctx)
+    assert "search_knowledge" in {tool.name for tool in spec["tools"]}
+
+
+@pytest.mark.usefixtures("rag_embeddings")
+async def test_explorer_agent_executes_search_knowledge_tool(tmp_path: Path) -> None:
+    """验证 Explorer 子智能体在完整中间件栈下可执行 search_knowledge 并返回来源元数据。"""
+    from langchain.agents import create_agent
+    from langchain_core.messages import HumanMessage
+
+    from app.agent.execution.contracts import AgentRunContext, ChatPrincipal, LiveEvent, RunResult
+    from app.agent.execution.stream import stream_graph
+    from app.agent.roles.explorer import build_explorer_agent
+    from app.rag import store
+
+    store.write_chunks(store.document_rows(
+        "# Raft 讲义\n\nRaft 领导者选举超时时间推荐设置为 150ms 至 300ms。\n",
+        {
+            "source_type": "personal",
+            "user_id": "explorer-user",
+            "collection_id": "col-1",
+            "collection_name": "分布式系统",
+            "document_id": "doc-1",
+            "filename": "raft-notes.md",
+        },
+    ))
+
+    cfg = replace(settings, skills_dir=tmp_path / "skills")
+    cfg.skills_dir.mkdir()
+    principal = ChatPrincipal("explorer-user", "conv-1", tmp_path / "ws", tmp_path / "mem")
+    principal.workspace_dir.mkdir(parents=True)
+    principal.memory_dir.mkdir(parents=True)
+    run_ctx = AgentRunContext(principal=principal, cfg=cfg, reasoning="off")
+    spec = build_explorer_agent(_PersonalKBModel(), run_ctx)
+    graph = create_agent(
+        model=spec["model"],
+        tools=spec["tools"],
+        middleware=spec["middleware"],
+        name=spec["name"],
+        system_prompt=spec["system_prompt"],
+        context_schema=ChatPrincipal,
+    )
+
+    outputs = [
+        output async for output in stream_graph(
+            graph,
+            [HumanMessage(content="检索 Raft 选举超时")],
+            principal=principal,
+            cfg=cfg,
+        )
+    ]
+    tool_events = [
+        out.data for out in outputs
+        if isinstance(out, LiveEvent)
+        and out.name == "progress"
+        and out.data.get("phase") == "tool"
+        and out.data.get("name") == "search_knowledge"
+        and out.data.get("state") == "completed"
+    ]
+    assert tool_events and tool_events[0]["sources"][0]["title"] == "raft-notes.md"
+    assert any(isinstance(out, RunResult) and out.status == "completed" for out in outputs)

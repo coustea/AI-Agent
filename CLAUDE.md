@@ -85,16 +85,17 @@ Standard layered architecture + independent Agent engine under `server/app/`:
 - `core/` — shared infrastructure (`config.py`, `database.py`, `logger.py`, `security.py`)
 - `api/` — HTTP/SSE layer (`router.py`, `deps.py`, `response.py`, `middleware/jwt.py`, `routes/{auth,chat,profile}.py`)
 - `schemas/` — HTTP request/response DTOs (`auth.py`, `chat.py`, `profile.py`)
-- `services/` — business rules & transactions (`auth.py`, `profile.py`, `chat.py`, `attachments.py`, `inputs.py`, `runs.py`)
-- `models.py` & `repositories/chat.py` — SQLModel schema & complex queries
+- `services/` — business rules & transactions (`account.py`, `chat.py`, `runs.py`)
+- `rag/` — knowledge-base domain package (`service.py`, `store.py`, `ingest.py`)
+- `models.py` & `repositories/chat.py` — SQLModel schema and chat queries. ModelGate signs all API keys and checks active users.
 - `storage/` — disk files, document extraction/chunking, workspace utilities (`files.py`, `documents.py`, `workspace.py`)
-- `agent/` — independent multi-agent engine: `runtime/` (`backend.py`, `model.py`, `stream.py`, `contracts.py`, `errors.py`), `harness/` (`metrics.py`, `context/`, `middleware/`), `roles/` (`tutor.py`, `explorer.py`, `worker.py`), `tools/`, `prompts/` (`loader.py` + templates)
+- `agent/` — independent multi-agent engine: `execution/` (`contracts.py`, `errors.py`, `stream.py`, `middleware/`), `model/` (`runtime.py`, `client.py`), `mcp/` (`runtime.py`, `middleware.py`, `tools.py`), `sandbox.py`, `roles/` (`tutor.py`, `explorer.py`, `worker.py`), `tools/`, `prompts/` (`loader.py` + `roles/`, `middleware/`, `profile/` templates)
 
 ### API boundaries
 
 Route grouping (defined in `server/app/api/router.py` and `server/app/api/routes/*.py`):
 - `/api/v1/auth/*`, `/api/v1/profile` — register, login, user profile (`api/routes/auth.py`)
-- `/api/v1/learner-profile` — learner profile & memory (`api/routes/profile.py`)
+- `/api/v1/learner-profile` — read-only structured learner profile with graph, auto-generated from completed chats (`api/routes/profile.py`, `services/learner_profile.py`); no manual update route or default initialization
 - `/api/v1/conversations`, `/api/v1/runs`, `/api/v1/attachments` — chat, SSE streaming, uploads (`api/routes/chat.py`)
 - System: `/healthz`, `/readyz` (`api/router.py`)
 
@@ -104,13 +105,13 @@ Unified response envelope: success `{"code": 0, "message": "ok", "data": ...}`; 
 
 ### Configuration
 
-Backend runtime configuration comes from the tracked `server/config.yaml`. Required: `database.url` (`mysql+aiomysql://...`), `jwt.secret_key`, `agent.llm` connection fields. Optional MCP servers are declared in `server/config/mcp.json`; no MCP is loaded while that file is absent.
+Backend runtime configuration comes from the tracked `server/config.yaml`. Required: `database.url` (`mysql+aiomysql://...`, pointing to the same MySQL schema as ModelGate), `jwt.secret_key`, and `model_gate.base_url` (SDK base ending in `/v1`; the root URL for `/api-keys/default` is derived by stripping `/v1`). ModelGate alone reads `MODELGATE_KEY_ENCRYPTION_KEY` (set on ModelGate only) to encrypt and decrypt each user's default API Key stored in its `api_keys` table; each Key is scoped to its own user. Mentorly obtains only the current user's default Key plaintext through the JWT-authenticated `POST /api-keys/default` endpoint. ModelGate alone owns the registered answer-model catalog, per-model capabilities, current-model selection, context/output limits and request profiles; `GET /v1/models` returns configured models, `current`, and each model's `inputs`/`supports_tools`/`context_window`/`max_output_tokens`, and `POST /v1/models/select` updates the selection. Each run reads one catalog snapshot, pins the gateway's current model and capabilities at submit time, builds `model.profile` from them, and sends one canonical request (`messages`, `stream`, `tools`, optional `tool_choice`, explicit `reasoning`); ModelGate compiles per-model output limits and profiles, and local `llm_options`/capability switches do not exist. ModelGate owns provider connections (`provider.json`), model profiles (`config.yaml`), Usage, rate limiting and API Key management, and there is no project token. `/api-keys` and `/v1/usage/*` authenticate with JWT; `/v1/chat/completions`, `/v1/models` and `/v1/models/select` authenticate with the user's API Key. The LLM client always receives that user's `mg_` API key; JWT is never used as a model credential. Optional MCP servers are declared in `server/config/mcp.json`; no MCP is loaded while that file is absent.
 
 ### Database and schema source of truth
 
 MySQL via `aiomysql`.
 
-`server/app/models.py` is the single source of truth for schema. `init_db()` runs `SQLModel.metadata.create_all` at startup — creates missing tables but never alters existing ones. After changing a column type or length, drop and recreate the database.
+`server/app/models.py` is the single source of truth for Mentorly tables; `api_keys` and `usage_records` are owned by ModelGate in the MySQL schema and are not mirrored by Mentorly models; every API Key is isolated by `user_id`. `init_db()` runs `SQLModel.metadata.create_all` at startup — creates missing tables but never alters existing ones. After changing a column type or length, drop and recreate the database.
 
 MySQL-specific conventions:
 - Time columns use `UtcDateTime` (`server/app/core/database.py`): stored as UTC `DATETIME(6)`, read back as aware UTC.
@@ -129,10 +130,10 @@ JWT middleware (`server/app/api/middleware/jwt.py`) validates the token and sets
 ### Shared backend conventions
 
 - API responses use the `ok`/`fail` helpers in `server/app/api/response.py`, producing the `{code, message, data}` envelope.
-- Ordinary business uses `api/routes/` → `services/` → `repositories/chat.py` / `models.py`; HTTP DTOs live in `schemas/`.
-- Independent `app/agent/` owns `runtime/`, `harness/`, `roles/`, `tools/`, and `prompts/`. It does not import `api`, `schemas`, `services`, `repositories`, `models`, or `core/database`.
-- Services prepare inputs, invoke Agent and persist events/results; middleware is explicitly assembled per Agent.
-- Upload storage, document retrieval, and shared workspace operations live in `storage/{files,documents,workspace}.py`; input preparation lives in `services/inputs.py`; model image encoding lives in `agent/harness/context/images.py`.
+- Ordinary business uses `api/routes/` → `services/` → `repositories/chat.py` / `models.py`; HTTP DTOs live in `schemas/`; knowledge-base use cases, indexes, and retrieval live in `rag/`.
+- Independent `app/agent/` owns `execution/`, `model/`, `mcp/`, `sandbox.py`, `roles/`, `tools/`, and `prompts/`. It does not import `api`, `schemas`, `services`, `repositories`, `models`, or `core/database`.
+- Services prepare inputs, invoke Agent and persist events/results; each role module (`roles/tutor.py`, `roles/explorer.py`, `roles/worker.py`) directly assembles its complete middleware stack instead of sharing a middleware assembly helper.
+- Upload storage, document retrieval, and shared workspace operations live in `storage/{files,documents,workspace}.py`; attachment message assembly lives in `services/chat.py` using standard LangChain content blocks, with framework media offload/filtering and catalog capabilities in `model.profile`.
 - Chat uploads and generated working files live under paths derived from `server/config.yaml`.
 - Python code: 4-space indent, type hints, snake_case modules, Google Python Style Guide.
 - Frontend `.tsx` files: React functional components with hooks, TypeScript.

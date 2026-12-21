@@ -1,27 +1,50 @@
+// Composer.tsx 渲染 Claude 风格多模态输入框：集成附件、深度思考、画布模式开关与模型选择器。
 import {
   memo,
+  useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ClipboardEvent,
-  type DragEvent,
   type FormEvent,
   type KeyboardEvent,
 } from "react";
 import {
   ArrowUp,
-  Brain,
+  Check,
   ChevronDown,
   ChevronUp,
+  Columns2,
   CopyPlus,
   Loader2,
   Paperclip,
+  Shuffle,
   Square,
   Upload,
 } from "lucide-react";
+import { useDropzone } from "react-dropzone";
+import TextareaAutosize from "react-textarea-autosize";
 import { toast } from "sonner";
 
 import { FileCard } from "@/components/files/FileCard";
+import { ThinkingControl } from "@/components/chat/ThinkingControl";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Toggle } from "@/components/ui/toggle";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useModelSelection } from "@/hooks/useModelSelection";
 import { api } from "@/lib/api";
 import {
   ALLOWED_ATTACHMENT_EXTS,
@@ -38,9 +61,133 @@ import {
   type DraftCursorTarget,
 } from "@/lib/draftBlocks";
 import { cn } from "@/lib/utils";
-import type { Attachment, ComposerDraftBlock } from "@/types/api";
+import { useWorkspaceStore } from "@/stores/workspaceStore";
+import type { Attachment, ComposerDraftBlock, ModelOption, ReasoningEffort } from "@/types/api";
 
 const MAX_TEXT_CHARS = 20000;
+
+/** 提取精炼的模型展示名（去掉前缀 provider/），完整标识保留在下拉列表与提示中。 */
+function formatShortModelName(id: string): string {
+  const slashIdx = id.lastIndexOf("/");
+  return slashIdx >= 0 && slashIdx < id.length - 1 ? id.slice(slashIdx + 1) : id;
+}
+
+/** 输入框右侧模型选择器：紧邻发送按钮，遵循 Claude 创作流并在窄分屏下保持单行紧凑。 */
+function ComposerModelSelector({ disabled }: { disabled: boolean }) {
+  const {
+    models,
+    currentModel,
+    currentOption,
+    loading,
+    switching,
+    error,
+    reload,
+    selectModel,
+    switchRandomModel,
+  } = useModelSelection();
+
+  const modelName = currentOption?.id ?? currentModel;
+  const modelProvider = currentOption?.owned_by ?? "";
+  const busy = loading || switching;
+  const shortLabel = modelName
+    ? formatShortModelName(modelName)
+    : loading
+      ? "加载模型…"
+      : "无可用模型";
+
+  const modelGroups = useMemo(
+    () =>
+      Array.from(
+        models.reduce((groups, model) => {
+          const items = groups.get(model.owned_by) ?? [];
+          items.push(model);
+          groups.set(model.owned_by, items);
+          return groups;
+        }, new Map<string, ModelOption[]>()),
+      ),
+    [models],
+  );
+
+  if (error) {
+    return (
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        onClick={() => void reload()}
+        aria-label="重试加载模型目录"
+        className="h-8 max-w-[140px] gap-1.5 rounded-xl px-2 text-xs text-muted-foreground hover:text-foreground"
+      >
+        <Loader2 className="size-3 shrink-0 animate-spin" aria-hidden="true" />
+        <span className="truncate">重试模型</span>
+      </Button>
+    );
+  }
+
+  return (
+    <DropdownMenu>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DropdownMenuTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              disabled={disabled || busy || models.length === 0}
+              aria-label="选择模型"
+              className="h-8 max-w-[136px] gap-1 rounded-xl px-2.5 text-xs font-medium text-muted-foreground hover:bg-muted/80 hover:text-foreground @[520px]:max-w-[208px]"
+            >
+              {busy && <Loader2 className="size-3 shrink-0 animate-spin" aria-hidden="true" />}
+              <span className="min-w-0 truncate text-foreground/85">{shortLabel}</span>
+              <ChevronDown className="size-3.5 shrink-0 opacity-60" aria-hidden="true" />
+            </Button>
+          </DropdownMenuTrigger>
+        </TooltipTrigger>
+        <TooltipContent>
+          {modelName ? `当前模型：${modelProvider ? `${modelProvider} · ` : ""}${modelName}` : "选择回答模型"}
+        </TooltipContent>
+      </Tooltip>
+
+      <DropdownMenuContent
+        side="top"
+        align="end"
+        className="max-h-[min(60vh,420px)] w-[min(340px,calc(100vw-2rem))] overflow-y-auto overscroll-contain"
+      >
+        <DropdownMenuLabel>选择回答模型</DropdownMenuLabel>
+        <DropdownMenuRadioGroup value={modelName} onValueChange={(v) => void selectModel(v)}>
+          {modelGroups.map(([provider, items]) => (
+            <DropdownMenuGroup key={provider}>
+              <DropdownMenuLabel className="font-semibold text-foreground/75">
+                {provider}
+              </DropdownMenuLabel>
+              {items.map((option) => (
+                <DropdownMenuRadioItem
+                  key={option.id}
+                  value={option.id}
+                  disabled={disabled || switching}
+                  className="items-start gap-2 py-2"
+                >
+                  <span className="min-w-0 flex-1 truncate">{option.id}</span>
+                  {option.id === modelName && (
+                    <Check className="mt-0.5 size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                  )}
+                </DropdownMenuRadioItem>
+              ))}
+            </DropdownMenuGroup>
+          ))}
+        </DropdownMenuRadioGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem
+          disabled={disabled || busy || models.length < 2}
+          onSelect={() => void switchRandomModel()}
+        >
+          <Shuffle className="mr-2 size-3.5" aria-hidden="true" />
+          随机切换模型
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
 
 interface ComposerProps {
   conversationId: string | null;
@@ -54,10 +201,11 @@ interface ComposerProps {
     target?: DraftCursorTarget | null,
   ) => string;
   streaming: boolean;
-  compacting: boolean;
   centered?: boolean;
   enableThinking: boolean;
-  onToggleThinking: () => void;
+  reasoningEffort: ReasoningEffort;
+  onEnableThinkingChange: (enabled: boolean) => void;
+  onReasoningEffortChange: (effort: ReasoningEffort) => void;
   ensureConversationId: () => Promise<string | null>;
   onSend: (blocks: ComposerDraftBlock[]) => Promise<boolean>;
   onStop: () => void;
@@ -69,17 +217,19 @@ export const Composer = memo(function Composer({
   onChangeBlocks,
   onInsertAttachment,
   streaming,
-  compacting,
   centered = false,
   enableThinking,
-  onToggleThinking,
+  reasoningEffort,
+  onEnableThinkingChange,
+  onReasoningEffortChange,
   ensureConversationId,
   onSend,
   onStop,
 }: ComposerProps) {
+  const canvasEnabled = useWorkspaceStore((s) => s.canvasEnabled);
+  const toggleCanvasMode = useWorkspaceStore((s) => s.toggleCanvasMode);
   const [uploadingByConv, setUploadingByConv] = useState<Record<string, number>>({});
   const [creatingForUpload, setCreatingForUpload] = useState(0);
-  const [dragging, setDragging] = useState(false);
 
   const uploadingCount =
     (conversationId ? (uploadingByConv[conversationId] ?? 0) : 0) + creatingForUpload;
@@ -88,7 +238,6 @@ export const Composer = memo(function Composer({
   const hasAttachments = blocks.some((b) => b.type !== "text");
 
   const formRef = useRef<HTMLFormElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const blocksRef = useRef<ComposerDraftBlock[]>(blocks);
   const prevConvIdRef = useRef<string | null>(conversationId);
   const activeCursorRef = useRef<DraftCursorTarget | null>(null);
@@ -100,7 +249,6 @@ export const Composer = memo(function Composer({
   useEffect(() => {
     const prev = prevConvIdRef.current;
     prevConvIdRef.current = conversationId;
-    // 切换不同已有会话时清空旧光标引用；从草稿态首次创建会话（null -> convId）保留原草稿与光标。
     if (prev !== null && prev !== conversationId) {
       activeCursorRef.current = null;
       pendingFocusIdRef.current = null;
@@ -108,34 +256,19 @@ export const Composer = memo(function Composer({
   }, [conversationId]);
 
   useEffect(() => {
-    const maxHeight = hasAttachments ? 160 : centered ? 220 : 200;
-    const textEls: HTMLTextAreaElement[] = [];
-    for (const block of blocks) {
-      if (block.type !== "text") continue;
-      const el = textareaRefs.current.get(block.id);
-      if (el) textEls.push(el);
-    }
-    // 分阶段批处理：先统一重置高度、再统一读取 scrollHeight、最后统一回写，消除循环内交替读写引发的重排抖动。
-    for (const el of textEls) el.style.height = "auto";
-    const heights = textEls.map((el) => Math.min(el.scrollHeight, maxHeight));
-    textEls.forEach((el, i) => {
-      el.style.height = `${heights[i]}px`;
-    });
-
     const focusId = pendingFocusIdRef.current;
-    if (focusId) {
-      const target = textareaRefs.current.get(focusId);
-      if (target) {
-        pendingFocusIdRef.current = null;
-        target.focus();
-        activeCursorRef.current = {
-          blockId: focusId,
-          selectionStart: target.selectionStart ?? 0,
-          selectionEnd: target.selectionEnd ?? 0,
-        };
-      }
+    if (!focusId) return;
+    const target = textareaRefs.current.get(focusId);
+    if (target) {
+      pendingFocusIdRef.current = null;
+      target.focus();
+      activeCursorRef.current = {
+        blockId: focusId,
+        selectionStart: target.selectionStart ?? 0,
+        selectionEnd: target.selectionEnd ?? 0,
+      };
     }
-  }, [blocks, centered, hasAttachments]);
+  }, [blocks]);
 
   const rememberCursor = (blockId: string, el: HTMLTextAreaElement) => {
     activeCursorRef.current = {
@@ -155,74 +288,93 @@ export const Composer = memo(function Composer({
     onChangeBlocks((prev) => updateDraftTextBlock(prev, blockId, clamped));
   };
 
-  const uploadFiles = async (fileList: FileList | File[]) => {
-    const incoming = Array.from(fileList);
-    if (incoming.length === 0) return;
+  const uploadFiles = useCallback(
+    async (fileList: FileList | File[]) => {
+      const incoming = Array.from(fileList);
+      if (incoming.length === 0) return;
 
-    const validFiles: File[] = [];
-    for (const f of incoming) {
-      const err = validateAttachmentFile(f);
-      if (err) {
-        toast.error(`${f.name}：${err}`);
-      } else {
-        validFiles.push(f);
+      const validFiles: File[] = [];
+      for (const f of incoming) {
+        const err = validateAttachmentFile(f);
+        if (err) {
+          toast.error(`${f.name}：${err}`);
+        } else {
+          validFiles.push(f);
+        }
       }
-    }
-    if (validFiles.length === 0) return;
+      if (validFiles.length === 0) return;
 
-    setCreatingForUpload((n) => n + 1);
-    let convId: string | null = null;
-    try {
-      convId = await ensureConversationId();
-    } finally {
-      setCreatingForUpload((n) => Math.max(0, n - 1));
-    }
-    if (!convId) return;
-
-    let currentTarget = prevConvIdRef.current === convId ? activeCursorRef.current : null;
-    const knownUniqueIds = new Set(
-      prevConvIdRef.current === convId ? draftUniqueAttachmentIds(blocksRef.current) : [],
-    );
-
-    for (const file of validFiles) {
-      setUploadingByConv((prev) => ({ ...prev, [convId]: (prev[convId] ?? 0) + 1 }));
+      setCreatingForUpload((n) => n + 1);
+      let convId: string | null = null;
       try {
-        const uploaded = await api.uploadAttachment(convId, file);
-        const latestIds =
-          prevConvIdRef.current === convId
-            ? new Set([...knownUniqueIds, ...draftUniqueAttachmentIds(blocksRef.current)])
-            : knownUniqueIds;
-        if (!latestIds.has(uploaded.id) && latestIds.size >= MAX_ATTACHMENTS_PER_MESSAGE) {
-          toast.warning(`单条消息最多附带 ${MAX_ATTACHMENTS_PER_MESSAGE} 个不同附件`);
-          continue;
-        }
-        knownUniqueIds.add(uploaded.id);
-        const nextFocusId = onInsertAttachment(convId, uploaded, currentTarget);
-        if (nextFocusId) {
-          currentTarget = { blockId: nextFocusId, selectionStart: 0, selectionEnd: 0 };
-          if (prevConvIdRef.current === convId) {
-            pendingFocusIdRef.current = nextFocusId;
-            activeCursorRef.current = currentTarget;
-          }
-        }
-        if (uploaded.extract_error) {
-          toast.warning(`《${uploaded.filename}》文本提取失败：${uploaded.extract_error}`);
-        }
-      } catch (err) {
-        toast.error(`${file.name} 上传失败：${err instanceof Error ? err.message : "未知错误"}`);
+        convId = await ensureConversationId();
       } finally {
-        setUploadingByConv((prev) => {
-          const next = Math.max(0, (prev[convId] ?? 1) - 1);
-          if (next === 0) {
-            const copy = { ...prev };
-            delete copy[convId];
-            return copy;
-          }
-          return { ...prev, [convId]: next };
-        });
+        setCreatingForUpload((n) => Math.max(0, n - 1));
       }
-    }
-  };
+      if (!convId) return;
+
+      let currentTarget = prevConvIdRef.current === convId ? activeCursorRef.current : null;
+      const knownUniqueIds = new Set(
+        prevConvIdRef.current === convId ? draftUniqueAttachmentIds(blocksRef.current) : [],
+      );
+
+      for (const file of validFiles) {
+        setUploadingByConv((prev) => ({ ...prev, [convId]: (prev[convId] ?? 0) + 1 }));
+        try {
+          const uploaded = await api.uploadAttachment(convId, file);
+          const latestIds =
+            prevConvIdRef.current === convId
+              ? new Set([...knownUniqueIds, ...draftUniqueAttachmentIds(blocksRef.current)])
+              : knownUniqueIds;
+          if (!latestIds.has(uploaded.id) && latestIds.size >= MAX_ATTACHMENTS_PER_MESSAGE) {
+            toast.warning(`单条消息最多附带 ${MAX_ATTACHMENTS_PER_MESSAGE} 个不同附件`);
+            continue;
+          }
+          knownUniqueIds.add(uploaded.id);
+          const nextFocusId = onInsertAttachment(convId, uploaded, currentTarget);
+          if (nextFocusId) {
+            currentTarget = { blockId: nextFocusId, selectionStart: 0, selectionEnd: 0 };
+            if (prevConvIdRef.current === convId) {
+              pendingFocusIdRef.current = nextFocusId;
+              activeCursorRef.current = currentTarget;
+            }
+          }
+          if (uploaded.extract_error) {
+            toast.warning(`《${uploaded.filename}》文本提取失败：${uploaded.extract_error}`);
+          }
+        } catch (err) {
+          toast.error(`${file.name} 上传失败：${err instanceof Error ? err.message : "未知错误"}`);
+        } finally {
+          setUploadingByConv((prev) => {
+            const next = Math.max(0, (prev[convId] ?? 1) - 1);
+            if (next === 0) {
+              const copy = { ...prev };
+              delete copy[convId];
+              return copy;
+            }
+            return { ...prev, [convId]: next };
+          });
+        }
+      }
+    },
+    [ensureConversationId, onInsertAttachment],
+  );
+
+  const acceptMap = useMemo(
+    () => ({ "application/octet-stream": ALLOWED_ATTACHMENT_EXTS }),
+    [],
+  );
+
+  const { getRootProps, getInputProps, isDragActive, open: openFileDialog } = useDropzone({
+    noClick: true,
+    noKeyboard: true,
+    disabled: uploadingCount > 0,
+    accept: acceptMap,
+    onDrop: (accepted, rejected) => {
+      const files = [...accepted, ...rejected.map((r) => r.file)];
+      if (files.length > 0) void uploadFiles(files);
+    },
+  });
 
   const handleDuplicateAttachment = async (attachment: Attachment) => {
     const convId = conversationId ?? (await ensureConversationId());
@@ -251,7 +403,6 @@ export const Composer = memo(function Composer({
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
-      // IME 组合输入期间绝不拦截 Enter，避免中文选词误发。
       if (e.nativeEvent.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       if (typeof formRef.current?.requestSubmit === "function") {
@@ -259,20 +410,6 @@ export const Composer = memo(function Composer({
       } else {
         void triggerSend();
       }
-    }
-  };
-
-  const handleDragLeave = (e: DragEvent<HTMLFormElement>) => {
-    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-      setDragging(false);
-    }
-  };
-
-  const handleDrop = (e: DragEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    setDragging(false);
-    if (e.dataTransfer.files?.length) {
-      void uploadFiles(e.dataTransfer.files);
     }
   };
 
@@ -301,23 +438,20 @@ export const Composer = memo(function Composer({
       )}
     >
       <form
+        {...getRootProps()}
         ref={formRef}
         onSubmit={handleSubmit}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragging(true);
-        }}
-        onDragLeave={handleDragLeave}
-        onDrop={handleDrop}
         className={cn(
-          "composer-surface relative mx-auto w-full max-w-[768px] overflow-hidden rounded-[24px] border bg-elevated transition-colors",
-          dragging
-            ? "border-dashed border-accent bg-accent-soft/45"
-            : "border-border/90 focus-within:border-foreground/30 focus-within:ring-2 focus-within:ring-ring/15",
+          "@container composer-surface relative mx-auto w-full max-w-[740px] overflow-hidden rounded-[24px] bg-elevated transition-shadow",
+          isDragActive
+            ? "bg-accent-soft/45 ring-2 ring-primary/60 ring-dashed"
+            : "ring-1 ring-foreground/[0.07] focus-within:ring-2 focus-within:ring-primary/35 dark:ring-white/[0.08]",
         )}
       >
-        {dragging && (
-          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 bg-elevated/88 text-xs font-medium text-accent backdrop-blur-[2px]">
+        <input {...getInputProps()} accept={ALLOWED_ATTACHMENT_EXTS.join(",")} />
+
+        {isDragActive && (
+          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 bg-elevated/90 text-xs font-medium text-accent backdrop-blur-[2px]">
             <Upload className="size-4 shrink-0" aria-hidden="true" />
             <span>释放文件以上传到当前对话（支持文档、代码与图片，单文件 ≤ 10 MB）</span>
           </div>
@@ -326,7 +460,7 @@ export const Composer = memo(function Composer({
         <div
           data-testid="composer-blocks"
           className={cn(
-            "px-4 pt-3.5 pb-1",
+            "px-4 pt-4 pb-1.5",
             hasAttachments && "max-h-[320px] space-y-2.5 overflow-y-auto thin-scrollbar",
           )}
         >
@@ -336,7 +470,7 @@ export const Composer = memo(function Composer({
               const isOnlyBlock = blocks.length === 1;
               const isLastBlock = idx === blocks.length - 1;
               const placeholder = isOnlyBlock
-                ? "向 Mentorly 提问、粘贴截图或代码，或拖拽学习文档到这里…"
+                ? "今天想探讨什么？支持提问、粘贴截图或拖拽资料…"
                 : isLastBlock
                   ? "继续输入后续文字，或再次添加附件（按当前顺序发送）…"
                   : "输入说明文字…";
@@ -345,14 +479,15 @@ export const Composer = memo(function Composer({
                   <label htmlFor={inputId} className="sr-only">
                     {idx === 0 ? "输入学习问题或创作任务" : `第 ${idx + 1} 段消息文字`}
                   </label>
-                  <textarea
+                  <TextareaAutosize
                     ref={(el) => {
                       if (el) textareaRefs.current.set(block.id, el);
                       else textareaRefs.current.delete(block.id);
                     }}
                     id={inputId}
                     name={idx === 0 ? "content" : `content-${idx}`}
-                    rows={isOnlyBlock ? (centered ? 3 : 2) : 1}
+                    minRows={isOnlyBlock ? (centered ? 3 : 2) : 1}
+                    maxRows={hasAttachments ? 6 : 9}
                     enterKeyHint="send"
                     value={block.text}
                     onFocus={(e) => rememberCursor(block.id, e.currentTarget)}
@@ -366,7 +501,7 @@ export const Composer = memo(function Composer({
                     onKeyDown={handleKeyDown}
                     onPaste={(e) => handlePaste(block.id, e)}
                     placeholder={placeholder}
-                    className="block max-h-[220px] w-full resize-none bg-transparent text-[14.5px] leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none"
+                    className="block w-full resize-none bg-transparent text-[15px] leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none"
                   />
                 </div>
               );
@@ -392,9 +527,9 @@ export const Composer = memo(function Composer({
                 data-attachment-id={block.attachment.id}
                 className="flex flex-wrap items-center gap-2"
               >
-                <span className="inline-flex h-6 min-w-6 shrink-0 items-center justify-center rounded-full bg-muted px-1.5 font-mono text-[11px] font-medium tabular-nums text-muted-foreground">
+                <Badge variant="secondary" className="h-6 min-w-6 rounded-full px-1.5 font-mono tabular-nums">
                   #{currentOrder}
-                </span>
+                </Badge>
                 <FileCard
                   filename={block.attachment.filename}
                   size={block.attachment.size}
@@ -403,126 +538,136 @@ export const Composer = memo(function Composer({
                   onRemove={() => onChangeBlocks((prev) => removeDraftBlock(prev, block.id))}
                 />
                 <div className="flex items-center gap-0.5">
-                  <button
+                  <Button
                     type="button"
+                    variant="ghost"
+                    size="icon-xs"
                     disabled={!canMoveUp}
                     aria-label={`上移附件 ${block.attachment.filename}`}
                     title="上移"
                     onClick={() => onChangeBlocks((prev) => moveDraftBlock(prev, block.id, -1))}
-                    className="inline-flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-30"
+                    className="rounded-full text-muted-foreground hover:text-foreground"
                   >
                     <ChevronUp className="size-3.5" aria-hidden="true" />
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
+                    variant="ghost"
+                    size="icon-xs"
                     disabled={!canMoveDown}
                     aria-label={`下移附件 ${block.attachment.filename}`}
                     title="下移"
                     onClick={() => onChangeBlocks((prev) => moveDraftBlock(prev, block.id, 1))}
-                    className="inline-flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-30"
+                    className="rounded-full text-muted-foreground hover:text-foreground"
                   >
                     <ChevronDown className="size-3.5" aria-hidden="true" />
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
+                    variant="ghost"
+                    size="icon-xs"
                     aria-label={`再次引用附件 ${block.attachment.filename}`}
                     title="在当前位置再次引用"
                     onClick={() => void handleDuplicateAttachment(block.attachment)}
-                    className="inline-flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    className="rounded-full text-muted-foreground hover:text-foreground"
                   >
                     <CopyPlus className="size-3.5" aria-hidden="true" />
-                  </button>
+                  </Button>
                 </div>
               </div>
             );
           })}
         </div>
 
-        <div className="flex items-center justify-between gap-2 px-3 pt-1.5 pb-2.5">
-          <div className="flex items-center gap-1.5">
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              accept={ALLOWED_ATTACHMENT_EXTS.join(",")}
-              className="sr-only"
-              onChange={(e) => {
-                if (e.target.files?.length) {
-                  void uploadFiles(e.target.files);
-                }
-                e.target.value = "";
-              }}
+        {/* 底部统一创作控制条：左置输入与交互模式（附件/深度思考/画布），右置模型选择与发送 */}
+        <div className="flex items-center justify-between gap-2 px-3 pt-1 pb-2.5">
+          <div className="flex min-w-0 items-center gap-1">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={uploadingCount > 0}
+                  onClick={openFileDialog}
+                  aria-label="添加附件"
+                  className="h-8 shrink-0 gap-1.5 whitespace-nowrap rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground"
+                >
+                  {uploadingCount > 0 ? (
+                    <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Paperclip className="size-3.5 shrink-0" aria-hidden="true" />
+                  )}
+                  <span className={cn(uniqueAttachmentIds.size === 0 && "hidden @[500px]:inline")}>
+                    {uploadingCount > 0
+                      ? `上传中 (${uploadingCount})…`
+                      : uniqueAttachmentIds.size > 0
+                        ? `${uniqueAttachmentIds.size}/${MAX_ATTACHMENTS_PER_MESSAGE}`
+                        : "附件"}
+                  </span>
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>添加附件（文档、代码或图片，单条最多 {MAX_ATTACHMENTS_PER_MESSAGE} 个）</TooltipContent>
+            </Tooltip>
+
+            <ThinkingControl
+              enableThinking={enableThinking}
+              reasoningEffort={reasoningEffort}
+              onEnableThinkingChange={onEnableThinkingChange}
+              onReasoningEffortChange={onReasoningEffortChange}
             />
 
-            <button
-              type="button"
-              disabled={uploadingCount > 0}
-              onClick={() => fileInputRef.current?.click()}
-              className="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-45"
-            >
-              {uploadingCount > 0 ? (
-                <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-              ) : (
-                <Paperclip className="size-3.5" aria-hidden="true" />
-              )}
-              <span>
-                {uploadingCount > 0
-                  ? `上传中 (${uploadingCount})…`
-                  : uniqueAttachmentIds.size > 0
-                    ? `附件 ${uniqueAttachmentIds.size}/${MAX_ATTACHMENTS_PER_MESSAGE}`
-                    : "添加附件"}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              aria-pressed={enableThinking}
-              title={enableThinking ? "已开启深度思考（点击关闭）" : "点击开启深度思考"}
-              onClick={onToggleThinking}
-              className={cn(
-                "inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs transition-colors",
-                enableThinking
-                  ? "border-accent/25 bg-accent-soft font-medium text-accent"
-                  : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground",
-              )}
-            >
-              <Brain className="size-3.5" aria-hidden="true" />
-              <span>深度思考</span>
-            </button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Toggle
+                  variant="pill"
+                  pressed={canvasEnabled}
+                  onPressedChange={toggleCanvasMode}
+                  aria-label={canvasEnabled ? "关闭画布模式" : "开启画布模式"}
+                  className="h-8 shrink-0 gap-1.5 whitespace-nowrap px-2.5 text-xs"
+                >
+                  <Columns2 className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span className="hidden @[440px]:inline">画布</span>
+                </Toggle>
+              </TooltipTrigger>
+              <TooltipContent>
+                {canvasEnabled
+                  ? "画布模式已开启：图解支持右侧分屏画布（点击关闭，恢复居中展开）"
+                  : "开启画布模式：默认居中展开图解，开启后支持右侧分屏画布"}
+              </TooltipContent>
+            </Tooltip>
           </div>
 
-          <div className="flex items-center gap-2.5">
-            {compacting ? (
-              <span className="text-[11px] text-muted-foreground">正在压缩上下文，可继续编辑草稿</span>
-            ) : totalChars > 200 ? (
-              <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+          <div className="flex shrink-0 items-center gap-1.5">
+            {totalChars > 200 && (
+              <span className="hidden font-mono text-[11px] tabular-nums text-muted-foreground @[460px]:inline">
                 {totalChars} / {MAX_TEXT_CHARS}
-              </span>
-            ) : (
-              <span className="hidden text-[11px] text-muted-foreground sm:inline">
-                Enter 发送 · Shift+Enter 换行
               </span>
             )}
 
+            <ComposerModelSelector disabled={streaming} />
+
             {streaming ? (
-              <button
+              <Button
                 type="button"
+                size="sm"
                 onClick={onStop}
                 aria-label="停止生成"
-                className="interactive-press inline-flex h-8 items-center gap-1.5 rounded-full bg-foreground px-3 text-xs font-medium text-background hover:opacity-90"
+                className="h-8 rounded-xl bg-foreground px-3 text-background hover:bg-foreground/90"
               >
                 <Square className="size-3 fill-current" aria-hidden="true" />
                 <span>停止</span>
-              </button>
+              </Button>
             ) : (
-              <button
+              <Button
                 type="submit"
+                size="icon-sm"
                 disabled={!canSend}
                 aria-label="发送消息"
-                className="interactive-press inline-flex size-8 items-center justify-center rounded-full bg-primary text-primary-foreground hover:bg-primary/90 disabled:pointer-events-none disabled:opacity-30"
+                className="rounded-xl"
               >
                 <ArrowUp className="size-4" aria-hidden="true" />
-              </button>
+              </Button>
             )}
           </div>
         </div>

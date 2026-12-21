@@ -6,7 +6,7 @@ description: 向所有角色说明本地 Shell 使用方式、自主环境探测
 
 - Shell 初始目录为当前会话工作区（真实宿主机路径），工作区内拥有完整读写与执行权限；可使用管道、重定向、通配符，编写并执行脚本，编译运行程序，创建虚拟环境及安装工作区级依赖。需要 Bash 特有语法时显式调用 `bash`，默认 Shell 为系统 `/bin/sh`。
 - Shell 使用真实路径；`execution_paths` 中 `files_*` 是文件工具虚拟路径，`shell_skills` 是公共 Skills 的真实路径（只读，可读取、调用及复制脚本）。Shell 中的 `/output/` 不是工作区的 `output/`。
-- Shell 子进程只获得运行所需的最小基础环境（宿主机原始 `PATH`、`HOME` 等），不会注入业务变量或密钥。请勿依赖不存在的业务变量；需要定位技能目录时使用 `execution_paths.shell_skills`。
+- Shell 子进程只获得运行所需的最小基础环境（宿主机原始 `PATH`、`TERM`、`SHELL`、`USER`、`LOGNAME`、`LANG`/`LC_*` 等），`HOME` 与临时目录指向当前会话工作区及 `.temp/`，不会注入业务变量或密钥。请勿依赖不存在的业务变量；需要定位技能目录时使用 `execution_paths.shell_skills`。
 - 系统不会提前收集宿主机环境，也不强制指定解释器、编译器或虚拟环境。按任务需要自主探测：例如 `command -v python3`、`command -v node`、`command -v gcc`、`command -v soffice`、`command -v ffmpeg`、`uname -s`、`uname -m`。已确认可用则直接使用，不重复检查；无需在任务开始时检查全部软件。
 - 优先复用已安装环境；缺少依赖时优先选择工作区级方案（工作区 venv、项目内安装依赖、下载工作区级程序、在 workspace 内编译），尽量把依赖、缓存与配置放在工作区；不默认执行全局安装，不自动提权。
 - 不得自动注入或修改 `PATH`，不要假设固定解释器路径；可用明确的可执行文件路径调用程序，例如工作区虚拟环境中的解释器。

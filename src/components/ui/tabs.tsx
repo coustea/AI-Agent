@@ -11,8 +11,9 @@ export function TabsList({
 }: React.ComponentProps<typeof TabsPrimitive.List>) {
   return (
     <TabsPrimitive.List
+      data-slot="tabs-list"
       className={cn(
-        "inline-flex h-9 items-center rounded-lg border border-border bg-muted p-0.5 text-muted-foreground",
+        "inline-flex h-9 items-center rounded-xl bg-secondary/85 p-[3px] text-muted-foreground",
         className,
       )}
       {...props}
@@ -26,8 +27,9 @@ export function TabsTrigger({
 }: React.ComponentProps<typeof TabsPrimitive.Trigger>) {
   return (
     <TabsPrimitive.Trigger
+      data-slot="tabs-trigger"
       className={cn(
-        "inline-flex h-full cursor-pointer items-center justify-center whitespace-nowrap rounded-md border border-transparent px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 data-[state=active]:border-border data-[state=active]:bg-card data-[state=active]:text-foreground data-[state=active]:shadow-xs dark:data-[state=active]:bg-elevated",
+        "inline-flex h-full cursor-pointer items-center justify-center whitespace-nowrap rounded-lg px-3 text-xs font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:pointer-events-none disabled:opacity-45 data-[state=active]:bg-card data-[state=active]:text-foreground data-[state=active]:shadow-control",
         className,
       )}
       {...props}
@@ -41,6 +43,7 @@ export function TabsContent({
 }: React.ComponentProps<typeof TabsPrimitive.Content>) {
   return (
     <TabsPrimitive.Content
+      data-slot="tabs-content"
       className={cn(
         "rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30",
         className,

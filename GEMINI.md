@@ -6,7 +6,7 @@ An AI-powered learning platform leveraging DeepAgents / LangGraph multi-agent or
 
 ### Core Architecture
 - **Multi-Agent Design**: Orchestrates `TutorAgent` with `Worker` and `Explorer` subagents via **DeepAgents / LangGraph** (`server/app/agent/`), supporting Skills, MCP tools, web search, workspace file/shell execution, and vision review.
-- **Context & Multimodal Memory**: Persists ordered multimodal message blocks (`messages`), attachment send positions (`message_attachments`), structured attachment analyses (`attachment_analyses` / `attachment_analysis_items`), rolling context summaries, and per-user `/memory/AGENTS.md` long-term memory synced with `learner_profiles`.
+- **Context & Multimodal Memory**: Persists chat history as `messages` (`user/assistant/tool`) plus attachment metadata and ordered send positions (`message_attachments`); context compaction runs in memory per request without database snapshots, and `/memory/AGENTS.md` is rendered read-only from the structured `learner_profiles` record.
 
 ### Tech Stack
 - **Frontend**: React 19, TypeScript, Vite 7, Tailwind CSS, Vitest.
@@ -39,8 +39,8 @@ An AI-powered learning platform leveraging DeepAgents / LangGraph multi-agent or
 ## Development Conventions
 
 ### Backend (`server/app/` layered structure)
-- **Layered Modules**: `api/routes/` → `services/` → `repositories/chat.py` / `models.py`; shared infrastructure in `core/`; HTTP DTOs in `schemas/`; disk files and workspace utilities in `storage/`.
-- **Independent Agent Engine**: `server/app/agent/` (`runtime/`, `harness/`, `roles/`, `tools/`, `prompts/`) does not import `api`, `schemas`, `services`, `repositories`, `models`, or `core/database`.
+- **Layered Modules**: `api/routes/` → `services/` → `repositories/chat.py` / `models.py`; shared infrastructure in `core/`; HTTP DTOs in `schemas/`; disk files and workspace utilities in `storage/`; RAG domain in `rag/`.
+- **Independent Agent Engine**: `server/app/agent/` (`execution/`, `model/`, `mcp/`, `sandbox.py`, `roles/`, `tools/`, `prompts/`) does not import `api`, `schemas`, `services`, `repositories`, `models`, or `core/database`.
 - **Unified Response**: Use `app.api.response.ok` / `fail` for all JSON responses: `{code, message, data}`.
 - **Database**:
   - Single source of truth: `server/app/models.py` (auto-created by `init_db()` via `SQLModel.metadata.create_all`).
@@ -58,7 +58,7 @@ An AI-powered learning platform leveraging DeepAgents / LangGraph multi-agent or
 - `server/app/api/router.py` & `server/app/api/deps.py`: Route aggregation, health probes, and shared dependencies.
 - `server/config.yaml`: Centralized configuration.
 - `server/app/models.py`: Authoritative database schema definitions.
-- `server/app/services/runs.py`: Explicit run lifecycle (`start_run()` / `execute_run()`).
+- `server/app/services/runs.py`: Explicit run lifecycle (`RunService.start_run()` / `_execute()` / `_finalize()`).
 - `server/app/agent/roles/tutor.py`: Core Tutor agent assembly and streaming entrypoint.
 
 ### Frontend Entry Points

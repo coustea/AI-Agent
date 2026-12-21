@@ -1,8 +1,10 @@
 import { memo, useMemo, useState, type FormEvent } from "react";
+import { isAfter, isToday, isValid, isYesterday, parseISO, startOfToday, subDays } from "date-fns";
 import {
   BookOpen,
   Brain,
   Check,
+  ChevronsUpDown,
   Loader2,
   LogOut,
   Monitor,
@@ -10,8 +12,8 @@ import {
   MoreHorizontal,
   PanelLeftClose,
   Pencil,
+  Plus,
   Search,
-  SquarePen,
   Sun,
   Trash2,
   X,
@@ -28,6 +30,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -48,8 +51,10 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
-import type { ThemePreference } from "@/hooks/useTheme";
+import { useTheme, type ThemePreference } from "@/hooks/useTheme";
 import { cn } from "@/lib/utils";
 import type { Conversation, User } from "@/types/api";
 
@@ -58,12 +63,10 @@ interface ConversationSidebarProps {
   conversations: Conversation[];
   loading: boolean;
   activeId: string | null;
-  theme: ThemePreference;
   onSelect: (id: string) => void;
   onCreate: () => void;
   onRename: (id: string, title: string) => Promise<boolean>;
   onDelete: (id: string) => Promise<void>;
-  onThemeChange: (next: ThemePreference) => void;
   onOpenProfile: () => void;
   onOpenKnowledge: () => void;
   onLogout: () => void;
@@ -77,24 +80,19 @@ interface ConversationGroup {
 }
 
 function groupConversations(items: Conversation[]): ConversationGroup[] {
-  const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const oneDay = 24 * 60 * 60 * 1000;
-  const startOfYesterday = startOfToday - oneDay;
-  const startOfWeek = startOfToday - 6 * oneDay;
-
+  const weekBoundary = subDays(startOfToday(), 6);
   const today: Conversation[] = [];
   const yesterday: Conversation[] = [];
   const week: Conversation[] = [];
   const earlier: Conversation[] = [];
 
   for (const item of items) {
-    const t = new Date(item.updated_at).getTime();
-    if (Number.isNaN(t) || t >= startOfToday) {
+    const parsed = parseISO(item.updated_at);
+    if (!isValid(parsed) || isToday(parsed)) {
       today.push(item);
-    } else if (t >= startOfYesterday) {
+    } else if (isYesterday(parsed)) {
       yesterday.push(item);
-    } else if (t >= startOfWeek) {
+    } else if (isAfter(parsed, weekBoundary)) {
       week.push(item);
     } else {
       earlier.push(item);
@@ -114,18 +112,17 @@ export const ConversationSidebar = memo(function ConversationSidebar({
   conversations,
   loading,
   activeId,
-  theme,
   onSelect,
   onCreate,
   onRename,
   onDelete,
-  onThemeChange,
   onOpenProfile,
   onOpenKnowledge,
   onLogout,
   onCollapseDesktop,
   onCloseMobile,
 }: ConversationSidebarProps) {
+  const { theme, setTheme } = useTheme();
   const [query, setQuery] = useState("");
   const [renaming, setRenaming] = useState<Conversation | null>(null);
   const [renameValue, setRenameValue] = useState("");
@@ -136,7 +133,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return conversations;
-    return conversations.filter((c) => (c.title || "新会话").toLowerCase().includes(q));
+    return conversations.filter((c) => (c.title || "新对话").toLowerCase().includes(q));
   }, [conversations, query]);
 
   const groups = useMemo(() => groupConversations(filtered), [filtered]);
@@ -173,11 +170,14 @@ export const ConversationSidebar = memo(function ConversationSidebar({
 
   return (
     <aside className="flex h-full w-full flex-col bg-sidebar text-foreground">
-      {/* 顶部品牌与侧栏折叠按钮 */}
-      <div className="flex h-12 shrink-0 items-center justify-between px-3">
+      {/* 顶部品牌与侧栏折叠 */}
+      <div className="flex h-13 shrink-0 items-center justify-between px-3">
         <div className="flex items-center gap-2 pl-1">
-          <BrandMark className="size-4.5 shrink-0 text-accent" />
-          <span translate="no" className="text-[15px] font-semibold tracking-[-0.02em]">
+          <BrandMark className="size-4.5 shrink-0 text-primary" />
+          <span
+            translate="no"
+            className="font-serif text-[17px] font-medium tracking-[-0.02em] text-foreground"
+          >
             Mentorly
           </span>
         </div>
@@ -186,10 +186,10 @@ export const ConversationSidebar = memo(function ConversationSidebar({
           <Button
             type="button"
             variant="ghost"
-            size="icon"
+            size="icon-xs"
             onClick={onCollapseDesktop}
             aria-label="收起侧边栏"
-            className="hidden size-7 text-muted-foreground hover:text-foreground lg:inline-flex"
+            className="hidden text-muted-foreground hover:text-foreground lg:inline-flex"
           >
             <PanelLeftClose className="size-4" aria-hidden="true" />
           </Button>
@@ -199,53 +199,57 @@ export const ConversationSidebar = memo(function ConversationSidebar({
           <Button
             type="button"
             variant="ghost"
-            size="icon"
+            size="icon-xs"
             onClick={onCloseMobile}
             aria-label="关闭侧边栏"
-            className="size-7 text-muted-foreground hover:text-foreground"
+            className="text-muted-foreground hover:text-foreground"
           >
             <X className="size-4" aria-hidden="true" />
           </Button>
         )}
       </div>
 
-      {/* 新建会话 + 核心功能导航 + 搜索会话 */}
-      <div className="shrink-0 space-y-2 px-3 pt-0.5 pb-2.5">
-        <button
+      {/* Claude 风格主导航：新建对话 + 个人知识库 + 学习画像 */}
+      <div className="shrink-0 space-y-1 px-2.5 pb-2.5">
+        <Button
           type="button"
+          variant="ghost"
           onClick={onCreate}
-          className="interactive-press flex h-9 w-full items-center gap-2 rounded-xl border border-border/80 bg-card/80 px-2.5 text-[13px] font-medium text-foreground shadow-2xs transition-colors hover:border-accent/35 hover:bg-card"
+          className="h-9 w-full justify-start gap-2.5 rounded-xl px-2.5 text-[13.5px] font-medium text-foreground hover:bg-muted"
         >
-          <SquarePen className="size-4 shrink-0 text-accent" aria-hidden="true" />
+          <span className="flex size-5 items-center justify-center rounded-full bg-primary text-primary-foreground">
+            <Plus className="size-3.5 stroke-[2.4]" aria-hidden="true" />
+          </span>
           <span>新建对话</span>
-        </button>
+        </Button>
 
-        <div className="grid grid-cols-2 gap-1.5">
-          <button
-            type="button"
-            onClick={onOpenKnowledge}
-            className="flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-          >
-            <BookOpen className="size-3.5 shrink-0 text-accent" aria-hidden="true" />
-            <span className="truncate">个人知识库</span>
-          </button>
-          <button
-            type="button"
-            onClick={onOpenProfile}
-            className="flex h-8 items-center justify-center gap-1.5 rounded-lg px-2 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-          >
-            <Brain className="size-3.5 shrink-0 text-accent" aria-hidden="true" />
-            <span className="truncate">学习画像</span>
-          </button>
-        </div>
+        <Button
+          type="button"
+          variant="ghost"
+          onClick={onOpenKnowledge}
+          className="h-8.5 w-full justify-start gap-2.5 rounded-lg px-2.5 text-[13px] font-normal text-muted-foreground hover:bg-muted hover:text-foreground"
+        >
+          <BookOpen className="size-4 shrink-0" aria-hidden="true" />
+          <span className="truncate">个人知识库</span>
+        </Button>
+
+        <Button
+          type="button"
+          variant="ghost"
+          onClick={onOpenProfile}
+          className="h-8.5 w-full justify-start gap-2.5 rounded-lg px-2.5 text-[13px] font-normal text-muted-foreground hover:bg-muted hover:text-foreground"
+        >
+          <Brain className="size-4 shrink-0" aria-hidden="true" />
+          <span className="truncate">学习画像</span>
+        </Button>
 
         {conversations.length > 0 && (
-          <div className="relative">
+          <div className="relative pt-1.5">
             <Search
-              className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+              className="pointer-events-none absolute top-[calc(50%+3px)] left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
               aria-hidden="true"
             />
-            <input
+            <Input
               type="search"
               name="conversation-search"
               autoComplete="off"
@@ -253,14 +257,14 @@ export const ConversationSidebar = memo(function ConversationSidebar({
               onChange={(e) => setQuery(e.target.value)}
               placeholder="搜索历史对话…"
               aria-label="搜索历史对话"
-              className="h-8 w-full rounded-lg border border-transparent bg-muted/70 pr-7 pl-8 text-xs text-foreground placeholder:text-muted-foreground transition-colors focus-visible:border-foreground/30 focus-visible:bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/25"
+              className="h-8 rounded-lg border-transparent bg-muted/75 pr-7 pl-8 text-xs shadow-none focus-visible:border-border focus-visible:bg-card"
             />
             {query && (
               <button
                 type="button"
                 aria-label="清空搜索"
                 onClick={() => setQuery("")}
-                className="absolute top-1/2 right-2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                className="absolute top-[calc(50%+3px)] right-2 -translate-y-1/2 cursor-pointer text-muted-foreground hover:text-foreground"
               >
                 <X className="size-3" aria-hidden="true" />
               </button>
@@ -270,7 +274,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
       </div>
 
       {/* 按时间分组的会话列表 */}
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain thin-scrollbar">
+      <ScrollArea className="min-h-0 flex-1">
         <nav aria-label="会话历史" className="px-2 pb-4">
           {loading ? (
             <div className="space-y-1.5 px-1 pt-2">
@@ -303,26 +307,21 @@ export const ConversationSidebar = memo(function ConversationSidebar({
                             aria-current={isActive ? "true" : undefined}
                             onClick={() => onSelect(conv.id)}
                             className={cn(
-                              "flex min-w-0 flex-1 items-center rounded-lg px-2.5 py-2 pr-8 text-left text-[13px] transition-colors",
+                              "flex min-w-0 flex-1 cursor-pointer items-center rounded-lg px-2.5 py-2 pr-8 text-left text-[13px] transition-colors",
                               isActive
                                 ? "bg-muted font-medium text-foreground"
-                                : "text-muted-foreground hover:bg-muted/70 hover:text-foreground",
+                                : "text-muted-foreground hover:bg-muted/65 hover:text-foreground",
                             )}
                           >
                             <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                              {conv.active_run ? (
+                              {conv.active_run && (
                                 <Loader2
-                                  className="size-3.5 shrink-0 animate-spin text-accent"
+                                  className="size-3.5 shrink-0 animate-spin text-primary"
                                   aria-label="正在生成"
                                 />
-                              ) : isActive ? (
-                                <span
-                                  aria-hidden="true"
-                                  className="size-1.5 shrink-0 rounded-full bg-accent"
-                                />
-                              ) : null}
+                              )}
                               <span className="min-w-0 flex-1 truncate">
-                                {conv.title || "新会话"}
+                                {conv.title || "新对话"}
                               </span>
                             </span>
                           </button>
@@ -331,9 +330,9 @@ export const ConversationSidebar = memo(function ConversationSidebar({
                             <DropdownMenuTrigger asChild>
                               <button
                                 type="button"
-                                aria-label={`会话 ${conv.title || "新会话"} 的更多操作`}
+                                aria-label={`会话 ${conv.title || "新对话"} 的更多操作`}
                                 className={cn(
-                                  "hover-reveal absolute right-1.5 flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-background hover:text-foreground focus-visible:opacity-100",
+                                  "hover-reveal absolute right-1.5 flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-card hover:text-foreground focus-visible:opacity-100",
                                   isActive && "opacity-75",
                                 )}
                               >
@@ -363,34 +362,41 @@ export const ConversationSidebar = memo(function ConversationSidebar({
             </div>
           )}
         </nav>
-      </div>
+      </ScrollArea>
 
-      {/* 底部用户与主题菜单 */}
-      <div className="shrink-0 border-t border-border/70 p-2.5">
+      <Separator className="opacity-70" />
+
+      {/* 底部用户与外观菜单 */}
+      <div className="shrink-0 p-2.5">
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <button
+            <Button
               type="button"
-              className="flex w-full items-center gap-2.5 rounded-xl px-2 py-1.5 text-left transition-colors hover:bg-muted"
+              variant="ghost"
+              className="h-auto w-full justify-start gap-2.5 rounded-xl px-2 py-1.5 text-left hover:bg-muted"
             >
-              <div className="flex size-7 shrink-0 items-center justify-center rounded-full bg-foreground text-xs font-medium text-background">
-                {initial}
-              </div>
+              <Avatar className="size-7">
+                <AvatarFallback className="bg-foreground text-xs font-medium text-background">
+                  {initial}
+                </AvatarFallback>
+              </Avatar>
               <div className="min-w-0 flex-1">
                 <div className="truncate text-xs font-medium text-foreground">
                   {user.username || "学习者"}
                 </div>
-                <div className="truncate text-[11px] text-muted-foreground">{user.email}</div>
+                <div className="truncate text-[11px] font-normal text-muted-foreground">
+                  {user.email}
+                </div>
               </div>
-              <MoreHorizontal className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-            </button>
+              <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+            </Button>
           </DropdownMenuTrigger>
 
           <DropdownMenuContent side="top" align="start" className="w-56">
             <DropdownMenuLabel>外观主题</DropdownMenuLabel>
             <DropdownMenuRadioGroup
               value={theme}
-              onValueChange={(v) => onThemeChange(v as ThemePreference)}
+              onValueChange={(v) => setTheme(v as ThemePreference)}
             >
               {(
                 [
@@ -404,7 +410,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
                   <DropdownMenuRadioItem key={opt.value} value={opt.value}>
                     <Icon className="mr-2 size-3.5" aria-hidden="true" />
                     <span className="flex-1">{opt.label}</span>
-                    {theme === opt.value && <Check className="size-3.5" aria-hidden="true" />}
+                    {theme === opt.value && <Check className="size-3.5 text-primary" aria-hidden="true" />}
                   </DropdownMenuRadioItem>
                 );
               })}
@@ -439,7 +445,6 @@ export const ConversationSidebar = memo(function ConversationSidebar({
                 value={renameValue}
                 onChange={(e) => setRenameValue(e.target.value)}
                 placeholder="输入新的对话标题…"
-                className="border-input"
               />
             </div>
             <DialogFooter>
@@ -459,7 +464,7 @@ export const ConversationSidebar = memo(function ConversationSidebar({
           <AlertDialogHeader>
             <AlertDialogTitle>确认删除该对话？</AlertDialogTitle>
             <AlertDialogDescription>
-              将永久移除「{deleting?.title || "新会话"}」的对话记录。正在生成中的对话无法直接删除。
+              将永久移除「{deleting?.title || "新对话"}」的对话记录。正在生成中的对话无法直接删除。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

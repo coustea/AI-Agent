@@ -1,34 +1,40 @@
+// DiagramBlock.tsx 渲染对话中的 HTML / SVG / Mermaid 可视化图解块，统一通过 workspaceStore 调度居中展开与画布模式。
 import { lazy, Suspense, useEffect, useId, useMemo, useState } from "react";
-import { Download, RotateCcw, X } from "lucide-react";
+import {
+  ExternalLink,
+  Moon,
+  RotateCcw,
+  RotateCw,
+  Sparkles,
+  Sun,
+} from "lucide-react";
 import type { CustomRendererProps } from "streamdown";
 
 import type { DiagramLightboxProps } from "@/components/chat/DiagramLightbox";
 import { HtmlSandboxFrame } from "@/components/chat/HtmlSandboxFrame";
 import {
-  HighlightedCodeView,
   VisualBlockFrame,
   type VisualBlockMode,
 } from "@/components/chat/VisualBlockFrame";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { useDocumentDarkMode } from "@/hooks/useTheme";
+import { useTheme } from "@/hooks/useTheme";
 import { downloadBlobContent, triggerFileDownload } from "@/lib/files";
-import { buildDownloadableHtmlDocument, isVisualHtml } from "@/lib/htmlDiagram";
+import {
+  downloadHtmlDiagram,
+  extractHtmlDiagramTitle,
+  isVisualHtml,
+  nextCanvasTheme,
+  openHtmlInNewTab,
+  type HtmlCanvasTheme,
+} from "@/lib/htmlDiagram";
+import { useWorkspaceStore } from "@/stores/workspaceStore";
 
 const LazyDiagramLightbox = lazy(() => import("@/components/chat/DiagramLightbox"));
 
 type MermaidPlugin = ReturnType<typeof import("@streamdown/mermaid").createMermaidPlugin>;
 let mermaidPluginPromise: Promise<MermaidPlugin> | null = null;
 
-/** 仅在消息真正出现 Mermaid 图块时才动态加载 Mermaid 渲染引擎，显著缩减首屏包体积。 */
 function loadMermaidPlugin(): Promise<MermaidPlugin> {
   if (!mermaidPluginPromise) {
     mermaidPluginPromise = import("@streamdown/mermaid").then((mod) => mod.createMermaidPlugin());
@@ -52,40 +58,40 @@ function buildMermaidConfig(isDark: boolean) {
     themeVariables: isDark
       ? {
           darkMode: true,
-          background: "#222220",
-          primaryColor: "#2B2B28",
-          primaryTextColor: "#ECECE8",
-          primaryBorderColor: "#E07D5C",
-          secondaryColor: "#30201A",
-          secondaryTextColor: "#ECECE8",
+          background: "#30302E",
+          primaryColor: "#3A3936",
+          primaryTextColor: "#FAF9F5",
+          primaryBorderColor: "#D97757",
+          secondaryColor: "#3A2922",
+          secondaryTextColor: "#FAF9F5",
           secondaryBorderColor: "#B86043",
           tertiaryColor: "#262624",
-          tertiaryTextColor: "#ECECE8",
-          tertiaryBorderColor: "#42413C",
-          lineColor: "#9D9B93",
-          textColor: "#ECECE8",
-          nodeBorder: "#E07D5C",
-          clusterBkg: "#1A1A18",
-          clusterBorder: "#3A3934",
-          edgeLabelBackground: "#222220",
+          tertiaryTextColor: "#FAF9F5",
+          tertiaryBorderColor: "#4D4C47",
+          lineColor: "#A6A49B",
+          textColor: "#FAF9F5",
+          nodeBorder: "#D97757",
+          clusterBkg: "#1F1E1D",
+          clusterBorder: "#3E3D39",
+          edgeLabelBackground: "#30302E",
         }
       : {
           darkMode: false,
           background: "#FFFFFF",
-          primaryColor: "#F6F5F1",
-          primaryTextColor: "#1A1917",
-          primaryBorderColor: "#B54B2A",
-          secondaryColor: "#FBF0EC",
-          secondaryTextColor: "#1A1917",
-          secondaryBorderColor: "#D4846A",
-          tertiaryColor: "#FAF9F6",
-          tertiaryTextColor: "#1A1917",
-          tertiaryBorderColor: "#D4D1C8",
-          lineColor: "#66635C",
-          textColor: "#1A1917",
-          nodeBorder: "#B54B2A",
-          clusterBkg: "#F3F2EE",
-          clusterBorder: "#D4D1C8",
+          primaryColor: "#F5F4EE",
+          primaryTextColor: "#141413",
+          primaryBorderColor: "#C15F3C",
+          secondaryColor: "#F9EFEA",
+          secondaryTextColor: "#141413",
+          secondaryBorderColor: "#E2A993",
+          tertiaryColor: "#FAF9F5",
+          tertiaryTextColor: "#141413",
+          tertiaryBorderColor: "#D5D2C6",
+          lineColor: "#5E5D59",
+          textColor: "#141413",
+          nodeBorder: "#C15F3C",
+          clusterBkg: "#F5F4EE",
+          clusterBorder: "#D5D2C6",
           edgeLabelBackground: "#FFFFFF",
         },
   };
@@ -118,126 +124,155 @@ function serializeSvgMarkup(rawSvg: string): string {
   return el ? new XMLSerializer().serializeToString(el) : rawSvg;
 }
 
-/**
- * 标准 ` ```html ` 代码块渲染器：
- * - 含样式/完整文档/矢量/画布标签的 HTML 默认进入「预览」态，安全沙箱内联渲染；
- * - 纯标签教学小片段默认进入「代码」态（Shiki 语法高亮），右上角仍支持一键切换「预览」。
- */
+/** Gemini 风格流式构建态占位卡：展示实时代码行数与末尾代码脉动，完成后平滑切入交互画布。 */
+function HtmlStreamingPlaceholder({
+  code,
+  title,
+}: {
+  code: string;
+  title: string | null;
+}) {
+  const lines = code.split("\n");
+  const tailLines = lines.slice(-3).join("\n").trim();
+
+  return (
+    <div className="space-y-3 p-5">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="flex size-7 shrink-0 items-center justify-center rounded-xl bg-accent-soft text-accent">
+            <Sparkles className="size-3.5 animate-pulse" aria-hidden="true" />
+          </span>
+          <div className="min-w-0">
+            <p className="truncate font-serif text-[13.5px] font-medium text-foreground">
+              {title ?? "正在编排交互式图解…"}
+            </p>
+            <p className="text-[11.5px] text-muted-foreground">
+              完成后将自动渲染交互沙箱与暗亮主题适配
+            </p>
+          </div>
+        </div>
+        <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
+          {lines.length} 行
+        </span>
+      </div>
+
+      <div className="grid gap-2 sm:grid-cols-3">
+        <Skeleton className="h-14 rounded-xl bg-secondary/75" />
+        <Skeleton className="h-14 rounded-xl bg-secondary/60" />
+        <Skeleton className="h-14 rounded-xl bg-secondary/45" />
+      </div>
+
+      {tailLines && (
+        <pre className="m-0 overflow-hidden rounded-xl border border-border/60 bg-sidebar/70 px-3 py-2 font-mono text-[11px] leading-relaxed text-muted-foreground/80 [mask-image:linear-gradient(to_bottom,black_55%,transparent)]">
+          <code>{tailLines}</code>
+        </pre>
+      )}
+    </div>
+  );
+}
+
+/** 渲染内联 HTML 交互图解块：默认居中展开，开启画布模式时走工作台右侧分屏画布。 */
 export function HtmlDiagramBlock({ code, isIncomplete }: CustomRendererProps) {
-  const isDark = useDocumentDarkMode();
+  const { isDark } = useTheme();
+  const canvasEnabled = useWorkspaceStore((s) => s.canvasEnabled);
+  const openHtmlArtifact = useWorkspaceStore((s) => s.openHtmlArtifact);
   const visual = useMemo(() => isVisualHtml(code), [code]);
+  const extractedTitle = useMemo(() => (visual ? extractHtmlDiagramTitle(code) : null), [code, visual]);
   const [userMode, setUserMode] = useState<VisualBlockMode | null>(null);
-  const [fullscreenOpen, setFullscreenOpen] = useState(false);
-  const [fullscreenMode, setFullscreenMode] = useState<VisualBlockMode>("preview");
+  const [canvasTheme, setCanvasTheme] = useState<HtmlCanvasTheme>("auto");
+  const [reloadKey, setReloadKey] = useState(0);
 
   const mode: VisualBlockMode = userMode ?? (visual ? "preview" : "code");
   const trimmed = code.trim();
   const canRenderPreview = !isIncomplete && trimmed.length > 0;
+  const effectiveDark = canvasTheme === "auto" ? isDark : canvasTheme === "dark";
+  const resolvedTitle = extractedTitle ?? "HTML 交互图解";
 
-  const handleDownloadHtml = () => {
-    if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
-    downloadBlobContent(buildDownloadableHtmlDocument(code, isDark), "diagram.html", "text/html;charset=utf-8");
-  };
+  const handleDownloadHtml = () => downloadHtmlDiagram(code, extractedTitle, effectiveDark);
+  const handleExpand = () =>
+    openHtmlArtifact({ title: resolvedTitle, code, initialTheme: canvasTheme });
+
+  const themeToggleLabel = effectiveDark ? "切换为浅色预览画布" : "切换为深色预览画布";
 
   return (
-    <>
-      <VisualBlockFrame
-        label={visual ? "HTML 图解" : "HTML"}
-        ariaLabel="HTML 图解"
-        code={code}
-        highlightLanguage="html"
-        mode={mode}
-        onModeChange={setUserMode}
-        isIncomplete={isIncomplete}
-        statusText={isIncomplete && visual ? "正在构建交互式图解…" : undefined}
-        copyLabel="复制 HTML 源码"
-        onDownload={handleDownloadHtml}
-        downloadLabel="下载 HTML 文件"
-        downloadTitle="下载 .html"
-        downloadDisabled={!canRenderPreview}
-        onFullscreen={() => {
-          setFullscreenMode("preview");
-          setFullscreenOpen(true);
-        }}
-        fullscreenDisabled={!canRenderPreview}
-      >
-        {isIncomplete ? (
-          <div className="p-4">
-            <Skeleton className="h-48 w-full rounded-lg" />
-          </div>
-        ) : (
-          <HtmlSandboxFrame
-            code={code}
-            title="HTML 图解预览"
-            strictCsp
-            autoHeight
-            onSwitchToCode={() => setUserMode("code")}
-          />
-        )}
-      </VisualBlockFrame>
-
-      {fullscreenOpen && canRenderPreview && (
-        <Dialog open={fullscreenOpen} onOpenChange={setFullscreenOpen}>
-          <DialogContent
-            showCloseButton={false}
-            className="flex h-[88dvh] w-full max-w-[min(94vw,1180px)] flex-col gap-0 overflow-hidden p-0"
-          >
-            <DialogHeader className="flex shrink-0 flex-row items-center justify-between gap-3 border-b border-border/70 px-4 py-3">
-              <DialogTitle className="truncate text-sm font-semibold">HTML 交互图解</DialogTitle>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <Tabs
-                  value={fullscreenMode}
-                  onValueChange={(v) => setFullscreenMode(v as VisualBlockMode)}
-                >
-                  <TabsList className="h-8">
-                    <TabsTrigger value="preview" className="h-6 px-2.5 text-xs">
-                      预览
-                    </TabsTrigger>
-                    <TabsTrigger value="code" className="h-6 px-2.5 text-xs">
-                      代码
-                    </TabsTrigger>
-                  </TabsList>
-                </Tabs>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={handleDownloadHtml}
-                  className="h-8 gap-1.5 text-xs"
-                >
-                  <Download className="size-3.5" aria-hidden="true" />
-                  <span className="hidden sm:inline">下载 .html</span>
-                </Button>
-                <DialogClose
-                  aria-label="关闭全屏预览"
-                  className="flex size-8 items-center justify-center rounded-lg border border-transparent text-muted-foreground transition-colors hover:border-border hover:bg-muted hover:text-foreground"
-                >
-                  <X className="size-4" aria-hidden="true" />
-                </DialogClose>
-              </div>
-            </DialogHeader>
-
-            <div className="min-h-0 flex-1 overflow-hidden bg-background">
-              {fullscreenMode === "code" ? (
-                <HighlightedCodeView
-                  code={code}
-                  language="html"
-                  className="h-full max-h-none p-5"
-                />
+    <VisualBlockFrame
+      label={visual ? "HTML 图解" : "HTML"}
+      title={extractedTitle}
+      ariaLabel="HTML 图解"
+      code={code}
+      highlightLanguage="html"
+      mode={mode}
+      onModeChange={setUserMode}
+      isIncomplete={isIncomplete}
+      statusText={isIncomplete && visual ? "正在构建交互式图解…" : undefined}
+      copyLabel="复制 HTML 源码"
+      onDownload={handleDownloadHtml}
+      downloadLabel="下载 HTML 文件"
+      downloadTitle="下载 .html"
+      downloadDisabled={!canRenderPreview}
+      onExpand={handleExpand}
+      expandVariant={canvasEnabled ? "canvas" : "centered"}
+      expandDisabled={!canRenderPreview}
+      extraActions={
+        mode === "preview" && canRenderPreview ? (
+          <>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              onClick={() => setCanvasTheme((prev) => nextCanvasTheme(prev, isDark))}
+              aria-label={themeToggleLabel}
+              title={themeToggleLabel}
+              className="text-muted-foreground hover:text-foreground"
+            >
+              {effectiveDark ? (
+                <Sun className="size-3.5" aria-hidden="true" />
               ) : (
-                <HtmlSandboxFrame
-                  code={code}
-                  title="HTML 交互图解全屏预览"
-                  strictCsp
-                  autoHeight={false}
-                  onSwitchToCode={() => setFullscreenMode("code")}
-                />
+                <Moon className="size-3.5" aria-hidden="true" />
               )}
-            </div>
-          </DialogContent>
-        </Dialog>
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              onClick={() => setReloadKey((n) => n + 1)}
+              aria-label="重置 HTML 沙箱"
+              title="重新运行"
+              className="text-muted-foreground hover:text-foreground"
+            >
+              <RotateCw className="size-3.5" aria-hidden="true" />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              onClick={() => openHtmlInNewTab(code, effectiveDark)}
+              aria-label="在新标签页中打开 HTML"
+              title="新标签页打开"
+              className="hidden text-muted-foreground hover:text-foreground sm:inline-flex"
+            >
+              <ExternalLink className="size-3.5" aria-hidden="true" />
+            </Button>
+          </>
+        ) : null
+      }
+    >
+      {isIncomplete ? (
+        <HtmlStreamingPlaceholder code={code} title={extractedTitle} />
+      ) : (
+        <HtmlSandboxFrame
+          code={code}
+          title={resolvedTitle}
+          strictCsp
+          autoHeight
+          canvasTheme={canvasTheme}
+          reloadKey={reloadKey}
+          onSwitchToCode={() => setUserMode("code")}
+          onReload={() => setReloadKey((n) => n + 1)}
+          onExpand={handleExpand}
+        />
       )}
-    </>
+    </VisualBlockFrame>
   );
 }
 
@@ -285,9 +320,9 @@ export function SvgDiagramBlock({ code, isIncomplete }: CustomRendererProps) {
         downloadLabel="下载 SVG 文件"
         downloadTitle="下载 .svg"
         downloadDisabled={!blobUrl}
-        onFullscreen={() => setLightboxOpen(true)}
-        fullscreenDisabled={!blobUrl}
-        bodyClassName="bg-transparent p-4 dark:bg-[#FAF8F4]/95"
+        onExpand={() => setLightboxOpen(true)}
+        expandDisabled={!blobUrl}
+        bodyClassName="bg-transparent p-4 dark:bg-white/95"
       >
         {!isIncomplete && blobUrl ? (
           <button
@@ -329,7 +364,7 @@ export function MermaidDiagramBlock({
   isIncomplete,
   embedded = false,
 }: CustomRendererProps & { embedded?: boolean }) {
-  const isDark = useDocumentDarkMode();
+  const { isDark } = useTheme();
   const rawId = useId();
   const safeUid = rawId.replace(/[^a-zA-Z0-9_-]/g, "");
 
@@ -343,7 +378,6 @@ export function MermaidDiagramBlock({
   const trimmed = code.trim();
   const mermaidConfig = useMemo(() => buildMermaidConfig(isDark), [isDark]);
 
-  // 流式未闭合时不触发 mermaid.render()，避免反复往 body 挂载离屏节点造成视口闪烁。
   useEffect(() => {
     if (isIncomplete || !trimmed) return;
 
@@ -399,22 +433,14 @@ export function MermaidDiagramBlock({
         <span className="font-medium">Mermaid 图表渲染失败：{renderError}</span>
         <div className="flex shrink-0 items-center gap-1.5">
           {!embedded && (
-            <button
-              type="button"
-              onClick={() => setMode("code")}
-              className="inline-flex h-6 items-center rounded-md border border-destructive/35 bg-background px-2 text-[11px] text-foreground hover:bg-muted"
-            >
+            <Button type="button" variant="outline" size="xs" onClick={() => setMode("code")} className="h-6">
               查看代码
-            </button>
+            </Button>
           )}
-          <button
-            type="button"
-            onClick={() => setRetryToken((n) => n + 1)}
-            className="inline-flex h-6 items-center gap-1 rounded-md border border-destructive/35 bg-background px-2 text-[11px] text-foreground hover:bg-muted"
-          >
+          <Button type="button" variant="outline" size="xs" onClick={() => setRetryToken((n) => n + 1)} className="h-6">
             <RotateCcw className="size-3" aria-hidden="true" />
             <span>重试</span>
-          </button>
+          </Button>
         </div>
       </div>
     </div>
@@ -476,18 +502,20 @@ export function MermaidDiagramBlock({
         downloadTitle="下载 .svg"
         downloadDisabled={!blobUrl}
         extraActions={
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="xs"
             onClick={handleDownloadMmd}
             aria-label="下载 .mmd 源码"
             title="下载 .mmd"
-            className="inline-flex h-7 items-center rounded-md px-1.5 font-mono text-[10.5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            className="px-1.5 font-mono text-[10.5px] text-muted-foreground hover:text-foreground"
           >
             .mmd
-          </button>
+          </Button>
         }
-        onFullscreen={() => setLightboxOpen(true)}
-        fullscreenDisabled={!blobUrl}
+        onExpand={() => setLightboxOpen(true)}
+        expandDisabled={!blobUrl}
         bodyClassName="p-4"
       >
         {previewBody}
