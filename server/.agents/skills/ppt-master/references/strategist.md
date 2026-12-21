@@ -180,7 +180,7 @@ Write §VII as `Page | Family | Template | Usage` for each `chart|table` referen
 
 ### h. Image Source Recommendation
 
-Source ids (`none` / `provided` / `ai` / `web` / `placeholder`), the credentials Hard rule, and visual grounding before `none` are [`plan-core.md`](./plan-core.md) §5.1; Generate Step 5 is the first capability check.
+Source ids (`none` / `provided` / `ai` / `web_fetch.py` / `placeholder`), the credentials Hard rule, and visual grounding before `none` are [`plan-core.md`](./plan-core.md) §5.1; Generate Step 5 is the first capability check.
 
 If `images/` is non-empty, run `python3 scripts/analyze_images.py <project_path>/images` and read `analysis/image_analysis.csv` before recommending (rerun after changes).
 

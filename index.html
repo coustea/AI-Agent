@@ -4,12 +4,12 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#FAF9F6" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#1A1A18" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#FAF9F5" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#262624" media="(prefers-color-scheme: dark)" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <script>
       try {
-        var s = localStorage.getItem("color-scheme");
+        var s = (localStorage.getItem("mentorly_theme") || "").replace(/"/g, "");
         var isDark =
           s === "dark" ||
           (s !== "light" && window.matchMedia("(prefers-color-scheme: dark)").matches);

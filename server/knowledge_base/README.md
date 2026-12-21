@@ -1,54 +1,38 @@
 # Mentorly 计算机专业本地知识库
 
-本目录存放面向计算机专业学生的本地结构化知识库语料及同步工具，供下一阶段 RAG 模块进行分块、混合索引（向量 + 词法）与 Agent 知识检索。
+本目录存放公共知识库的本地语料与来源清单。运行时不会联网同步外部仓库，个人知识库也不依赖此目录。
 
 ## 目录结构
 
 ```text
 knowledge_base/
-├── README.md        # [Git 追踪] 目录规范与同步指南
-├── sources.yaml     # [Git 追踪] 声明式数据源清单与排除规则
-├── sync.py          # [Git 追踪] 稀疏浅克隆、核心内容清洗与清单生成脚本
-├── manifest.json    # [Git 忽略] 文档统计与文件级 SHA256 清单
-├── corpus/          # [Git 忽略] 清洗后的纯 Markdown 核心语料（按 6 大知识域划分）
-└── index/           # [Git 忽略] 预留给后续 RAG 向量与全文索引
+├── README.md        # [Git 追踪] 本地语料的组织与索引说明
+├── sources.yaml     # [Git 追踪] 数据来源、许可协议与排除规则记录
+├── manifest.json    # [Git 忽略] 文档列表、来源 commit 与正文 SHA-256 记录
+└── corpus/          # [Git 忽略] 清洗后的 Markdown 正文
 ```
 
-## 六大知识域
+## 导入与检索
 
-| 目录 | 涵盖学科 | 数据源 | 协议 |
-| :--- | :--- | :--- | :--- |
-| `01_dsa` | 数据结构与算法 | `krahets/hello-algo` | CC-BY-NC-SA-4.0 |
-| `02_cs_core` | 操作系统、计算机网络、计算机组成原理 | `xiaolincoder/CS-Base`, `Didnelpsun/CS408` | Community / NonCommercial |
-| `03_database_and_sysdesign` | 数据库（MySQL/Redis）、分布式架构、系统设计 | `xiaolincoder/CS-Base`, `Snailclimb/JavaGuide`, `donnemartin/system-design-primer` | Community / Apache-2.0 / CC-BY-4.0 |
-| `04_languages_and_tools` | C++、Python、Linux 命令、Git | `changkun/modern-cpp-tutorial`, `jackfrued/Python-100-Days`, `jaywcjlove/linux-command`, `progit/progit2-zh` | MIT / Community / CC-BY-NC-SA-3.0 |
-| `05_ai_and_ml` | 机器学习数学推导、LLM/NLP/RAG 原理 | `datawhalechina/pumpkin-book`, `datawhalechina/happy-llm` | CC-BY-NC-SA-4.0 |
-| `06_curriculum_and_roadmap` | 计算机专业课程体系与学习路线 | `PKUFlyingPig/cs-self-learning` | MIT |
+在后端进程的环境中设置 `OPENCODE_API_KEY`。准备好本地清单和语料后，在 `server/` 运行：
 
-## 常用同步命令
-
-在 `server/` 目录下执行：
-
-```bash
-# 1. 仅校验配置与查看拉取计划（不写磁盘）
-uv run python knowledge_base/sync.py --dry-run
-
-# 2. 全量同步并清洗落盘全部数据源
-uv run python knowledge_base/sync.py
-
-# 3. 仅更新指定数据源（多个 ID 逗号分隔）
-uv run python knowledge_base/sync.py --only hello-algo,cs-base-os
-
-# 4. 断点续拉（跳过本地已存在的数据源目录）
-uv run python knowledge_base/sync.py --keep-existing
+```sh
+uv run python -m app.rag.ingest
 ```
 
-## 清洗原则
+导入命令按标题切分正文，分批调用 OpenCode Go，向 Chroma 写入原文、向量和来源。更新公共语料后重新执行，成功完成时移除已从清单删除的片段。索引持久化在 `paths.workspace` 下的 `rag.directory`，服务与导入命令使用同一份 `config.yaml`。当前默认嵌入模型为 OpenCode Go 的 `qwen3-embedding-8b`（4096 维，32K 上下文）；更换嵌入模型时请使用新的索引目录，重新导入公共和个人文档。
 
-1. **只保留核心知识点**：自动跳过 `README.md`、前言/序言/致谢/面经/书单/学习路线广告、图片与二进制附件、英文重复文档以及空壳索引页。
-2. **保护代码与公式**：在隔离代码块（```` ``` ```` / `~~~`）与 LaTeX 显示公式块（`$$...$$`）的前提下清理 HTML 排版标签、静态站指令与公众号/知识星球引流段落。
-3. **标准化元数据**：每篇落盘 `.md` 顶部均注入统一 YAML Frontmatter（`doc_id`、`title`、`domain`、`subject`、`source_id`、`source_repo`、`source_path`、`commit`、`license`、`content_sha256`）。
+个人资料在知识库界面上传时入库。Tutor 与 Explorer 调用 `search_knowledge` 按余弦相似度返回原文，个人资料只对上传用户可见。
 
-## 扩展自定义资料
+## 知识域与来源
 
-如需加入校内课件或个人整理笔记，可直接将清洗后的 `.md` 文件放入 `corpus/07_custom/<topic>/`（同样在 `.gitignore` 中被忽略，不污染代码库）。
+| 目录 | 涵盖学科 | 主要数据源 |
+| :--- | :--- | :--- |
+| `01_dsa` | 数据结构与算法 | `krahets/hello-algo` |
+| `02_cs_core` | 操作系统、计算机网络、计算机组成原理 | `xiaolincoder/CS-Base`, `Didnelpsun/CS408` |
+| `03_database_and_sysdesign` | 数据库、分布式架构与系统设计 | `xiaolincoder/CS-Base`, `Snailclimb/JavaGuide`, `donnemartin/system-design-primer` |
+| `04_languages_and_tools` | C++、Python、Linux 命令与 Git | `changkun/modern-cpp-tutorial`, `jackfrued/Python-100-Days`, `jaywcjlove/linux-command`, `progit/progit2-zh` |
+| `05_ai_and_ml` | 机器学习数学推导、LLM/NLP/RAG 原理 | `datawhalechina/pumpkin-book`, `datawhalechina/happy-llm` |
+| `06_curriculum_and_roadmap` | 计算机专业课程体系与学习路线 | `PKUFlyingPig/cs-self-learning` |
+
+具体仓库、许可协议与排除规则见 [sources.yaml](sources.yaml)。使用和分发语料时请遵守各资料源的许可条款。每篇正文顶部保留 YAML Frontmatter（`doc_id`、`title`、`domain`、`subject`、`source_id`、`source_repo`、`source_path`、`commit`、`license`、`content_sha256`），供引用回溯使用。

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # 本地三服务统一启停：ModelGate(9998) → 后端(9999) → 前端(5173)。
-# 依赖 MySQL(3306) 与 Redis(6379) 需提前就绪；ModelGate API Key 每次启动临时签发并只经环境变量注入后端。
+# 依赖 MySQL(3306) 与 Redis(6379) 需提前就绪；ModelGate 与 Mentorly 使用同一 MySQL schema，
+# 默认 Key 由 ModelGate 签发、加密保存并解密返回，需为网关设置 MODELGATE_KEY_ENCRYPTION_KEY（至少 32 字节）；
+# 可导出 MENTORLY_JWT_SECRET / MODELGATE_JWT_SECRET（用于后端登录及网关管理接口验签）。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -60,79 +62,17 @@ check_prerequisites() {
     [ -x "$ROOT/node_modules/.bin/vite" ] || die "缺少 node_modules/.bin/vite，请先执行 npm install"
     command -v go >/dev/null 2>&1 || die "缺少 go 命令"
     grep -q "port: $GATEWAY_PORT" "$ROOT/model-gate/config.yaml" || die "model-gate/config.yaml 未将端口设为 $GATEWAY_PORT"
-    grep -q "127.0.0.1:$GATEWAY_PORT/v1" "$ROOT/server/config.yaml" || die "server/config.yaml 的 agent.llm.base_url 未指向 127.0.0.1:$GATEWAY_PORT/v1"
+    grep -q "base_url:.*127.0.0.1:$GATEWAY_PORT" "$ROOT/server/config.yaml" || die "server/config.yaml 的 model_gate.base_url 未指向 127.0.0.1:$GATEWAY_PORT"
+    if grep -q 'MODELGATE_JWT_SECRET' "$ROOT/model-gate/config.yaml" && [ -z "${MODELGATE_JWT_SECRET:-}" ]; then
+        die "model-gate/config.yaml 使用 \${MODELGATE_JWT_SECRET} 占位，请先导出 MODELGATE_JWT_SECRET"
+    fi
+    [ -n "${MODELGATE_KEY_ENCRYPTION_KEY:-}" ] \
+        || die "未设置 MODELGATE_KEY_ENCRYPTION_KEY；请生成至少 32 字节的随机密钥并注入 ModelGate 环境"
 }
 
 build_gateway() {
     info "构建 ModelGate 二进制…"
     (cd "$ROOT/model-gate" && GOCACHE="$RUNTIME_DIR/go-cache" go build -o "$RUNTIME_DIR/modelgate" ./cmd/server)
-}
-
-# 用网关配置中的 JWT secret 手签管理令牌，轮换本脚本签发的旧 Key，返回一个新的临时 Key。
-issue_api_key() {
-    MG_CONFIG="$ROOT/model-gate/config.yaml" \
-    GATEWAY_BASE="http://127.0.0.1:$GATEWAY_PORT" \
-    KEY_NAME_PREFIX="dev-services-" \
-    NO_PROXY="127.0.0.1,localhost,::1" \
-    no_proxy="127.0.0.1,localhost,::1" \
-    "$ROOT/server/.venv/bin/python" <<'PY'
-import base64
-import hashlib
-import hmac
-import json
-import os
-import time
-import urllib.request
-
-import yaml
-
-
-def encode(raw: bytes) -> bytes:
-    """base64url 编码并去掉尾部等号。"""
-    return base64.urlsafe_b64encode(raw).rstrip(b"=")
-
-
-def request(method: str, path: str, token: str, body: dict | None = None) -> dict:
-    """调用 ModelGate 管理接口并返回 JSON。"""
-    headers = {"Accept": "application/json", "Authorization": "Bearer " + token}
-    data = None
-    if body is not None:
-        data = json.dumps(body).encode()
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(
-        os.environ["GATEWAY_BASE"].rstrip("/") + path,
-        data=data,
-        headers=headers,
-        method=method,
-    )
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        return json.loads(resp.read() or b"{}")
-
-
-with open(os.environ["MG_CONFIG"], encoding="utf-8") as fh:
-    secret = str(yaml.safe_load(fh)["app"]["jwt"]["secret_key"]).strip().encode()
-header = encode(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
-payload = encode(json.dumps({
-    "sub": "dev-services",
-    "username": "dev-services",
-    "exp": int(time.time()) + 3600,
-}).encode())
-signature = encode(hmac.new(secret, header + b"." + payload, hashlib.sha256).digest())
-token = b".".join([header, payload, signature]).decode()
-
-prefix = os.environ["KEY_NAME_PREFIX"]
-listing = request("GET", "/api-keys", token)
-items = listing.get("data") or []
-if isinstance(items, dict):
-    items = items.get("items", [])
-for item in items:
-    if str(item.get("name", "")).startswith(prefix):
-        request("DELETE", "/api-keys/" + str(item["id"]), token)
-
-name = prefix + time.strftime("%Y%m%d%H%M%S")
-created = request("POST", "/api-keys", token, {"name": name, "expires_in": 0})
-print(created["data"]["api_key"])
-PY
 }
 
 start_gateway() {
@@ -157,7 +97,7 @@ start_gateway() {
 }
 
 start_backend() {
-    local pidfile="$PID_DIR/backend.pid" owner key
+    local pidfile="$PID_DIR/backend.pid" owner
     owner="$(port_pid "$BACKEND_PORT")"
     if [ -n "${owner}" ]; then
         if [ -f "$pidfile" ] && [ "$(cat "$pidfile")" = "${owner}" ]; then
@@ -168,21 +108,16 @@ start_backend() {
     fi
     curl -fs --max-time 2 -o /dev/null "http://127.0.0.1:$GATEWAY_PORT/health" \
         || die "ModelGate 未就绪，请先启动 gateway"
-    info "签发临时 ModelGate API Key…"
-    key="$(issue_api_key)"
-    [ -n "$key" ] || die "未取得 ModelGate API Key"
     info "启动后端（:${BACKEND_PORT}）…"
     (
         cd "$ROOT/server"
         nohup env \
             NO_PROXY="127.0.0.1,localhost,::1" \
             no_proxy="127.0.0.1,localhost,::1" \
-            MENTORLY_MODEL_GATE_API_KEY="$key" \
             "$ROOT/server/.venv/bin/python" -m app.main \
             >> "$LOG_DIR/backend.log" 2>&1 &
         echo $! > "$pidfile"
     )
-    unset key
     wait_http "http://127.0.0.1:$BACKEND_PORT/healthz" "后端 /healthz" 60
     wait_http "http://127.0.0.1:$BACKEND_PORT/readyz" "后端 /readyz" 30
 }

@@ -1,42 +1,27 @@
+// CodePreview.tsx 基于 CodeMirror 与 language-data 按文件名按需加载只读代码高亮视图。
 import { useEffect, useMemo, useState } from "react";
+import { LanguageDescription } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
 import { githubDark, githubLight } from "@uiw/codemirror-theme-github";
 import CodeMirror, { EditorView, type Extension } from "@uiw/react-codemirror";
 
 import { CopyButton } from "@/components/chat/CopyButton";
-import { useDocumentDarkMode } from "@/hooks/useTheme";
+import { useTheme } from "@/hooks/useTheme";
 
 interface CodePreviewProps {
   code: string;
   filename: string;
 }
 
-function findLanguageDescription(filename: string) {
-  const base = filename.split("/").pop() ?? filename;
-  const dotIdx = base.lastIndexOf(".");
-  const ext = dotIdx >= 0 ? base.slice(dotIdx + 1).toLowerCase() : "";
-  const lookupExt = ext === "excalidraw" ? "json" : ext;
-
-  for (const desc of languages) {
-    if (desc.filename && desc.filename.test(base)) return desc;
-  }
-  if (lookupExt) {
-    for (const desc of languages) {
-      if (desc.extensions.some((candidate) => candidate.toLowerCase() === lookupExt)) {
-        return desc;
-      }
-    }
-  }
-  return null;
-}
-
 export default function CodePreview({ code, filename }: CodePreviewProps) {
-  const isDark = useDocumentDarkMode();
+  const { isDark } = useTheme();
   const [langExtension, setLangExtension] = useState<Extension | null>(null);
 
   useEffect(() => {
     let active = true;
-    const matched = findLanguageDescription(filename);
+    const base = filename.split("/").pop() ?? filename;
+    const lookupName = base.toLowerCase().endsWith(".excalidraw") ? "diagram.json" : base;
+    const matched = LanguageDescription.matchFilename(languages, lookupName);
     if (!matched) {
       setLangExtension(null);
       return;

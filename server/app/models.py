@@ -9,7 +9,6 @@ from typing import Any
 from sqlalchemy import (
     JSON,
     BigInteger,
-    Boolean,
     Column,
     ForeignKey,
     Index,
@@ -55,7 +54,7 @@ class User(SQLModel, table=True):
 
 
 class LearnerProfile(SQLModel, table=True):
-    """学习者画像与长期记忆表，与每用户 /memory/AGENTS.md 双向同步。"""
+    """聊天自动生成的学习画像；首次生成前不存在记录。"""
 
     __tablename__ = "learner_profiles"
 
@@ -66,25 +65,14 @@ class LearnerProfile(SQLModel, table=True):
             primary_key=True,
         ),
     )
-    background: str = Field(default="", sa_column=Column(String(200), nullable=False, default=""))
-    learning_goal: str = Field(default="", sa_column=Column(Text, nullable=False, default=""))
-    proficiency_level: str = Field(
-        default="intermediate",
-        sa_column=Column(String(32), nullable=False, default="intermediate"),
-    )
-    learning_style: str = Field(
-        default="example_driven",
-        sa_column=Column(String(32), nullable=False, default="example_driven"),
-    )
-    preferred_languages: list[str] = Field(
-        default_factory=list,
+    data: dict[str, Any] = Field(
+        default_factory=dict,
         sa_column=Column(JSON, nullable=False),
     )
-    weak_points: list[str] = Field(
-        default_factory=list,
-        sa_column=Column(JSON, nullable=False),
+    last_synced_message_id: int = Field(
+        default=0,
+        sa_column=Column(_PK_BIGINT, nullable=False, default=0),
     )
-    memory_notes: str = Field(default="", sa_column=Column(Text, nullable=False, default=""))
     updated_at: datetime = Field(
         default_factory=utcnow,
         sa_column=Column(UtcDateTime(), nullable=False),
@@ -92,10 +80,10 @@ class LearnerProfile(SQLModel, table=True):
 
 
 class Conversation(SQLModel, table=True):
-    """聊天会话表，保存持有人及下一轮唯一的有效上下文快照。"""
+    """聊天会话；历史内容与续跑上下文完全由消息表承载。"""
 
     __tablename__ = "conversations"
-    __table_args__ = (Index("idx_conversations_user", "user_id", "updated_at", "deleted_at"),)
+    __table_args__ = (Index("idx_conversations_user", "user_id", "updated_at"),)
 
     id: str = Field(
         default_factory=lambda: str(uuid.uuid4()),
@@ -103,25 +91,7 @@ class Conversation(SQLModel, table=True):
     )
     user_id: str = Field(sa_column=Column(String(36), nullable=False))
     title: str = Field(
-        default="新会话", sa_column=Column(String(200), nullable=False, default="新会话")
-    )
-    context_messages: list[dict[str, Any]] = Field(
-        default_factory=list,
-        sa_column=Column(JSON, nullable=False),
-    )
-    input_context: list[dict[str, Any]] | None = Field(
-        default=None, sa_column=Column(JSON, nullable=True),
-    )
-    checkpoint_user_message_id: int | None = Field(
-        default=None, sa_column=Column(_PK_BIGINT, nullable=True),
-    )
-    context_tokens: int = Field(
-        default=0,
-        sa_column=Column(Integer, nullable=False, default=0),
-    )
-    context_breakdown: dict[str, int] | None = Field(
-        default=None,
-        sa_column=Column(JSON, nullable=True),
+        default="", sa_column=Column(String(200), nullable=False, default="")
     )
     created_at: datetime = Field(
         default_factory=utcnow,
@@ -131,17 +101,16 @@ class Conversation(SQLModel, table=True):
         default_factory=utcnow,
         sa_column=Column(UtcDateTime(), nullable=False),
     )
-    deleted_at: datetime | None = Field(
-        default=None,
-        sa_column=Column(UtcDateTime(), nullable=True),
-    )
 
 
 class Message(SQLModel, table=True):
-    """可见问答消息；内容块只保存文字和附件引用，Usage 不落库。"""
+    """对话事实记录：只保存用户输入、无思考助手输出与完整工具结果。"""
 
     __tablename__ = "messages"
-    __table_args__ = (Index("idx_messages_conversation", "conversation_id", "id"),)
+    __table_args__ = (
+        Index("idx_messages_conversation", "conversation_id", "id"),
+        Index("idx_messages_run", "run_id", "id"),
+    )
 
     id: int | None = Field(
         default=None,
@@ -154,8 +123,19 @@ class Message(SQLModel, table=True):
             nullable=False,
         ),
     )
+    run_id: str = Field(default="", sa_column=Column(String(36), nullable=False, default=""))
     role: str = Field(sa_column=Column(String(16), nullable=False))
-    content: list[dict[str, Any]] = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
+    content: str = Field(default="", sa_column=Column(Text, nullable=False))
+    # 用户输入中的附件位置与身份；助手与工具消息不填写。
+    attachments: list[dict[str, Any]] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False),
+    )
+    # 助手发起的工具调用参数，及工具结果对应的调用标识与名称。
+    tool_calls: list[dict[str, Any]] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False),
+    )
+    tool_call_id: str = Field(default="", sa_column=Column(String(128), nullable=False))
+    tool_name: str = Field(default="", sa_column=Column(String(128), nullable=False))
     status: str = Field(
         default="completed", sa_column=Column(String(16), nullable=False, default="completed")
     )
@@ -166,9 +146,10 @@ class Message(SQLModel, table=True):
 
 
 class AgentRun(SQLModel, table=True):
-    """独立于连接的 Agent 轮次；Usage 由 ModelGate 唯一持有，本地只记录运行指标。"""
+    """独立于连接的 Agent 轮次；活动锁是会话占用的唯一数据库约束。"""
 
     __tablename__ = "agent_runs"
+
     id: str = Field(
         default_factory=lambda: str(uuid.uuid4()),
         sa_column=Column(String(36), primary_key=True),
@@ -182,12 +163,6 @@ class AgentRun(SQLModel, table=True):
             index=True,
         )
     )
-    user_message_id: int | None = Field(default=None, sa_column=Column(
-        _PK_BIGINT, ForeignKey("messages.id", ondelete="SET NULL"), nullable=True,
-    ))
-    assistant_message_id: int | None = Field(default=None, sa_column=Column(
-        _PK_BIGINT, ForeignKey("messages.id", ondelete="SET NULL"), nullable=True, index=True,
-    ))
     active_key: str | None = Field(
         default=None, sa_column=Column(String(36), nullable=True, unique=True),
     )
@@ -197,18 +172,7 @@ class AgentRun(SQLModel, table=True):
     action: str = Field(
         default="send", sa_column=Column(String(16), nullable=False, default="send"),
     )
-    enable_thinking: bool = Field(
-        default=False,
-        sa_column=Column(Boolean, nullable=False, default=False),
-    )
     error: str = Field(default="", sa_column=Column(Text, nullable=False))
-    timeline: list[dict[str, Any]] = Field(
-        default_factory=list, sa_column=Column(JSON, nullable=False),
-    )
-    elapsed_ms: int = Field(default=0, sa_column=Column(Integer, nullable=False))
-    thinking_ms: int = Field(default=0, sa_column=Column(Integer, nullable=False))
-    # 独立运行指标：本轮实际并发工具峰值，不属于 Usage 聚合。
-    peak_concurrency: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
     created_at: datetime = Field(default_factory=utcnow, sa_column=Column(UtcDateTime(), nullable=False))
     finished_at: datetime | None = Field(default=None, sa_column=Column(UtcDateTime()))
 
@@ -294,83 +258,6 @@ class MessageAttachment(SQLModel, table=True):
     )
 
 
-class AttachmentAnalysis(SQLModel, table=True):
-    """一次独立的附件分析分组；通过 attachment_analysis_items 精确关联涉及的一或多个附件。"""
-
-    __tablename__ = "attachment_analyses"
-    __table_args__ = (
-        Index("idx_attachment_analyses_conv_answer", "conversation_id", "assistant_message_id", "id"),
-        Index("idx_attachment_analyses_run", "run_id"),
-    )
-
-    id: int | None = Field(
-        default=None,
-        sa_column=Column(_PK_BIGINT, primary_key=True, autoincrement=True),
-    )
-    conversation_id: str = Field(
-        sa_column=Column(
-            String(36),
-            ForeignKey("conversations.id", ondelete="CASCADE"),
-            nullable=False,
-        ),
-    )
-    user_message_id: int = Field(
-        sa_column=Column(
-            _PK_BIGINT,
-            ForeignKey("messages.id", ondelete="CASCADE"),
-            nullable=False,
-        ),
-    )
-    assistant_message_id: int = Field(
-        sa_column=Column(
-            _PK_BIGINT,
-            ForeignKey("messages.id", ondelete="CASCADE"),
-            nullable=False,
-        ),
-    )
-    run_id: str = Field(
-        sa_column=Column(
-            String(36),
-            ForeignKey("agent_runs.id", ondelete="CASCADE"),
-            nullable=False,
-        ),
-    )
-    source: str = Field(sa_column=Column(String(32), nullable=False))
-    agent: str = Field(default="tutor", sa_column=Column(String(32), nullable=False, default="tutor"))
-    scope: str = Field(default="single", sa_column=Column(String(16), nullable=False, default="single"))
-    prompt: str = Field(default="", sa_column=Column(Text, nullable=False, default=""))
-    result_text: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
-    created_at: datetime = Field(
-        default_factory=utcnow,
-        sa_column=Column(UtcDateTime(), nullable=False),
-    )
-
-
-class AttachmentAnalysisItem(SQLModel, table=True):
-    """单次分析分组内的有序附件关联，隔离同轮回答中的多组独立分析。"""
-
-    __tablename__ = "attachment_analysis_items"
-    __table_args__ = (
-        Index("idx_analysis_items_att", "attachment_id", "analysis_id"),
-    )
-
-    analysis_id: int = Field(
-        sa_column=Column(
-            _PK_BIGINT,
-            ForeignKey("attachment_analyses.id", ondelete="CASCADE"),
-            primary_key=True,
-        ),
-    )
-    attachment_id: str = Field(
-        sa_column=Column(
-            String(36),
-            ForeignKey("attachments.id", ondelete="CASCADE"),
-            primary_key=True,
-        ),
-    )
-    position: int = Field(default=1, sa_column=Column(Integer, nullable=False, default=1))
-
-
 class KnowledgeCollection(SQLModel, table=True):
     """用户个人知识库集合（按课程/专题组织，跨会话持久化复用）。"""
 
@@ -392,8 +279,6 @@ class KnowledgeCollection(SQLModel, table=True):
     )
     name: str = Field(sa_column=Column(String(120), nullable=False))
     description: str = Field(default="", sa_column=Column(String(500), nullable=False, default=""))
-    doc_count: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
-    total_bytes: int = Field(default=0, sa_column=Column(BigInteger, nullable=False, default=0))
     created_at: datetime = Field(
         default_factory=utcnow,
         sa_column=Column(UtcDateTime(), nullable=False),
@@ -405,7 +290,7 @@ class KnowledgeCollection(SQLModel, table=True):
 
 
 class KnowledgeDocument(SQLModel, table=True):
-    """个人知识库中的已入库文档元数据与混合索引状态。"""
+    """个人知识库中的已入库文档元数据与向量索引状态。"""
 
     __tablename__ = "knowledge_documents"
     __table_args__ = (

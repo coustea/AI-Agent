@@ -1,6 +1,5 @@
 import type {
   AttachmentBrief,
-  Message,
   MessageBlock,
   MessageContentBlock,
   MessageEventData,
@@ -49,23 +48,16 @@ export function groupUserContentBlocks(blocks: MessageContentBlock[]): UserRende
   return segments;
 }
 
-/**
- * 按 Agent 和调用 ID 更新非工具阶段进度：
- * - `running` 记录或更新阶段详情；
- * - `prepare` 完成且携带断点恢复说明（`detail`）时保留展示，直至模型输出或工具开始后再自动清除。
- */
+/** 按 Agent 和调用 ID 更新模型阶段等待进度；工具阶段由时间线账本单独维护。 */
 export function updateProgress(
   current: Record<string, ProgressEventData> | undefined,
   event: ProgressEventData,
   now = Date.now(),
 ): Record<string, ProgressEventData> {
-  if (event.phase === "tool" || event.phase === "summary") return current ?? {};
+  if (event.phase !== "model") return current ?? {};
   const next = { ...current };
   const key = `${event.agent}:${event.parent_call_id ?? ""}:${event.call_id}`;
   if (event.state === "running") {
-    // 真实模型阶段启动后，若此前保留了已完成 prepare 提示则保留直至首包分片到达。
-    next[key] = { ...event, startedAt: current?.[key]?.startedAt ?? now };
-  } else if (event.phase === "prepare" && event.state === "completed" && event.detail?.trim()) {
     next[key] = { ...event, startedAt: current?.[key]?.startedAt ?? now };
   } else {
     delete next[key];
@@ -73,42 +65,21 @@ export function updateProgress(
   return next;
 }
 
-/** 清除主 Agent 已出字调用的“等待模型响应”占位与已完成 prepare 提示，保留子代理进度。 */
-export function clearModelProgress(
+/** 主 Agent 开始输出正文或思考后清除其模型等待占位，保留并行子代理进度。 */
+export function clearTutorModelProgress(
   current: Record<string, ProgressEventData> | undefined,
-  callId: string | undefined,
 ): Record<string, ProgressEventData> | undefined {
   if (!current) return current;
   let changed = false;
   const next: Record<string, ProgressEventData> = {};
-  const modelKey = callId ? `tutor::${callId}` : "";
   for (const [key, item] of Object.entries(current)) {
-    if (key === modelKey && item.phase === "model") {
-      changed = true;
-      continue;
-    }
-    if (item.phase === "prepare" && item.state !== "running") {
+    if (item.agent === "tutor" && item.phase === "model") {
       changed = true;
       continue;
     }
     next[key] = item;
   }
   return changed ? next : current;
-}
-
-/** 将后端返回的历史消息还原为前端有序时间线块（历史不含思考过程）。 */
-export function blocksFromApiMessage(msg: Message): MessageBlock[] {
-  if (msg.role !== "assistant") return [];
-  let blocks: MessageBlock[] = [];
-  for (const event of msg.events) {
-    blocks = event.name === "message"
-      ? appendText(blocks, event.data, 0)
-      : updateTimelineProgress(blocks, event.data, 0);
-  }
-  return finalizeBlocks(blocks, 0, {
-    status: msg.status,
-    fallbackText: msg.content.filter((block) => block.type === "text").map((block) => block.text).join(""),
-  });
 }
 
 /** 闭合时间线中所有仍在流式输出中的思考块，并结算其各自耗时。 */
@@ -129,21 +100,13 @@ export function closeOpenThinking(
   return changed ? next : blocks;
 }
 
-/** 追加思考分片；遇到同一步重试 reset 时仅撤回同 call_id 的旧思考块。 */
+/** 追加思考分片；同 call_id 的连续分片合并到当前思考块。 */
 export function appendThinking(
   blocks: MessageBlock[],
   data: ThinkingEventData,
   now = Date.now(),
 ): MessageBlock[] {
   const text = data.text || "";
-  if (data.reset) {
-    const next = blocks.filter((b) => !(b.type === "thinking" && b.callId === data.call_id));
-    if (text) {
-      next.push({ type: "thinking", text, callId: data.call_id, startedAt: now, streaming: true });
-    }
-    return next;
-  }
-
   if (!text) return blocks;
   const last = blocks[blocks.length - 1];
   if (last?.type === "thinking" && last.streaming && last.callId === data.call_id) {
@@ -152,7 +115,7 @@ export function appendThinking(
   return [...blocks, { type: "thinking", text, callId: data.call_id, startedAt: now, streaming: true }];
 }
 
-/** 追加正文分片；先闭合未结束思考块，遇到同一步重试 reset 时仅撤回同 call_id 的旧正文块。 */
+/** 追加正文分片；先闭合未结束思考块，再按 call_id 合并连续正文。 */
 export function appendText(
   blocks: MessageBlock[],
   data: MessageEventData,
@@ -160,14 +123,6 @@ export function appendText(
 ): MessageBlock[] {
   const base = closeOpenThinking(blocks, now);
   const text = data.text || "";
-  if (data.reset) {
-    const next = base.filter((b) => !(b.type === "text" && b.callId === data.call_id));
-    if (text) {
-      next.push({ type: "text", text, callId: data.call_id });
-    }
-    return next;
-  }
-
   if (!text) return base;
   const last = base[base.length - 1];
   if (last?.type === "text" && last.callId === data.call_id) {
@@ -176,26 +131,12 @@ export function appendText(
   return [...base, { type: "text", text, callId: data.call_id }];
 }
 
-/** 按调用标识更新工具或压缩时间线；重试原位更新，实时与历史共用。 */
+/** 按调用标识更新工具时间线；重试原位更新，实时与历史共用。 */
 export function updateTimelineProgress(
   blocks: MessageBlock[],
   data: ProgressEventData,
   now = Date.now(),
 ): MessageBlock[] {
-  if (data.phase === "summary") {
-    const base = closeOpenThinking(blocks, now);
-    const index = base.findIndex((block) => block.type === "compaction"
-      && block.progress.call_id === data.call_id && block.progress.agent === data.agent);
-    const previous = index >= 0 ? base[index] : undefined;
-    const previousStart = previous?.type === "compaction" ? previous.progress.startedAt : undefined;
-    const progress = {
-      ...(previous?.type === "compaction" ? previous.progress : {}),
-      ...data,
-      startedAt: Math.min(previousStart ?? now, now - data.elapsed_ms),
-    };
-    const block: MessageBlock = { type: "compaction", progress };
-    return index < 0 ? [...base, block] : base.map((item, idx) => idx === index ? block : item);
-  }
   if (data.phase !== "tool") return blocks;
   const base = closeOpenThinking(blocks, now);
   for (let i = 0; i < base.length; i += 1) {
@@ -214,6 +155,7 @@ export function updateTimelineProgress(
       status: data.state,
       elapsedMs: data.elapsed_ms,
       ...(data.result !== undefined ? { result: data.result } : {}),
+      ...(data.exit_code !== undefined ? { exitCode: data.exit_code } : {}),
       ...(data.sources && { sources: data.sources }),
     };
     return base.map((item, idx) => (idx === i ? { type: "tools", steps } : item));
@@ -223,8 +165,8 @@ export function updateTimelineProgress(
     agent: data.agent,
     parentCallId: data.parent_call_id,
     name: data.name,
-    args: data.args,
     result: data.result,
+    ...(data.exit_code !== undefined ? { exitCode: data.exit_code } : {}),
     sources: data.sources,
     startedAt: data.state === "running" ? now : undefined,
     status: data.state,
@@ -240,18 +182,12 @@ export function updateTimelineProgress(
 export function finalizeBlocks(
   blocks: MessageBlock[],
   now = Date.now(),
-  opts?: { thinkingMs?: number; fallbackText?: string; status?: string },
+  opts?: { fallbackText?: string; status?: string },
 ): MessageBlock[] {
   const toolStatus: ToolStep["status"] =
     opts?.status === "cancelled" ? "cancelled"
       : opts?.status === "failed" || opts?.status === "interrupted" ? "failed" : "completed";
   const closed = closeOpenThinking(blocks, now).map((block) => {
-    if (block.type === "compaction" && block.progress.state === "running") {
-      return {
-        ...block,
-        progress: { ...block.progress, state: opts?.status === "cancelled" ? "cancelled" as const : "failed" as const },
-      };
-    }
     if (block.type !== "tools") return block;
     const hasRunning = block.steps.some((s) => s.status === "running");
     if (!hasRunning) return block;
@@ -262,20 +198,6 @@ export function finalizeBlocks(
       ),
     };
   });
-
-  if (opts?.thinkingMs && opts.thinkingMs > 0) {
-    const thinkingIndices = closed.reduce<number[]>((acc, b, idx) => {
-      if (b.type === "thinking") acc.push(idx);
-      return acc;
-    }, []);
-    if (thinkingIndices.length === 1) {
-      const idx = thinkingIndices[0];
-      const block = closed[idx];
-      if (block.type === "thinking" && (!block.elapsedMs || block.elapsedMs === 0)) {
-        closed[idx] = { ...block, elapsedMs: opts.thinkingMs };
-      }
-    }
-  }
 
   if (closed.length === 0 && opts?.fallbackText) {
     return [{ type: "text", text: opts.fallbackText }];

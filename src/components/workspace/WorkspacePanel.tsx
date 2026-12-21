@@ -1,10 +1,14 @@
 import { memo, useMemo, useState } from "react";
-import { FolderOpen, PanelRightClose, RefreshCw, X } from "lucide-react";
+import { AlertCircle, FolderOpen, PanelRightClose, RefreshCw, X } from "lucide-react";
 import { toast } from "sonner";
 
 import { FileCard } from "@/components/files/FileCard";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import {
   classifyFile,
   downloadAuthenticatedFile,
@@ -74,7 +78,7 @@ export const WorkspacePanel = memo(function WorkspacePanel({
   );
 
   const handleDownload = async (file: WorkspaceFile) => {
-    setDownloading(file.path);
+    setDownloading(file.name);
     try {
       await downloadAuthenticatedFile(file.download_url, file.name);
     } catch (err) {
@@ -86,37 +90,37 @@ export const WorkspacePanel = memo(function WorkspacePanel({
 
   return (
     <aside className="flex h-full w-full flex-col bg-sidebar text-foreground">
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-border/60 px-4">
+      <div className="flex h-13 shrink-0 items-center justify-between border-b border-foreground/[0.05] px-4 dark:border-white/[0.06]">
         <div className="flex items-center gap-2">
-          <FolderOpen className="size-4 text-accent/85" aria-hidden="true" />
-          <h2 className="text-[13.5px] font-medium">工作区产物</h2>
+          <FolderOpen className="size-4 text-primary" aria-hidden="true" />
+          <h2 className="font-serif text-[15px] font-medium">工作区产物</h2>
           {files.length > 0 && (
-            <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
+            <Badge variant="secondary" className="px-1.5 py-0 font-mono text-[10px] tabular-nums">
               {files.length}
-            </span>
+            </Badge>
           )}
         </div>
 
         <div className="flex items-center gap-1">
           <Button
             type="button"
-            size="icon"
+            size="icon-xs"
             variant="ghost"
             disabled={!hasConversation || loading}
             aria-label="刷新工作区文件"
             onClick={onRefresh}
-            className="size-7 text-muted-foreground hover:text-foreground"
+            className="text-muted-foreground hover:text-foreground"
           >
             <RefreshCw className={cn("size-3.5", loading && "animate-spin")} aria-hidden="true" />
           </Button>
           {onCollapseDesktop && (
             <Button
               type="button"
-              size="icon"
+              size="icon-xs"
               variant="ghost"
               aria-label="收起工作区产物面板"
               onClick={onCollapseDesktop}
-              className="hidden size-7 text-muted-foreground hover:text-foreground xl:inline-flex"
+              className="hidden text-muted-foreground hover:text-foreground xl:inline-flex"
             >
               <PanelRightClose className="size-4" aria-hidden="true" />
             </Button>
@@ -124,11 +128,11 @@ export const WorkspacePanel = memo(function WorkspacePanel({
           {onCloseMobile && (
             <Button
               type="button"
-              size="icon"
+              size="icon-xs"
               variant="ghost"
               aria-label="关闭工作区产物面板"
               onClick={onCloseMobile}
-              className="size-7 text-muted-foreground hover:text-foreground"
+              className="text-muted-foreground hover:text-foreground"
             >
               <X className="size-4" aria-hidden="true" />
             </Button>
@@ -136,40 +140,38 @@ export const WorkspacePanel = memo(function WorkspacePanel({
         </div>
       </div>
 
-      <div
-        role="tablist"
-        aria-label="产物分类筛选"
-        className="flex shrink-0 gap-1 overflow-x-auto border-b border-border/60 px-3 py-2 thin-scrollbar"
-      >
-        {filterTabs.map((opt) => {
-          const count = opt.key === "all" ? files.length : (counts[opt.key] ?? 0);
-          return (
-            <button
-              key={opt.key}
-              type="button"
-              role="tab"
-              aria-selected={filter === opt.key}
-              onClick={() => setFilter(opt.key)}
-              className={cn(
-                "inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-xs transition-colors",
-                filter === opt.key
-                  ? "bg-foreground font-medium text-background"
-                  : "text-muted-foreground hover:bg-muted hover:text-foreground",
-              )}
-            >
-              <span>{opt.label}</span>
-              {count > 0 && opt.key !== "all" && (
-                <span className="font-mono text-[10px] opacity-75 tabular-nums">{count}</span>
-              )}
-            </button>
-          );
-        })}
+      <div className="shrink-0 overflow-x-auto border-b border-foreground/[0.05] px-3 py-2 dark:border-white/[0.06] thin-scrollbar">
+        <ToggleGroup
+          type="single"
+          value={filter}
+          onValueChange={(next) => {
+            if (next) setFilter(next as "all" | FileCategory);
+          }}
+          aria-label="产物分类筛选"
+          className="gap-1 bg-transparent p-0"
+        >
+          {filterTabs.map((opt) => {
+            const count = opt.key === "all" ? files.length : (counts[opt.key] ?? 0);
+            return (
+              <ToggleGroupItem
+                key={opt.key}
+                value={opt.key}
+                className="shrink-0 rounded-full px-2.5 py-1 text-xs data-[state=on]:bg-accent-soft data-[state=on]:text-accent data-[state=on]:shadow-none"
+              >
+                <span>{opt.label}</span>
+                {count > 0 && opt.key !== "all" && (
+                  <span className="font-mono text-[10px] opacity-75 tabular-nums">{count}</span>
+                )}
+              </ToggleGroupItem>
+            );
+          })}
+        </ToggleGroup>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain thin-scrollbar">
+      <ScrollArea className="min-h-0 flex-1">
         <div className="p-3">
           {!hasConversation ? (
-            <div className="rounded-2xl border border-dashed border-border px-4 py-10 text-center text-xs leading-relaxed text-muted-foreground">
+            <div className="rounded-2xl bg-muted/45 px-4 py-10 text-center text-xs leading-relaxed text-muted-foreground">
               开始对话后，Agent 在当前会话工作区下生成的文档、课件、图解和视频会同步到这里。
             </div>
           ) : loading && files.length === 0 ? (
@@ -178,11 +180,12 @@ export const WorkspacePanel = memo(function WorkspacePanel({
               <Skeleton className="h-18 w-full rounded-2xl" />
             </div>
           ) : error ? (
-            <div className="rounded-2xl border border-destructive/40 bg-destructive-subtle p-3 text-xs text-destructive">
-              {error}
-            </div>
+            <Alert variant="destructive">
+              <AlertCircle aria-hidden="true" />
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
           ) : visibleFiles.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-border px-4 py-10 text-center text-xs leading-relaxed text-muted-foreground">
+            <div className="rounded-2xl bg-muted/45 px-4 py-10 text-center text-xs leading-relaxed text-muted-foreground">
               {files.length === 0
                 ? "当前工作区暂无产物。你可以让 Mentorly 生成复习笔记、PPT 课件或讲解视频。"
                 : "当前分类下暂无匹配文件。"}
@@ -192,19 +195,14 @@ export const WorkspacePanel = memo(function WorkspacePanel({
               {visibleFiles.map((file) => {
                 const canPreview = previewModeOf(file.name) !== "none";
                 return (
-                  <li key={file.path}>
+                  <li key={file.name}>
                     <FileCard
                       filename={file.name}
                       size={file.size}
                       variant="workspace"
-                      isNew={newPaths.has(file.path)}
-                      meta={[
-                        file.path !== file.name ? file.path : "",
-                        formatShortDateTime(file.modified_at),
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                      busy={downloading === file.path}
+                      isNew={newPaths.has(file.name)}
+                      meta={[formatShortDateTime(file.modified_at)].filter(Boolean).join(" · ")}
+                      busy={downloading === file.name}
                       onPrimaryAction={() =>
                         canPreview ? onPreview(file) : void handleDownload(file)
                       }
@@ -217,7 +215,7 @@ export const WorkspacePanel = memo(function WorkspacePanel({
             </ul>
           )}
         </div>
-      </div>
+      </ScrollArea>
     </aside>
   );
 });

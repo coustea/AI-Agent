@@ -426,7 +426,7 @@ Do not ask and do not enter Offline Manual. Retain the filename, attempted path,
 
 ## 9. Forbidden
 
-- Prompts for `web` rows — those go through [`image-searcher.md`](./image-searcher.md)
+- Prompts for `web_fetch.py` rows — those go through [`image-searcher.md`](./image-searcher.md)
 - Brand names or HEX codes inside the subject description
 - Mixing renderings or an unrelated image-only palette within one deck — `hero_page` is no exception
 - Tag-soup prompts

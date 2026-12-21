@@ -1,48 +1,42 @@
-"""验证配置环境变量覆写、强 JWT 校验、Shell 护栏边界与后台维护清理。"""
+"""验证配置环境变量覆写、必需 JWT 密钥检查与 Shell 护栏边界。"""
 
 from __future__ import annotations
 
-from dataclasses import replace
-from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlmodel import select
-from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.agent.harness.middleware.tool_guard import check_command
-from app.agent.runtime.backend import minimal_shell_env
+from app.agent.sandbox import check_shell_command, minimal_shell_env
 from app.core import config as config_mod
-from app.core.database import utcnow
-from app.core.redis import get_redis, run_checkpoint_key
 from app.core.security import validate_jwt_secret
-from app.models import AgentRun, Conversation
-from app.services.maintenance import cleanup_expired_data
 
 
 def test_env_overrides_and_jwt_validation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """环境变量可覆写敏感配置；弱 JWT 密钥与占位符会被启动校验拒绝。"""
+    """环境变量可覆写敏感配置；仅缺失的 JWT 密钥被启动校验拒绝。"""
     monkeypatch.setenv("MENTORLY_JWT_SECRET", "prod-secret-key-with-more-than-thirty-two-bytes-1234")
-    monkeypatch.setenv("MENTORLY_MODEL_GATE_API_KEY", "nvapi-env-override")
     monkeypatch.setenv("MENTORLY_CORS_ORIGINS", "https://a.example.edu, https://b.example.edu")
     cfg = config_mod.load_settings({
         "jwt": {"secret_key": "REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES"},
-        "agent": {"llm": {"base_url": "https://api.example/v1", "api_key": "old", "model": "m"}},
+        "model_gate": {"base_url": "https://gateway.example/v1"},
     })
     assert cfg.jwt_secret.startswith("prod-secret-key")
-    assert cfg.agent.llm.api_key == "nvapi-env-override"
+    assert cfg.model_gate.base_url == "https://gateway.example/v1"
+    assert cfg.model_gate.root_url == "https://gateway.example"
     assert cfg.security.cors_origins == ("https://a.example.edu", "https://b.example.edu")
     validate_jwt_secret(cfg.jwt_secret)
+    validate_jwt_secret("too-short")
+    validate_jwt_secret("REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES")
 
-    for bad in ("", "too-short", "REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES", "CHANGE_ME_123456789012345678901234"):
-        with pytest.raises(RuntimeError):
-            validate_jwt_secret(bad)
+    with pytest.raises(RuntimeError):
+        validate_jwt_secret("")
 
 
-def test_minimal_shell_env_keeps_only_base_runtime() -> None:
-    """子进程仅保留最小非敏感基础环境，不复制完整宿主机环境，PATH 保持原值。"""
-    cleaned = minimal_shell_env({
+def test_minimal_shell_env_keeps_only_base_runtime(tmp_path: Path) -> None:
+    """子进程仅保留最小非敏感环境，HOME 与临时目录强制指向会话工作区。"""
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    cleaned = minimal_shell_env(workspace, {
         "PATH": "/usr/local/bin:/usr/bin",
         "HOME": "/Users/dev",
         "LC_ALL": "en_US.UTF-8",
@@ -55,40 +49,41 @@ def test_minimal_shell_env_keeps_only_base_runtime() -> None:
     })
     assert cleaned == {
         "PATH": "/usr/local/bin:/usr/bin",
-        "HOME": "/Users/dev",
+        "HOME": str(workspace),
+        "TMPDIR": str(workspace / ".temp"),
+        "TMP": str(workspace / ".temp"),
+        "TEMP": str(workspace / ".temp"),
         "LC_ALL": "en_US.UTF-8",
     }
 
 
 def test_shell_guard_rm_workspace_rules(tmp_path: Path) -> None:
-    """工作区内的 rm 自由放行；工作区外、根目录本身与只读附件的 rm 被精准拦截。"""
+    """工作区内的 rm 自由放行；工作区外、根目录本身与只读技能的 rm 被拦截。"""
     ws = tmp_path / "chat" / "u1" / "c1"
     (ws / ".temp" / "video").mkdir(parents=True)
     (ws / "output").mkdir(parents=True)
     (ws / "attachments").mkdir(parents=True)
 
-    # 工作区内任意文件与临时目录均允许 rm
     for ok_cmd in (
         "rm -rf .temp/video",
         "rm -f output/old.pdf",
         "rm .temp/*.tmp",
         "rm -rf ./.temp/video && echo done",
         f"rm -f {ws / 'output' / 'draft.md'}",
+        "rm -rf attachments/a.pdf",
     ):
-        assert check_command(ok_cmd, workspace_dir=ws) is None, ok_cmd
+        assert check_shell_command(ok_cmd, workspace_dir=ws) is None, ok_cmd
 
-    # 工作区外、根目录、家目录与只读附件禁止 rm
     for bad_cmd in (
         "rm -rf /",
         "rm -rf ~",
         "rm -rf ../other_conv",
         "rm -rf ../../u2",
         "rm -rf .",
-        "rm -rf attachments/a.pdf",
         "rm -f /etc/hosts",
         "rm -rf $HOME/data",
     ):
-        assert check_command(bad_cmd, workspace_dir=ws) is not None, bad_cmd
+        assert check_shell_command(bad_cmd, workspace_dir=ws) is not None, bad_cmd
 
 
 def test_shell_guard_sensitive_paths_and_normal_tools(tmp_path: Path) -> None:
@@ -117,7 +112,7 @@ def test_shell_guard_sensitive_paths_and_normal_tools(tmp_path: Path) -> None:
         f"cat {mem_root / 'u1' / 'AGENTS.md'}",
         f"cat {ws / 'output' / 'note.md'}",
     ):
-        assert check_command(ok_cmd, **guard_kwargs) is None, ok_cmd
+        assert check_shell_command(ok_cmd, **guard_kwargs) is None, ok_cmd
 
     for bad_cmd in (
         f"cat {cfg_file}",
@@ -134,45 +129,4 @@ def test_shell_guard_sensitive_paths_and_normal_tools(tmp_path: Path) -> None:
         "env -C /tmp rm -rf /",
         "/usr/bin/sudo ls",
     ):
-        assert check_command(bad_cmd, **guard_kwargs) is not None, bad_cmd
-
-
-@pytest.mark.usefixtures("test_engine")
-async def test_maintenance_cleanup_purges_expired_records(
-    db_session: AsyncSession, tmp_path: Path,
-) -> None:
-    """后台维护清理应删除超期软删除会话、其孤儿运行记录、工作区与 Redis 断点，保留未过期数据。"""
-    now = utcnow()
-    old_time = now - timedelta(days=40)
-    ws_root = tmp_path / "chat"
-    old_ws = ws_root / "u1" / "conv-old"
-    keep_ws = ws_root / "u1" / "conv-keep"
-    old_ws.mkdir(parents=True)
-    keep_ws.mkdir(parents=True)
-
-    db_session.add(Conversation(id="conv-old", user_id="u1", title="旧", deleted_at=old_time))
-    db_session.add(Conversation(id="conv-keep", user_id="u1", title="新", deleted_at=now - timedelta(days=2)))
-    db_session.add(AgentRun(id="run-old", user_id="u1", conversation_id="conv-old", status="completed", finished_at=old_time))
-    db_session.add(AgentRun(id="run-keep", user_id="u1", conversation_id="conv-keep", status="completed", finished_at=now))
-    await db_session.commit()
-
-    redis = get_redis()
-    await redis.set(run_checkpoint_key("conv-old"), '{"user_message_id": 1, "messages": [1]}')
-    await redis.set(run_checkpoint_key("conv-keep"), '{"user_message_id": 2, "messages": [2]}')
-
-    cfg = replace(
-        config_mod.settings,
-        chat_workspace_dir=ws_root,
-        maintenance=replace(
-            config_mod.settings.maintenance,
-            deleted_conversation_retention_days=30,
-        ),
-    )
-    stats = await cleanup_expired_data(cfg)
-    assert stats == {"conversations": 1}
-    assert not old_ws.exists()
-    assert keep_ws.exists()
-    remaining_runs = (await db_session.exec(select(AgentRun))).all()
-    assert [r.id for r in remaining_runs] == ["run-keep"]
-    assert await redis.get(run_checkpoint_key("conv-old")) is None
-    assert await redis.get(run_checkpoint_key("conv-keep")) is not None
+        assert check_shell_command(bad_cmd, **guard_kwargs) is not None, bad_cmd

@@ -4,6 +4,7 @@ import {
   buildDownloadableHtmlDocument,
   buildHtmlDiagramDocument,
   clampDiagramHeight,
+  extractHtmlDiagramTitle,
   HTML_DIAGRAM_MSG_RESIZE,
   HTML_DIAGRAM_MSG_THEME,
   isVisualHtml,
@@ -23,7 +24,20 @@ describe("htmlDiagram sandbox document helpers", () => {
     expect(isVisualHtml("<div class='card'><p>纯标签示例</p></div>")).toBe(false);
   });
 
-  it("wraps concise HTML fragments with CSP, Mentorly theme tokens, and bridge script", () => {
+  it("extracts semantic titles from title, headings, .g-title, or aria-label while ignoring scripts", () => {
+    expect(
+      extractHtmlDiagramTitle("<style>.a{}</style><div><h2>TCP 三次握手状态流转演示</h2></div>"),
+    ).toBe("TCP 三次握手状态流转演示");
+    expect(
+      extractHtmlDiagramTitle("<!doctype html><html><head><title>梯度下降 &amp; 收敛</title></head></html>"),
+    ).toBe("梯度下降 & 收敛");
+    expect(
+      extractHtmlDiagramTitle('<script>const h = "<h1>Ignore</h1>";</script><div class="g-title">实时缓存架构</div>'),
+    ).toBe("实时缓存架构");
+    expect(extractHtmlDiagramTitle("<style>.a{}</style><div><span>无标题片段</span></div>")).toBeNull();
+  });
+
+  it("wraps concise HTML fragments with CSP, Mentorly editorial tokens, UI layer, and themechange bridge", () => {
     const doc = buildHtmlDiagramDocument("<style>.a{color:var(--accent)}</style><div class='a'>Hello</div>", {
       id: "diag-1",
       isDark: true,
@@ -32,10 +46,15 @@ describe("htmlDiagram sandbox document helpers", () => {
     });
 
     expect(doc).toContain("<!doctype html>");
+    expect(doc).toContain('class="dark"');
     expect(doc).toContain('data-theme="dark"');
     expect(doc).toContain(STRICT_SANDBOX_CSP);
     expect(doc).toContain("data-mentorly-base");
     expect(doc).toContain("--tone-blue-bg");
+    expect(doc).toContain("--chart-1");
+    expect(doc).toContain("--font-serif");
+    expect(doc).toContain("@layer mentorly-ui");
+    expect(doc).toContain('new CustomEvent("themechange"');
     expect(doc).toContain(HTML_DIAGRAM_MSG_RESIZE);
     expect(doc).toContain(HTML_DIAGRAM_MSG_THEME);
     expect(doc).toContain('"diag-1"');
@@ -62,9 +81,13 @@ describe("htmlDiagram sandbox document helpers", () => {
     expect(wrapped).toContain(HTML_DIAGRAM_MSG_THEME);
   });
 
-  it("builds self-contained downloadable HTML without iframe bridge script", () => {
-    const standalone = buildDownloadableHtmlDocument("<style>.x{padding:8px}</style><div class='x'>OK</div>", true);
+  it("builds self-contained downloadable HTML with extracted title and without iframe bridge script", () => {
+    const standalone = buildDownloadableHtmlDocument(
+      "<style>.x{padding:8px}</style><h2>交互式图解</h2><div class='x'>OK</div>",
+      true,
+    );
     expect(standalone).toContain('data-theme="dark"');
+    expect(standalone).toContain("<title>交互式图解</title>");
     expect(standalone).toContain("data-mentorly-base");
     expect(standalone).not.toContain(HTML_DIAGRAM_MSG_RESIZE);
     expect(standalone).not.toContain(HTML_DIAGRAM_MSG_THEME);

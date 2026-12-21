@@ -1,25 +1,58 @@
-"""网关配置的字段边界。"""
+"""网关配置加载的字段绑定、应用策略默认值与部署模型一致性。"""
+
+from __future__ import annotations
+
+from pathlib import Path
 
 import pytest
+import yaml
 
 from app.core import config as config_mod
-from app.core.config import load_settings
+from app.core.config import AgentSettings, load_settings, settings
 
 
-def test_strict_config_and_fail_fast_validation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """全量 config.yaml 拒绝未知顶层/子段字段。"""
-    # 1. 顶层与 database/jwt/app/paths 拼写错误必须直接拒绝。
-    for bad_raw, match in [
-        ({"llm": {}}, "llm"),
-        ({"agent": {"vision": {"base_url": "https://example.test"}}}, "base_url"),
-        ({"agent": {"llm": {"provider": "openai"}}}, "provider"),
-        ({"database": {"pool_sz": 10}}, "pool_sz"),
-        ({"app": {"unknown_flag": True}}, "unknown_flag"),
-        ({"jwt": {"ttl": 7}}, "ttl"),
-        ({"paths": {"work_dir": "x"}}, "work_dir"),
-        ({"agent": {"vision": {"max_tokens": 4096}}}, "max_tokens"),
-        ({"agent": {"vision": {"max_retries": 2}}}, "max_retries"),
-    ]:
-        monkeypatch.setattr(config_mod, "_RAW", bad_raw)
-        with pytest.raises(ValueError, match=match):
-            load_settings()
+def test_config_loads_declared_fields_and_ignores_extras(monkeypatch: pytest.MonkeyPatch) -> None:
+    """配置按已声明字段绑定，不存在的字段不影响启动；模型能力不再来自本地配置。"""
+    monkeypatch.setattr(config_mod, "_RAW", {
+        "model_gate": {"base_url": "http://gateway.test"},
+        "app": {"port": 0},
+        "agent": {
+            "context": {"tool_results_keep": 7},
+            "supports_vision": False,
+            "unknown_flag": True,
+        },
+        "database": {"pool_sz": 10},
+    })
+    loaded = load_settings()
+    assert loaded.model_gate.base_url == "http://gateway.test"
+    assert loaded.port == 0
+    assert loaded.agent.context.tool_results_keep == 7
+    assert not hasattr(loaded.agent, "supports_vision")
+
+
+def test_model_gate_root_url_removes_v1_suffix() -> None:
+    """控制面根地址由 SDK 基地址去掉 /v1 后缀派生。"""
+    loaded = load_settings({"model_gate": {"base_url": "http://gateway.test/v1/"}})
+    assert loaded.model_gate.base_url == "http://gateway.test/v1/"
+    assert loaded.model_gate.root_url == "http://gateway.test"
+
+
+def test_deployment_config_matches_gateway_contract() -> None:
+    """本地部署的视觉模型必须属于网关显式登记的模型，模型默认值只由网关决定。"""
+    assert settings.model_gate.base_url.rstrip("/").endswith("/v1")
+    assert settings.model_gate.root_url == settings.model_gate.base_url.rstrip("/").removesuffix("/v1")
+    gateway_config = Path(__file__).resolve().parents[2] / "model-gate" / "config.yaml"
+    if not gateway_config.exists():
+        pytest.skip("本地未提供 model-gate/config.yaml")
+    gateway = yaml.safe_load(gateway_config.read_text(encoding="utf-8")) or {}
+    ids = {item["id"] for item in gateway.get("models") or []}
+    assert settings.agent.vision.model in ids
+
+
+def test_agent_settings_keep_application_policies_only() -> None:
+    """Agent 默认配置只保留应用层策略，静态模型能力与预算字段已删除。"""
+    default = AgentSettings()
+    assert default.context.tool_results_keep == 3
+    for removed in ("context_window", "max_output_tokens", "supports_vision", "supports_tools"):
+        assert not hasattr(default, removed)
+        assert not hasattr(settings.agent, removed)

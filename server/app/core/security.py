@@ -22,8 +22,6 @@ class AuthIdentity:
     """已认证请求的用户身份快照。"""
 
     user_id: str
-    username: str
-    email: str
 
 
 current_user_ctx: ContextVar[AuthIdentity | None] = ContextVar("current_user_ctx", default=None)
@@ -33,28 +31,17 @@ class AuthError(Exception):
     """认证失败业务异常。"""
 
 
-_WEAK_SECRET_PREFIXES = ("REPLACE_WITH_", "CHANGE_ME", "YOUR_")
-
-
 def validate_jwt_secret(secret: str | None = None) -> str:
-    """校验并返回有效的 JWT 签名密钥（非空、非占位符且不少于 32 字节）。"""
+    """返回非空的 JWT 签名密钥。"""
     value = (settings.jwt_secret if secret is None else secret).strip()
     if not value:
         raise RuntimeError("jwt.secret_key 未配置，请在 server/config.yaml 或 MENTORLY_JWT_SECRET 中设置")
-    if len(value.encode("utf-8")) < 32:
-        raise RuntimeError("jwt.secret_key 长度不足 32 字节，请使用随机强密钥")
-    upper = value.upper()
-    if any(upper.startswith(prefix) for prefix in _WEAK_SECRET_PREFIXES):
-        raise RuntimeError("jwt.secret_key 仍为占位符，请替换为随机强密钥")
     return value
 
 
 def hash_password(password: str) -> str:
-    """使用 bcrypt 生成加盐密码哈希（显式限制 72 UTF-8 字节上限）。"""
-    raw = password.encode("utf-8")
-    if len(raw) > 72:
-        raise ValueError("密码长度不能超过 72 字节")
-    return bcrypt.hashpw(raw, bcrypt.gensalt()).decode("utf-8")
+    """使用 bcrypt 生成加盐密码哈希。"""
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
 
 def verify_password(plain: str, hashed: str) -> bool:
@@ -71,8 +58,6 @@ def create_token(user: User) -> str:
     expire = now + timedelta(days=settings.jwt_expire_days)
     payload = {
         "sub": user.id,
-        "username": user.username,
-        "email": user.email,
         "iat": int(now.timestamp()),
         "exp": int(expire.timestamp()),
     }
@@ -81,18 +66,14 @@ def create_token(user: User) -> str:
 
 def decode_token(token: str) -> AuthIdentity:
     """解码并验证 JWT Token，返回用户身份快照。"""
-    # 密钥缺失或过弱属于服务端配置故障（RuntimeError），不应被吞掉伪装成 401。
+    # 密钥缺失属于服务端配置故障（RuntimeError），不应被吞掉伪装成 401。
     secret = validate_jwt_secret()
     try:
         payload = jwt.decode(token, secret, algorithms=[settings.jwt_algorithm])
         user_id = str(payload.get("sub") or "").strip()
         if not user_id:
             raise AuthError("无效的登录凭据")
-        return AuthIdentity(
-            user_id=user_id,
-            username=str(payload.get("username") or ""),
-            email=str(payload.get("email") or ""),
-        )
+        return AuthIdentity(user_id=user_id)
     except jwt.ExpiredSignatureError as exc:
         raise AuthError("登录状态已过期，请重新登录") from exc
     except AuthError:

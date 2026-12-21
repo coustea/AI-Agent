@@ -14,23 +14,40 @@ from unittest.mock import patch
 import pytest
 from fastmcp import Client, FastMCP
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.tools import ToolException
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from loguru import logger
 from mcp import MCPError
 
-from app.agent.harness.middleware.mcp import MCPToolsMiddleware
-from app.agent.runtime.mcp import (
+from tests.token_support import get_default_model_runtime
+from app.agent.mcp.middleware import MCPToolsMiddleware
+from app.agent.mcp.runtime import (
     MCPConfigError,
+    MCPPolicy,
     MCPServerClosed,
     MCPRuntime,
     MCPServerSpec,
     _ToolNames,
     _handle_tool_error,
 )
-from app.agent.tools.mcp import build_mcp_tools
+from app.agent.mcp.tools import build_mcp_tools
 
 FIXTURE_SERVER = Path(__file__).with_name("mcp_fixture_server.py")
+
+
+def _policy(allow: frozenset[str]) -> MCPPolicy:
+    """构造测试用角色策略，统一授权与 Schema 预算上限。"""
+    return MCPPolicy(allow=allow, max_loaded=6, max_schema_bytes=32768)
+
+
+class BoundModel(GenericFakeChatModel):
+    """允许 Agent 绑定工具而不访问外部模型的脚本响应。"""
+
+    disable_streaming: bool = True
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+        return self
 
 
 def _runtime(monkeypatch: pytest.MonkeyPatch, servers: dict[str, FastMCP], *, scope: str = "run") -> MCPRuntime:
@@ -128,7 +145,7 @@ def test_config_loading_expands_env_and_isolates_servers(tmp_path: Path, monkeyp
             MCPRuntime.load(config)
     with pytest.raises(MCPConfigError):
         MCPRuntime.load(tmp_path / "absent.json")
-    monkeypatch.setattr("app.agent.runtime.mcp.DEFAULT_MCP_CONFIG", tmp_path / "disabled.json")
+    monkeypatch.setattr("app.agent.mcp.runtime.DEFAULT_MCP_CONFIG", tmp_path / "disabled.json")
     assert MCPRuntime.load() is None
 
 
@@ -177,7 +194,7 @@ async def test_real_stdio_adapter_boundaries_and_connection_recovery(
     assert {"local/echo", "local/fail", "local/slow", "local/crash", "local/audio"} <= {
         info.ref.key for info in catalog
     }
-    middleware = MCPToolsMiddleware(session=session, allow=allow, max_loaded=6, max_schema_bytes=32768)
+    middleware = MCPToolsMiddleware(session, _policy(allow))
     connection = session.connection_for("local")
     assert connection is not None
     generation = connection._current
@@ -273,7 +290,7 @@ async def test_cancellation_keeps_connection_alive(tmp_path: Path) -> None:
     session = runtime.open_session(tmp_path)
     allow = frozenset({"local/*"})
     await session.catalog(allow)
-    middleware = MCPToolsMiddleware(session=session, allow=allow, max_loaded=6, max_schema_bytes=32768)
+    middleware = MCPToolsMiddleware(session, _policy(allow))
     connection = session.connection_for("local")
     assert connection is not None
     generation = connection._current
@@ -319,7 +336,7 @@ async def test_local_errors_and_server_answered_errors_do_not_retire_connection(
     session = runtime.open_session(tmp_path)
     allow = frozenset({"local/*"})
     await session.catalog(allow)
-    middleware = MCPToolsMiddleware(session=session, allow=allow, max_loaded=6, max_schema_bytes=32768)
+    middleware = MCPToolsMiddleware(session, _policy(allow))
     connection = session.connection_for("local")
     assert connection is not None
     generation = connection._current
@@ -357,7 +374,7 @@ async def test_connection_failure_message_and_log_are_redacted(
     call_name = runtime.names.register("local", "echo").call_name
     session = runtime.open_session(tmp_path)
     middleware = MCPToolsMiddleware(
-        session=session, allow=frozenset({"local/*"}), max_loaded=6, max_schema_bytes=32768,
+        session=session, policy=_policy(frozenset({"local/*"})),
     )
 
     def fail_build(self: MCPServerSpec, workspace: Path | None) -> Client[Any]:
@@ -390,6 +407,44 @@ async def test_connection_failure_message_and_log_are_redacted(
     await session.aclose()
 
 
+async def test_explorer_mounts_mcp_tools_when_role_is_authorized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explorer 与 Tutor/Worker 一样按角色配置挂载动态 MCP 中间件。"""
+    from app.agent.roles.explorer import build_explorer_agent
+    from app.agent.execution.contracts import AgentRunContext, ChatPrincipal
+    from app.core.config import settings
+
+    async def ping() -> str:
+        """返回固定值。"""
+        return "pong"
+
+    server = FastMCP("local")
+    server.add_tool(ping)
+    runtime = _runtime(monkeypatch, {"local": server})
+    session = runtime.open_session(tmp_path)
+    cfg = replace(settings, agent=replace(
+        settings.agent,
+        mcp=replace(settings.agent.mcp, allow={"explorer": ("local/*",)}),
+    ))
+    run_ctx = AgentRunContext(
+        principal=ChatPrincipal("u", "c", tmp_path, tmp_path / "memory"),
+        cfg=cfg,
+        reasoning="off",
+        mcp_session=session,
+    )
+    agent = build_explorer_agent(
+        BoundModel(messages=iter([AIMessage(content="完成")])),
+        run_ctx,
+    )
+    mcp = next(item for item in agent["middleware"] if isinstance(item, MCPToolsMiddleware))
+    assert mcp.policy.allow == frozenset({"local/*"})
+    assert {tool.name for tool in mcp.tools} == {
+        "search_mcp_tools", "load_mcp_tool", "unload_mcp_tool",
+    }
+    await session.aclose()
+
+
 async def test_load_tool_checks_permission_before_lookup_and_connect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -416,16 +471,15 @@ async def test_load_tool_checks_permission_before_lookup_and_connect(
 
     worker = runtime.open_session(tmp_path)
     assert worker.ref_for("local/echo") is not None  # 进程级命名表已登记，可被猜测
-    tools = build_mcp_tools(worker, frozenset({"other/*"}), 6, 32768)
-    load = next(tool for tool in tools if tool.name == "load_mcp_tool")
+    _, load_tool, _ = build_mcp_tools(worker, _policy(frozenset({"other/*"})))
     fake = SimpleNamespace(state={}, tool_call_id="call-1")
-    denied = await load.coroutine(mcp_tool="local/echo", runtime=fake)  # type: ignore[union-attr]
+    denied = await load_tool.coroutine(mcp_tool="local/echo", runtime=fake)  # type: ignore[union-attr]
     assert isinstance(denied, str) and "无权" in denied
     assert builds == ["local"]
     connection = worker.connection_for("local")
     assert connection is not None and connection._current is None
 
-    missing = await load.coroutine(mcp_tool="local/ghost", runtime=fake)  # type: ignore[union-attr]
+    missing = await load_tool.coroutine(mcp_tool="local/ghost", runtime=fake)  # type: ignore[union-attr]
     assert isinstance(missing, str) and "没有找到" in missing
     assert builds == ["local"]
     await worker.aclose()
@@ -451,7 +505,7 @@ async def test_run_close_waits_for_inflight_call_and_process_close_is_idempotent
     session = runtime.open_session(tmp_path)
     allow = frozenset({"local/*"})
     await session.catalog(allow)
-    middleware = MCPToolsMiddleware(session=session, allow=allow, max_loaded=6, max_schema_bytes=32768)
+    middleware = MCPToolsMiddleware(session, _policy(allow))
     connection = session.connection_for("local")
     assert connection is not None
     generation = connection._current
@@ -515,7 +569,7 @@ async def test_process_scope_cancellation_keeps_shared_connection_for_other_sess
 
     task = asyncio.create_task(
         MCPToolsMiddleware(
-            session=first, allow=allow, max_loaded=6, max_schema_bytes=32768,
+            session=first, policy=_policy(allow),
         ).awrap_tool_call(_request(first, "local/slow", {"seconds": 5}), handler)
     )
     await asyncio.sleep(0.2)
@@ -525,7 +579,7 @@ async def test_process_scope_cancellation_keeps_shared_connection_for_other_sess
     assert connection._current is generation and not generation.retired
     assert connection._draining is None
 
-    middleware = MCPToolsMiddleware(session=second, allow=allow, max_loaded=6, max_schema_bytes=32768)
+    middleware = MCPToolsMiddleware(session=second, policy=_policy(allow))
     ok = await _call_through_middleware(middleware, second, "local/echo", {"value": 21})
     assert ok.status == "success" and "21" in str(ok.content)
     assert connection._current is generation
@@ -635,7 +689,7 @@ async def test_middleware_blocks_unloaded_and_unauthorized_tools(
     runtime = _runtime(monkeypatch, {"local": server})
     session = runtime.open_session(tmp_path)
     middleware = MCPToolsMiddleware(
-        session=session, allow=frozenset({"local/*"}), max_loaded=6, max_schema_bytes=32768,
+        session=session, policy=_policy(frozenset({"local/*"})),
     )
     # 第一次 catalog 才登记身份；随后伪造一次未加载调用。
     await session.catalog(frozenset({"local/*"}))
@@ -663,9 +717,8 @@ async def test_end_to_end_load_inject_execute_unload(
 ) -> None:
     """真实图流程：搜索 → 加载 → 模型请求出现 mcp__ 工具 → 执行 → 卸载后不再可见。"""
     from app.agent.roles.tutor import TutorAgent
-    from app.agent.runtime.contracts import ChatPrincipal, RunOutcome
+    from app.agent.execution.contracts import ChatPrincipal, RunResult
     from app.core.config import settings
-    from tests.test_chat_middleware import BoundModel
 
     server = FastMCP("local")
     received: list[int] = []
@@ -689,17 +742,17 @@ async def test_end_to_end_load_inject_execute_unload(
         AIMessage(content="", tool_calls=[{"id": "x", "name": "mcp__local__echo", "args": {"value": 43}}]),
         AIMessage(content="完成"),
     ]))
-    with patch("app.agent.roles.tutor.build_chat_model", return_value=model):
+    with patch("app.agent.roles.tutor.build_model", return_value=model):
         agent = TutorAgent(cfg=cfg, mcp=runtime)
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     principal.workspace_dir.mkdir()
     principal.memory_dir.mkdir()
-    outcome: RunOutcome | None = None
-    async for item in agent.stream_run([HumanMessage(content="调用外部工具")], principal=principal):
-        if isinstance(item, RunOutcome):
-            outcome = item
+    result: RunResult | None = None
+    async for item in agent.stream_run([HumanMessage(content="调用外部工具")], principal=principal, runtime=get_default_model_runtime(), reasoning="off"):
+        if isinstance(item, RunResult):
+            result = item
     assert received == [42]
-    assert outcome is not None and outcome.status == "completed"
+    assert result is not None and result.status == "completed"
     # Run 结束即释放 run 作用域连接；进程级 runtime 仍可重复使用。
     await runtime.aclose()
     assert runtime.connection_for("local") is None

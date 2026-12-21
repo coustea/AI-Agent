@@ -43,9 +43,9 @@ def test_list_output_files_filters_hidden_and_symlinks(tmp_path: Path) -> None:
     (session / "script.cjs").write_text("script")
 
     entries = list_output_files(tmp_path, "u", "c")
-    assert {entry.path for entry in entries} == {"报告.md", "讲义.pdf"}
     assert {entry.name for entry in entries} == {"报告.md", "讲义.pdf"}
-    assert {entry.path: entry.size for entry in entries} == {
+    assert {entry.name for entry in entries} == {"报告.md", "讲义.pdf"}
+    assert {entry.name: entry.size for entry in entries} == {
         "报告.md": 1,
         "讲义.pdf": 4,
     }
@@ -106,7 +106,7 @@ async def test_outputs_http_listing_download_and_permissions(
         other_headers = {"Authorization": "Bearer " + other.json()["data"]["token"]}
 
         files = (await client.get(f"/api/v1/conversations/{conv}/outputs", headers=headers)).json()["data"]
-        assert {item["path"] for item in files} == {"报告.md", "讲义.pdf"}
+        assert {item["name"] for item in files} == {"报告.md", "讲义.pdf"}
         for item in files:
             response = await client.get(item["download_url"], headers=headers)
             assert response.status_code == 200 and len(response.content) == item["size"]
@@ -115,12 +115,12 @@ async def test_outputs_http_listing_download_and_permissions(
         assert (await client.get(f"/api/v1/conversations/{conv}/outputs", headers=other_headers)).status_code == 404
         assert (await client.get(f"/api/v1/conversations/{conv}/outputs/file?path=%E5%B7%A5%E7%A8%8B/index.html", headers=headers)).status_code in {400, 403, 404}
 
-        target = next(item for item in files if item["path"] == "报告.md")
+        target = next(item for item in files if item["name"] == "报告.md")
         assert (await client.get(target["download_url"], headers=headers)).text == "第一份正文"
         (output / "报告.md").unlink()
         assert (await client.get(target["download_url"], headers=headers)).status_code == 404
         remaining = (await client.get(f"/api/v1/conversations/{conv}/outputs", headers=headers)).json()["data"]
-        assert {item["path"] for item in remaining} == {"讲义.pdf"}
+        assert {item["name"] for item in remaining} == {"讲义.pdf"}
 
 
 @pytest.mark.parametrize("external", [False, True])

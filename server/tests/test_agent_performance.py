@@ -1,37 +1,37 @@
-"""执行效率与可靠性回归：工具序号归属、重复失败拦截、视觉限流隔离与提示词契约。"""
+"""执行效率与可靠性回归：工具序号归属、重复失败拦截、视觉失败回执与提示词契约。"""
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
-from langchain_core.tools import BaseTool
 from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.exceptions import ModelRateLimitError
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import ToolException
 
-from app.services import inputs as pipeline
-from app.storage import files as storage
-from app.agent.tools.vision import get_vision_client
+from app.agent.tools.vision import review
 from langchain.agents.middleware import ToolErrorMiddleware
-from app.agent.runtime.errors import format_tool_error
-from app.agent.runtime.model import ReasoningChatOpenAI
+from app.agent.execution.errors import format_tool_error
+from app.agent.model.client import ReasoningChatOpenAI
 from app.agent.prompts.loader import load_prompt
-from app.agent.tools.search import web_search
-from app.agent.runtime.contracts import ChatPrincipal
+from app.agent.tools.web_search import web_search
+from app.agent.execution.contracts import (
+    AgentRunContext,
+    ChatPrincipal,
+    tool_scope,
+)
 from app.core.config import VisionSettings, settings
-from app.models import Attachment
 
 
 def build_model() -> ReasoningChatOpenAI:
     """构造不发起网络请求的兼容客户端，仅用于装配测试。"""
     return ReasoningChatOpenAI(
-        model="unit-test", api_key="unit-test", base_url="http://127.0.0.1:1/v1", max_retries=0,
+        model="unit-test", api_key="unit-test", base_url="http://127.0.0.1:1/v1",
+        max_retries=0, reasoning_mode="off",
     )
 
 
@@ -72,6 +72,9 @@ class FakeVisionClient:
         """记录全局配置传给 SDK 的参数。"""
         type(self).options = _kwargs
 
+    async def aclose_owned_transport(self) -> None:
+        """模拟关闭 SDK 自有连接池。"""
+
     async def ainvoke(self, _messages: Any, **_kwargs: Any) -> AIMessage:
         """前 failures 次抛出限流异常，之后返回检查结论。"""
         type(self).calls += 1
@@ -86,7 +89,7 @@ def fake_vision(monkeypatch: pytest.MonkeyPatch) -> type[FakeVisionClient]:
 
     FakeVisionClient.calls = 0
     FakeVisionClient.failures = 0
-    monkeypatch.setattr("app.agent.runtime.model.ReasoningChatOpenAI", FakeVisionClient)
+    monkeypatch.setattr("app.agent.model.client.ReasoningChatOpenAI", FakeVisionClient)
     return FakeVisionClient
 
 
@@ -95,90 +98,52 @@ def test_review_registration_binds_workspace_without_loading_client(
     tmp_path: Path, enabled: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """系统装配按运行配置注册会话视觉工具，构图不会加载客户端。"""
-    from app.agent.runtime.contracts import AgentRunContext, ChatPrincipal
+    from app.agent.execution.contracts import AgentRunContext, ChatPrincipal
     from app.agent.roles.tutor import build_tutor_agent
+    from tests.token_support import get_default_model_runtime
     vision_cfg = VisionSettings(model="test") if enabled else VisionSettings()
     cfg = replace(settings, agent=replace(settings.agent, vision=vision_cfg))
     local_cfg = replace(cfg, skills_dir=tmp_path / "skills")
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    graphs = [build_tutor_agent(build_model(), AgentRunContext(principal, local_cfg)) for _ in range(2)]
+    runtime = get_default_model_runtime()
+    graphs = [
+        build_tutor_agent(build_model(), AgentRunContext(principal, local_cfg, reasoning="off", runtime=runtime))
+        for _ in range(2)
+    ]
     for graph in graphs:
         tools = graph.nodes["tools"].bound.tools_by_name
         assert ("review" in tools) == enabled
         if enabled:
-            assert set(tools["review"].args) == {"image_url", "prompt"}
-    assert get_vision_client.cache_info().currsize == 0
+            assert set(tools["review"].args) == {"url", "prompt"}
 
 
 async def test_vision_retry_budget_comes_from_llm_and_failure_is_tool_error(
-    review: BaseTool,
+    tmp_path: Path,
     fake_vision: type[FakeVisionClient], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """视觉重试次数只读取 llm.max_retries，工具不叠加重试并以工具错误报告失败。"""
-    cfg = replace(
-        settings,
-        agent=replace(
-            settings.agent,
-            llm=replace(settings.agent.llm, max_retries=2),
-        ),
+    """视觉重试次数只读取当前用户运行时的 max_retries，工具不叠加重试并以工具错误报告失败。"""
+    from tests.token_support import make_runtime
+
+    runtime = make_runtime(model="test/model", api_key="test-only")
+    monkeypatch.setattr(
+        "app.agent.tools.vision.settings",
+        replace(settings, agent=replace(
+            settings.agent, vision=replace(settings.agent.vision, model="test/model"),
+        )),
     )
-    monkeypatch.setattr("app.agent.tools.vision.settings", cfg)
+    run_ctx = AgentRunContext(
+        principal=ChatPrincipal("u", "c", tmp_path, tmp_path / "memory"),
+        cfg=replace(settings, skills_dir=tmp_path / "skills"),
+        reasoning="off",
+        runtime=runtime,
+    )
     fake_vision.failures = 99
-    with pytest.raises(ToolException, match="视觉模型暂时不可用") as raised:
-        await review.ainvoke({"image_url": "https://example.test/image.png", "prompt": "检查版式"})
+    with pytest.raises(ToolException, match="图片分析失败") as raised:
+        with tool_scope("tutor", run_ctx):
+            await review.ainvoke({"url": "https://example.test/image.png", "prompt": "检查版式"})
     assert fake_vision.calls == 1
-    assert fake_vision.options["retry_limit"] == 2
+    assert fake_vision.options["retry_limit"] == settings.model_gate.max_retries
     assert isinstance(raised.value.__cause__, ModelRateLimitError)
-
-
-@pytest.mark.parametrize("concurrency", [1, 3])
-async def test_vision_concurrency_is_bounded(
-    review: BaseTool,
-    fake_vision: type[FakeVisionClient], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    concurrency: int,
-) -> None:
-    """附件准备不调用视觉模型，并发图片分析遵守配置的闸门。"""
-    vision_cfg = replace(settings.agent.vision, max_concurrency=concurrency)
-    cfg = replace(settings, agent=replace(
-        settings.agent, vision=vision_cfg,
-    ))
-    monkeypatch.setattr("app.agent.tools.vision.settings", cfg)
-    running = 0
-    peak = 0
-    original = fake_vision.ainvoke
-
-    async def slow(self: FakeVisionClient, messages: Any, **kwargs: Any) -> AIMessage:
-        """记录同时在途的请求数。"""
-        nonlocal running, peak
-        running += 1
-        peak = max(peak, running)
-        await asyncio.sleep(0.02)
-        running -= 1
-        return await original(self, messages, **kwargs)
-
-    monkeypatch.setattr(fake_vision, "ainvoke", slow)
-    principal = ChatPrincipal("u", "c", tmp_path / "chat/u/c", tmp_path / "memory/u")
-    path = principal.workspace_dir / "attachments/image.png"
-    path.parent.mkdir(parents=True)
-    path.write_bytes(b"image")
-    attachment = Attachment(
-        conversation_id="c", filename="image.png", ext=".png",
-        kind=storage.KIND_IMAGE, mime="image/png", sha256=hashlib.sha256(b"image").hexdigest(),
-        stored="attachments/image.png",
-    )
-    prepared, *_ = await asyncio.gather(
-        pipeline.build_user_message(
-            [{"type": "image", "attachment_id": attachment.id}], attachments={attachment.id: attachment},
-            workspace_dir=principal.workspace_dir, text_budget=4000,
-        ),
-        *[
-            review.ainvoke({"image_url": f"https://example.com/{i}.png", "prompt": "检查"})
-            for i in range(6)
-        ],
-    )
-    image_blocks = [block for block in prepared.content if isinstance(block, dict) and block.get("type") == "image"]
-    assert image_blocks and image_blocks[0].get("deepagents_blob") and fake_vision.calls == 6
-    assert peak == concurrency
 
 
 def test_web_search_only_exposes_query_argument() -> None:
@@ -191,7 +156,7 @@ async def test_search_uses_global_settings_and_reuses_client(monkeypatch: pytest
     """全局配置决定检索参数及结果上限，重复取客户端不重新创建连接。"""
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
-    from app.agent.tools import search
+    import app.agent.tools.web_search as search
 
     invoke = AsyncMock(return_value={"answer": " 全局 摘要 ", "results": [
         {"title": "首条", "url": "https://example.com/first", "content": "文" * 500},
@@ -220,7 +185,7 @@ async def test_search_structured_error_does_not_raise_type_error(
     """搜索 SDK 返回字符串或对象错误时保持可恢复工具异常。"""
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
-    from app.agent.tools import search
+    import app.agent.tools.web_search as search
 
     loader = Mock(return_value=SimpleNamespace(ainvoke=AsyncMock(return_value={"error": error})))
     monkeypatch.setattr(search, "get_search_client", loader)
@@ -231,9 +196,9 @@ async def test_search_structured_error_does_not_raise_type_error(
 
 def test_prompts_require_batched_operations_and_no_repeated_work() -> None:
     """三个智能体的提示词都要求合并确定性操作，并禁止重复验证已完成的工作。"""
-    tutor = load_prompt("agents/tutor").body
-    worker = load_prompt("agents/worker").body
-    explorer = load_prompt("agents/explorer").body
+    tutor = load_prompt("roles/tutor").body
+    worker = load_prompt("roles/worker").body
+    explorer = load_prompt("roles/explorer").body
     workspace = load_prompt("workspace").body
     assert "调用效率" in tutor and "同一次模型响应" in tutor
     assert "不要连续重试完全相同的调用" in tutor
@@ -256,51 +221,6 @@ def test_workspace_prompt_batches_deterministic_steps() -> None:
     """工作区规范要求把有确定顺序的检查与执行合并为一次调用。"""
     assert "合并执行" in load_prompt("local_shell").body
     assert "只补做未完成部分" in load_prompt("workspace").body
-
-
-def test_vision_settings_are_configurable() -> None:
-    """视觉并发上限与共享输入预算均可配置且有合法下限。"""
-    from app.core.config import load_settings
-
-    assert load_settings().agent.vision.max_concurrency >= 1
-    from app.agent.runtime.model_gate import get_default_model_runtime
-
-    assert get_default_model_runtime().input_budget > 0
-
-
-async def test_tool_history_edit_keeps_arguments_instead_of_empty_object() -> None:
-    """历史工具清理保留键名与路径，避免模型模仿空参数并丢失文件位置。"""
-    from app.agent.harness.middleware.context import ToolHistoryMiddleware
-
-    edit = ToolHistoryMiddleware(trigger=1, keep=0)
-    call = {
-        "name": "write_file",
-        "args": {"file_path": "output/report.pptx", "content": "x" * 5000},
-        "id": "call-1",
-        "type": "tool_call",
-    }
-    messages: list[Any] = [
-        AIMessage(content="", tool_calls=[call]),
-        ToolMessage(content="Write successful", name="write_file", tool_call_id="call-1"),
-    ]
-    from langchain.agents.middleware.types import ModelRequest, ModelResponse
-    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-
-    async def capture(request: ModelRequest) -> ModelResponse:
-        """保留实际下游请求用于验证裁剪结果。"""
-        messages[:] = request.messages
-        return ModelResponse(result=[])
-
-    await edit.awrap_model_call(
-        ModelRequest(model=GenericFakeChatModel(messages=iter([])), messages=messages,
-                     tools=[], state={"messages": messages}),
-        capture,
-    )
-    cleared_call = messages[0].tool_calls[0]
-    assert cleared_call["args"]["file_path"] == "output/report.pptx"
-    # 大段正文被压缩，但参数结构与键名保持可辨识。
-    assert len(cleared_call["args"]["content"]) < 400
-    assert messages[1].content == "[cleared]"
 
 
 def test_generic_api_error_inside_subtask_is_recoverable() -> None:

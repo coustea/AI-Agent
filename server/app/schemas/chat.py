@@ -1,30 +1,24 @@
-"""会话、消息、附件和运行请求的 HTTP 数据模型。"""
+"""会话、消息、附件和运行的 HTTP 数据契约。"""
 
 from __future__ import annotations
 
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
-
-
-class CreateConversationReq(BaseModel):
-    """创建会话请求参数。"""
-
-    title: str = Field(default="", max_length=200)
+from pydantic import BaseModel, Field
 
 
 class RenameConversationReq(BaseModel):
-    """重命名会话标题请求参数。"""
+    """重命名会话请求参数。"""
 
-    title: str = Field(min_length=1, max_length=200)
+    title: str
 
 
 class TextContent(BaseModel):
     """用户输入的原始文字。"""
 
     type: Literal["text"]
-    text: str = Field(max_length=20000)
+    text: str
 
 
 class AttachmentContent(BaseModel):
@@ -34,44 +28,32 @@ class AttachmentContent(BaseModel):
     attachment_id: str
 
 
-class SendRunReq(BaseModel):
+class RunOptions(BaseModel):
+    """每轮运行显式上传统一的思考模式，不再透传任意厂商参数。"""
+
+    reasoning: str = "off"
+
+
+class SendRunReq(RunOptions):
     """发送有序的文字、图片或文件内容块。"""
 
-    model_config = ConfigDict(extra="forbid")
-
     action: Literal["send"]
-    content: list[TextContent | AttachmentContent] = Field(min_length=1, max_length=50)
-    enable_thinking: bool = False
+    content: list[TextContent | AttachmentContent]
 
 
-class RegenerateRunReq(BaseModel):
-    """使用会话保存的上轮提问及输入快照重新生成。"""
+class RegenerateRunReq(RunOptions):
+    """删除最后一轮回答并以同一提问重新运行。"""
 
-    model_config = ConfigDict(extra="forbid")
     action: Literal["regenerate"]
-    enable_thinking: bool = False
 
 
-class ResumeRunReq(BaseModel):
-    """从最新工作记忆断点继续执行未完成的上一轮对话（无断点时自动回退至上轮提问起点）。"""
+class ResumeRunReq(RunOptions):
+    """从数据库中未完成的工具调用链继续最后一轮运行。"""
 
-    model_config = ConfigDict(extra="forbid")
     action: Literal["resume"]
-    enable_thinking: bool = False
 
 
 StartRunReq = Annotated[SendRunReq | RegenerateRunReq | ResumeRunReq, Field(discriminator="action")]
-
-
-class ContextBreakdownResp(BaseModel):
-    """对话上下文的网关计量快照构成（非调用 Usage 统计）。"""
-
-    system: int = 0
-    tools: int = 0
-    summary: int = 0
-    user: int = 0
-    assistant: int = 0
-    tool_results: int = 0
 
 
 class ActiveRunBrief(BaseModel):
@@ -84,24 +66,13 @@ class ActiveRunBrief(BaseModel):
 
 
 class RunResp(BaseModel):
-    """对外暴露的 Agent 运行状态响应，隐藏内部锁键等数据库字段。
-
-    usage 为整轮 Run 的累计 Usage（来自 ModelGate 按 run_id 查询，Mentorly 不本地累计或持久化）。
-    """
+    """对外暴露的运行状态；不承载已移除的本地用量快照。"""
 
     id: str
     conversation_id: str
-    user_message_id: int | None = None
-    assistant_message_id: int | None = None
     status: str
     action: str
-    enable_thinking: bool = False
     error: str = ""
-    # ModelGate RunUsage 聚合：model_calls/pending_calls/unknown_calls/input|output|total_tokens/
-    # cached_tokens/complete/usage_source；网关不可用时为 None。
-    usage: dict[str, Any] | None = None
-    elapsed_ms: int = 0
-    thinking_ms: int = 0
     created_at: datetime
     finished_at: datetime | None = None
 
@@ -111,16 +82,13 @@ class ConversationResp(BaseModel):
 
     id: str
     title: str
-    context_tokens: int = 0
-    context_window: int = 0
-    context_breakdown: ContextBreakdownResp | None = None
     active_run: ActiveRunBrief | None = None
     created_at: datetime
     updated_at: datetime
 
 
 class AttachmentResp(BaseModel):
-    """附件上传与历史消息内联展示共用的响应（含预提取字数与非阻断提取警告）。"""
+    """附件上传、下载与消息内联展示共用的元数据。"""
 
     id: str
     filename: str
@@ -132,31 +100,33 @@ class AttachmentResp(BaseModel):
     extract_error: str = ""
 
 
-class AttachmentLookupReq(BaseModel):
-    """按当前会话查询已经上传且原件完整的附件。"""
+class AttachmentRefResp(BaseModel):
+    """用户消息中按发送顺序保留的附件引用。"""
 
-    conversation_id: str = Field(min_length=1, max_length=36)
-    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    size: int = Field(gt=0)
+    block_index: int
+    text_offset: int = 0
+    attachment: AttachmentResp
+
+
+class AttachmentLookupReq(BaseModel):
+    """按当前会话查询已上传的相同内容附件。"""
+
+    conversation_id: str
+    sha256: str
 
 
 class MessageResp(BaseModel):
-    """面向前端渲染的可见历史问答消息项。
-
-    usage 表示所属 Run 的累计 Usage（ModelGate RunUsage），仅填充
-    message.id == run.assistant_message_id 的唯一最终助手消息；用户与中间消息为空。
-    """
+    """历史对话事实记录，直接对应 messages 表中的一行。"""
 
     id: int
-    role: str
-    content: list[dict[str, Any]]
+    role: Literal["user", "assistant", "tool"]
+    content: str
+    attachments: list[AttachmentRefResp] = Field(default_factory=list)
+    tool_calls: list[dict[str, Any]] = Field(default_factory=list)
+    tool_call_id: str = ""
+    tool_name: str = ""
     status: str
-    events: list[dict[str, Any]] = Field(default_factory=list)
-    # 所属 Run 累计 Usage，仅最终助手消息唯一填充一次；来自 ModelGate 查询而非本地持久化。
-    usage: dict[str, Any] | None = None
-    elapsed_ms: int = 0
-    run_id: str | None = None
-    error: str = ""
+    run_id: str = ""
     created_at: datetime
 
 
@@ -164,7 +134,6 @@ class OutputFileResp(BaseModel):
     """会话 output 目录内可下载产物的元数据。"""
 
     name: str
-    path: str
     size: int
     modified_at: datetime
     download_url: str

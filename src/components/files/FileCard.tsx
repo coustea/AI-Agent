@@ -1,6 +1,8 @@
 import { AlertTriangle, Download, Eye, Loader2, X } from "lucide-react";
 
 import { FileIcon } from "@/components/files/FileIcon";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { fileFormatLabel, formatBytes } from "@/lib/files";
 import { cn } from "@/lib/utils";
 
@@ -18,9 +20,7 @@ interface FileCardProps {
   onRemove?: () => void;
 }
 
-/**
- * Gemini 风格统一文件卡片：用于输入框附件、消息附件与工作区产物列表
- */
+/** 统一文件卡片：用于输入框附件、消息附件与工作区产物列表。 */
 export function FileCard({
   filename,
   size,
@@ -56,9 +56,9 @@ export function FileCard({
           {filename}
         </span>
         {isNew && (
-          <span className="inline-flex h-4 shrink-0 items-center rounded-md bg-accent-soft px-1.5 text-[10px] font-medium text-accent">
+          <Badge variant="accent" className="h-4 px-1.5 py-0 text-[10px]">
             新
-          </span>
+          </Badge>
         )}
       </div>
 
@@ -107,8 +107,12 @@ export function FileCard({
   return (
     <div
       className={cn(
-        "group/file relative overflow-hidden rounded-2xl border border-border/60 bg-file-card transition-colors hover:border-accent/40",
-        isWorkspace ? "w-full" : compact ? "w-[216px] max-w-full" : "w-[236px] max-w-full",
+        "group/file relative overflow-hidden rounded-2xl bg-file-card transition-shadow ring-1 ring-foreground/[0.05] hover:ring-primary/35 dark:ring-white/[0.07]",
+        isWorkspace
+          ? "w-full bg-card shadow-control"
+          : compact
+            ? "w-[216px] max-w-full"
+            : "w-[236px] max-w-full",
       )}
     >
       {onPrimaryAction ? (
@@ -116,7 +120,7 @@ export function FileCard({
           type="button"
           onClick={onPrimaryAction}
           disabled={busy}
-          className="block w-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+          className="block w-full cursor-pointer text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
         >
           {content}
         </button>
@@ -127,22 +131,26 @@ export function FileCard({
       {(onPreview || onDownload) && !compact && (
         <div className="hover-reveal absolute top-2.5 right-2.5 flex items-center gap-0.5">
           {onPreview && (
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="icon-xs"
               aria-label={`预览 ${filename}`}
               title="预览"
               onClick={(e) => {
                 e.stopPropagation();
                 onPreview();
               }}
-              className="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-background/80 hover:text-foreground"
+              className="text-muted-foreground hover:bg-background/85 hover:text-foreground"
             >
               <Eye className="size-3.5" aria-hidden="true" />
-            </button>
+            </Button>
           )}
           {onDownload && (
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="icon-xs"
               disabled={busy}
               aria-label={`下载 ${filename}`}
               title={`下载 ${filename}`}
@@ -150,27 +158,29 @@ export function FileCard({
                 e.stopPropagation();
                 onDownload();
               }}
-              className="flex size-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-background/80 hover:text-foreground disabled:opacity-40"
+              className="text-muted-foreground hover:bg-background/85 hover:text-foreground"
             >
               {busy ? (
                 <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
               ) : (
                 <Download className="size-3.5" aria-hidden="true" />
               )}
-            </button>
+            </Button>
           )}
         </div>
       )}
 
       {compact && onRemove && (
-        <button
+        <Button
           type="button"
+          variant="ghost"
+          size="icon-xs"
           aria-label={`移除附件 ${filename}`}
           onClick={onRemove}
-          className="absolute top-2 right-2 flex size-5 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-background/80 hover:text-foreground"
+          className="absolute top-2 right-2 size-5 rounded-full text-muted-foreground hover:bg-background/80 hover:text-foreground"
         >
           <X className="size-3.5" aria-hidden="true" />
-        </button>
+        </Button>
       )}
     </div>
   );

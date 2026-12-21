@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
 from functools import cache
 from html import escape
 from pathlib import Path
-from string import Formatter
 from typing import Literal
 
 import yaml
 
-from app.agent.runtime.contracts import ChatPrincipal
 from app.core.config import AppSettings
 
 _PROMPTS_DIR = Path(__file__).resolve().parent
@@ -68,58 +65,29 @@ def join_blocks(*blocks: str) -> str:
 
 
 @cache
-def load_prompt(name: str, *, variables: tuple[str, ...] = ()) -> Prompt:
-    """读取 YAML 元数据与 Markdown 正文，并核对动态模板的完整变量集合。
+def load_prompt(name: str) -> Prompt:
+    """读取 YAML 元数据与 Markdown 正文并返回提示词。
 
     Args:
         name: prompts 下不含扩展名的相对路径。
-        variables: 需要通过 str.format 注入的准确变量名，静态正文无需指定。
 
     Returns:
-        经过校验的名称、描述、正文及可选工具描述。
-
-    Raises:
-        FileNotFoundError: 模板不存在。
-        ValueError: 元数据、正文或模板变量不符合契约。
+        名称、描述、正文及可选工具描述。
     """
     path = _PROMPTS_DIR / f"{name}.md"
-
-    if not path.is_file():
-        raise FileNotFoundError(f"提示词模板不存在: {path}")
-
     text = path.read_text(encoding="utf-8")
-    # 模板必须由 YAML Frontmatter 开头并以闭合分隔线与正文隔开。
-    if not text.startswith("---\n") or "\n---\n" not in text[4:]:
-        raise ValueError(f"提示词缺少 YAML Frontmatter: {path}")
     header, body = text[4:].split("\n---\n", 1)
-    try:
-        metadata = yaml.safe_load(header)
-    except yaml.YAMLError as exc:
-        raise ValueError(f"提示词元数据无效: {path}") from exc
-    # name 与 description 为必填非空字符串；tool_description 可选但出现时必须合法。
-    if not isinstance(metadata, dict) or any(
-        not isinstance(metadata.get(key), str) or not metadata[key].strip()
-        for key in ("name", "description")
-    ):
-        raise ValueError(f"提示词必须提供非空 name 和 description: {path}")
-    if metadata["name"] != Path(name).name or not body.strip():
-        raise ValueError(f"提示词名称与路径不一致或正文为空: {path}")
-    description = metadata.get("tool_description")
-    if description is not None and (not isinstance(description, str) or not description.strip()):
-        raise ValueError(f"提示词 tool_description 必须为非空字符串: {path}")
-    if variables:
-        # 解析正文所有占位符字段，必须与调用方声明的变量集合完全一致，避免漏传或多余参数。
-        try:
-            fields = {field for _, field, _, _ in Formatter().parse(body) if field is not None}
-        except ValueError as exc:
-            raise ValueError(f"提示词变量语法错误: {path}") from exc
-        if fields != set(variables):
-            raise ValueError(f"提示词变量不匹配: {path}; expected={variables}, actual={sorted(fields)}")
-    return Prompt(metadata["name"].strip(), metadata["description"].strip(), body.strip(), description)
+    metadata = yaml.safe_load(header)
+    return Prompt(
+        metadata["name"],
+        metadata["description"],
+        body.strip(),
+        metadata.get("tool_description"),
+    )
 
 
 def build_workspace_prompt(
-    principal: ChatPrincipal, cfg: AppSettings, *, role: Literal["tutor", "worker", "explorer"],
+    cfg: AppSettings, *, role: Literal["tutor", "worker", "explorer"],
 ) -> str:
     """所有角色统一加载公共权限规则、Shell 使用说明与精简路径块。"""
     # 虚拟文件路径为所有角色共用；记忆文件入口仅 Tutor 拥有（其余角色传 None 被省略）。
@@ -132,6 +100,5 @@ def build_workspace_prompt(
         files_skills="/skills/",
         files_memory="/memory/AGENTS.md" if role == "tutor" else None,
         shell_skills=cfg.skills_dir.resolve(),
-        today=date.today().isoformat(),
     )
     return join_blocks(load_prompt("workspace").body, load_prompt("local_shell").body, paths)

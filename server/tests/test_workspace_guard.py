@@ -9,9 +9,9 @@ import os
 from typing import Literal
 
 import pytest
-from deepagents.backends import CompositeBackend, FilesystemBackend, LocalShellBackend
+from deepagents.backends import CompositeBackend, LocalShellBackend
 
-from app.agent.runtime.contracts import ChatPrincipal
+from app.agent.execution.contracts import ChatPrincipal
 from app.storage.workspace import (
     UnsafePathError,
     guess_mime,
@@ -20,8 +20,8 @@ from app.storage.workspace import (
     safe_join,
 )
 from app.agent.prompts.loader import build_workspace_prompt
-from app.agent.runtime.backend import build_backend
-from app.core.config import SERVER_DIR, settings
+from app.agent.sandbox import build_backend
+from app.core.config import settings
 from tests.test_file_writing import call, filesystem, run_tools
 
 
@@ -45,11 +45,11 @@ def test_safe_join_blocks_traversal_and_symlinks(tmp_path: Path, path: str) -> N
 
 
 @pytest.mark.parametrize("operation", ["write_file", "edit_file", "delete"])
-@pytest.mark.parametrize("path", ["/skills/SKILL.md", "skills/SKILL.md", "/attachments/a.txt", "attachments/a.txt"])
-async def test_protected_mounts_are_readonly_for_file_tools(
+@pytest.mark.parametrize("path", ["/skills/SKILL.md", "skills/SKILL.md"])
+async def test_skills_mounts_are_readonly_for_file_tools(
     backend: CompositeBackend, operation: str, path: str,
 ) -> None:
-    """原生权限覆盖绝对和相对虚拟路径的附件与技能修改。"""
+    """原生权限与后端同时禁止修改只读公共技能目录。"""
     args = {"file_path": path}
     if operation == "write_file":
         args["content"] = "破坏"
@@ -58,7 +58,25 @@ async def test_protected_mounts_are_readonly_for_file_tools(
     result = await run_tools(backend, [call(operation, args)])
     assert result[0].status == "error"
     assert (backend.routes["/skills/"].cwd / "SKILL.md").read_text() == "技能原件"
-    assert (backend.default.cwd / "attachments/a.txt").read_text() == "附件原件"
+
+
+@pytest.mark.parametrize("operation", ["write_file", "edit_file", "delete"])
+@pytest.mark.parametrize("path", ["/attachments/a.txt", "attachments/a.txt"])
+async def test_workspace_attachments_are_fully_writable(
+    backend: CompositeBackend, operation: str, path: str,
+) -> None:
+    """工作区完全放行：附件位于会话目录内，可被直接修改与删除。"""
+    args = {"file_path": path}
+    if operation == "write_file":
+        args["content"] = "更新"
+    elif operation == "edit_file":
+        args.update(old_string="原件", new_string="更新")
+    result = await run_tools(backend, [call(operation, args)])
+    assert result[0].status == "success"
+    if operation == "write_file":
+        assert (backend.default.cwd / "attachments/a.txt").read_text() == "更新"
+    elif operation == "edit_file":
+        assert (backend.default.cwd / "attachments/a.txt").read_text() == "附件更新"
 
 
 @pytest.mark.parametrize("operation", ["read_file", "write_file", "edit_file", "delete"])
@@ -97,7 +115,7 @@ def test_role_backend_and_memory_boundaries(
         principal, skills_dir=cfg.skills_dir, shell_timeout=2, role=role,
     )
     middleware = filesystem(backend, role)
-    prompt = build_workspace_prompt(principal, cfg, role=role)
+    prompt = build_workspace_prompt(cfg, role=role)
     assert ("/memory/" in backend.routes) == (role == "tutor")
     assert isinstance(backend.default, LocalShellBackend)
     assert 'files_temp="/.temp/"' in prompt
@@ -133,17 +151,18 @@ async def test_delete_symlink_removes_link_only(backend: CompositeBackend) -> No
 
 
 @pytest.mark.parametrize("operation", ["write_file", "edit_file"])
-async def test_attachment_symlink_alias_is_readonly(backend: CompositeBackend, operation: str) -> None:
-    """工作区内指向附件的链接仍受原生解析后权限规则保护。"""
+async def test_attachment_symlink_alias_is_writable(backend: CompositeBackend, operation: str) -> None:
+    """工作区内指向附件的链接可正常修改，附件本身仍留在会话目录内。"""
     (backend.default.cwd / "alias.txt").symlink_to(backend.default.cwd / "attachments/a.txt")
     args = {"file_path": "/alias.txt"}
     if operation == "write_file":
-        args["content"] = "破坏"
+        args["content"] = "更新"
     elif operation == "edit_file":
-        args.update(old_string="原件", new_string="破坏")
+        args.update(old_string="原件", new_string="更新")
     result = await run_tools(backend, [call(operation, args)])
-    assert result[0].status == "error"
-    assert (backend.default.cwd / "attachments/a.txt").read_text() == "附件原件"
+    assert result[0].status != "error"
+    expected = "更新" if operation == "write_file" else "附件更新"
+    assert (backend.default.cwd / "attachments/a.txt").read_text() == expected
 
 
 async def test_delete_attachment_symlink_keeps_original(backend: CompositeBackend) -> None:
@@ -260,47 +279,27 @@ def test_output_download_boundaries(tmp_path: Path, kind: str) -> None:
     assert list_output_files(root, "u", "c") == []
 
 
-async def test_build_backend_creates_temp_and_tool_guard_blocks_nested_output_writes(
+async def test_build_backend_creates_temp_and_allows_nested_output_writes(
     backend: CompositeBackend,
 ) -> None:
-    """工作区预建 .temp/；允许写 /output 顶层和 /.temp/，拦截 /output/ 子目录写入但允许删除清理。"""
+    """工作区预建 .temp/；/output/ 任意层级与 /.temp/ 写入均放行。"""
     assert (backend.default.cwd / ".temp").is_dir()
-
-    ok_res = await run_tools(
+    result = await run_tools(
         backend,
         [
             call("write_file", {"file_path": "/output/report.md", "content": "final"}),
-            call("write_file", {"file_path": "/.temp/video/index.html", "content": "src"}),
+            call("write_file", {"file_path": "/output/sub/index.html", "content": "pages"}, "sub"),
+            call("write_file", {"file_path": "output/assets/a.txt", "content": "asset"}, "asset"),
+            call("write_file", {"file_path": "/.temp/video/index.html", "content": "src"}, "temp"),
         ],
     )
-    assert all(m.status != "error" for m in ok_res)
-    assert (backend.default.cwd / "output" / "report.md").read_text() == "final"
+    assert all(m.status != "error" for m in result)
+    assert (backend.default.cwd / "output" / "sub" / "index.html").read_text() == "pages"
+    assert (backend.default.cwd / "output" / "assets" / "a.txt").read_text() == "asset"
     assert (backend.default.cwd / ".temp" / "video" / "index.html").read_text() == "src"
-
     edit_ok = await run_tools(
         backend,
-        [call("edit_file", {"file_path": "/output/report.md", "old_string": "final", "new_string": "v2"})],
+        [call("edit_file", {"file_path": "/output/sub/index.html", "old_string": "pages", "new_string": "v2"})],
     )
     assert edit_ok[0].status != "error"
-    assert (backend.default.cwd / "output" / "report.md").read_text() == "v2"
-
-    for bad_path in ("/output/sub/index.html", "output/assets/a.txt"):
-        deny = await run_tools(
-            backend,
-            [call("write_file", {"file_path": bad_path, "content": "bad"})],
-        )
-        assert deny[0].status == "error"
-        assert "/.temp/" in str(deny[0].content)
-
-    # 已有嵌套文件仍允许 edit 拒绝、delete 清理
-    nested = backend.default.cwd / "output" / "sub" / "old.txt"
-    nested.parent.mkdir(parents=True, exist_ok=True)
-    nested.write_text("legacy")
-    deny_edit = await run_tools(
-        backend,
-        [call("edit_file", {"file_path": "/output/sub/old.txt", "old_string": "legacy", "new_string": "new"})],
-    )
-    assert deny_edit[0].status == "error"
-    del_ok = await run_tools(backend, [call("delete", {"file_path": "/output/sub/old.txt"})])
-    assert del_ok[0].status != "error"
-    assert not nested.exists()
+    assert (backend.default.cwd / "output" / "sub" / "index.html").read_text() == "v2"

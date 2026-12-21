@@ -1,7 +1,8 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { AlertTriangle } from "lucide-react";
+import { AlertTriangle, Maximize2, RotateCw } from "lucide-react";
 
-import { useDocumentDarkMode } from "@/hooks/useTheme";
+import { Button } from "@/components/ui/button";
+import { useTheme } from "@/hooks/useTheme";
 import {
   buildHtmlDiagramDocument,
   clampDiagramHeight,
@@ -9,42 +10,52 @@ import {
   HTML_DIAGRAM_MSG_ERROR,
   HTML_DIAGRAM_MSG_RESIZE,
   HTML_DIAGRAM_MSG_THEME,
+  MAX_DIAGRAM_HEIGHT,
+  type HtmlCanvasTheme,
 } from "@/lib/htmlDiagram";
 import { cn } from "@/lib/utils";
 
 interface HtmlSandboxFrameProps {
   code: string;
   title: string;
-  /** 内联聊天图解默认启用零外联严格 CSP；工作区 /output/*.html 可传 false 兼容外部脚本产物。 */
   strictCsp?: boolean;
-  /** true 时根据内容 ResizeObserver 自动撑高（聊天内联）；false 时占满父容器高度（全屏/工作区预览）。 */
   autoHeight?: boolean;
+  canvasTheme?: HtmlCanvasTheme;
+  reloadKey?: number;
   onSwitchToCode?: () => void;
+  onReload?: () => void;
+  onExpand?: () => void;
 }
 
 /**
  * 全局共享的隔离 HTML 沙箱帧组件：
  * - 严格 sandbox="allow-scripts"（无 allow-same-origin，完全隔离 JWT/DOM）
- * - 自动同步亮/暗主题（不重载 iframe，不丢失交互状态）
- * - 支持内容自适应高度与脚本运行时错误捕获
+ * - 支持亮/暗主题无刷新同步（含 themechange 事件）与独立画布主题覆盖
+ * - 首帧高度就绪后平滑淡入，消除内联渲染跳动（Zero-CLS）
  */
 export function HtmlSandboxFrame({
   code,
   title,
   strictCsp = true,
   autoHeight = true,
+  canvasTheme = "auto",
+  reloadKey = 0,
   onSwitchToCode,
+  onReload,
+  onExpand,
 }: HtmlSandboxFrameProps) {
-  const isDark = useDocumentDarkMode();
+  const { isDark: docDark } = useTheme();
+  const effectiveDark = canvasTheme === "auto" ? docDark : canvasTheme === "dark";
   const instanceId = useId();
   const iframeRef = useRef<HTMLIFrameElement>(null);
-  const latestDarkRef = useRef(isDark);
-  latestDarkRef.current = isDark;
+  const latestDarkRef = useRef(effectiveDark);
+  latestDarkRef.current = effectiveDark;
 
   const [height, setHeight] = useState(DEFAULT_DIAGRAM_HEIGHT);
+  const [measured, setMeasured] = useState(!autoHeight);
+  const [heightClamped, setHeightClamped] = useState(false);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
 
-  // 仅当源码或沙箱模式变化时重建 srcDoc，避免亮/暗主题切换重置交互状态。
   const srcDoc = useMemo(
     () =>
       buildHtmlDiagramDocument(code, {
@@ -58,8 +69,16 @@ export function HtmlSandboxFrame({
 
   useEffect(() => {
     setRuntimeError(null);
-    if (autoHeight) setHeight(DEFAULT_DIAGRAM_HEIGHT);
-  }, [srcDoc, autoHeight]);
+    setHeightClamped(false);
+    if (!autoHeight) {
+      setMeasured(true);
+      return;
+    }
+    setHeight(DEFAULT_DIAGRAM_HEIGHT);
+    setMeasured(false);
+    const fallbackTimer = window.setTimeout(() => setMeasured(true), 260);
+    return () => window.clearTimeout(fallbackTimer);
+  }, [srcDoc, autoHeight, reloadKey]);
 
   const syncThemeToFrame = (dark: boolean) => {
     iframeRef.current?.contentWindow?.postMessage(
@@ -69,8 +88,8 @@ export function HtmlSandboxFrame({
   };
 
   useEffect(() => {
-    syncThemeToFrame(isDark);
-  }, [isDark]);
+    syncThemeToFrame(effectiveDark);
+  }, [effectiveDark]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -81,10 +100,16 @@ export function HtmlSandboxFrame({
       if (!data || data.id !== instanceId) return;
 
       if (data.type === HTML_DIAGRAM_MSG_RESIZE && autoHeight) {
-        const next = clampDiagramHeight(data.height);
-        if (next !== null) setHeight(next);
+        const raw = typeof data.height === "number" ? data.height : 0;
+        const next = clampDiagramHeight(raw);
+        if (next !== null) {
+          setHeight(next);
+          setHeightClamped(raw > MAX_DIAGRAM_HEIGHT);
+          setMeasured(true);
+        }
       } else if (data.type === HTML_DIAGRAM_MSG_ERROR && typeof data.message === "string") {
         setRuntimeError(data.message);
+        setMeasured(true);
       }
     };
 
@@ -93,8 +118,28 @@ export function HtmlSandboxFrame({
   }, [instanceId, autoHeight]);
 
   return (
-    <div className={cn("relative flex w-full flex-col", !autoHeight && "h-full min-h-0")}>
+    <div
+      className={cn(
+        "relative flex w-full flex-col transition-colors duration-150",
+        canvasTheme === "light"
+          ? "bg-white text-[#141413]"
+          : canvasTheme === "dark"
+            ? "bg-[#30302E] text-[#FAF9F5]"
+            : "bg-card",
+        !autoHeight && "h-full min-h-0",
+      )}
+    >
+      {autoHeight && !measured && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-card/85 transition-opacity"
+        >
+          <div className="h-24 w-[88%] animate-pulse rounded-xl bg-secondary/70" />
+        </div>
+      )}
+
       <iframe
+        key={reloadKey}
         ref={iframeRef}
         srcDoc={srcDoc}
         title={title}
@@ -103,29 +148,62 @@ export function HtmlSandboxFrame({
         onLoad={() => syncThemeToFrame(latestDarkRef.current)}
         style={autoHeight ? { height: `${height}px` } : undefined}
         className={cn(
-          "block w-full border-0 bg-transparent transition-[height] duration-150",
-          autoHeight ? "min-h-[120px]" : "min-h-0 flex-1 h-full",
+          "block w-full border-0 bg-transparent transition-[height,opacity] duration-200 ease-out",
+          autoHeight ? "min-h-[120px]" : "h-full min-h-0 flex-1",
+          autoHeight && !measured ? "opacity-0" : "opacity-100",
         )}
       />
+
+      {autoHeight && heightClamped && onExpand && !runtimeError && (
+        <div className="flex items-center justify-between gap-2 border-t border-border/60 bg-gradient-to-r from-sidebar/80 via-card to-sidebar/80 px-3.5 py-2 text-[11.5px] text-muted-foreground">
+          <span>可视化内容较长，展开可获得完整交互视野</span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            onClick={onExpand}
+            className="h-6 rounded-full bg-accent-soft/80 px-2.5 text-[11.5px] text-accent hover:bg-accent-soft hover:text-accent"
+          >
+            <Maximize2 className="size-3" aria-hidden="true" />
+            <span>展开查看</span>
+          </Button>
+        </div>
+      )}
 
       {runtimeError && (
         <div
           role="alert"
-          className="flex items-center justify-between gap-2 border-t border-destructive/30 bg-destructive-subtle px-3 py-1.5 text-[11.5px] text-destructive"
+          className="flex flex-wrap items-center justify-between gap-2 border-t border-destructive/25 bg-destructive-subtle px-3.5 py-2 text-[11.5px] text-destructive"
         >
-          <span className="flex min-w-0 items-center gap-1.5">
+          <span className="flex min-w-0 flex-1 items-center gap-1.5">
             <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
             <span className="truncate">交互脚本运行提示：{runtimeError}</span>
           </span>
-          {onSwitchToCode && (
-            <button
-              type="button"
-              onClick={onSwitchToCode}
-              className="shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium underline-offset-2 hover:underline"
-            >
-              查看代码
-            </button>
-          )}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {onReload && (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={onReload}
+                className="h-6 border-destructive/25 px-2 text-[11px]"
+              >
+                <RotateCw className="size-3" aria-hidden="true" />
+                <span>重试</span>
+              </Button>
+            )}
+            {onSwitchToCode && (
+              <Button
+                type="button"
+                variant="link"
+                size="xs"
+                onClick={onSwitchToCode}
+                className="h-6 px-2 text-[11px] text-destructive"
+              >
+                查看代码
+              </Button>
+            )}
+          </div>
         </div>
       )}
     </div>

@@ -1,101 +1,89 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+// useModelSelection.ts 基于 TanStack Query 管理 ModelGate 模型目录与用户模型切换。
+import { useEffect } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import { api } from "@/lib/api";
-import { pickRandomModel } from "@/lib/modelSelection";
-import type { ModelOption } from "@/types/api";
+import type { ModelCatalog, ModelOption } from "@/types/api";
 
-/** 当前 ModelGate 可用模型目录与随机切换操作。 */
-export interface ModelSelection {
-  models: ModelOption[];
-  currentModel: string;
-  currentOption: ModelOption | null;
-  loading: boolean;
-  switching: boolean;
-  error: string | null;
-  reload: () => Promise<void>;
-  switchRandomModel: () => Promise<void>;
+const MODEL_CATALOG_KEY = ["models"] as const;
+
+/** 从除当前模型之外的目录项中随机选择一个；没有其他可用模型时返回 null。 */
+export function pickRandomModel(
+  models: readonly ModelOption[],
+  currentModel: string,
+  random: () => number = Math.random,
+): ModelOption | null {
+  const candidates = models.filter((model) => model.id !== currentModel);
+  if (candidates.length === 0) return null;
+  const index = Math.min(
+    candidates.length - 1,
+    Math.max(0, Math.floor(random() * candidates.length)),
+  );
+  return candidates[index];
 }
 
-/**
- * 读取 ModelGate 模型目录并切换当前进程模型。
- * 选择结果由后端 `/api/v1/models/select` 持有；本 hook 只缓存展示状态，
- * 成功切换时通过 onModelApplied 通知上层同步 Context 窗口。
- */
-export function useModelSelection(
-  onModelApplied?: (model: ModelOption) => void,
-): ModelSelection {
-  const [models, setModels] = useState<ModelOption[]>([]);
-  const [currentModel, setCurrentModel] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [switching, setSwitching] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const switchingRef = useRef(false);
-  const onModelAppliedRef = useRef(onModelApplied);
-  onModelAppliedRef.current = onModelApplied;
+/** 读取 ModelGate 模型目录并切换当前用户的默认回答模型（持久化在网关 Redis）。 */
+export function useModelSelection() {
+  const queryClient = useQueryClient();
 
-  const applyOption = useCallback((option: ModelOption | undefined) => {
-    if (option) onModelAppliedRef.current?.(option);
-  }, []);
+  const { data, isLoading, error, refetch } = useQuery({
+    queryKey: MODEL_CATALOG_KEY,
+    queryFn: ({ signal }) => api.listModels(signal),
+  });
 
-  const load = useCallback(async (signal?: AbortSignal) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const catalog = await api.listModels(signal);
-      if (signal?.aborted) return;
-      const nextModels = catalog.models ?? [];
-      setModels(nextModels);
-      setCurrentModel(catalog.current);
-      applyOption(nextModels.find((model) => model.model === catalog.current));
-    } catch (err) {
-      if (signal?.aborted) return;
-      setError(err instanceof Error ? err.message : "模型目录加载失败");
-    } finally {
-      if (!signal?.aborted) setLoading(false);
-    }
-  }, [applyOption]);
+  const models = data?.data ?? [];
+  const currentModel = data?.current ?? "";
+  const currentOption = models.find((m) => m.id === currentModel) ?? null;
 
+  // 已选模型下架时保留原 current 并提示重选，不静默切回默认模型。
   useEffect(() => {
-    const controller = new AbortController();
-    void load(controller.signal);
-    return () => controller.abort();
-  }, [load]);
-
-  const reload = useCallback(async () => {
-    await load();
-  }, [load]);
-
-  const switchRandomModel = useCallback(async () => {
-    if (switchingRef.current) return;
-    const next = pickRandomModel(models, currentModel);
-    if (!next) return;
-    switchingRef.current = true;
-    setSwitching(true);
-    try {
-      const result = await api.selectModel(next.model);
-      setCurrentModel(result.current);
-      const applied = models.find((model) => model.model === result.current) ?? next;
-      applyOption(applied);
-      toast.success(`已切换到 ${applied.provider} · ${applied.model}`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "切换模型失败");
-    } finally {
-      switchingRef.current = false;
-      setSwitching(false);
+    if (currentModel && models.length > 0 && !currentOption) {
+      toast.error("当前模型已不在可用目录中，请重新选择模型");
     }
-  }, [applyOption, currentModel, models]);
+  }, [currentModel, currentOption, models.length]);
 
-  const currentOption = models.find((model) => model.model === currentModel) ?? null;
+  const mutation = useMutation({
+    mutationFn: (model: string) => api.selectModel(model),
+    onSuccess(result, requestedModel) {
+      queryClient.setQueryData<ModelCatalog>(MODEL_CATALOG_KEY, (prev) =>
+        prev ? { ...prev, current: result.current } : prev,
+      );
+      const applied =
+        models.find((m) => m.id === result.current) ??
+        models.find((m) => m.id === requestedModel);
+      if (applied) {
+        toast.success(`已切换到 ${applied.owned_by} · ${applied.id}`);
+      }
+    },
+    onError(err: unknown) {
+      toast.error(err instanceof Error ? err.message : "切换模型失败");
+    },
+  });
+
+  const selectModel = async (model: string) => {
+    if (mutation.isPending || model === currentModel) return;
+    if (!models.some((m) => m.id === model)) return;
+    await mutation.mutateAsync(model).catch(() => undefined);
+  };
+
+  const switchRandomModel = async () => {
+    if (mutation.isPending) return;
+    const next = pickRandomModel(models, currentModel);
+    if (next) await selectModel(next.id);
+  };
 
   return {
     models,
     currentModel,
     currentOption,
-    loading,
-    switching,
-    error,
-    reload,
+    loading: isLoading,
+    switching: mutation.isPending,
+    error: error instanceof Error ? error.message : error ? "模型目录加载失败" : null,
+    reload: async () => {
+      await refetch();
+    },
+    selectModel,
     switchRandomModel,
   };
 }

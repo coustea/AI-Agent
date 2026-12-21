@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { PDFViewer } from "@embedpdf/viewer-react";
 
-import { useDocumentDarkMode } from "@/hooks/useTheme";
+import { useTheme } from "@/hooks/useTheme";
 
 interface PdfPreviewProps {
   file: File;
@@ -13,13 +13,13 @@ const PDF_FEATURES = {
 } as const;
 
 export default function PdfPreview({ file }: PdfPreviewProps) {
-  const isDark = useDocumentDarkMode();
+  const { isDark } = useTheme();
 
   const theme = useMemo(
     () => ({
       preference: isDark ? ("dark" as const) : ("light" as const),
-      light: { accent: "#B54B2A" },
-      dark: { accent: "#E07D5C" },
+      light: { accent: "#D97757" },
+      dark: { accent: "#E58C6D" },
     }),
     [isDark],
   );

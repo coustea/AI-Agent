@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import re
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -13,7 +11,6 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from langchain_core.tools import BaseTool
 from httpx import ASGITransport, AsyncClient
 from loguru import logger
 
@@ -157,236 +154,6 @@ def test_error_reason_unwraps_httpcore_args_and_request_url() -> None:
     assert "EndOfStream" in reason
 
 
-def test_agent_layout_and_full_traceback(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """终端使用短标识，文件保留完整身份，两者均脱敏并保留异常链。"""
-    from app.agent.harness.middleware.trace import _TraceEmitter
-    from app.agent.runtime.contracts import ChatPrincipal
-
-    path = setup_logger(
-        tmp_path, LoggingSettings(level="INFO", rotation="00:00", retention="7 days"), enqueue=False
-    )
-    emitter = _TraceEmitter(
-        "tutor",
-        principal=ChatPrincipal("user-1", "conv-1", tmp_path, tmp_path),
-    )
-    with logger.contextualize(user_id="user-1", conversation_id="conv-1", run_id="40745fb2-full"):
-        emitter.log(
-            "开始",
-            '参数：command=echo {"中文": 1}',
-            phase="tool",
-            name="execute",
-            call_id="call_4de84fa8-full",
-        )
-        try:
-            try:
-                raise ConnectionRefusedError("连接被拒绝 password=private")
-            except ConnectionRefusedError as exc:
-                raise RuntimeError("模型请求未完成") from exc
-        except RuntimeError as exc:
-            logger.opt(exception=exc).error("模型请求终止；原因：{}", error_reason(exc))
-    logger.complete()
-    terminal = capsys.readouterr().err
-    file_text = path.read_text()
-    for text in (terminal, file_text):
-        assert 'echo {"中文": 1}' in text
-        assert "连接被拒绝" in text and "password=[redacted]" in text
-        assert "password=private" not in text
-        assert "Traceback (most recent call last)" in text
-    assert "[40745fb2][tutor][4de84fa8] execute 开始" in terminal
-    assert "user_id=" not in terminal and "conversation_id=" not in terminal
-    assert "agent=tutor" in file_text and "tool=execute" in file_text
-    assert "user_id=user-1" in file_text and "conversation_id=conv-1" in file_text
-    assert "call_id=call_4de84fa8-full" in file_text
-    assert "Traceback (most recent call last)" in file_text
-    assert "direct cause" in file_text
-    assert "\x1b[" not in file_text
-
-
-@pytest.mark.asyncio
-async def test_concurrent_trace_logs_keep_session_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """交错会话的结构化身份独立，参数脱敏且成功日志不重复输出正文。"""
-    import asyncio
-
-    from langchain.agents.middleware.types import ToolCallRequest
-    from langchain_core.messages import ToolMessage
-
-    from app.agent.harness import metrics as metrics_module
-    from app.agent.harness.middleware import trace as module
-    from app.agent.runtime.contracts import ChatPrincipal
-
-    path = setup_logger(
-        tmp_path, LoggingSettings(level="INFO", rotation="00:00", retention="7 days"), enqueue=False
-    )
-    frames: list[dict[str, Any]] = []
-    records: list[dict[str, Any]] = []
-    monkeypatch.setattr(metrics_module, "get_stream_writer", lambda: frames.append)
-    monkeypatch.setattr(module, "get_config", lambda: {"metadata": {}})
-
-    def capture(message: Any) -> None:
-        """捕获经过全局格式化的完整单条记录，核对并发会话内容。"""
-        records.append(message.record)
-
-    async def run(user: str, conv: str) -> None:
-        """交错进入独立调用作用域。"""
-        trace = module.ToolTraceMiddleware(
-            "worker",
-            principal=ChatPrincipal(user, conv, tmp_path / conv, tmp_path / user),
-        )
-
-        async def handle(request: ToolCallRequest) -> ToolMessage:
-            """模拟两条命令交错返回，不执行真实 Bash。"""
-            await asyncio.sleep(0.001)
-            return ToolMessage(
-                content=f'输出 {conv} {{"中文": true}}', tool_call_id="call_" + conv, name="execute"
-            )
-
-        await trace.awrap_tool_call(
-            ToolCallRequest(
-                tool_call={
-                    "name": "execute",
-                    "id": "call_" + conv,
-                    "args": {"command": f"echo {conv} password=private"},
-                },
-                tool=None,
-                state={},
-                runtime=None,
-            ),
-            handle,
-        )
-
-    sink = logger.add(capture)
-    try:
-        await asyncio.gather(run("u1", "c1"), run("u2", "c2"))
-    finally:
-        logger.remove(sink)
-    text = path.read_text()
-    assert text.count("user_id=u1 · conversation_id=c1") == 2
-    assert text.count("user_id=u2 · conversation_id=c2") == 2
-    assert "user_id=u1 · conversation_id=c2" not in text
-    assert "call_id=call_c1" in text and "call_id=call_c2" in text
-    assert "password=private" not in text
-    for conv in ("c1", "c2"):
-        start, end = [frame for frame in frames if frame["call_id"] == "call_" + conv]
-        start_record = next(
-            record["message"]
-            for record in records
-            if record["extra"]["conversation_id"] == conv
-            and record["extra"]["action"] == "开始"
-        )
-        terminal = next(
-            record["message"]
-            for record in records
-            if record["extra"]["conversation_id"] == conv
-            and record["extra"]["action"].startswith("完成")
-        )
-        assert terminal.startswith("execute 完成 ")
-        assert f"echo {conv} password=[redacted]" in start_record
-        assert "argument_keys=" not in start_record and "output_chars=" not in terminal
-        assert end["result"] in terminal and module.duration(end["elapsed_ms"]) in terminal
-        assert ("c2" if conv == "c1" else "c1") not in terminal
-
-
-@pytest.mark.parametrize(
-    ("name", "call_id", "args", "failed"),
-    [
-        ("read_file", "call_4de84fa8-full", {"file_path": "src/main.py", "offset": 0, "limit": 200}, False),
-        ("grep", "call_2234008d-full", {"pattern": "build_chat_model", "path": "server/app"}, False),
-        ("execute", "call_372e5ddc-full", {"command": "python check.py", "timeout": 60}, True),
-    ],
-)
-async def test_tool_console_layout_and_file_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-    name: str, call_id: str, args: dict[str, Any], failed: bool,
-) -> None:
-    """真实日志出口展示工具名、实际参数和错误摘要，并保留文件关联与原始事件。"""
-    from langchain.agents.middleware.types import ToolCallRequest
-    from langchain_core.messages import ToolMessage
-
-    from app.agent.harness import metrics as metrics_module
-    from app.agent.harness.middleware import trace as module
-    from app.agent.runtime.contracts import ChatPrincipal
-
-    path = setup_logger(tmp_path, settings.logging, enqueue=False)
-    frames: list[dict[str, Any]] = []
-    clock = [1.0]
-    monkeypatch.setattr(metrics_module, "get_stream_writer", lambda: frames.append)
-    monkeypatch.setattr(module, "get_config", lambda: {"metadata": {"lc_subagent_tool_call_id": "parent-full"}})
-    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
-    trace = module.ToolTraceMiddleware(
-        "tutor", principal=ChatPrincipal("user-full", "conv-full", tmp_path, tmp_path),
-    )
-
-    async def handle(request: ToolCallRequest) -> ToolMessage:
-        """返回确定耗时的成功或带退出码的失败回执。"""
-        clock[0] = 1.01
-        return ToolMessage(
-            content="检查失败 password=private" if failed else "成功正文不进入日志",
-            tool_call_id=call_id, name=name, status="error" if failed else "success",
-            artifact={"exit_code": 1} if failed else None,
-        )
-
-    with logger.contextualize(run_id="40745fb2-full", request_id="request-full"):
-        await trace.awrap_tool_call(
-            ToolCallRequest(tool_call={"name": name, "id": call_id, "args": args}, tool=None, state={}, runtime=None),
-            handle,
-        )
-    terminal = capsys.readouterr().err
-    lines = terminal.splitlines()
-    short_call = call_id.removeprefix("call_")[:8]
-    prefix = f"[40745fb2][tutor][{short_call}]"
-    assert re.match(r"\d{2}:\d{2}:\d{2} INFO ", lines[0])
-    assert f"{prefix} {name} 开始 · args=" in lines[0]
-    assert json.loads(lines[0].split("args=", 1)[1]) == args
-    assert f"{prefix} {name} {'失败' if failed else '完成'} 10 ms · " in lines[1]
-    assert "args=" not in lines[1]
-    if failed:
-        assert " WARN " in lines[1] and "exit_code=1" in lines[1]
-        assert "检查失败 password=[redacted]" in lines[1]
-        assert "成功正文不进入日志" not in terminal
-    else:
-        assert "成功正文不进入日志" in lines[1]
-    assert "password=private" not in terminal
-    assert "user_id=" not in terminal and "output_chars=" not in terminal
-    file_text = path.read_text()
-    assert "run_id=40745fb2-full" in file_text and f"call_id={call_id}" in file_text
-    assert "parent_call_id=parent-full" in file_text and "user_id=user-full" in file_text
-    assert "app.agent.harness.middleware.trace" in file_text
-    assert frames[0]["args"] == args and frames[-1]["elapsed_ms"] == 10
-    assert frames[-1]["state"] == ("failed" if failed else "completed")
-
-
-@pytest.mark.parametrize(
-    "args",
-    [
-        {"command": 'curl --api-key "private" https://example.test'},
-        {"command": 'echo password="private"'},
-        {"nested": {"api-key": "private", "password": "private"}},
-    ],
-)
-def test_tool_args_redaction_preserves_json(args: dict[str, Any]) -> None:
-    """工具参数经 compact_tool_args 与日志脱敏处理后不泄露凭据且仍为合法 JSON。"""
-    from app.agent.harness.context.messages import compact_tool_args
-
-    text = json.dumps(compact_tool_args(args, text_limit=300), ensure_ascii=False)
-    assert "private" not in text and "[redacted]" in text
-    assert redact_log(text) == text
-    assert isinstance(json.loads(text), dict)
-
-
-def test_tool_args_truncate_after_redaction() -> None:
-    """长正文经 compact 截断且脱敏后不泄露凭据与内联图片，源参数不变。"""
-    from app.agent.harness.middleware.trace import compact
-
-    args = {"content": "正文" * 400 + " password=private", "image_url": "data:image/png;base64,cHJpdmF0ZQ=="}
-    text = compact(redact_log(json.dumps(args, ensure_ascii=False)), 300)
-    assert "…" in text and "private" not in text and "cHJpdmF0ZQ" not in text
-    assert args["content"].endswith("password=private")
-
-
 def test_provider_error_keeps_response_metadata() -> None:
     """模型错误摘要保留供应商状态码、请求标识和真实请求地址。"""
     import httpx
@@ -412,37 +179,6 @@ def test_sensitive_values_are_redacted(value: str) -> None:
     """常见凭据、连接串和内联图片不会随完整异常写入日志。"""
     assert "private" not in redact_log(value)
     assert "cHJpdmF0ZQ" not in redact_log(value)
-
-
-async def test_trace_keeps_long_failure_and_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-) -> None:
-    """单次调用日志完整保留长错误尾部、调用 ID 和源码堆栈，进度文案仍有界。"""
-    from app.agent.harness import metrics as metrics_module
-    from app.agent.harness.middleware import trace as module
-    from app.agent.runtime.contracts import ChatPrincipal
-
-    path = setup_logger(tmp_path, settings.logging, enqueue=False)
-    frames: list[dict[str, Any]] = []
-    monkeypatch.setattr(metrics_module, "get_stream_writer", lambda: frames.append)
-    monkeypatch.setattr(module, "get_config", lambda: {"metadata": {}})
-    emitter = module._TraceEmitter(
-        "worker", principal=ChatPrincipal("full-user-id", "full-conversation-id", tmp_path, tmp_path),
-    )
-    reason = "上游失败 " + "x" * 1500 + " 真实根因 mmproj_missing password=private-value"
-    with logger.contextualize(run_id="full-run-id"):
-        with pytest.raises(RuntimeError):
-            async with emitter.observe(phase="model", name="model", call_id="physical-call"):
-                raise RuntimeError(reason)
-    file_text, terminal = path.read_text(), capsys.readouterr().err
-    for output in (file_text, terminal):
-        assert "真实根因 mmproj_missing" in output and "private-value" not in output
-        assert "test_logger.py" in output
-        assert "Traceback (most recent call last)" in output
-    assert "[full-run][worker][physical]" in terminal
-    assert "run_id=full-run-id" in file_text and "call_id=physical-call" in file_text
-    assert "full-conversation-id" in file_text
-    assert frames[-1]["state"] == "failed"
 
 
 async def test_http_failure_identity_validation_and_concurrency(tmp_path: Path) -> None:
@@ -482,24 +218,24 @@ async def test_background_run_inherits_log_identity(
     """实际后台任务的附件与线程日志继承启动请求、会话和运行标识。"""
     import asyncio
 
-    from app.services import runs as module
+    from app.services import chat as chat_module
 
     from tests.conftest import make_test_client
     from tests.test_chat_api_sse import ScriptAgent, login
 
     path = setup_logger(tmp_path / "logs", settings.logging, enqueue=False)
-    original = module.build_user_message
+    original = chat_module.build_user_message
 
     async def prepare(*args: Any, **kwargs: Any) -> Any:
         """在真实上下文准备调用中发出跨线程日志。"""
         await asyncio.to_thread(logger.info, "附件阶段线程探针")
         return await original(*args, **kwargs)
 
-    monkeypatch.setattr(module, "build_user_message", prepare)
+    monkeypatch.setattr(chat_module, "build_user_message", prepare)
     async with make_test_client(agent=ScriptAgent(), workspace_root=tmp_path / "work", memory_root=tmp_path / "memory") as client:
         headers = await login(client)
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
-        response = await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers, json={'action': 'send', 'content': [{'type': 'text', 'text': "测试日志"}]})
+        response = await client.post(f"/api/v1/conversations/{conv}/runs", headers=headers, json={'action': 'send', 'content': [{'type': 'text', 'text': "测试日志"}], 'reasoning': 'off'})
         run_id = response.json()["data"]["id"]
         await client.get(f"/api/v1/runs/{run_id}/events", headers=headers)
     line = next(line for line in path.read_text().splitlines() if "附件阶段线程探针" in line)
@@ -512,7 +248,7 @@ def test_converted_tool_failure_keeps_original_exception(tmp_path: Path) -> None
     from langchain.agents.middleware.types import ToolCallRequest
     from langchain_core.tools import ToolException
 
-    from app.agent.runtime.errors import format_tool_error
+    from app.agent.execution.errors import format_tool_error
 
     path = setup_logger(tmp_path, settings.logging, enqueue=False)
     request = ToolCallRequest(tool_call={"name": "review", "id": "review-call", "args": {}},
@@ -662,43 +398,6 @@ def test_filtered_warning_does_not_hide_final_failure(tmp_path: Path) -> None:
     text = path.read_text()
     assert "重试中" not in text
     assert "audit filtered failure" in text and "Traceback (most recent call last)" in text
-
-
-async def test_vision_usage_shares_call_id_with_lifecycle(
-    review: BaseTool,
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """视觉生命周期与 Usage 刷新通知使用同一物理调用编号，并关联父工具。"""
-    from dataclasses import replace
-    from unittest.mock import Mock
-    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-    from langchain_core.messages import AIMessage
-    from app.core.logger import CURRENT_CALL_ID
-
-    path = setup_logger(
-        tmp_path, LoggingSettings(level="DEBUG", rotation="00:00", retention="7 days"), enqueue=False,
-    )
-    monkeypatch.setattr("app.agent.tools.vision.settings", settings)
-    model = FakeMessagesListChatModel(
-        responses=[AIMessage(content="private vision result", usage_metadata={"input_tokens": 4, "output_tokens": 2, "total_tokens": 6})],
-    )
-    monkeypatch.setattr("app.agent.tools.vision.get_vision_client", Mock(
-        return_value=(model, asyncio.Semaphore(3)),
-    ))
-    token = CURRENT_CALL_ID.set("parent-tool")
-    try:
-        await review.ainvoke({"image_url": "https://example.test/image.png", "prompt": "private prompt"})
-    finally:
-        CURRENT_CALL_ID.reset(token)
-    await logger.complete()
-    lines = [line for line in path.read_text().splitlines() if "agent=vision" in line]
-    assert any("触发 Run Usage 刷新" in line for line in lines)
-    call_ids = {line.split("call_id=")[1].split(" · ")[0] for line in lines}
-    assert len(call_ids) == 1
-    assert all("parent_call_id=parent-tool" in line for line in lines)
-    assert "private" not in path.read_text()
-
-
 
 
 def test_configuration_failure_uses_redacted_bootstrap_log() -> None:

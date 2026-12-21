@@ -1,19 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertCircle, Check, Copy } from "lucide-react";
+import { useCopyToClipboard } from "usehooks-ts";
 
+import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 interface CopyButtonProps {
   text: string;
-  label?: string;
+  label: string;
   iconOnly?: boolean;
 }
 
 export function CopyButton({
   text,
-  label = "复制",
+  label,
   iconOnly = false,
 }: CopyButtonProps) {
+  const [, copy] = useCopyToClipboard();
   const [status, setStatus] = useState<"idle" | "copied" | "error">("idle");
   const [announceSeq, setAnnounceSeq] = useState(0);
   const timerRef = useRef<number | null>(null);
@@ -34,16 +37,10 @@ export function CopyButton({
   };
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setStatus("copied");
-      setAnnounceSeq((n) => n + 1);
-      scheduleReset(1500);
-    } catch {
-      setStatus("error");
-      setAnnounceSeq((n) => n + 1);
-      scheduleReset(2000);
-    }
+    const ok = await copy(text);
+    setStatus(ok ? "copied" : "error");
+    setAnnounceSeq((n) => n + 1);
+    scheduleReset(ok ? 1500 : 2000);
   };
 
   const statusText = status === "copied" ? "已复制" : status === "error" ? "复制失败" : label;
@@ -54,8 +51,10 @@ export function CopyButton({
 
   return (
     <>
-      <button
+      <Button
         type="button"
+        variant="ghost"
+        size={iconOnly ? "icon-xs" : "xs"}
         aria-label={label}
         title={statusText}
         onClick={(e) => {
@@ -63,8 +62,7 @@ export function CopyButton({
           void handleCopy();
         }}
         className={cn(
-          "inline-flex items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
-          iconOnly ? "size-7" : "h-7 gap-1 px-2 text-xs",
+          "text-muted-foreground hover:text-foreground",
           status === "error" && "text-destructive hover:text-destructive",
         )}
       >
@@ -76,7 +74,7 @@ export function CopyButton({
           <Copy className="size-3.5" aria-hidden="true" />
         )}
         {!iconOnly && <span>{statusText}</span>}
-      </button>
+      </Button>
       <span role="status" aria-live="polite" className="sr-only">
         {liveMessage}
       </span>

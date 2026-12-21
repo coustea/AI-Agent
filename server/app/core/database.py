@@ -18,7 +18,7 @@ from sqlalchemy.types import TypeDecorator
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.core.async_utils import await_uninterruptible
+from app.core.cancellation import await_uninterruptible
 from app.core.config import settings
 
 

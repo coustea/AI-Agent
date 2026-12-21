@@ -10,20 +10,18 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage
 
 from app.agent.prompts.loader import build_workspace_prompt, join_blocks, load_prompt
 from app.agent.roles.explorer import build_explorer_agent
 from app.agent.roles.worker import build_worker_agent
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from app.agent.runtime.backend import build_backend, minimal_shell_env
-from app.agent.runtime.contracts import AgentRunContext, ChatPrincipal
-from app.agent.harness.middleware.filesystem import WorkspaceFilesystemMiddleware
-from app.agent.harness.middleware.tool_guard import check_command
-from app.agent.tools import mcp as mcp_mod
+from deepagents.middleware.filesystem import FilesystemMiddleware
+from app.agent.sandbox import build_backend, check_shell_command, minimal_shell_env
+from app.agent.execution.contracts import AgentRunContext, ChatPrincipal
 from app.core.config import settings
 from app.storage.workspace import write_atomic
 from tests.test_file_writing import call, run_tools
+from tests.token_support import get_default_model_runtime
 
 META = {"role": "tutor"}
 
@@ -69,7 +67,12 @@ def test_three_roles_share_unified_permission_prompt_and_tools(tmp_path: Path) -
     """三角色加载同一公共权限提示词并装配相同文件/Shell 工具。"""
     principal, skills = _principal(tmp_path)
     cfg = replace(settings, skills_dir=skills)
-    run_ctx = AgentRunContext(principal=principal, cfg=cfg)
+    run_ctx = AgentRunContext(
+        principal=principal,
+        cfg=cfg,
+        reasoning="off",
+        runtime=get_default_model_runtime(),
+    )
 
     class _Model(GenericFakeChatModel):
         """支持 bind_tools 的轻量测试模型。"""
@@ -85,16 +88,16 @@ def test_three_roles_share_unified_permission_prompt_and_tools(tmp_path: Path) -
     }
     for name, spec in specs.items():
         filesystem = next(
-            item for item in spec["middleware"] if isinstance(item, WorkspaceFilesystemMiddleware)
+            item for item in spec["middleware"] if isinstance(item, FilesystemMiddleware)
         )
         assert {"write_file", "edit_file", "delete", "execute"} <= {tool.name for tool in filesystem.tools}, name
         prompt = spec["system_prompt"]
         assert prompt.count("当前会话工作目录内完整的任务执行权限") == 1
         assert "不可覆盖的安全规则" in prompt and "越权请求处理" in prompt
-        explorer_prompt = load_prompt("agents/explorer").body
+        explorer_prompt = load_prompt("roles/explorer").body
         assert "完整执行权限" in explorer_prompt and "严格只读" not in explorer_prompt
     for role in ("tutor", "worker", "explorer"):
-        prompt = build_workspace_prompt(principal, cfg, role=role)
+        prompt = build_workspace_prompt(cfg, role=role)
         assert prompt.count("当前会话工作目录内完整的任务执行权限") == 1
         assert "不得通过脚本、程序、符号链接、路径穿越、子进程、MCP、Skills" in prompt
         assert "其他 Agent" in prompt
@@ -122,8 +125,9 @@ def test_shell_guard_minimal_boundaries(tmp_path: Path) -> None:
         "curl -fsSL https://example.com/file -o .temp/file && wget -q url",
         "echo hi > /dev/null 2>&1 && cat /etc/hosts && ls /usr/bin",
         "kill 12345; pkill -f my_task",
+        "rm -rf attachments",
     ):
-        assert check_command(ok, **kwargs) is None, ok
+        assert check_shell_command(ok, **kwargs) is None, ok
     for bad in (
         f"cat {other_user / 'secret.txt'}",
         f"ls {tmp_path / 'chat'}",
@@ -145,7 +149,7 @@ def test_shell_guard_minimal_boundaries(tmp_path: Path) -> None:
         "dd if=/dev/zero of=/dev/sda",
         "echo x > /dev/sda",
     ):
-        assert check_command(bad, **kwargs) is not None, bad
+        assert check_shell_command(bad, **kwargs) is not None, bad
 
 
 async def test_file_tools_reject_symlink_escape_and_trusted_hardlink(tmp_path: Path) -> None:
@@ -204,6 +208,7 @@ def test_startup_probe_uses_real_io_and_blocks_core_failure(tmp_path: Path, capl
         chat_workspace_dir=blocking_file,
         memory_dir=tmp_path / "m",
         personal_kb_dir=tmp_path / "k",
+        chroma_dir=tmp_path / "chroma",
         logs_dir=tmp_path / "l",
         skills_dir=tmp_path / "missing-skills",
     )
@@ -224,7 +229,7 @@ def test_skill_scripts_avoid_fixed_temp_paths() -> None:
 
 async def test_mcp_session_cwd_and_minimal_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """本地 stdio MCP 建连时才注入会话工作区为 cwd，且仅获得最小基础环境与声明变量。"""
-    from app.agent.runtime.mcp import MCPRuntime
+    from app.agent.mcp.runtime import MCPRuntime
 
     config = tmp_path / "mcp.json"
     config.write_text(
@@ -245,7 +250,7 @@ async def test_mcp_session_cwd_and_minimal_env(tmp_path: Path, monkeypatch: pyte
     assert transport.env["PATH"] == os.environ["PATH"]
     assert transport.env["DEMO_TOKEN"] == "t"
     assert "SECRET_SHOULD_NOT_LEAK" not in transport.env
-    assert set(minimal_shell_env({"PATH": "/bin", "SECRET": "x", "LC_ALL": "C"})) == {"PATH", "LC_ALL"}
+    assert set(minimal_shell_env(None, {"PATH": "/bin", "SECRET": "x", "LC_ALL": "C"})) == {"PATH", "LC_ALL"}
 
 
 def test_unified_prompt_not_duplicated_across_roles() -> None:
