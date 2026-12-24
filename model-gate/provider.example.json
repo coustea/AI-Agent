@@ -1,12 +1,7 @@
 {
-  "spark": {
-    "base_url": "https://maas-api.cn-huabei-1.xf-yun.com/v2",
-    "api_key": "${SPARK_API_KEY}",
-    "session_header": ""
-  },
-  "modelscope": {
-    "base_url": "https://api-inference.modelscope.cn/v1",
-    "api_key": "${MODELSCOPE_API_KEY}",
+  "nvidia": {
+    "base_url": "https://integrate.api.nvidia.com/v1",
+    "api_key": "${NVIDIA_API_KEY}",
     "session_header": ""
   },
   "opencode-go": {

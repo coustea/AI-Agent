@@ -25,13 +25,38 @@ type Input struct {
 	ToolChoice json.RawMessage
 }
 
-// EstimateInputTokens 校验输入契约后统计消息角色、内容、工具调用负载与工具定义，
-// 返回输入 Token 总估算；不支持的结构直接拒绝，不静默忽略。
-func EstimateInputTokens(input Input) (int, error) {
+// ContextBreakdown 按语义分桶统计单次请求的输入 Token 构成。
+type ContextBreakdown struct {
+	System      int `json:"system"`
+	Tools       int `json:"tools"`
+	Summary     int `json:"summary"`
+	User        int `json:"user"`
+	Assistant   int `json:"assistant"`
+	ToolResults int `json:"tool_results"`
+}
+
+// add 按分桶键累加单条消息的 Token 数，未知角色保守归入 User，保证总和等于 input_tokens。
+func (b *ContextBreakdown) add(bucket string, tokens int) {
+	switch bucket {
+	case "system":
+		b.System += tokens
+	case "summary":
+		b.Summary += tokens
+	case "assistant":
+		b.Assistant += tokens
+	case "tool_results":
+		b.ToolResults += tokens
+	default:
+		b.User += tokens
+	}
+}
+
+// EstimateInputBreakdown 校验输入契约后同时返回输入 Token 总数与按语义分桶的构成明细。
+func EstimateInputBreakdown(input Input) (int, ContextBreakdown, error) {
 	// 先完成结构契约校验，保证进入计数阶段的消息与工具形状可信。
 	parsed, err := parseInput(input)
 	if err != nil {
-		return 0, err
+		return 0, ContextBreakdown{}, err
 	}
 	// measureInput 遇到任何非法内容都会返回 0 与错误，不暴露部分累计值。
 	return measureInput(parsed)
@@ -71,21 +96,23 @@ func parseInput(input Input) (parsedInput, error) {
 	}, nil
 }
 
-// measureInput 对已通过顶层校验的输入累计 Token；消息内容错误在此按原始顺序返回。
-func measureInput(input parsedInput) (int, error) {
+// measureInput 对已通过顶层校验的输入累计 Token 与分桶构成；消息内容错误在此按原始顺序返回。
+func measureInput(input parsedInput) (int, ContextBreakdown, error) {
 	total := 0
+	var breakdown ContextBreakdown
 	// 消息按原始顺序累计；首条非法消息立即失败，错误定位对应调用方输入顺序。
 	for _, raw := range input.messages {
 		if len(raw) > maxInputMessageBytes {
 			// 单条消息字节上限防止少量超大消息绕过数量限制耗尽内存与 CPU。
-			return 0, fmt.Errorf("%w: message exceeds %d bytes", ErrInvalidRequest, maxInputMessageBytes)
+			return 0, ContextBreakdown{}, fmt.Errorf("%w: message exceeds %d bytes", ErrInvalidRequest, maxInputMessageBytes)
 		}
-		count, err := countMessage(raw)
+		count, bucket, err := countMessage(raw)
 		if err != nil {
 			// 保留 countMessage 返回的契约错误分类，不再二次包装。
-			return 0, err
+			return 0, ContextBreakdown{}, err
 		}
 		total += count
+		breakdown.add(bucket, count)
 	}
 
 	// tools 是对象数组，校验后按紧凑 JSON 计数一次；
@@ -104,18 +131,19 @@ func measureInput(input parsedInput) (int, error) {
 	for _, raw := range input.tools {
 		// 每个工具定义作为独立紧凑 JSON 累计，不共享结构开销。
 		if err := addCompactTokens(raw, "tool definition"); err != nil {
-			return 0, err
+			return 0, ContextBreakdown{}, err
 		}
 	}
 	// tool_choice 只有与 tools 同时存在才会写入上游请求，单独传入时不占用上下文。
 	if len(input.tools) > 0 && len(bytes.TrimSpace(input.toolChoice)) > 0 && !isJSONNull(input.toolChoice) {
 		// 空白、缺失或 null 不是有效 tool_choice；有效值按紧凑 JSON 计入预算。
 		if err := addCompactTokens(input.toolChoice, "tool_choice"); err != nil {
-			return 0, err
+			return 0, ContextBreakdown{}, err
 		}
 	}
+	breakdown.Tools = nonMessageTokens
 	// 消息文本计数与工具/工具选择的结构 JSON 计数合并为总输入估算。
-	return total + nonMessageTokens, nil
+	return total + nonMessageTokens, breakdown, nil
 }
 
 // isJSONObject 利用外层 JSON 解码已保证元素语法合法的事实，仅按首字节判断对象形状，
@@ -163,34 +191,49 @@ func countCompactJSON(raw json.RawMessage) (int, error) {
 	return countText(compacted), nil
 }
 
-// countMessage 统计单条消息；未知扩展字段按紧凑 JSON 保守计数。
-func countMessage(raw json.RawMessage) (int, error) {
+// countMessage 统计单条消息并返回对应分桶键；未知扩展字段按紧凑 JSON 保守计数。
+func countMessage(raw json.RawMessage) (int, string, error) {
 	var message map[string]json.RawMessage
 	// 必须解码为对象：null 会得到 nil map 且无错误，数组/标量会让 Unmarshal 失败。
 	if err := json.Unmarshal(raw, &message); err != nil || message == nil {
-		return 0, fmt.Errorf("%w: invalid message", ErrInvalidRequest)
+		return 0, "", fmt.Errorf("%w: invalid message", ErrInvalidRequest)
 	}
 	role, ok := jsonStringValue(message["role"])
 	if !ok || strings.TrimSpace(role) == "" {
 		// role 必填且必须是非空白字符串；缺失、null、数字或纯空白都拒绝。
-		return 0, fmt.Errorf("%w: message role is required", ErrInvalidRequest)
+		return 0, "", fmt.Errorf("%w: message role is required", ErrInvalidRequest)
 	}
+	isSummary := false
 	if rawCategory, ok := message["category"]; ok && !isJSONNull(rawCategory) {
 		// category 为可选扩展；出现且非 null 时只接受 "summary"，其它值拒绝以免未知分类绕过估算。
 		var category string
 		if err := json.Unmarshal(rawCategory, &category); err != nil || category != "summary" {
-			return 0, fmt.Errorf("%w: invalid message category", ErrInvalidRequest)
+			return 0, "", fmt.Errorf("%w: invalid message category", ErrInvalidRequest)
 		}
+		isSummary = true
 	}
 	// 每条消息先计固定结构开销，再累加 role/name、内容与扩展字段的估算值。
 	total := messageOverheadTokens
 	role = strings.TrimSpace(role)
+	bucket := "user"
+	if isSummary {
+		bucket = "summary"
+	} else {
+		switch role {
+		case "system", "developer":
+			bucket = "system"
+		case "assistant":
+			bucket = "assistant"
+		case "tool", "function":
+			bucket = "tool_results"
+		}
+	}
 	name := ""
 	if value, ok := jsonStringValue(message["name"]); ok {
 		name = value
 	} else if _, present := message["name"]; present {
 		// name 缺失或 null 得到空串并视为无名字；存在且为其它非字符串类型时拒绝。
-		return 0, fmt.Errorf("%w: message name must be a string", ErrInvalidRequest)
+		return 0, "", fmt.Errorf("%w: message name must be a string", ErrInvalidRequest)
 	}
 	// 使用稳定前缀 "role name"，name 缺失时仍计 role 后的分隔空格。
 	total += countText(role + " " + name)
@@ -198,19 +241,19 @@ func countMessage(raw json.RawMessage) (int, error) {
 	contentTokens, err := countContent(message["content"])
 	if err != nil {
 		// content 结构错误直接返回，前面累计值作废。
-		return 0, err
+		return 0, "", err
 	}
 	total += contentTokens
 
 	if rawCalls, ok := message["tool_calls"]; ok && !isJSONNull(rawCalls) {
 		// tool_calls 非 null 时必须为对象数组；先验证元素形状再按紧凑 JSON 整体计数。
 		if _, err := unmarshalObjectArray(rawCalls, "tool_calls"); err != nil {
-			return 0, err
+			return 0, "", err
 		}
 		tokens, err := countCompactJSON(rawCalls)
 		if err != nil {
 			// 已通过 JSON 反序列化的值理论上不会压缩失败；仍防御性包装为契约错误。
-			return 0, fmt.Errorf("%w: invalid tool_calls", ErrInvalidRequest)
+			return 0, "", fmt.Errorf("%w: invalid tool_calls", ErrInvalidRequest)
 		}
 		total += tokens
 	}
@@ -232,19 +275,19 @@ func countMessage(raw json.RawMessage) (int, error) {
 			// 非字符串扩展仍按紧凑 JSON 保守计数并校验合法性，防止换类型绕过预算。
 			tokens, err := countCompactJSON(value)
 			if err != nil {
-				return 0, fmt.Errorf("%w: invalid message field %s", ErrInvalidRequest, key)
+				return 0, "", fmt.Errorf("%w: invalid message field %s", ErrInvalidRequest, key)
 			}
 			total += tokens
 		default:
 			// 未知扩展字段无论类型都按紧凑 JSON 计入，防止调用方塞入大负载逃过输入预算。
 			tokens, err := countCompactJSON(value)
 			if err != nil {
-				return 0, fmt.Errorf("%w: invalid message field %s", ErrInvalidRequest, key)
+				return 0, "", fmt.Errorf("%w: invalid message field %s", ErrInvalidRequest, key)
 			}
 			total += tokens
 		}
 	}
-	return total, nil
+	return total, bucket, nil
 }
 
 // countContent 统计字符串内容、文本块与固定开销图片；

@@ -1,0 +1,80 @@
+{
+  "models": [
+    {
+      "id": "deepseek-v4.1-flash",
+      "provider": "opencode-go",
+      "upstream_model": "deepseek-v4.1-flash",
+      "inputs": ["text", "image"],
+      "supports_tools": true,
+      "context_window": 1000000,
+      "max_output_tokens": 384000,
+      "output_limit_field": "max_tokens",
+      "temperature": { "min": 0, "max": 2 },
+      "top_p": { "min": 0, "max": 1 },
+      "stream_usage": false,
+      "reasoning": {
+        "off": { "thinking": { "type": "disabled" } },
+        "low": { "thinking": { "type": "enabled" }, "reasoning_effort": "low" },
+        "high": { "thinking": { "type": "enabled" }, "reasoning_effort": "high" },
+        "max": { "thinking": { "type": "enabled" }, "reasoning_effort": "max" }
+      }
+    },
+    {
+      "id": "deepseek-v4.1-flash-fast",
+      "provider": "opencode-go",
+      "upstream_model": "deepseek-v4.1-flash-fast",
+      "inputs": ["text", "image"],
+      "supports_tools": true,
+      "context_window": 1000000,
+      "max_output_tokens": 384000,
+      "output_limit_field": "max_tokens",
+      "temperature": { "min": 0, "max": 2 },
+      "top_p": { "min": 0, "max": 1 },
+      "stream_usage": false,
+      "reasoning": {
+        "off": { "thinking": { "type": "disabled" } },
+        "low": { "thinking": { "type": "enabled" }, "reasoning_effort": "low" },
+        "high": { "thinking": { "type": "enabled" }, "reasoning_effort": "high" },
+        "max": { "thinking": { "type": "enabled" }, "reasoning_effort": "max" }
+      }
+    },
+    {
+      "id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+      "provider": "nvidia",
+      "upstream_model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+      "inputs": ["text", "image"],
+      "supports_tools": true,
+      "context_window": 204800,
+      "max_output_tokens": 32768,
+      "output_limit_field": "max_tokens",
+      "temperature": { "min": 0, "max": 2 },
+      "top_p": { "min": 0, "max": 1 },
+      "stream_usage": false,
+      "reasoning": {
+        "off": { "reasoning_effort": "none" },
+        "low": { "reasoning_effort": "low" },
+        "high": { "reasoning_effort": "high" },
+        "max": { "reasoning_effort": "high" }
+      }
+    },
+    {
+      "id": "minimaxai/minimax-m3.1-flash",
+      "provider": "nvidia",
+      "upstream_model": "minimaxai/minimax-m3.1-flash",
+      "inputs": ["text", "image"],
+      "supports_tools": true,
+      "context_window": 1000000,
+      "max_output_tokens": 4096,
+      "output_limit_field": "max_tokens",
+      "temperature": { "min": 0, "max": 2 },
+      "top_p": { "min": 0, "max": 1 },
+      "stream_usage": false,
+      "reasoning": {
+        "off": { "reasoning_effort": "none" },
+        "low": { "reasoning_effort": "low" },
+        "high": { "reasoning_effort": "high" },
+        "max": { "reasoning_effort": "high" }
+      }
+    }
+  ]
+}

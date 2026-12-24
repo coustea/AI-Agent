@@ -32,27 +32,34 @@ func NewContextBudget(contextWindow, maxOutputTokens int, safetyRatio float64) (
 	return ContextBudget{contextWindow: contextWindow, inputLimit: inputLimit}, nil
 }
 
+// InputLimit 返回已扣除安全余量与最大输出的可用输入上限。
+func (b ContextBudget) InputLimit() int {
+	return b.inputLimit
+}
+
 // Exceeds 判断已估算输入 Token 是否超过当前模型的输入预算。
 func (b ContextBudget) Exceeds(inputTokens int) bool {
 	// 边界采用严格大于：恰好等于输入预算仍视为允许，超过才拒绝。
 	return inputTokens > b.inputLimit
 }
 
-// Facts 用一次请求的输入估算和当前预算生成响应侧上下文事实。
-func (b ContextBudget) Facts(inputTokens int) ContextFacts {
-	// 纯值快照，不校验 inputTokens 是否超预算；超限判定由 Exceeds 在预检阶段负责。
+// FactsWithBreakdown 生成同时携带语义分桶构成的上下文事实。
+func (b ContextBudget) FactsWithBreakdown(inputTokens int, breakdown ContextBreakdown) ContextFacts {
+	copyBreakdown := breakdown
 	return ContextFacts{
 		InputTokens:   inputTokens,
 		InputBudget:   b.inputLimit,
 		ContextWindow: b.contextWindow,
+		Breakdown:     &copyBreakdown,
 	}
 }
 
 // ContextFacts 是网关返回给客户端的上下文位置事实；字段名属于外部协议。
 type ContextFacts struct {
-	InputTokens   int `json:"input_tokens"`
-	InputBudget   int `json:"input_budget"`
-	ContextWindow int `json:"context_window"`
+	InputTokens   int               `json:"input_tokens"`
+	InputBudget   int               `json:"input_budget"`
+	ContextWindow int               `json:"context_window"`
+	Breakdown     *ContextBreakdown `json:"breakdown,omitempty"`
 }
 
 // WriteHeader 把有效的上下文事实写入响应头；未启用预算时不写。

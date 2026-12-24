@@ -1,5 +1,6 @@
-// config_test.go 验证 internal/config 的配置加载契约：嵌套 YAML 字段解码与去空白、
-// ${NAME} 环境变量展开、必需字段校验、未约束运行参数透传，以及 models/profiles 路由与限制校验。
+// config_test.go 验证 internal/config 的配置加载契约：配置文件与模型目录分离加载、
+// YAML 嵌套字段解码与去空白、${NAME} 环境变量展开、必需字段校验、未约束运行参数透传，
+// 以及 model.json 中逐模型参数与思考映射校验。
 package config_test
 
 import (
@@ -23,8 +24,18 @@ func writeConfig(t *testing.T, content string) string {
 	return path
 }
 
-// validConfig 返回一份包含 app、database、models 和 profiles 分组的合法 YAML 基线；
-// 故意为 host、database 等字段保留首尾空白，供加载、规范化与校验用例复用。
+// writeModels 将给定 JSON 内容写入测试独占临时目录的 model.json，供 LoadModels 校验。
+func writeModels(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "model.json")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// validConfig 返回一份只含 app 与 database 分组的合法 YAML 基线；
+// 故意为 host、database 等字段保留首尾空白，供加载与规范化用例复用。
 func validConfig() string {
 	return `app:
   server:
@@ -61,25 +72,38 @@ database:
     port: 16379
     db: 2
     pool_size: 9
-models:
-  - id: model-a
-    provider: test
-    upstream_model: upstream-a
-    profile: openai-chat
-    inputs: [text]
-    supports_tools: true
-    context_window: 8192
-    max_output_tokens: 1024
-profiles:
-  openai-chat:
-    output_limit_field: max_tokens
-    temperature: { min: 0, max: 2 }
-    top_p: { min: 0, max: 1 }
 `
 }
 
-// TestExampleConfigLoadsWithRequiredEnv 验证仓库示例配置在提供文档要求的必需环境变量后可加载，
-// 覆盖占位符展开、模型清单与档案引用，以及运行默认值。
+// validModelsJSON 返回 model.json 的合法基线：一个模型直接携带自身参数与四档思考映射。
+func validModelsJSON() string {
+	return `{
+  "models": [
+    {
+      "id": "model-a",
+      "provider": "test",
+      "upstream_model": "upstream-a",
+      "inputs": ["text"],
+      "supports_tools": true,
+      "context_window": 8192,
+      "max_output_tokens": 1024,
+      "output_limit_field": "max_tokens",
+      "temperature": { "min": 0, "max": 2 },
+      "top_p": { "min": 0, "max": 1 },
+      "stream_usage": false,
+      "reasoning": {
+        "off": { "thinking": { "type": "disabled" } },
+        "low": { "thinking": { "type": "enabled" }, "reasoning_effort": "low" },
+        "high": { "thinking": { "type": "enabled" }, "reasoning_effort": "high" },
+        "max": { "thinking": { "type": "enabled" }, "reasoning_effort": "max" }
+      }
+    }
+  ]
+}`
+}
+
+// TestExampleConfigLoadsWithRequiredEnv 验证仓库示例运行配置与 model.json 可分别加载，
+// 覆盖占位符展开、运行默认值，以及 NVIDIA/opencode-go 模型目录与思考映射。
 func TestExampleConfigLoadsWithRequiredEnv(t *testing.T) {
 	// 示例配置通过环境变量引用数据库凭据与 JWT 密钥；Setenv 会在用例结束后恢复原值。
 	t.Setenv("MODELGATE_MYSQL_USER", "modelgate")
@@ -97,29 +121,65 @@ func TestExampleConfigLoadsWithRequiredEnv(t *testing.T) {
 	if cfg.JWT.SecretKey != "test-jwt-secret-0123456789abcdef" {
 		t.Fatal("example config did not expand jwt secret")
 	}
-	// 示例只开放已验证的聊天模型；同时锁定数量与首尾 ID，避免端点增减未被测试发现。
-	if len(cfg.Models) != 5 || cfg.Models[0].ID != "Qwen/Qwen4-35B-A3B" || cfg.Models[4].ID != "spark-x2.6-4b" {
-		t.Fatalf("example config must expose only verified chat models: %+v", cfg.Models)
-	}
-	// 模型引用的 profile 必须存在于 profiles 表中，否则 validateModels 会在启动阶段拒绝配置。
-	if _, ok := cfg.Profiles[cfg.Models[0].Profile]; !ok {
-		t.Fatalf("example model references missing profile: %+v", cfg.Models[0])
-	}
-	// 断言示例配置中的可选运行参数与 Load 默认值一致：限流 60、安全比例 0.05、Usage 写库超时 5 秒；示例已显式写出这些值，未覆盖省略字段的默认值回退。
+	// 断言示例运行参数与 Load 默认值一致：限流 60、安全比例 0.05、Usage 写库超时 5 秒。
 	if cfg.APIKey.UserRequestsPerMinute != 60 || cfg.Token.SafetyRatio != 0.05 || cfg.Usage.WriteTimeoutSeconds != 5 {
 		t.Fatalf("unexpected example defaults: %+v %+v %+v", cfg.APIKey, cfg.Token, cfg.Usage)
 	}
+	// 回答模型从独立 model.json 读取；优先模型必须是 opencode-go/deepseek-v4.1-flash，只保留 NVIDIA 与 opencode-go。
+	registry, err := config.LoadModels(filepath.Join("..", "..", "model.json"))
+	if err != nil {
+		t.Fatalf("model.json is not usable: %v", err)
+	}
+	wantProviders := map[string]string{
+		"deepseek-v4.1-flash":                    "opencode-go",
+		"deepseek-v4.1-flash-fast":               "opencode-go",
+		"nvidia/nemotron-3.5-super-vl-120b-a12b": "nvidia",
+		"minimaxai/minimax-m3.1-flash":           "nvidia",
+	}
+	if len(registry.Models) != len(wantProviders) || registry.Models[0].ID != "deepseek-v4.1-flash" {
+		t.Fatalf("model.json must prioritize deepseek with only NVIDIA/opencode-go: %+v", registry.Models)
+	}
+	byID := make(map[string]config.ModelSpec, len(registry.Models))
+	for _, model := range registry.Models {
+		if wantProviders[model.ID] != model.Provider {
+			t.Fatalf("unexpected example model provider for %s: got %q", model.ID, model.Provider)
+		}
+		byID[model.ID] = model
+	}
+	// DeepSeek 关闭档显式 disabled，启用档同时写入 thinking.type=enabled 与 effort。
+	reasoning := byID["deepseek-v4.1-flash"].Reasoning
+	offThinking, _ := reasoning["off"]["thinking"].(map[string]any)
+	lowThinking, _ := reasoning["low"]["thinking"].(map[string]any)
+	highThinking, _ := reasoning["high"]["thinking"].(map[string]any)
+	maxThinking, _ := reasoning["max"]["thinking"].(map[string]any)
+	if offThinking["type"] != "disabled" || lowThinking["type"] != "enabled" || highThinking["type"] != "enabled" || maxThinking["type"] != "enabled" {
+		t.Fatalf("deepseek on/off mapping incomplete: %#v", reasoning)
+	}
+	if reasoning["low"]["reasoning_effort"] != "low" || reasoning["high"]["reasoning_effort"] != "high" || reasoning["max"]["reasoning_effort"] != "max" {
+		t.Fatalf("deepseek effort mapping incomplete: %#v", reasoning)
+	}
+	if _, exists := reasoning["medium"]; exists {
+		t.Fatalf("legacy medium reasoning mode must not remain: %#v", reasoning)
+	}
+	// NVIDIA 模型各自携带 reasoning_effort 映射；off 显式 none，max 收敛到上游支持的 high。
+	for _, id := range []string{"nvidia/nemotron-3.5-super-vl-120b-a12b", "minimaxai/minimax-m3.1-flash"} {
+		effort := byID[id].Reasoning
+		if effort["off"]["reasoning_effort"] != "none" || effort["low"]["reasoning_effort"] != "low" ||
+			effort["high"]["reasoning_effort"] != "high" || effort["max"]["reasoning_effort"] != "high" {
+			t.Fatalf("NVIDIA model %s reasoning mapping incomplete: %#v", id, effort)
+		}
+	}
 }
 
-// TestLoadNestedConfig 验证嵌套配置按 app/database/models/profiles 完整解码、首尾空白规范化，
-// 以及 profile 采样范围等可选结构均无损保留。
+// TestLoadNestedConfig 验证运行配置按 app/database 完整解码与首尾空白规范化，
+// 并确认模型目录不会从 config.yaml 中隐式混入。
 func TestLoadNestedConfig(t *testing.T) {
 	cfg, err := config.Load(writeConfig(t, validConfig()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	// 构造完整期望结构；DeepEqual 可同时捕获 mapstructure 标签错配、默认值缺失和多余填充。
-	// 带空白的 host/database 期望值已按加载契约裁剪，Profile 采样范围用指针区分未配置与零值边界。
+	// 带空白的 host/database 期望值已按加载契约裁剪。
 	want := config.Config{
 		AppConfig: config.AppConfig{
 			Server: config.ServerConfig{Host: "127.0.0.1", Port: 19090},
@@ -136,16 +196,8 @@ func TestLoadNestedConfig(t *testing.T) {
 			},
 			Redis: config.RedisConfig{Host: "localhost", Port: 16379, DB: 2, PoolSize: 9},
 		},
-		Models: []config.ModelSpec{{
-			ID: "model-a", Provider: "test", UpstreamModel: "upstream-a", Profile: "openai-chat",
-			Inputs: []string{"text"}, SupportsTools: true, ContextWindow: 8192, MaxOutputTokens: 1024,
-		}},
-		Profiles: map[string]config.ModelProfile{"openai-chat": {
-			OutputLimitField: "max_tokens",
-			Temperature:      &config.SamplingRange{Min: 0, Max: 2}, TopP: &config.SamplingRange{Min: 0, Max: 1},
-		}},
 	}
-	// 整个配置树必须与期望值完全一致，确保空白规范化只作用于预期字段且不改变其他取值。
+	// 整个运行配置树必须与期望值完全一致，确保空白规范化只作用于预期字段且不改变其他取值。
 	if !reflect.DeepEqual(cfg, &want) {
 		t.Fatalf("nested configuration values or normalization changed: %+v", cfg)
 	}
@@ -245,69 +297,140 @@ func TestLoadAcceptsUnconstrainedValues(t *testing.T) {
 	}
 }
 
-// TestLoadNormalizesModelRoutingFields 验证模型 ID、Provider、上游模型与档案引用去除首尾空白。
-func TestLoadNormalizesModelRoutingFields(t *testing.T) {
-	input := validConfig()
-	// 四个参与目录查表与路由拼接的字段全部包裹空白；若遗漏任一字段，启动后匹配会失败。
-	input = strings.Replace(input, "id: model-a", "id: \" model-a \"", 1)
-	input = strings.Replace(input, "provider: test", "provider: \" test \"", 1)
-	input = strings.Replace(input, "upstream_model: upstream-a", "upstream_model: \" upstream-a \"", 1)
-	input = strings.Replace(input, "profile: openai-chat", "profile: \" openai-chat \"", 1)
-	cfg, err := config.Load(writeConfig(t, input))
+// TestLoadModelsNormalizesRoutingFields 验证 model.json 中模型 ID、Provider 与上游模型去除首尾空白。
+func TestLoadModelsNormalizesRoutingFields(t *testing.T) {
+	input := validModelsJSON()
+	// 三个参与目录查表与路由拼接的字段全部包裹空白；若遗漏任一字段，启动后匹配会失败。
+	input = strings.Replace(input, `"id": "model-a"`, `"id": " model-a "`, 1)
+	input = strings.Replace(input, `"provider": "test"`, `"provider": " test "`, 1)
+	input = strings.Replace(input, `"upstream_model": "upstream-a"`, `"upstream_model": " upstream-a "`, 1)
+	registry, err := config.LoadModels(writeModels(t, input))
 	if err != nil {
 		t.Fatal(err)
 	}
-	model := cfg.Models[0]
-	// 断言规范化结果不保留首尾空白，且不会把空白拼进上游请求或 profile 查表键。
-	if model.ID != "model-a" || model.Provider != "test" || model.UpstreamModel != "upstream-a" || model.Profile != "openai-chat" {
+	model := registry.Models[0]
+	// 断言规范化结果不保留首尾空白，且不会把空白拼进上游请求或目录键。
+	if model.ID != "model-a" || model.Provider != "test" || model.UpstreamModel != "upstream-a" {
 		t.Fatalf("model routing fields were not trimmed: %+v", model)
 	}
 }
 
-// TestLoadRejectsInvalidModels 验证模型目录的启动不变量：至少一个模型、ID 唯一、profile 存在，
-// 预算字段要求为正且输出上限严格小于上下文窗口；本用例覆盖 context_window=0 与 max_output_tokens==context_window 边界。
-func TestLoadRejectsInvalidModels(t *testing.T) {
-	base := validConfig()
+// TestLoadModelsRejectsInvalidRegistry 验证 model.json 的启动不变量：至少一个模型、ID 唯一、
+// 预算字段为正且输出上限严格小于上下文窗口；本用例覆盖 context_window=0 与 max_output_tokens==context_window 边界。
+func TestLoadModelsRejectsInvalidRegistry(t *testing.T) {
+	base := validModelsJSON()
 	// 在 models 列表插入第二个同 ID 但上游不同的模型，确保拒绝依据是 ID 重复而非整条记录相同。
-	duplicateModel := strings.Replace(base, "profiles:", `  - id: model-a
-    provider: test
-    upstream_model: upstream-b
-    profile: openai-chat
-    inputs: [text]
-    supports_tools: true
-    context_window: 8192
-    max_output_tokens: 1024
-profiles:`, 1)
+	duplicateModel := strings.Replace(base, `"models": [
+    {`, `"models": [
+    {
+      "id": "model-a",
+      "provider": "test",
+      "upstream_model": "upstream-b",
+      "inputs": ["text"],
+      "supports_tools": true,
+      "context_window": 8192,
+      "max_output_tokens": 1024,
+      "output_limit_field": "max_tokens",
+      "reasoning": {
+        "off": { "thinking": { "type": "disabled" } },
+        "low": { "thinking": { "type": "enabled" }, "reasoning_effort": "low" },
+        "high": { "thinking": { "type": "enabled" }, "reasoning_effort": "high" },
+        "max": { "thinking": { "type": "enabled" }, "reasoning_effort": "max" }
+      }
+    },
+    {`, 1)
 	// 清空模型列表，覆盖“至少开放一个聊天模型”的部署契约。
-	noModels := strings.Replace(base, `models:
-  - id: model-a
-    provider: test
-    upstream_model: upstream-a
-    profile: openai-chat
-    inputs: [text]
-    supports_tools: true
-    context_window: 8192
-    max_output_tokens: 1024
-`, "models: []\n", 1)
+	noModels := strings.Replace(base, `  "models": [
+    {
+      "id": "model-a",
+      "provider": "test",
+      "upstream_model": "upstream-a",
+      "inputs": ["text"],
+      "supports_tools": true,
+      "context_window": 8192,
+      "max_output_tokens": 1024,
+      "output_limit_field": "max_tokens",
+      "temperature": { "min": 0, "max": 2 },
+      "top_p": { "min": 0, "max": 1 },
+      "stream_usage": false,
+      "reasoning": {
+        "off": { "thinking": { "type": "disabled" } },
+        "low": { "thinking": { "type": "enabled" }, "reasoning_effort": "low" },
+        "high": { "thinking": { "type": "enabled" }, "reasoning_effort": "high" },
+        "max": { "thinking": { "type": "enabled" }, "reasoning_effort": "max" }
+      }
+    }
+  ]`, `  "models": []`, 1)
 	// 每个失败用例只破坏一项模型目录不变量，wantErr 锁定具体错误字段或原因。
 	cases := []struct {
 		name, content, wantErr string
 	}{
-		// 模型引用 profiles 中不存在的档案必须被拒绝，避免启动后构造请求时才发现。
-		{"unknown profile", strings.Replace(base, "profile: openai-chat", "profile: missing", 1), "unknown profile"},
 		// 非正上下文窗口无法支撑预算计算，错误应指出 context_window 字段。
-		{"invalid limits", strings.Replace(base, "context_window: 8192", "context_window: 0", 1), "context_window"},
+		{"invalid limits", strings.Replace(base, `"context_window": 8192`, `"context_window": 0`, 1), "context_window"},
 		// 输出上限等于上下文窗口会挤占输入空间，边界条件 max_output_tokens == context_window 必须拒绝。
-		{"output equals context window", strings.Replace(base, "max_output_tokens: 1024", "max_output_tokens: 8192", 1), "context_window"},
+		{"output equals context window", strings.Replace(base, `"max_output_tokens": 1024`, `"max_output_tokens": 8192`, 1), "context_window"},
 		// 重复模型 ID 会使路由和目录查找产生歧义，错误需包含 invalid or duplicated。
 		{"duplicate model id", duplicateModel, "invalid or duplicated"},
 		// 空模型列表违反至少一个聊天模型的启动约束。
 		{"no models", noModels, "at least one chat model"},
+		// 未知 JSON 字段必须被严格解码拒绝，防止配置拼写错误被静默忽略。
+		{"unknown field", strings.Replace(base, `"context_window": 8192`, `"context_window": 8192, "extra": true`, 1), "extra"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := config.Load(writeConfig(t, tc.content))
-			// 校验错误关键字以确认命中了对应不变量，而不是无关的 YAML 解码失败。
+			if tc.content == base {
+				t.Fatalf("test replacement did not change model JSON for %q", tc.name)
+			}
+			_, err := config.LoadModels(writeModels(t, tc.content))
+			// 校验错误关键字以确认命中了对应不变量，而不是无关的 JSON 解码失败。
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+// TestLoadRejectsEmbeddedModels 验证 config.yaml 不再接受内嵌 models，防止与 model.json 形成第二配置来源。
+func TestLoadRejectsEmbeddedModels(t *testing.T) {
+	content := validConfig() + "models: []\n"
+	if _, err := config.Load(writeConfig(t, content)); err == nil || !strings.Contains(err.Error(), "models") {
+		t.Fatalf("embedded models key must be rejected, got %v", err)
+	}
+}
+
+// TestLoadModelsRejectsIncompleteReasoning 验证每个模型自带的思考映射必须完整且只含规范模式。
+// 缺失 off 会产生上游默认思考、未知旧档位会破坏前端控制的唯一语义，均须在启动阶段 fail-closed。
+func TestLoadModelsRejectsIncompleteReasoning(t *testing.T) {
+	base := validModelsJSON()
+	cases := []struct {
+		name, old, new, wantErr string
+	}{
+		{
+			"missing off mapping",
+			"        \"off\": { \"thinking\": { \"type\": \"disabled\" } },\n",
+			"",
+			`reasoning mode "off"`,
+		},
+		{
+			"empty mode mapping",
+			`"off": { "thinking": { "type": "disabled" } }`,
+			`"off": {}`,
+			`reasoning mode "off"`,
+		},
+		{
+			"unknown mode",
+			`"high":`,
+			`"xhigh":`,
+			`unsupported reasoning mode "xhigh"`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			content := strings.Replace(base, tc.old, tc.new, 1)
+			if content == base {
+				t.Fatalf("replacement did not change model config for %q", tc.old)
+			}
+			_, err := config.LoadModels(writeModels(t, content))
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
 			}

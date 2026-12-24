@@ -57,24 +57,26 @@ type testEnv struct {
 	usageService *service.UsageService
 }
 
-// testModelRoutes 构造路由测试共用的模型目录：覆盖双 Provider、多模态、工具支持及不同上下文/输出上限，并统一挂载测试档案。
-func testModelRoutes() map[string]llm.ModelRoute {
-	// 测试档案声明输出字段映射、采样范围与推理档位，供请求编译与能力校验使用。
-	profile := config.ModelProfile{
-		OutputLimitField: "max_tokens",
-		Temperature:      &config.SamplingRange{Min: 0, Max: 2}, TopP: &config.SamplingRange{Min: 0, Max: 1},
-		Reasoning: map[string]map[string]any{"high": {"reasoning_effort": "high"}},
-	}
-	// route 以相同测试档案构造单条路由，避免每个模型重复声明档案。
-	route := func(provider, upstream string, contextWindow, maxOutput int, tools bool, inputs ...string) llm.ModelRoute {
-		spec := config.ModelSpec{
-			ID: upstream, Provider: provider, UpstreamModel: upstream, Profile: "test",
+// testModelRoutes 构造路由测试共用的模型目录：覆盖双 Provider、多模态、工具支持及不同上下文/输出上限，
+// 每个模型直接携带自己的输出字段、采样范围与完整规范思考模式映射。
+func testModelRoutes() map[string]config.ModelSpec {
+	// route 以同一组测试参数构造单个模型规格，避免每个模型重复书写 JSON 配置。
+	route := func(provider, upstream string, contextWindow, maxOutput int, tools bool, inputs ...string) config.ModelSpec {
+		return config.ModelSpec{
+			ID: upstream, Provider: provider, UpstreamModel: upstream,
 			Inputs: inputs, SupportsTools: tools, ContextWindow: contextWindow, MaxOutputTokens: maxOutput,
+			OutputLimitField: "max_tokens",
+			Temperature:      &config.SamplingRange{Min: 0, Max: 2}, TopP: &config.SamplingRange{Min: 0, Max: 1},
+			Reasoning: map[string]map[string]any{
+				"off":  {"thinking.type": "disabled"},
+				"low":  {"thinking.type": "enabled", "reasoning_effort": "low"},
+				"high": {"thinking.type": "enabled", "reasoning_effort": "high"},
+				"max":  {"thinking.type": "enabled", "reasoning_effort": "max"},
+			},
 		}
-		return llm.ModelRoute{Spec: spec, Profile: profile}
 	}
 	// 各模型覆盖图像输入、其他 Provider、小上下文预算和上游模型别名改写等路由特征。
-	return map[string]llm.ModelRoute{
+	return map[string]config.ModelSpec{
 		"test-model":     route("test", "test-model", 100000, 4096, true, "text", "image"),
 		"a-model":        route("a", "a-model", 100000, 4096, true, "text"),
 		"small-model":    route("test", "small-model", 1000, 100, false, "text"),
@@ -145,7 +147,10 @@ func newTestEnv(t *testing.T, limit int, proxies map[string]http.Handler, log *z
 		t.Fatal(err)
 	}
 	// 网关装配默认模型 test-model 与 5% 上下文安全余量。
-	gateway := service.NewModelService(catalog, usage, proxies, selection, "test-model", 0.05, log)
+	gateway, err := service.NewModelService(catalog, usage, proxies, selection, "test-model", 0.05, log)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// 限流仓储按调用方传入的每分钟 limit 计数。
 	rateLimitStore, err := redisrepo.NewRateLimitRepository(rdb, limit, time.Minute)
 	if err != nil {
@@ -222,8 +227,26 @@ func (e *testEnv) ensureDefault(authorization string) string {
 	return payload.APIKey
 }
 
-// request 通过 env.engine 直接执行一次 HTTP 请求并返回记录器；authorization 非空时写入 Authorization，body 非空时自动设置 JSON Content-Type，headers 最后覆盖。
+// request 通过 env.engine 执行一次 HTTP 请求，并为未显式指定思考模式的聊天请求补齐规范 off 夹具。
+// 缺失模式的生产行为由单独用例直接调用 serve 验证，避免默认填充掩盖严格契约。
 func (e *testEnv) request(method, path, authorization, body string, headers map[string]string) *httptest.ResponseRecorder {
+	e.t.Helper()
+	if method == http.MethodPost && strings.HasSuffix(path, "/v1/chat/completions") && body != "" {
+		var payload map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(body), &payload); err == nil {
+			if _, exists := payload["reasoning"]; !exists {
+				payload["reasoning"] = json.RawMessage(`"off"`)
+				if encoded, err := json.Marshal(payload); err == nil {
+					body = string(encoded)
+				}
+			}
+		}
+	}
+	return e.serve(method, path, authorization, body, headers)
+}
+
+// serve 按原样发送 HTTP 请求并返回记录器，供需要验证缺失字段的严格协议用例使用。
+func (e *testEnv) serve(method, path, authorization, body string, headers map[string]string) *httptest.ResponseRecorder {
 	e.t.Helper()
 	var reader io.Reader
 	// 仅在有请求体时构造 reader 并设置 JSON Content-Type，避免 GET 请求带多余头。
@@ -379,7 +402,7 @@ func TestManagementJWTAuth(t *testing.T) {
 		envelope           bool
 	}{
 		{"GET", "/v1/models", "", true},
-		{"POST", "/v1/chat/completions", `{"model":"test-model","messages":[]}`, false},
+		{"POST", "/v1/chat/completions", `{"model":"test-model","reasoning":"off","messages":[]}`, false},
 	} {
 		rec := env.request(tc.method, tc.path, validAuth, tc.body, nil)
 		if rec.Code != http.StatusUnauthorized {
@@ -990,10 +1013,10 @@ func newProxyEnv(t *testing.T, baseURL string, limit int, log *zap.Logger) *test
 	return env
 }
 
-// TestForwarding 覆盖模型转发全链路：路径与查询串保留、请求档案编译与敏感头隔离、上游认证替换、响应状态/头/错误归一化、CORS 防泄漏、计量响应与访问日志关联。
+// TestForwarding 覆盖模型转发全链路：路径与查询串保留、模型参数编译与敏感头隔离、上游认证替换、响应状态/头/错误归一化、CORS 防泄漏、计量响应与访问日志关联。
 func TestForwarding(t *testing.T) {
-	// 客户端发送 max_output_tokens，期望网关按模型档案改写为上游接受的 max_tokens。
-	const payload = `{"model":"test-model","max_output_tokens":4096,"messages":[{"role":"user","content":"hello"}]}`
+	// 客户端发送 max_output_tokens，期望网关按模型参数配置改写为上游接受的 max_tokens。
+	const payload = `{"model":"test-model","max_output_tokens":4096,"reasoning":"off","messages":[{"role":"user","content":"hello"}]}`
 	// 分别验证 200 成功透传、429 限流与 500 上游错误三种状态分支。
 	for _, status := range []int{200, 429, 500} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
@@ -1011,7 +1034,7 @@ func TestForwarding(t *testing.T) {
 				if err := json.Unmarshal(body, &forwarded); err != nil {
 					t.Errorf("request body is not JSON: %s", body)
 				} else if string(forwarded["model"]) != `"test-model"` || string(forwarded["max_tokens"]) != "4096" {
-					// 上游只应看到档案映射后的 max_tokens，且客户端发送的 max_output_tokens 必须被剥离；本用例 payload 未包含 context_window，该缺失断言仅作防御。
+					// 上游只应看到模型参数映射后的 max_tokens，且客户端发送的 max_output_tokens 必须被剥离；本用例 payload 未包含 context_window，该缺失断言仅作防御。
 					t.Errorf("unexpected forwarded request body: %s", body)
 				} else if _, ok := forwarded["context_window"]; ok {
 					t.Errorf("context_window leaked upstream: %s", body)
@@ -1139,7 +1162,7 @@ func TestUpstreamConnectionFailure(t *testing.T) {
 	env := newProxyEnv(t, upstream.URL, 60, zap.New(core))
 	apiKey, _ := env.createKey(userAlice, "proxy-error", 0)
 
-	req := httptest.NewRequestWithContext(t.Context(), "POST", "/v1/chat/completions", strings.NewReader(`{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`))
+	req := httptest.NewRequestWithContext(t.Context(), "POST", "/v1/chat/completions", strings.NewReader(`{"model":"test-model","reasoning":"off","messages":[{"role":"user","content":"hi"}]}`))
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	rec := httptest.NewRecorder()
 	env.engine.ServeHTTP(rec, req)
@@ -1189,7 +1212,7 @@ func TestSSEFlushesBeforeUpstreamCompletes(t *testing.T) {
 	t.Cleanup(cancel)
 
 	// 通过真实客户端发起 stream=true 请求，读取响应体时直接观察逐事件到达时序。
-	req, err := http.NewRequestWithContext(ctx, "POST", gateway.URL+"/v1/chat/completions", strings.NewReader(`{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req, err := http.NewRequestWithContext(ctx, "POST", gateway.URL+"/v1/chat/completions", strings.NewReader(`{"model":"test-model","stream":true,"reasoning":"off","messages":[{"role":"user","content":"hi"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1243,7 +1266,7 @@ func TestClientDisconnectCancelsUpstream(t *testing.T) {
 	t.Cleanup(cancel)
 
 	// 发起流式请求并先读取首个事件，确认上游 handler 已进入等待取消状态。
-	req, err := http.NewRequestWithContext(ctx, "POST", gateway.URL+"/v1/chat/completions", strings.NewReader(`{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req, err := http.NewRequestWithContext(ctx, "POST", gateway.URL+"/v1/chat/completions", strings.NewReader(`{"model":"test-model","stream":true,"reasoning":"off","messages":[{"role":"user","content":"hi"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}

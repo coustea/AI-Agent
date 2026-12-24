@@ -21,7 +21,7 @@ import (
 // 返回同步执行后的响应记录器，供调用方断言状态码、限流体与 Retry-After 等响应头。
 func chatRequest(engine http.Handler, key string) *httptest.ResponseRecorder {
 	// 固定 a-model 请求体，避免模型路由与采样参数干扰纯限流断言。
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"a-model","messages":[{"role":"user","content":"hi"}]}`))
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"a-model","reasoning":"off","messages":[{"role":"user","content":"hi"}]}`))
 	// 认证由 Bearer API Key 完成，限流计数维度来自认证后解析出的用户 ID。
 	req.Header.Set("Authorization", "Bearer "+key)
 	rec := httptest.NewRecorder()
@@ -123,7 +123,10 @@ func TestRateLimitConcurrentGateways(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secondGateway := service.NewModelService(env.catalog, env.usage, map[string]http.Handler{"a": upstream}, secondSelection, "test-model", 0.05, zap.NewNop())
+	secondGateway, err := service.NewModelService(env.catalog, env.usage, map[string]http.Handler{"a": upstream}, secondSelection, "test-model", 0.05, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
 	secondLimitStore, err := redisrepo.NewRateLimitRepository(env.rdb, limit, time.Minute)
 	if err != nil {
 		t.Fatal(err)

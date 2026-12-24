@@ -1,5 +1,5 @@
-// Package config 定义网关配置结构，并负责读取服务运行配置、展开环境变量引用。
-// 模型目录与请求档案的启动不变量也在本包校验，Provider 连接配置由 LoadProviders 从独立 JSON 加载。
+// Package config 定义网关运行配置、Provider 连接配置与模型目录结构，并负责严格读取与展开环境变量引用。
+// config.yaml、provider.json 与 model.json 分别维护基础设施、渠道凭据与回答模型/模型参数配置。
 package config
 
 import (
@@ -93,12 +93,10 @@ type DatabaseConfig struct {
 }
 
 // Config 通过组合直接提供各模块配置，标签保留配置文件中的 app/database 分组。
-// 回答模型与请求档案与运行配置位于同一文件，读一份配置即可知道开放了哪些模型。
+// 模型目录与模型参数配置由同目录的 model.json 独立加载，config.yaml 只保存运行基础设施配置。
 type Config struct {
 	AppConfig      `mapstructure:"app"`
 	DatabaseConfig `mapstructure:"database"`
-	Models         []ModelSpec             `mapstructure:"models"`
-	Profiles       map[string]ModelProfile `mapstructure:"profiles"`
 }
 
 // envReferencePattern 只识别 ${NAME} 形式的显式环境变量引用，避免误改密钥中的普通 "$" 字符。
@@ -167,9 +165,9 @@ func resolveMySQL(cfg *MysqlConfig) error {
 	return nil
 }
 
-// Load 从指定文件读取配置并展开环境变量引用。
-// 只校验必需配置字段与模型目录启动不变量；配置键集合由 UnmarshalExact 严格校验，
-// 值类型按 viper 弱类型规则转换；不检查数据库、Redis 的外部连通性，也不读取 provider.json。
+// Load 从指定文件读取运行配置并展开环境变量引用。
+// 只校验必需运行配置字段；配置键集合由 UnmarshalExact 严格校验，
+// 值类型按 viper 弱类型规则转换；不检查数据库、Redis 的外部连通性，也不读取 provider.json 或 model.json。
 // path 由调用方指定，生产入口传入工作目录下的 config.yaml。
 func Load(path string) (*Config, error) {
 	// 每次加载使用独立实例，避免其他配置加载过程污染当前配置状态。
@@ -208,11 +206,6 @@ func Load(path string) (*Config, error) {
 	if cfg.JWT.SecretKey == "" {
 		return nil, fmt.Errorf("jwt secret_key is required")
 	}
-	// 在外部资源初始化前校验模型目录与请求档案，配置不完整时直接中止启动。
-	if err := validateModels(&cfg); err != nil {
-		return nil, err
-	}
-
 	// 日志级别与输出路径是必需项，其余轮转参数缺省时沿用 lumberjack 默认值。
 	logCfg := &cfg.Logger
 	if logCfg.Level == "" {

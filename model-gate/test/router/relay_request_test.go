@@ -39,7 +39,7 @@ func TestForwardedModelIsNormalized(t *testing.T) {
 	env := newProxyEnv(t, upstream.URL, 60, zap.NewNop())
 	apiKey, _ := env.createKey(userAlice, "model-normalize", 0)
 	// 请求模型名带前后各两个空格，测试入口规范化后能匹配 test-model 路由。
-	req := httptest.NewRequestWithContext(t.Context(), "POST", "/v1/chat/completions", strings.NewReader(`{"model":"  test-model  ","messages":[{"role":"user","content":"hello"}]}`))
+	req := httptest.NewRequestWithContext(t.Context(), "POST", "/v1/chat/completions", strings.NewReader(`{"model":"  test-model  ","reasoning":"off","messages":[{"role":"user","content":"hello"}]}`))
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	// 附带 Run/Call 关联头以覆盖包含幂等索引的完整 Usage 写入链路。
 	req.Header.Set("X-Run-ID", "run-normalize")

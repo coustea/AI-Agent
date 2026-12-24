@@ -71,15 +71,15 @@ func rawFields(t *testing.T, body string) map[string]json.RawMessage {
 	return fields
 }
 
-// TestEstimateInputTokensHeuristicAndMessageStructures 验证输入估算的启发式基线：
+// TestEstimateInputBreakdownHeuristicAndMessageStructures 验证输入估算的启发式基线：
 // 非空中文文本产生正估算且同输入确定，字符串与文本块等价，tool_calls/tool 结果与 tools 定义都计入。
-func TestEstimateInputTokensHeuristicAndMessageStructures(t *testing.T) {
+func TestEstimateInputBreakdownHeuristicAndMessageStructures(t *testing.T) {
 	// 构造包含中文 system 与 user 的消息，覆盖非 ASCII 按 rune 估算路径。
 	messages := rawMessages(t,
 		map[string]any{"role": "system", "content": "你是一个 AI 助手"},
 		map[string]any{"role": "user", "content": "解释 Go GMP 调度模型"},
 	)
-	first, err := metering.EstimateInputTokens(inputFields(t, messages, nil))
+	first, _, err := metering.EstimateInputBreakdown(inputFields(t, messages, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func TestEstimateInputTokensHeuristicAndMessageStructures(t *testing.T) {
 	if first <= 0 {
 		t.Fatalf("expected positive input estimate, got %d", first)
 	}
-	second, err := metering.EstimateInputTokens(inputFields(t, messages, nil))
+	second, _, err := metering.EstimateInputBreakdown(inputFields(t, messages, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,11 +102,11 @@ func TestEstimateInputTokensHeuristicAndMessageStructures(t *testing.T) {
 		map[string]any{"type": "text", "text": "hello "},
 		map[string]any{"type": "text", "text": "world"},
 	}}), nil)
-	a, err := metering.EstimateInputTokens(plain)
+	a, _, err := metering.EstimateInputBreakdown(plain)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := metering.EstimateInputTokens(array)
+	b, _, err := metering.EstimateInputBreakdown(array)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestEstimateInputTokensHeuristicAndMessageStructures(t *testing.T) {
 		},
 		map[string]any{"role": "tool", "tool_call_id": "c1", "name": "lookup", "content": "结果"},
 	), nil)
-	withTool, err := metering.EstimateInputTokens(toolCall)
+	withTool, _, err := metering.EstimateInputBreakdown(toolCall)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestEstimateInputTokensHeuristicAndMessageStructures(t *testing.T) {
 			},
 		},
 	}
-	withTools, err := metering.EstimateInputTokens(inputFields(t, rawMessages(t,
+	withTools, _, err := metering.EstimateInputBreakdown(inputFields(t, rawMessages(t,
 		map[string]any{"role": "user", "content": "hello world"},
 	), map[string]any{"tools": []any{toolDef}}))
 	if err != nil {
@@ -159,24 +159,24 @@ func TestEstimateInputTokensHeuristicAndMessageStructures(t *testing.T) {
 	}
 }
 
-// TestEstimateInputTokensCompiledContextFields 验证估算只统计规范化输入中的上下文承载字段：
+// TestEstimateInputBreakdownCompiledContextFields 验证估算只统计规范化输入中的上下文承载字段：
 // messages、tools 与伴随 tools 的 tool_choice；没有 tools 时 tool_choice 不参与预算。
-func TestEstimateInputTokensCompiledContextFields(t *testing.T) {
+func TestEstimateInputBreakdownCompiledContextFields(t *testing.T) {
 	// 仅有用户消息的基线估算。
 	messages := rawMessages(t, map[string]any{"role": "user", "content": "hi"})
-	plain, err := metering.EstimateInputTokens(inputFields(t, messages, nil))
+	plain, _, err := metering.EstimateInputBreakdown(inputFields(t, messages, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
 	// 最小 function 工具定义，用于验证 tools 增加预算。
 	tool := map[string]any{"type": "function", "function": map[string]any{"name": "lookup"}}
 	// 加入 tools 后估算必须高于基线。
-	withTools, err := metering.EstimateInputTokens(inputFields(t, messages, map[string]any{"tools": []any{tool}}))
+	withTools, _, err := metering.EstimateInputBreakdown(inputFields(t, messages, map[string]any{"tools": []any{tool}}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	// 同时提供 tools 与 tool_choice，两者都要计入编译后的输入上下文。
-	withChoice, err := metering.EstimateInputTokens(inputFields(t, messages, map[string]any{
+	withChoice, _, err := metering.EstimateInputBreakdown(inputFields(t, messages, map[string]any{
 		"tools": []any{tool}, "tool_choice": "auto",
 	}))
 	if err != nil {
@@ -187,7 +187,7 @@ func TestEstimateInputTokensCompiledContextFields(t *testing.T) {
 		t.Fatalf("tools and tool_choice should be counted: plain=%d tools=%d choice=%d", plain, withTools, withChoice)
 	}
 	// tool_choice 脱离 tools 不会被编译进请求，因此不应影响输入预算。
-	choiceOnly, err := metering.EstimateInputTokens(inputFields(t, messages, map[string]any{"tool_choice": "auto"}))
+	choiceOnly, _, err := metering.EstimateInputBreakdown(inputFields(t, messages, map[string]any{"tool_choice": "auto"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,10 +197,10 @@ func TestEstimateInputTokensCompiledContextFields(t *testing.T) {
 	}
 }
 
-// TestEstimateInputTokensMultimodalAndErrors 验证多模态估算与失败契约：
+// TestEstimateInputBreakdownMultimodalAndErrors 验证多模态估算与失败契约：
 // 图片按固定 1024 Token 计且不随 data URI 体积膨胀，音频/未知块返回 ErrUnsupportedMedia，
 // 非法消息返回 ErrInvalidRequest，未知文本块扩展字段保守计数且错误分类不被静默吞掉。
-func TestEstimateInputTokensMultimodalAndErrors(t *testing.T) {
+func TestEstimateInputBreakdownMultimodalAndErrors(t *testing.T) {
 	// 文本基线消息。
 	textMsg := rawMessages(t, map[string]any{"role": "user", "content": "看图"})
 	// 同文本加图片块，data URI 故意嵌入巨大载荷，验证按固定图片 Token 而非字符数计费。
@@ -211,11 +211,11 @@ func TestEstimateInputTokensMultimodalAndErrors(t *testing.T) {
 			map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + string(make([]byte, 100000))}},
 		},
 	})
-	baseline, err := metering.EstimateInputTokens(inputFields(t, textMsg, nil))
+	baseline, _, err := metering.EstimateInputBreakdown(inputFields(t, textMsg, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
-	withImage, err := metering.EstimateInputTokens(inputFields(t, imageMsg, nil))
+	withImage, _, err := metering.EstimateInputBreakdown(inputFields(t, imageMsg, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,19 +225,19 @@ func TestEstimateInputTokensMultimodalAndErrors(t *testing.T) {
 	}
 
 	// 音频块没有可靠估算口径，必须返回 ErrUnsupportedMedia 而不是零成本通过。
-	if _, err := metering.EstimateInputTokens(inputFields(t, rawMessages(t,
+	if _, _, err := metering.EstimateInputBreakdown(inputFields(t, rawMessages(t,
 		map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_audio"}}},
 	), nil)); !errors.Is(err, metering.ErrUnsupportedMedia) {
 		t.Fatalf("expected unsupported media error for audio, got %v", err)
 	}
 	// 未知媒体类型同样拒绝，防止静默丢弃内容。
-	if _, err := metering.EstimateInputTokens(inputFields(t, rawMessages(t,
+	if _, _, err := metering.EstimateInputBreakdown(inputFields(t, rawMessages(t,
 		map[string]any{"role": "user", "content": []any{map[string]any{"type": "unknown_media", "data": "x"}}},
 	), nil)); !errors.Is(err, metering.ErrUnsupportedMedia) {
 		t.Fatalf("unknown media block must not be silently dropped: %v", err)
 	}
 	// text 块字段类型错误属于请求非法，返回 ErrInvalidRequest。
-	if _, err := metering.EstimateInputTokens(inputFields(t, rawMessages(t,
+	if _, _, err := metering.EstimateInputBreakdown(inputFields(t, rawMessages(t,
 		map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": 123}}},
 	), nil)); !errors.Is(err, metering.ErrInvalidRequest) {
 		t.Fatalf("non-string text block text must be rejected: %v", err)
@@ -246,7 +246,7 @@ func TestEstimateInputTokensMultimodalAndErrors(t *testing.T) {
 	baseText := inputFields(t, rawMessages(t, map[string]any{
 		"role": "user", "content": []any{map[string]any{"type": "text", "text": "hi"}},
 	}), nil)
-	baseEstimate, err := metering.EstimateInputTokens(baseText)
+	baseEstimate, _, err := metering.EstimateInputBreakdown(baseText)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,31 +256,31 @@ func TestEstimateInputTokensMultimodalAndErrors(t *testing.T) {
 			"type": "text", "text": "hi", "metadata": strings.Repeat("x", 4096),
 		}},
 	}), nil)
-	extraEstimate, err := metering.EstimateInputTokens(extraText)
+	extraEstimate, _, err := metering.EstimateInputBreakdown(extraText)
 	// 额外字段必须提高估算，且合法请求不能因额外字段报错。
 	if err != nil || extraEstimate <= baseEstimate {
 		t.Fatalf("unknown text block field must be counted conservatively: base=%d extra=%d err=%v",
 			baseEstimate, extraEstimate, err)
 	}
 	// 截断的消息 JSON 必须返回 ErrInvalidRequest，不能跳过该消息。
-	if _, err := metering.EstimateInputTokens(metering.Input{Messages: []json.RawMessage{json.RawMessage(`{"role":`)}}); !errors.Is(err, metering.ErrInvalidRequest) {
+	if _, _, err := metering.EstimateInputBreakdown(metering.Input{Messages: []json.RawMessage{json.RawMessage(`{"role":`)}}); !errors.Is(err, metering.ErrInvalidRequest) {
 		t.Fatalf("expected invalid request, got %v", err)
 	}
 	// Messages 为 nil 缺少必填输入，必须拒绝。
-	if _, err := metering.EstimateInputTokens(metering.Input{}); !errors.Is(err, metering.ErrInvalidRequest) {
+	if _, _, err := metering.EstimateInputBreakdown(metering.Input{}); !errors.Is(err, metering.ErrInvalidRequest) {
 		t.Fatalf("missing messages must be rejected, got %v", err)
 	}
 	// category 仅允许 summary，未知分类属于非法请求。
-	if _, err := metering.EstimateInputTokens(metering.Input{Messages: []json.RawMessage{
+	if _, _, err := metering.EstimateInputBreakdown(metering.Input{Messages: []json.RawMessage{
 		json.RawMessage(`{"role":"user","content":"hi","category":"system"}`),
 	}}); !errors.Is(err, metering.ErrInvalidRequest) {
 		t.Fatalf("unknown category must be rejected, got %v", err)
 	}
 }
 
-// TestEstimateInputTokensRequestLimits 验证输入数量与结构上限：
+// TestEstimateInputBreakdownRequestLimits 验证输入数量与结构上限：
 // 超过 maxInputTools(128)/maxInputMessages(4096) 及非对象 tools 条目均返回 ErrInvalidRequest。
-func TestEstimateInputTokensRequestLimits(t *testing.T) {
+func TestEstimateInputBreakdownRequestLimits(t *testing.T) {
 	// 最小合法用户消息，隔离上限检查与内容错误。
 	messages := rawMessages(t, map[string]any{"role": "user", "content": "hi"})
 
@@ -290,7 +290,7 @@ func TestEstimateInputTokensRequestLimits(t *testing.T) {
 		tooManyTools[i] = map[string]any{"type": "function", "function": map[string]any{"name": fmt.Sprintf("f%d", i)}}
 	}
 	// 超限工具必须在估算前拒绝，避免解析开销失控。
-	if _, err := metering.EstimateInputTokens(inputFields(t, messages, map[string]any{"tools": tooManyTools})); !errors.Is(err, metering.ErrInvalidRequest) {
+	if _, _, err := metering.EstimateInputBreakdown(inputFields(t, messages, map[string]any{"tools": tooManyTools})); !errors.Is(err, metering.ErrInvalidRequest) {
 		t.Fatalf("excessive tools must be rejected: %v", err)
 	}
 	// 构造 4097 条合法消息，越过 maxInputMessages=4096。
@@ -299,11 +299,11 @@ func TestEstimateInputTokensRequestLimits(t *testing.T) {
 		tooManyMessages[i] = json.RawMessage(`{"role":"user","content":"x"}`)
 	}
 	// 超限消息数量必须拒绝，且不进入逐条内容解析。
-	if _, err := metering.EstimateInputTokens(metering.Input{Messages: tooManyMessages}); !errors.Is(err, metering.ErrInvalidRequest) {
+	if _, _, err := metering.EstimateInputBreakdown(metering.Input{Messages: tooManyMessages}); !errors.Is(err, metering.ErrInvalidRequest) {
 		t.Fatalf("excessive messages must be rejected: %v", err)
 	}
 	// tools 元素必须是 JSON 对象；字符串元素即使数量合法也必须拒绝。
-	if _, err := metering.EstimateInputTokens(metering.Input{
+	if _, _, err := metering.EstimateInputBreakdown(metering.Input{
 		Messages: messages, Tools: []json.RawMessage{json.RawMessage(`"bad"`)},
 	}); !errors.Is(err, metering.ErrInvalidRequest) {
 		t.Fatalf("invalid tools shape must be rejected: %v", err)
@@ -334,7 +334,7 @@ func TestContextBudgetAndFacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 输入估算 120 原样带入事实，预算与窗口来自模型目录与安全比例。
-	facts := budget.Facts(120)
+	facts := budget.FactsWithBreakdown(120, metering.ContextBreakdown{})
 	// 响应侧上下文事实必须使用外部协议字段对应的三个值。
 	if facts.InputTokens != 120 || facts.InputBudget != 6758 || facts.ContextWindow != 8192 {
 		t.Fatalf("unexpected context facts: %+v", facts)
@@ -346,9 +346,9 @@ func TestContextBudgetAndFacts(t *testing.T) {
 
 	// 第二组参数验证公式由输入推导而非固定常量，并允许 0 输入事实。
 	second, err := metering.NewContextBudget(4096, 512, 0.05)
-	// int(4096*0.95)-512 = 3379，零输入时的 Facts 也必须返回该预算。
-	if err != nil || second.Facts(0).InputBudget != 3379 {
-		t.Fatalf("unexpected second input budget: %+v %v", second.Facts(0), err)
+	// int(4096*0.95)-512 = 3379，零输入时的上下文事实也必须返回该预算。
+	if err != nil || second.FactsWithBreakdown(0, metering.ContextBreakdown{}).InputBudget != 3379 {
+		t.Fatalf("unexpected second input budget: %+v %v", second.FactsWithBreakdown(0, metering.ContextBreakdown{}), err)
 	}
 	// 1000*0.95 - 960 <= 0：预算非正必须在构造时带 input_budget 字段名失败。
 	if _, err := metering.NewContextBudget(1000, 960, 0.05); err == nil || !strings.Contains(err.Error(), "input_budget") {
@@ -360,8 +360,11 @@ func TestContextBudgetAndFacts(t *testing.T) {
 	facts.WriteHeader(header)
 	encoded := header.Get("X-ModelGate-Context")
 	var decoded metering.ContextFacts
-	// 反序列化后必须与原始事实完全一致，序列化失败或丢字段都应报错。
-	if err := json.Unmarshal([]byte(encoded), &decoded); err != nil || decoded != facts {
+	// 反序列化后必须与原始事实字段一致；Breakdown 是指针，按值比较避免地址不同误判。
+	if err := json.Unmarshal([]byte(encoded), &decoded); err != nil ||
+		decoded.InputTokens != facts.InputTokens || decoded.InputBudget != facts.InputBudget ||
+		decoded.ContextWindow != facts.ContextWindow || decoded.Breakdown == nil ||
+		*decoded.Breakdown != *facts.Breakdown {
 		t.Fatalf("unexpected context header: %q %v", encoded, err)
 	}
 	// InputBudget/ContextWindow 为零表示未启用预算，WriteHeader 不得写出部分字段。
@@ -370,5 +373,32 @@ func TestContextBudgetAndFacts(t *testing.T) {
 	// 无预算时不写 X-ModelGate-Context，避免客户端误读残缺上下文信息。
 	if invalid.Get("X-ModelGate-Context") != "" {
 		t.Fatalf("invalid context facts must not be written: %q", invalid.Get("X-ModelGate-Context"))
+	}
+}
+
+// TestEstimateInputBreakdown 验证 6 类分桶与总 Token 数严格一致，且 summary 优先按 category 归类。
+func TestEstimateInputBreakdown(t *testing.T) {
+	input := metering.Input{
+		Messages: []json.RawMessage{
+			json.RawMessage(`{"role":"system","content":"system prompt"}`),
+			json.RawMessage(`{"role":"user","category":"summary","content":"earlier summary"}`),
+			json.RawMessage(`{"role":"user","content":"hello world"}`),
+			json.RawMessage(`{"role":"assistant","content":"let me check","tool_calls":[{"id":"c1","type":"function","function":{"name":"ls","arguments":"{}"}}]}`),
+			json.RawMessage(`{"role":"tool","tool_call_id":"c1","content":"file.txt"}`),
+		},
+		Tools: []json.RawMessage{
+			json.RawMessage(`{"type":"function","function":{"name":"ls","parameters":{"type":"object"}}}`),
+		},
+	}
+	total, breakdown, err := metering.EstimateInputBreakdown(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := breakdown.System + breakdown.Tools + breakdown.Summary + breakdown.User + breakdown.Assistant + breakdown.ToolResults
+	if sum != total {
+		t.Fatalf("breakdown sum %d != total %d: %+v", sum, total, breakdown)
+	}
+	if breakdown.System <= 0 || breakdown.Tools <= 0 || breakdown.Summary <= 0 || breakdown.User <= 0 || breakdown.Assistant <= 0 || breakdown.ToolResults <= 0 {
+		t.Fatalf("expected all buckets > 0: %+v", breakdown)
 	}
 }

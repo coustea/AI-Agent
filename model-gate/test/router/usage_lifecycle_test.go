@@ -71,7 +71,7 @@ func TestUnknownUsageTerminalStates(t *testing.T) {
 
 		// 携带固定 X-Run-ID 发起普通请求，便于直接查库与按 Run 聚合核对。
 		rec := env.request("POST", "/v1/chat/completions", "Bearer "+apiKey,
-			`{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`,
+			`{"model":"test-model","reasoning":"off","messages":[{"role":"user","content":"hi"}]}`,
 			map[string]string{"X-Run-ID": "run-unknown-503"})
 		// 非 2xx 状态保持 503，但错误体必须重写为网关统一 upstream_error 结构。
 		if rec.Code != http.StatusServiceUnavailable || rec.Body.String() != `{"error":{"message":"busy","type":"upstream_error"}}` {
@@ -100,7 +100,7 @@ func TestUnknownUsageTerminalStates(t *testing.T) {
 		apiKey, _ := env.createKey(userAlice, "unknown-conn", 0)
 
 		rec := env.request("POST", "/v1/chat/completions", "Bearer "+apiKey,
-			`{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`,
+			`{"model":"test-model","reasoning":"off","messages":[{"role":"user","content":"hi"}]}`,
 			map[string]string{"X-Run-ID": "run-unknown-conn"})
 		// 无法建立上游连接属于网关上游错误，统一映射为 502。
 		if rec.Code != http.StatusBadGateway {
@@ -126,7 +126,7 @@ func TestUnknownUsageTerminalStates(t *testing.T) {
 		apiKey, _ := env.createKey(userAlice, "unknown-plain", 0)
 
 		rec := env.request("POST", "/v1/chat/completions", "Bearer "+apiKey,
-			`{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`,
+			`{"model":"test-model","reasoning":"off","messages":[{"role":"user","content":"hi"}]}`,
 			map[string]string{"X-Run-ID": "run-unknown-plain"})
 		// 非 JSON 成功体必须原样返回客户端，不能因无法计量而改变转发语义。
 		if rec.Code != http.StatusOK || rec.Body.String() != "plain" {
@@ -174,7 +174,7 @@ func TestSSEUsageStaysPendingUntilStreamCompletes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	t.Cleanup(cancel)
 	req, err := http.NewRequestWithContext(ctx, "POST", gateway.URL+"/v1/chat/completions",
-		strings.NewReader(`{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		strings.NewReader(`{"model":"test-model","stream":true,"reasoning":"off","messages":[{"role":"user","content":"hi"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +263,7 @@ func TestUsagePersistedWhenClientCancels(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "POST", gateway.URL+"/v1/chat/completions",
-		strings.NewReader(`{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		strings.NewReader(`{"model":"test-model","stream":true,"reasoning":"off","messages":[{"role":"user","content":"hi"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +362,7 @@ func TestTruncatedBufferedUpstreamReturns502AndDropsHeaders(t *testing.T) {
 	const runID = "run-truncated-buffered"
 	// 经真实服务器发非流式请求；若缓冲/取消错误，客户端会看到 transport error 而不是可读 502 响应体。
 	resp, data, err := sendChatThroughServer(t, gateway.Client(), gateway.URL, apiKey, runID,
-		`{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`, "https://agent.example")
+		`{"model":"test-model","reasoning":"off","messages":[{"role":"user","content":"hi"}]}`, "https://agent.example")
 	if err != nil {
 		t.Fatalf("real server returned transport error instead of buffered 502: %v", err)
 	}
@@ -425,7 +425,7 @@ func TestBufferedOverflowKeepsCompleteResponse(t *testing.T) {
 	const runID = "run-buffer-overflow"
 	// 读取全部响应体，确认客户端获得完整 9 MiB 数据而非截断前缀。
 	resp, data, err := sendChatThroughServer(t, gateway.Client(), gateway.URL, apiKey, runID,
-		`{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`, "")
+		`{"model":"test-model","reasoning":"off","messages":[{"role":"user","content":"hi"}]}`, "")
 	if err != nil {
 		t.Fatalf("large passthrough response failed: %v", err)
 	}
@@ -472,7 +472,7 @@ func TestUsageWriteFailureKeepsResponse(t *testing.T) {
 		}
 
 		rec := env.request("POST", "/v1/chat/completions", "Bearer "+apiKey,
-			`{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`,
+			`{"model":"test-model","reasoning":"off","messages":[{"role":"user","content":"hi"}]}`,
 			map[string]string{"X-Run-ID": "run-write-fail"})
 		// 计量更新失败属于旁路故障，客户端已获得的模型响应必须完整保留。
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"total_tokens":14`) {
@@ -521,7 +521,7 @@ func TestUsageWriteFailureKeepsResponse(t *testing.T) {
 		}
 
 		rec := env.request("POST", "/v1/chat/completions", "Bearer "+apiKey,
-			`{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`,
+			`{"model":"test-model","reasoning":"off","messages":[{"role":"user","content":"hi"}]}`,
 			map[string]string{"X-Run-ID": "run-write-fail-insert", "X-Call-ID": "call-write-fail"})
 		// 无法登记幂等/计量初始状态时不能冒险调用上游，必须返回 503 usage state unavailable。
 		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "usage state unavailable") {

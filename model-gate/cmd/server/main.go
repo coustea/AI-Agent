@@ -56,10 +56,15 @@ func main() {
 // 初始化失败时也一样。任何启动失败或优雅关闭超时都会返回带上下文包装的错误；
 // 成功返回 nil 表示 HTTP 服务已完成排空并关闭。
 func run() error {
-	// 配置固定从进程工作目录的 config.yaml 读取，模型目录与请求档案也在同一文件中定义。
+	// 配置固定从进程工作目录的 config.yaml 读取，模型目录与模型参数配置由独立 model.json 提供。
 	cfg, err := config.Load("config.yaml")
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
+	}
+	// 模型目录与模型参数配置严格校验后再进入外部资源初始化，配置错误不会先触达数据库或上游。
+	registry, err := config.LoadModels("model.json")
+	if err != nil {
+		return fmt.Errorf("load models: %w", err)
 	}
 	// 日志器创建成功后立即注册 Sync，保证后续每条返回路径都会刷新输出缓冲。
 	appLog, err := logger.New(cfg)
@@ -82,11 +87,11 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load providers: %w", err)
 	}
-	// 目录只由配置中显式登记的模型构建，不从上游模型列表自动扩展。
-	// 配置加载阶段已校验模型档案存在且 ID 唯一，这里绑定为只读路由并校验 Provider 引用。
-	routes := make(map[string]llm.ModelRoute, len(cfg.Models))
-	for _, model := range cfg.Models {
-		routes[model.ID] = llm.ModelRoute{Spec: model, Profile: cfg.Profiles[model.Profile]}
+	// 目录只由 model.json 中显式登记的模型构建，不从上游模型列表自动扩展。
+	// 模型清单加载阶段已校验 ID 唯一、参数完整且预算有效，这里绑定为只读目录并校验 Provider 引用。
+	routes := make(map[string]config.ModelSpec, len(registry.Models))
+	for _, model := range registry.Models {
+		routes[model.ID] = model
 	}
 	// 构建只读模型目录并校验模型到 Provider 与上游模型的引用关系，失败则中止启动。
 	modelCatalog, err := llm.NewCatalog(routes, providers)
@@ -173,9 +178,13 @@ func run() error {
 		return fmt.Errorf("initialize model selection: %w", err)
 	}
 	// Usage 查询服务只读取持久化记录；模型服务组合目录、计量、代理与选择仓储，
-	// 并使用配置中的首个模型作为未选择时的默认模型（validateModels 已保证列表非空）。
+	// 并使用 model.json 第一项模型作为未选择时的默认模型（LoadModels 已保证列表非空）。
 	usageService := service.NewUsageService(usageRepository)
-	modelService := service.NewModelService(modelCatalog, usageRecorder, proxies, selection, cfg.Models[0].ID, safetyRatio, appLog)
+	// 启动时按目录与安全比例预计算各模型输入预算，配置无法容纳输入时在监听前失败。
+	modelService, err := service.NewModelService(modelCatalog, usageRecorder, proxies, selection, registry.Models[0].ID, safetyRatio, appLog)
+	if err != nil {
+		return fmt.Errorf("initialize model service: %w", err)
+	}
 	// 限流按用户维度计数，在固定一分钟窗口内限制每用户请求数。
 	rateLimitStore, err := redis.NewRateLimitRepository(rdb, cfg.APIKey.UserRequestsPerMinute, time.Minute)
 	if err != nil {

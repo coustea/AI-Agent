@@ -1,11 +1,12 @@
-// model.go 提供模型调用业务入口：解析显式注册模型、按档案编译统一请求、校验输入预算，
+// model.go 提供模型调用业务入口：解析显式注册模型、按模型参数配置编译统一请求、校验输入预算，
 // 并将上游调用、Usage 计量与当前模型选择委托给对应基础设施。
-// HTTP Handler 通过本服务完成 Chat、目录与选择，不直接接触档案、仓储或代理。
+// HTTP Handler 通过本服务完成 Chat、目录与选择，不直接接触模型参数、仓储或代理。
 package service
 
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -33,16 +34,35 @@ type Error struct {
 // Error 返回向客户端展示的 Message；内部原因另行记录日志，不通过错误链暴露。
 func (e *Error) Error() string { return e.Message }
 
-// ModelInfo 是模型目录里的回答模型及其归一能力，不包含参数档案路径。
+// ModelInfo 是模型目录里的回答模型及其归一能力，不包含内部参数映射路径。
 type ModelInfo struct {
 	ID              string   `json:"id"`
 	Object          string   `json:"object"`
-	Created         int64    `json:"created"`
 	OwnedBy         string   `json:"owned_by"`
 	Inputs          []string `json:"inputs"`
 	SupportsTools   bool     `json:"supports_tools"`
 	ContextWindow   int      `json:"context_window"`
 	MaxOutputTokens int      `json:"max_output_tokens"`
+	InputBudget     int      `json:"input_budget"`
+}
+
+// ContextEstimateRequest 是无状态上下文估算请求；不调上游、不记 Usage、不占限流。
+type ContextEstimateRequest struct {
+	UserID     string
+	Model      string
+	Messages   []json.RawMessage
+	Tools      []json.RawMessage
+	ToolChoice json.RawMessage
+}
+
+// ContextEstimateResult 返回指定模型下的输入 Token 估算、预算上限与语义分桶明细。
+type ContextEstimateResult struct {
+	Model         string                    `json:"model"`
+	InputTokens   int                       `json:"input_tokens"`
+	InputBudget   int                       `json:"input_budget"`
+	ContextWindow int                       `json:"context_window"`
+	Exceeds       bool                      `json:"exceeds"`
+	Breakdown     metering.ContextBreakdown `json:"breakdown"`
 }
 
 // ModelService 组合模型目录、Usage 记录器、供应商代理、用户选择存储与上下文安全比例，
@@ -53,8 +73,8 @@ type ModelService struct {
 	usage        *metering.UsageRecorder
 	proxies      map[string]http.Handler
 	selection    repository.ModelSelectionStore
+	budgets      map[string]metering.ContextBudget
 	defaultModel string
-	safetyRatio  float64
 	log          *zap.Logger
 }
 
@@ -76,29 +96,39 @@ type ChatRequest struct {
 // NewModelService 装配只读模型目录、Usage 计量记录器、供应商代理表、用户模型选择存储与默认模型。
 // catalog、selection 与 proxies 必须非 nil，且 proxies 需覆盖目录中每个 Provider；本函数不解引用依赖也不验证覆盖。
 // defaultModel 会去除首尾空白，留空时未指定模型的请求与 CurrentModel 将无法解析默认模型；
-// safetyRatio 直接用于输入预算计算且不做范围校验，只有预算结果非正时预检才返回内部错误（负值反而会扩大预算）；
-// usage 在非 SkipUsage 路径必须非 nil。
-// 日志器由 logger.Default 归一，构造本身不产生副作用。
-func NewModelService(catalog *llm.Catalog, usage *metering.UsageRecorder, proxies map[string]http.Handler, selection repository.ModelSelectionStore, defaultModel string, safetyRatio float64, baseLog *zap.Logger) *ModelService {
-	return &ModelService{
-		catalog: catalog, usage: usage, proxies: proxies, selection: selection,
-		defaultModel: strings.TrimSpace(defaultModel), safetyRatio: safetyRatio, log: logger.Default(baseLog),
+// safetyRatio 用于在启动时按模型目录批量计算输入预算，任一模预算非正都会返回错误并阻止启动；
+// usage 在非 SkipUsage 路径必须非 nil。日志器由 logger.Default 归一，构造本身不产生外部副作用。
+func NewModelService(catalog *llm.Catalog, usage *metering.UsageRecorder, proxies map[string]http.Handler, selection repository.ModelSelectionStore, defaultModel string, safetyRatio float64, baseLog *zap.Logger) (*ModelService, error) {
+	// 目录与输入预算在启动时一次固化，避免列表、聊天和上下文估算各自重复推导并出现不一致结果。
+	routes := catalog.Models()
+	budgets := make(map[string]metering.ContextBudget, len(routes))
+	for id, route := range routes {
+		budget, err := metering.NewContextBudget(route.ContextWindow, route.MaxOutputTokens, safetyRatio)
+		if err != nil {
+			return nil, fmt.Errorf("model %s context budget: %w", id, err)
+		}
+		budgets[id] = budget
 	}
+	return &ModelService{
+		catalog: catalog, usage: usage, proxies: proxies, selection: selection, budgets: budgets,
+		defaultModel: strings.TrimSpace(defaultModel), log: logger.Default(baseLog),
+	}, nil
 }
 
-// ListModels 返回显式登记的回答模型及其归一能力，不包含 Provider 连接或参数档案。
-// 结果按 OwnedBy、ID 排序以保证稳定输出；Inputs 为副本，调用方可安全修改。
-// 模型目录未记录创建时间，Created 字段保持零值。调用方必须保证 catalog 非 nil。
+// ListModels 返回显式登记的回答模型及其归一能力，不包含 Provider 连接或内部参数映射。
+// 结果按 OwnedBy、ID 排序以保证稳定输出；Inputs 为副本，调用方可安全修改。调用方必须保证 catalog 非 nil。
 func (s *ModelService) ListModels() []ModelInfo {
-	// Catalog.Models 返回路由副本；返回字段只来自 Spec，不读取或暴露参数档案路径。
+	// Catalog.Models 返回模型规格副本；响应只读取模型自身声明，不暴露内部参数映射。
 	routes := s.catalog.Models()
 	models := make([]ModelInfo, 0, len(routes))
 	for _, route := range routes {
-		// Created 保持零值（目录不记录创建时间）；Inputs 复制一份，避免响应与共享目录共用底层数组。
+		// Inputs 复制一份，避免响应与共享目录共用底层数组；预算读取构造期固化的映射，保证与聊天预检一致。
+		budget := s.budgets[route.ID]
 		models = append(models, ModelInfo{
-			ID: route.Spec.ID, Object: "model", OwnedBy: route.Spec.Provider,
-			Inputs: append([]string(nil), route.Spec.Inputs...), SupportsTools: route.Spec.SupportsTools,
-			ContextWindow: route.Spec.ContextWindow, MaxOutputTokens: route.Spec.MaxOutputTokens,
+			ID: route.ID, Object: "model", OwnedBy: route.Provider,
+			Inputs: append([]string(nil), route.Inputs...), SupportsTools: route.SupportsTools,
+			ContextWindow: route.ContextWindow, MaxOutputTokens: route.MaxOutputTokens,
+			InputBudget: budget.InputLimit(),
 		})
 	}
 	// map 遍历顺序不确定，按供应商和公开模型 ID 排序保证列表响应稳定、便于客户端比较与缓存。
@@ -119,10 +149,10 @@ func (s *ModelService) CurrentModel(ctx context.Context, userID string) (string,
 	if err != nil {
 		return "", err
 	}
-	return target.Spec.ID, nil
+	return target.ID, nil
 }
 
-// currentTarget 解析 userID 当前选中的目录路由，返回包含能力、档案与路由信息的 Target。
+// currentTarget 解析 userID 当前选中的目录路由，返回包含能力、参数与路由信息的 Target。
 // selection.Get 失败原样返回；保存的模型为空或在目录中已不存在时回退到 defaultModel，
 // 若默认模型本身也无法解析则返回目录错误。该回退不会写回 selection。
 func (s *ModelService) currentTarget(ctx context.Context, userID string) (llm.Target, error) {
@@ -133,7 +163,7 @@ func (s *ModelService) currentTarget(ctx context.Context, userID string) (llm.Ta
 	}
 	if selected != "" {
 		if target, err := s.catalog.Resolve(selected); err == nil {
-			// 选择仍存在于显式目录时直接采用；Resolve 会去除首尾空白并带回完整档案。
+			// 选择仍存在于显式目录时直接采用；Resolve 会去除首尾空白并带回完整模型参数。
 			return target, nil
 		}
 	}
@@ -151,17 +181,17 @@ func (s *ModelService) UpdateCurrentModel(ctx context.Context, userID, model str
 	if err != nil {
 		return "", &Error{Status: http.StatusBadRequest, Message: "model is not available"}
 	}
-	if err := s.selection.Update(ctx, userID, target.Spec.ID); err != nil {
+	if err := s.selection.Update(ctx, userID, target.ID); err != nil {
 		// 只在目录校验通过后写入规范 ID；存储失败映射 503 让客户端可重试，不返回内部细节。
 		return "", &Error{Status: http.StatusServiceUnavailable, Message: "model selection unavailable"}
 	}
 	// 返回目录规范化后的公开 ID，客户端可据此更新当前状态。
-	return target.Spec.ID, nil
+	return target.ID, nil
 }
 
 // preparedChat 是一次聊天请求通过模型解析、请求编译与输入预算预检后的不可变结果。
 // model/provider 是目录规范化名称与访问日志标签，upstream 是对应供应商代理 Handler，
-// forwardBody 是已按目标档案编译的 JSON 请求体，facts 是预算内上下文事实。
+// forwardBody 是已按目标模型参数编译的 JSON 请求体，facts 是预算内上下文事实。
 // 字段在 prepareChat 成功返回后只读，供计量登记、代理转发与响应头包装复用。
 type preparedChat struct {
 	model       string
@@ -171,58 +201,71 @@ type preparedChat struct {
 	facts       metering.ContextFacts
 }
 
-// prepareChat 解析目标模型、编译统一请求并校验输入预算，返回可转发的不可变 preparedChat。
-// 未指定 model（去除空白后为空）时读取用户当前模型，存储故障返回 503；显式 model 必须存在于目录，
-// 未知模型按目录错误映射为 404。请求编译失败返回 400，上下文限制配置无效返回 500，
-// 输入估算契约错误返回 400、非预期内部错误返回 500，超预算返回带 context_length_exceeded 的 400。
-// 本方法不登记 Usage、不做幂等判定，也不调用上游；预检失败时仍保留已解析到的 provider 供日志使用。
-func (s *ModelService) prepareChat(ctx context.Context, req ChatRequest) (preparedChat, error) {
+// resolveTarget 解析本次请求的目标模型路由：空模型名读取当前用户选择，显式模型名从目录直接解析。
+// 读取选择或解析默认模型失败返回 503；未知显式模型按目录错误映射为 404，不静默回退默认模型。
+func (s *ModelService) resolveTarget(ctx context.Context, userID, modelName string) (llm.Target, error) {
 	// 去除首尾空白，空值代表未指定并走用户当前模型；显式名称不自动回退默认模型。
-	modelName := strings.TrimSpace(req.Input.Model)
-	var target llm.Target
-	var err error
-	if modelName == "" {
-		target, err = s.currentTarget(ctx, req.UserID)
+	if strings.TrimSpace(modelName) == "" {
+		target, err := s.currentTarget(ctx, userID)
 		if err != nil {
 			// 读取选择或解析默认模型失败映射 503，避免把基础设施故障误报为客户端 400。
-			return preparedChat{}, &Error{Status: http.StatusServiceUnavailable, Message: "model selection unavailable"}
+			return llm.Target{}, &Error{Status: http.StatusServiceUnavailable, Message: "model selection unavailable"}
 		}
-	} else {
-		target, err = s.catalog.Resolve(modelName)
-		if err != nil {
-			// 显式模型必须存在于目录，未知模型不静默回退默认模型；交由 mapCatalogError 区分 404/500。
-			return preparedChat{}, mapCatalogError(err)
-		}
+		return target, nil
+	}
+	target, err := s.catalog.Resolve(modelName)
+	if err != nil {
+		// 显式模型必须存在于目录，未知模型不静默回退默认模型；交由 mapCatalogError 区分 404/500。
+		return llm.Target{}, mapCatalogError(err)
+	}
+	return target, nil
+}
+
+// estimateInput 使用预构建的模型预算估算统一输入片段，返回预算、总 Token 与语义分桶。
+// 输入契约错误映射 400，非预期估算故障映射 500，不向客户端泄露内部原因。
+func (s *ModelService) estimateInput(target llm.Target, messages, tools []json.RawMessage, toolChoice json.RawMessage) (metering.ContextBudget, int, metering.ContextBreakdown, error) {
+	budget, ok := s.budgets[target.ID]
+	if !ok {
+		// 构造期已为目录全部模型建立预算；缺失只可能来自内部装配错误，按 500 拒绝。
+		return metering.ContextBudget{}, 0, metering.ContextBreakdown{}, &Error{Status: http.StatusInternalServerError, Message: "model context limits are invalid"}
+	}
+	// 估算直接消费同一组规范输入片段，不重新解析已编码的上游请求体。
+	inputTokens, breakdown, err := metering.EstimateInputBreakdown(metering.Input{
+		Messages:   messages,
+		Tools:      tools,
+		ToolChoice: toolChoice,
+	})
+	if err != nil {
+		return metering.ContextBudget{}, 0, metering.ContextBreakdown{}, mapInputTokenError(err)
+	}
+	return budget, inputTokens, breakdown, nil
+}
+
+// prepareChat 解析目标模型、编译统一请求并校验输入预算，返回可转发的不可变 preparedChat。
+// 模型解析失败返回 503/404，请求编译或超预算返回 400，输入估算错误按契约映射，均不登记 Usage 或调用上游；
+// 预检失败时仍保留已解析到的 provider 供访问日志使用。
+func (s *ModelService) prepareChat(ctx context.Context, req ChatRequest) (preparedChat, error) {
+	target, err := s.resolveTarget(ctx, req.UserID, req.Input.Model)
+	if err != nil {
+		return preparedChat{}, err
 	}
 	// 先记录已解析的模型、供应商与代理，后续预检失败时返回值仍能携带 provider 供访问日志标记。
 	prepared := preparedChat{
-		model: target.Spec.ID, provider: target.Spec.Provider,
-		upstream: s.proxies[target.Spec.Provider],
+		model: target.ID, provider: target.Provider,
+		upstream: s.proxies[target.Provider],
 	}
-
-	// 统一请求只在 llm 层按目标模型档案编译一次；未声明的可选控制由档案忽略。
+	// 统一请求只在 llm 层按目标模型参数配置编译一次；未声明的可选控制由模型参数忽略。
 	forwardBody, err := llm.CompileRequest(&req.Input, target)
 	if err != nil {
 		// 必需能力缺失或非法 max_output_tokens 等编译错误直接作为 400 返回，不调用上游。
 		return prepared, &Error{Status: http.StatusBadRequest, Message: err.Error()}
 	}
-	// 按模型窗口、最大输出与全局安全比例计算输入预算；比例或配置导致预算非正时视为服务端错误。
-	budget, err := metering.NewContextBudget(target.Spec.ContextWindow, target.Spec.MaxOutputTokens, s.safetyRatio)
+	budget, inputTokens, breakdown, err := s.estimateInput(target, req.Input.Messages, req.Input.Tools, req.Input.ToolChoice)
 	if err != nil {
-		return prepared, &Error{Status: http.StatusInternalServerError, Message: "model context limits are invalid"}
-	}
-	// 估算直接消费同一组规范输入片段，不重新解析已编码的上游请求体。
-	inputTokens, err := metering.EstimateInputTokens(metering.Input{
-		Messages:   req.Input.Messages,
-		Tools:      req.Input.Tools,
-		ToolChoice: req.Input.ToolChoice,
-	})
-	if err != nil {
-		// 输入契约错误映射 400，非预期估算故障隐藏为通用 500，不泄露内部原因。
-		return prepared, mapInputTokenError(err)
+		return prepared, err
 	}
 	// 先生成上下文事实供所有成功响应共享；超预算时也使用其中的 InputBudget 构造错误消息。
-	facts := budget.Facts(inputTokens)
+	facts := budget.FactsWithBreakdown(inputTokens, breakdown)
 	if budget.Exceeds(inputTokens) {
 		// 超预算必须在登记调用与访问上游前拒绝；Code 属于对外协议约定，客户端据此识别上下文超限。
 		return prepared, &Error{
@@ -235,6 +278,26 @@ func (s *ModelService) prepareChat(ctx context.Context, req ChatRequest) (prepar
 	prepared.forwardBody = forwardBody
 	prepared.facts = facts
 	return prepared, nil
+}
+
+// EstimateContext 无状态估算输入 Token 与分桶构成；超预算仍正常返回 exceeds=true，供调用方决定压缩时机。
+func (s *ModelService) EstimateContext(ctx context.Context, req ContextEstimateRequest) (ContextEstimateResult, error) {
+	target, err := s.resolveTarget(ctx, req.UserID, req.Model)
+	if err != nil {
+		return ContextEstimateResult{}, err
+	}
+	budget, inputTokens, breakdown, err := s.estimateInput(target, req.Messages, req.Tools, req.ToolChoice)
+	if err != nil {
+		return ContextEstimateResult{}, err
+	}
+	return ContextEstimateResult{
+		Model:         target.ID,
+		InputTokens:   inputTokens,
+		InputBudget:   budget.InputLimit(),
+		ContextWindow: target.ContextWindow,
+		Exceeds:       budget.Exceeds(inputTokens),
+		Breakdown:     breakdown,
+	}, nil
 }
 
 // Chat 执行一次模型调用：预检完成后按计量模式选择直通、重放或带 Pending 登记的上游调用。
@@ -366,7 +429,7 @@ func (s *ModelService) serveMetered(ctx context.Context, req ChatRequest, prepar
 
 	// 出站请求使用 Call 的上下文而非原始请求上下文，租约续期失败时会取消上游生成；
 	// 通过 BodyObserver 包装响应体，让写出器区分上游干净结束与传输中断。
-	outReq := newUpstreamRequest(req.Request, proxy.WithBodyObserver(call.Context(), response), prepared.forwardBody)
+	outReq := newUpstreamRequest(req.Request, proxy.WithBodyObserver(call.Context(), response.ObserveBody), prepared.forwardBody)
 	s.log.Debug("model request",
 		logger.RequestIDField(ctx),
 		zap.String("provider", prepared.provider),

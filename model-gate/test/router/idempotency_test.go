@@ -43,7 +43,7 @@ func newCountingUpstream(t *testing.T) (*httptest.Server, *atomic.Int32) {
 func compiledRequestFingerprint(t *testing.T) string {
 	t.Helper()
 	// 与网关编译后的标准请求体保持一致：max_tokens 来自模型输出上限，temperature 来自请求采样参数。
-	return requestFingerprint(t, `{"model":"test-model","stream":false,"max_tokens":4096,"temperature":0.2,"messages":[{"content":"hi","role":"user"}]}`)
+	return requestFingerprint(t, `{"model":"test-model","stream":false,"max_tokens":4096,"temperature":0.2,"thinking":{"type":"disabled"},"messages":[{"content":"hi","role":"user"}]}`)
 }
 
 // TestCallIDIdempotency 覆盖带 X-Call-ID 请求的完整幂等状态机：
@@ -51,7 +51,7 @@ func compiledRequestFingerprint(t *testing.T) string {
 // 并发仅一次转发、跨 API Key 隔离以及无 Call ID 不去重。
 func TestCallIDIdempotency(t *testing.T) {
 	// 基准非流式请求；temperature 0.2 与编译后指纹中的采样参数一致。
-	const body = `{"model":"test-model","temperature":0.2,"messages":[{"role":"user","content":"hi"}]}`
+	const body = `{"model":"test-model","temperature":0.2,"reasoning":"off","messages":[{"role":"user","content":"hi"}]}`
 
 	t.Run("completed non-stream replays saved response", func(t *testing.T) {
 		upstream, calls := newCountingUpstream(t)
@@ -89,7 +89,7 @@ func TestCallIDIdempotency(t *testing.T) {
 		}
 
 		// 相同 JSON 内容但键顺序不同，应视为同一请求指纹并直接重放已保存响应。
-		reordered := `{"messages":[{"content":"hi","role":"user"}],"temperature":0.2,"model":"test-model"}`
+		reordered := `{"messages":[{"content":"hi","role":"user"}],"temperature":0.2,"model":"test-model","reasoning":"off"}`
 		second := env.request("POST", "/v1/chat/completions", "Bearer "+apiKey, reordered, headers)
 		if second.Code != http.StatusOK || second.Body.String() != first.Body.String() {
 			t.Fatalf("replay mismatch: %d %q vs %q", second.Code, second.Body.String(), first.Body.String())
@@ -119,7 +119,7 @@ func TestCallIDIdempotency(t *testing.T) {
 			t.Fatalf("first request failed: %d %s", rec.Code, rec.Body.String())
 		}
 		// 仅改变 temperature，编译后请求指纹变化，与已有 Call ID 不匹配。
-		changed := `{"model":"test-model","temperature":0.8,"messages":[{"role":"user","content":"hi"}]}`
+		changed := `{"model":"test-model","temperature":0.8,"reasoning":"off","messages":[{"role":"user","content":"hi"}]}`
 		rec := env.request("POST", "/v1/chat/completions", "Bearer "+apiKey, changed, headers)
 		// 同 Call ID 不同请求必须返回 409 与 OpenAI 风格错误体，拒绝覆盖原结果。
 		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "different request") ||
@@ -173,7 +173,7 @@ func TestCallIDIdempotency(t *testing.T) {
 			t.Fatalf("expected in-progress conflict, got %d %s", rec.Code, rec.Body.String())
 		}
 		// 处理中即使请求体不同也返回 409，但错误语义需区分请求指纹不一致。
-		changed := `{"model":"test-model","temperature":0.8,"messages":[{"role":"user","content":"hi"}]}`
+		changed := `{"model":"test-model","temperature":0.8,"reasoning":"off","messages":[{"role":"user","content":"hi"}]}`
 		rec = env.request("POST", "/v1/chat/completions", "Bearer "+apiKey, changed, headers)
 		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "different request") {
 			t.Fatalf("expected different-request conflict, got %d %s", rec.Code, rec.Body.String())
@@ -214,7 +214,7 @@ func TestCallIDIdempotency(t *testing.T) {
 		apiKey, _ := env.createKey(userAlice, "stream-replay", 0)
 		headers := map[string]string{"X-Run-ID": "run-stream-replay", "X-Call-ID": "call-stream-replay"}
 		// 流式请求同样携带 Call ID，首个请求应正常转发并消费完整 SSE 流。
-		streamBody := `{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+		streamBody := `{"model":"test-model","stream":true,"reasoning":"off","messages":[{"role":"user","content":"hi"}]}`
 
 		first := env.request("POST", "/v1/chat/completions", "Bearer "+apiKey, streamBody, headers)
 		if first.Code != http.StatusOK {
@@ -396,7 +396,7 @@ func TestCallHeadersPassThroughAndEcho(t *testing.T) {
 	upstream, calls := newCountingUpstream(t)
 	env := newProxyEnv(t, upstream.URL, 60, zap.NewNop())
 	apiKey, _ := env.createKey(userAlice, "header-pass", 0)
-	body := `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`
+	body := `{"model":"test-model","reasoning":"off","messages":[{"role":"user","content":"hi"}]}`
 
 	// 空格和斜杠属于存储列允许的普通字符，不得被过滤或改写。
 	headers := map[string]string{"X-Run-ID": "run with space", "X-Call-ID": "a/b"}
@@ -413,7 +413,7 @@ func TestCallHeadersPassThroughAndEcho(t *testing.T) {
 	}
 
 	// 错误响应也回显调用关联 ID。
-	rec = env.request("POST", "/v1/chat/completions", "Bearer "+apiKey, `{"model":"missing","messages":[{"role":"user","content":"hi"}]}`,
+	rec = env.request("POST", "/v1/chat/completions", "Bearer "+apiKey, `{"model":"missing","reasoning":"off","messages":[{"role":"user","content":"hi"}]}`,
 		map[string]string{"X-Run-ID": "run-error-echo", "X-Call-ID": "call-error-echo"})
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d %s", rec.Code, rec.Body.String())
@@ -431,7 +431,7 @@ func TestCallHeadersEchoedOnRateLimit(t *testing.T) {
 	// 将每分钟额度设为 1，使第二个请求必然进入限流分支。
 	env := newProxyEnv(t, upstream.URL, 1, zap.NewNop())
 	apiKey, _ := env.createKey(userAlice, "rate-echo", 0)
-	body := `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`
+	body := `{"model":"test-model","reasoning":"off","messages":[{"role":"user","content":"hi"}]}`
 	headers := map[string]string{"X-Run-ID": "run-rate", "X-Call-ID": "call-rate"}
 
 	if rec := env.request("POST", "/v1/chat/completions", "Bearer "+apiKey, body, headers); rec.Code != http.StatusOK {

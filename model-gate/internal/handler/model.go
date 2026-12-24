@@ -1,9 +1,10 @@
 // model.go 提供聊天、模型目录和当前模型切换 HTTP 端点。
-// Handler 只解析统一请求并调用 ModelService，不解析模型参数、不检查档案，也不接触上游；
+// Handler 只解析统一请求并调用 ModelService，不解析模型参数、不检查模型参数，也不接触上游；
 // 聊天端点保持 OpenAI 协议成功体与错误体，模型目录/选择作为普通 JSON 接口使用统一响应信封。
 package handler
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -80,7 +81,7 @@ func ChatCompletions(models *service.ModelService) gin.HandlerFunc {
 }
 
 // ListModels 返回仅由显式注册表构建的回答模型与当前用户模型。
-// 路由使用 API Key 鉴权，身份由 APIKeyAuth 写入；目录只暴露显式登记模型能力，不含 Provider 连接或参数档案。
+// 路由使用 API Key 鉴权，身份由 APIKeyAuth 写入；目录只暴露显式登记模型能力，不含 Provider 连接或模型参数。
 // 当前模型读取失败（选择存储或默认模型解析失败）返回 503，不掩盖为默认模型；普通 JSON 接口使用统一信封。
 func ListModels(models *service.ModelService) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -100,6 +101,45 @@ func ListModels(models *service.ModelService) gin.HandlerFunc {
 		response.Success(c, http.StatusOK, modelListResponse{
 			Object: "list", Data: models.ListModels(), Current: current,
 		})
+	}
+}
+
+// estimateContextRequest 是无状态上下文估算请求体。
+type estimateContextRequest struct {
+	Model      string            `json:"model"`
+	Messages   []json.RawMessage `json:"messages"`
+	Tools      []json.RawMessage `json:"tools"`
+	ToolChoice json.RawMessage   `json:"tool_choice"`
+}
+
+// EstimateContext 处理 POST /v1/context/estimate，按指定或当前模型返回无状态上下文估算与构成明细。
+func EstimateContext(models *service.ModelService) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var input estimateContextRequest
+		if !decodeJSONBody(c, maxChatRequestBytes, &input) {
+			return
+		}
+		userID, ok := currentUser(c)
+		if !ok {
+			return
+		}
+		result, err := models.EstimateContext(c.Request.Context(), service.ContextEstimateRequest{
+			UserID:     userID,
+			Model:      input.Model,
+			Messages:   input.Messages,
+			Tools:      input.Tools,
+			ToolChoice: input.ToolChoice,
+		})
+		if err != nil {
+			var svcErr *service.Error
+			if errors.As(err, &svcErr) {
+				response.Error(c, svcErr.Status, svcErr.Message)
+				return
+			}
+			response.Error(c, http.StatusInternalServerError, "context estimation failed")
+			return
+		}
+		response.Success(c, http.StatusOK, result)
 	}
 }
 

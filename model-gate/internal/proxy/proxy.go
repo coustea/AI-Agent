@@ -1,5 +1,5 @@
 // Package proxy 负责改写代理请求、注入供应商认证并处理流式响应、传输错误与上游错误归一化。
-// 它只消费服务层预处理后的请求体与 Provider 配置，不解析模型档案、不缓冲 SSE，也不直接记录 Usage；
+// 它只消费服务层预处理后的请求体与 Provider 配置，不解析模型参数配置、不缓冲 SSE，也不直接记录 Usage；
 // 上游错误体通过 response 包归一化为统一聊天错误，长流取消依赖请求 Context。
 package proxy
 
@@ -29,13 +29,9 @@ import (
 const maxUpstreamErrorBytes = 64 << 10
 
 // BodyObserver 包装上游响应体，让调用方记录传输是干净 EOF 还是出错终止。
-// 代理自身不缓冲也不解析 SSE，
-// 只向消费方提供观察钩子。
-type BodyObserver interface {
-	// ObserveBody 包装并返回新的响应体读取器，供调用方观察读取是干净 EOF 还是出错终止；
-	// 实现不得缓冲整段响应或改变数据内容，并须转发 Close 释放上游连接。
-	ObserveBody(io.ReadCloser) io.ReadCloser
-}
+// 代理自身不缓冲也不解析 SSE，只向消费方提供观察钩子。
+// 实现不得缓冲整段响应或改变数据内容，并须转发 Close 释放上游连接。
+type BodyObserver func(io.ReadCloser) io.ReadCloser
 
 type bodyObserverKey struct{}
 
@@ -221,7 +217,7 @@ func modifyResponse(resp *http.Response) error {
 	// 记录上游 Body 是否干净读到 EOF，供计量响应写出器判断流是否真正终结。
 	// BodyObserver 来自出站请求 Context，仅计量调用链会注入；不存在时原样透传响应体。
 	if observer, ok := resp.Request.Context().Value(bodyObserverKey{}).(BodyObserver); ok {
-		resp.Body = observer.ObserveBody(resp.Body)
+		resp.Body = observer(resp.Body)
 	}
 	// 请求 ID 与调用关联 ID 由网关控制，避免上游响应头覆盖客户端回显值。
 	// 这三个头已由外层中间件写到客户端响应 writer，删除上游副本避免重复或覆盖网关值。

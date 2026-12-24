@@ -1,5 +1,5 @@
 // chat_test.go 验证 Chat 入口按模型配置的上下文预算拦截输入、校验模型工具能力，
-// 将统一思考模式按档案编译为上游字段并防止内部预算字段泄漏。
+// 将统一思考模式按模型参数编译为上游字段并防止内部预算字段泄漏。
 package router_test
 
 import (
@@ -47,21 +47,17 @@ func TestChatRejectsInputOverBudget(t *testing.T) {
 	}
 }
 
-// TestChatCompilesReasoningAndOmitsUnsupportedControls 验证统一思考模式按档案写入，未映射模式省略且不泄漏上游字段。
-func TestChatCompilesReasoningAndOmitsUnsupportedControls(t *testing.T) {
-	// 表驱动覆盖已映射 high 与档案未映射的 off、xhigh，wantField 为空表示不得写出 reasoning_effort。
+// TestChatCompilesReasoningModes 验证四种规范思考模式按模型参数精确写入上游字段：
+// off 必须关闭 thinking，启用档位同时开启 thinking 并写入对应 reasoning_effort。
+func TestChatCompilesReasoningModes(t *testing.T) {
 	for _, tc := range []struct {
-		name, reasoning string
-		wantField       string
+		name, reasoning, wantType, wantEffort string
 	}{
-		// high 应映射为上游 reasoning_effort="high"。
-		{"enabled", "high", `"high"`},
-		// off 未在当前测试档案配置映射，因此不生成 reasoning_effort。
-		{"disabled", "off", ""},
-		// xhigh 未配置映射，按省略处理而非报错。
-		{"unmapped", "xhigh", ""},
+		{name: "off", reasoning: "off", wantType: "disabled"},
+		{name: "low", reasoning: "low", wantType: "enabled", wantEffort: "low"},
+		{name: "high", reasoning: "high", wantType: "enabled", wantEffort: "high"},
+		{name: "max", reasoning: "max", wantType: "enabled", wantEffort: "max"},
 	} {
-		// 每个模式独立捕获上游转发 JSON，校验模型别名、思考字段与预算字段处理。
 		t.Run(tc.name, func(t *testing.T) {
 			var forwarded map[string]json.RawMessage
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -78,32 +74,74 @@ func TestChatCompilesReasoningAndOmitsUnsupportedControls(t *testing.T) {
 			// 客户端只发送公共 reasoning 模式与 max_output_tokens，由网关编译成上游字段。
 			rec := env.request("POST", "/v1/chat/completions", "Bearer "+apiKey,
 				fmt.Sprintf(`{"model":"thinking-model","max_output_tokens":2048,"messages":[{"role":"user","content":"hi"}],"reasoning":%q}`, tc.reasoning), nil)
-			// 三种模式均应成功返回，未映射值不应导致请求失败。
 			if rec.Code != http.StatusOK {
 				t.Fatalf("chat failed: %d %s", rec.Code, rec.Body.String())
 			}
-			// 公共模型名必须替换为配置的上游模型 upstream-thinking，避免直接按公共名转发。
 			if string(forwarded["model"]) != `"upstream-thinking"` {
 				t.Fatalf("upstream model = %s", forwarded["model"])
 			}
-			// 无映射分支既要省略 reasoning_effort，也要确认该字段未被其他路径写入。
-			if tc.wantField == "" {
-				if _, exists := forwarded["reasoning_effort"]; exists {
-					t.Fatalf("unsupported reasoning leaked upstream: %s", encodeFields(t, forwarded))
-				}
-			} else if string(forwarded["reasoning_effort"]) != tc.wantField {
-				// 有映射时字段值需与档案完全一致，保持思考强度语义。
-				t.Fatalf("reasoning mapping changed: %s", encodeFields(t, forwarded))
+			var thinking map[string]string
+			if err := json.Unmarshal(forwarded["thinking"], &thinking); err != nil || thinking["type"] != tc.wantType {
+				t.Fatalf("thinking mapping missing for %s: %s", tc.reasoning, encodeFields(t, forwarded))
 			}
-			// context_window、reasoning、max_output_tokens 属于内部预算或调用方协议字段，需编译或剥离后再转发上游。
+			if tc.wantEffort == "" {
+				if _, exists := forwarded["reasoning_effort"]; exists {
+					t.Fatalf("disabled thinking must omit reasoning_effort: %s", encodeFields(t, forwarded))
+				}
+			} else if string(forwarded["reasoning_effort"]) != fmt.Sprintf("%q", tc.wantEffort) {
+				t.Fatalf("reasoning_effort mismatch for %s: %s", tc.reasoning, encodeFields(t, forwarded))
+			}
 			for _, forbidden := range []string{"context_window", "reasoning", "max_output_tokens"} {
 				if _, ok := forwarded[forbidden]; ok {
 					t.Fatalf("public or budget field leaked upstream %q: %s", forbidden, encodeFields(t, forwarded))
 				}
 			}
-			// 仅在 high 用例断言 max_tokens=2048，确认输出上限在启用思考时按调用方要求下发。
-			if tc.reasoning == "high" && string(forwarded["max_tokens"]) != "2048" {
+			if string(forwarded["max_tokens"]) != "2048" {
 				t.Fatalf("caller output limit not applied as max_tokens: %s", encodeFields(t, forwarded))
+			}
+		})
+	}
+}
+
+// TestChatRejectsInvalidReasoningModes 验证缺失、空白、未知或旧档位模式均在上游调用前返回 400。
+func TestChatRejectsInvalidReasoningModes(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, wantErr string
+	}{
+		{
+			name:    "missing",
+			body:    `{"model":"thinking-model","messages":[{"role":"user","content":"hi"}]}`,
+			wantErr: "reasoning is required",
+		},
+		{
+			name:    "empty",
+			body:    `{"model":"thinking-model","messages":[{"role":"user","content":"hi"}],"reasoning":""}`,
+			wantErr: "reasoning is required",
+		},
+		{
+			name:    "legacy xhigh",
+			body:    `{"model":"thinking-model","messages":[{"role":"user","content":"hi"}],"reasoning":"xhigh"}`,
+			wantErr: "unsupported reasoning mode",
+		},
+		{
+			name:    "legacy medium",
+			body:    `{"model":"thinking-model","messages":[{"role":"user","content":"hi"}],"reasoning":"medium"}`,
+			wantErr: "unsupported reasoning mode",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstreamCalled := false
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				upstreamCalled = true
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer upstream.Close()
+			env := newProxyEnv(t, upstream.URL, 60, zap.NewNop())
+			apiKey, _ := env.createKey(userAlice, "invalid-reasoning", 0)
+			// 直接走 serve，避免测试夹具自动补齐 off 掩盖缺失模式的严格校验。
+			rec := env.serve("POST", "/v1/chat/completions", "Bearer "+apiKey, tc.body, nil)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tc.wantErr) || upstreamCalled {
+				t.Fatalf("expected 400 %q without upstream call, got %d %s", tc.wantErr, rec.Code, rec.Body.String())
 			}
 		})
 	}
@@ -159,19 +197,66 @@ func TestChatContextHeaderBudgetErrorCodeAndSSE(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("chat failed: %d %s", rec.Code, rec.Body.String())
 	}
-	// X-ModelGate-Context 是 JSON 头，字段描述本次输入占用、预算上限与模型上下文窗口。
+	// X-ModelGate-Context 是 JSON 头，字段描述本次输入占用、预算上限、模型上下文窗口与分桶明细。
 	var contextFacts struct {
 		InputTokens   int `json:"input_tokens"`
 		InputBudget   int `json:"input_budget"`
 		ContextWindow int `json:"context_window"`
+		Breakdown     *struct {
+			User int `json:"user"`
+		} `json:"breakdown"`
 	}
 	// 头缺失或非 JSON 直接导致测试失败，保护调用方可观测性契约。
 	if err := json.Unmarshal([]byte(rec.Header().Get("X-ModelGate-Context")), &contextFacts); err != nil {
 		t.Fatalf("parse context header: %v", err)
 	}
 	// 输入与预算必须为正，上下文窗口固定等于注册的 small-model=1000。
-	if contextFacts.InputTokens <= 0 || contextFacts.InputBudget <= 0 || contextFacts.ContextWindow != 1000 {
+	if contextFacts.InputTokens <= 0 || contextFacts.InputBudget <= 0 || contextFacts.ContextWindow != 1000 || contextFacts.Breakdown == nil || contextFacts.Breakdown.User <= 0 {
 		t.Fatalf("unexpected context facts: %+v", contextFacts)
+	}
+
+	// 验证 GET /v1/models 暴露 input_budget。
+	modelsRec := env.request("GET", "/v1/models", "Bearer "+apiKey, "", nil)
+	if modelsRec.Code != http.StatusOK || !strings.Contains(modelsRec.Body.String(), `"input_budget"`) {
+		t.Fatalf("models response missing input_budget: %d %s", modelsRec.Code, modelsRec.Body.String())
+	}
+
+	// 验证 POST /v1/context/estimate：正常估算、超预算不拒单（exceeds=true）、未鉴权 401、不产生 Usage 记录。
+	beforeUsage := len(usageRows(t, env))
+	estRec := env.request("POST", "/v1/context/estimate", "Bearer "+apiKey, `{"model":"small-model","messages":[{"role":"user","content":"hi"}]}`, nil)
+	if estRec.Code != http.StatusOK {
+		t.Fatalf("estimate failed: %d %s", estRec.Code, estRec.Body.String())
+	}
+	var estResp struct {
+		Code int `json:"code"`
+		Data struct {
+			Model         string `json:"model"`
+			InputTokens   int    `json:"input_tokens"`
+			InputBudget   int    `json:"input_budget"`
+			ContextWindow int    `json:"context_window"`
+			Exceeds       bool   `json:"exceeds"`
+			Breakdown     struct {
+				User int `json:"user"`
+			} `json:"breakdown"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(estRec.Body.Bytes(), &estResp); err != nil || estResp.Code != 0 {
+		t.Fatalf("unexpected estimate envelope: %s %v", estRec.Body.String(), err)
+	}
+	if estResp.Data.Model != "small-model" || estResp.Data.InputTokens <= 0 || estResp.Data.InputBudget <= 0 || estResp.Data.ContextWindow != 1000 || estResp.Data.Exceeds || estResp.Data.Breakdown.User <= 0 {
+		t.Fatalf("unexpected estimate data: %+v", estResp.Data)
+	}
+	overEstBody := fmt.Sprintf(`{"model":"small-model","messages":[{"role":"user","content":"%s"}]}`, strings.Repeat("x", 4000))
+	overEstRec := env.request("POST", "/v1/context/estimate", "Bearer "+apiKey, overEstBody, nil)
+	if overEstRec.Code != http.StatusOK || !strings.Contains(overEstRec.Body.String(), `"exceeds":true`) {
+		t.Fatalf("over-budget estimate must return 200 with exceeds=true: %d %s", overEstRec.Code, overEstRec.Body.String())
+	}
+	unauthEstRec := env.request("POST", "/v1/context/estimate", "", `{"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if unauthEstRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated estimate, got %d", unauthEstRec.Code)
+	}
+	if afterUsage := len(usageRows(t, env)); afterUsage != beforeUsage {
+		t.Fatalf("estimate endpoint must not write usage_records: before=%d after=%d", beforeUsage, afterUsage)
 	}
 
 	// 流式请求继续使用同一 Key 与模型，验证上下文头与流式响应共存。

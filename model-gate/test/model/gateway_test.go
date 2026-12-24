@@ -50,7 +50,7 @@ func TestGatewayRoutesConfiguredProviders(t *testing.T) {
 	// 为每个供应商启动独立假上游，并分别登记代理配置与模型路由。
 	servers := make(map[string]*httptest.Server)
 	providers := make(map[string]config.Provider)
-	models := make(map[string]llm.ModelRoute)
+	models := make(map[string]config.ModelSpec)
 	for _, name := range providerNames {
 		// 显式固定当前供应商名，供闭包内 handler 记录观测结果。
 		providerName := name
@@ -74,14 +74,20 @@ func TestGatewayRoutesConfiguredProviders(t *testing.T) {
 		t.Cleanup(server.Close)
 		providers[name] = config.Provider{BaseURL: server.URL + "/v1", APIKey: "secret-" + name}
 		alias := name + "/alias"
-		profile := config.ModelProfile{OutputLimitField: "max_tokens"}
-		// 模型能力声明满足服务预检，输出上限 1024 与上下文 8192 用于上下文预算计算。
+		// 模型能力声明满足服务预检，并直接携带该模型自身的输出字段与思考模式参数。
 		spec := config.ModelSpec{
-			ID: alias, Provider: name, UpstreamModel: name + "/upstream", Profile: "test",
+			ID: alias, Provider: name, UpstreamModel: name + "/upstream",
 			Inputs: []string{"text"}, ContextWindow: 8192, MaxOutputTokens: 1024,
+			OutputLimitField: "max_tokens",
+			Reasoning: map[string]map[string]any{
+				"off":  {"thinking.type": "disabled"},
+				"low":  {"thinking.type": "enabled", "reasoning_effort": "low"},
+				"high": {"thinking.type": "enabled", "reasoning_effort": "high"},
+				"max":  {"thinking.type": "enabled", "reasoning_effort": "max"},
+			},
 		}
 		// 目录中的公开别名通过 Provider 字段关联到同名供应商反向代理。
-		models[alias] = llm.ModelRoute{Spec: spec, Profile: profile}
+		models[alias] = spec
 	}
 	// APIKey 为空时（此处为 llamacpp 假上游）代理不发送 Authorization 头。
 	providers["llamacpp"] = config.Provider{BaseURL: servers["llamacpp"].URL + "/v1"}
@@ -121,7 +127,10 @@ func TestGatewayRoutesConfiguredProviders(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 注入目录、计量器、代理和空选择，安全比例 0.05 供上下文预算校验使用。
-	gateway := service.NewModelService(catalog, usage, proxies, noSelection{}, "", 0.05, zap.NewNop())
+	gateway, err := service.NewModelService(catalog, usage, proxies, noSelection{}, "", 0.05, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	for _, name := range providerNames {
 		// 每个显式模型别名都应选中其声明的供应商并改写为对应上游模型名。
@@ -134,6 +143,7 @@ func TestGatewayRoutesConfiguredProviders(t *testing.T) {
 			Request: request,
 			Input: llm.ChatRequest{
 				Model: alias, Messages: []json.RawMessage{json.RawMessage(`{"role":"user","content":"hi"}`)},
+				Reasoning: "off",
 			},
 			UserID: "gateway-test-user", APIKeyID: 1,
 		}, rec)
@@ -199,23 +209,28 @@ func TestGatewayDropsClientTrailerMetadata(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"id":"x","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
 	})
-	// 档案仅声明输出上限字段，模型能力与限额由下方 Spec 提供。
-	profile := config.ModelProfile{OutputLimitField: "max_tokens"}
-	// 注册单模型 model-a，其供应商 test 由上面的内存 handler 模拟。
-	catalog, err := llm.NewCatalog(map[string]llm.ModelRoute{
+	// 注册单模型 model-a，其参数直接写在模型规格内，供应商 test 由上面的内存 handler 模拟。
+	catalog, err := llm.NewCatalog(map[string]config.ModelSpec{
 		"model-a": {
-			Spec: config.ModelSpec{
-				ID: "model-a", Provider: "test", UpstreamModel: "upstream-a", Profile: "test",
-				Inputs: []string{"text"}, ContextWindow: 8192, MaxOutputTokens: 1024,
+			ID: "model-a", Provider: "test", UpstreamModel: "upstream-a",
+			Inputs: []string{"text"}, ContextWindow: 8192, MaxOutputTokens: 1024,
+			OutputLimitField: "max_tokens",
+			Reasoning: map[string]map[string]any{
+				"off":  {"thinking.type": "disabled"},
+				"low":  {"thinking.type": "enabled", "reasoning_effort": "low"},
+				"high": {"thinking.type": "enabled", "reasoning_effort": "high"},
+				"max":  {"thinking.type": "enabled", "reasoning_effort": "max"},
 			},
-			Profile: profile,
 		},
 	}, map[string]config.Provider{"test": {}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// usage 传 nil 且请求 SkipUsage，跳过计量路径以聚焦出站请求隔离。
-	gateway := service.NewModelService(catalog, nil, map[string]http.Handler{"test": handler}, noSelection{}, "", 0.05, zap.NewNop())
+	gateway, err := service.NewModelService(catalog, nil, map[string]http.Handler{"test": handler}, noSelection{}, "", 0.05, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// 构造带占位正文的入站请求，随后手工注入 chunked 与 trailer 元数据。
 	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("placeholder"))
@@ -230,8 +245,9 @@ func TestGatewayDropsClientTrailerMetadata(t *testing.T) {
 	_, err = gateway.Chat(service.ChatRequest{
 		Request: request,
 		Input: llm.ChatRequest{
-			Model:    "model-a",
-			Messages: []json.RawMessage{json.RawMessage(`{"role":"user","content":"hi"}`)},
+			Model:     "model-a",
+			Messages:  []json.RawMessage{json.RawMessage(`{"role":"user","content":"hi"}`)},
+			Reasoning: "off",
 		},
 		SkipUsage: true, UserID: "gateway-test-user", APIKeyID: 1,
 	}, rec)
