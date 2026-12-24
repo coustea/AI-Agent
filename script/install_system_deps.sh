@@ -7,13 +7,14 @@ OS=$(uname -s)
 ARCH=$(uname -m)
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SERVER="$ROOT/server"
-PYTHON="$SERVER/.venv/bin/python"
+PYTHON="$SERVER/myvenv/bin/python"
 KOKORO="$SERVER/models/kokoro"
 NODE_DIR="$HOME/.local/share/mentorly/node22"
 FAILED=0
 APT_UPDATED=0
 
-unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
+unset VIRTUAL_ENV
+export UV_PROJECT_ENVIRONMENT=myvenv
 export PATH="$HOME/.local/bin:$PATH"
 
 log() { printf '\n==> %s\n' "$*"; }
@@ -300,9 +301,9 @@ kokoro_ready() {
   [[ "$count" -ge 103 && -s "$KOKORO/voices/zf_001.pt" && -s "$KOKORO/voices/af_sol.pt" ]]
 }
 install_kokoro() {
-  [[ -x "$SERVER/.venv/bin/hf" ]] || return 1
+  [[ -x "$SERVER/myvenv/bin/hf" ]] || return 1
   mkdir -p "$KOKORO" || return 1
-  "$SERVER/.venv/bin/hf" download hexgrad/Kokoro-82M-v1.1-zh \
+  "$SERVER/myvenv/bin/hf" download hexgrad/Kokoro-82M-v1.1-zh \
     --include 'config.json' 'kokoro-v1_1-zh.pth' 'voices/*.pt' --local-dir "$KOKORO"
 }
 

@@ -29,7 +29,10 @@ Frontend tests live alongside components (e.g. `src/components/chat/__tests__/di
 
 ### Backend (run from `server/`)
 
+Project venv is `server/myvenv` (not `.venv`). Prefix uv commands with `UV_PROJECT_ENVIRONMENT=myvenv` (or `export UV_PROJECT_ENVIRONMENT=myvenv` once per shell).
+
 ```bash
+export UV_PROJECT_ENVIRONMENT=myvenv
 uv sync --locked
 uv sync --locked --inexact   # keep skill libraries not in uv.lock
 uv run --no-sync python -m app.main
@@ -40,7 +43,7 @@ uv run --no-sync pytest -x             # stop on first failure
 ```
 
 - Requires Python `>=3.13`.
-- Service + skill execution use `"$SERVER_PYTHON" -m app.main` or `uv run --no-sync` to avoid `uv run` syncing and deleting skill libraries outside the lockfile.
+- Service + skill execution use `"$SERVER_PYTHON" -m app.main` or `UV_PROJECT_ENVIRONMENT=myvenv uv run --no-sync` to avoid `uv run` syncing and deleting skill libraries outside the lockfile.
 - FastAPI docs/Swagger UI at `http://127.0.0.1:9999/docs`.
 - Health checks: `/healthz`, `/readyz`.
 
@@ -97,6 +100,8 @@ Route grouping (defined in `server/app/api/router.py` and `server/app/api/routes
 - `/api/v1/auth/*`, `/api/v1/profile` — register, login, user profile (`api/routes/auth.py`)
 - `/api/v1/learner-profile` — read-only structured learner profile with graph, auto-generated from completed chats (`api/routes/profile.py`, `services/learner_profile.py`); no manual update route or default initialization
 - `/api/v1/conversations`, `/api/v1/runs`, `/api/v1/attachments` — chat, SSE streaming, uploads (`api/routes/chat.py`)
+- `/api/v1/knowledge-bases` — personal knowledge base collections, uploads and search (`api/routes/knowledge.py`)
+- `/api/v1/models`, `/api/v1/models/select` — ModelGate catalog proxy and user model selection (`api/routes/models.py`)
 - System: `/healthz`, `/readyz` (`api/router.py`)
 
 Unified response envelope: success `{"code": 0, "message": "ok", "data": ...}`; failure `code` is HTTP status × 100. Except register/login and health checks, all endpoints require `Authorization: Bearer <JWT>`.
@@ -105,7 +110,7 @@ Unified response envelope: success `{"code": 0, "message": "ok", "data": ...}`; 
 
 ### Configuration
 
-Backend runtime configuration comes from the tracked `server/config.yaml`. Required: `database.url` (`mysql+aiomysql://...`, pointing to the same MySQL schema as ModelGate), `jwt.secret_key`, and `model_gate.base_url` (SDK base ending in `/v1`; the root URL for `/api-keys/default` is derived by stripping `/v1`). ModelGate alone reads `MODELGATE_KEY_ENCRYPTION_KEY` (set on ModelGate only) to encrypt and decrypt each user's default API Key stored in its `api_keys` table; each Key is scoped to its own user. Mentorly obtains only the current user's default Key plaintext through the JWT-authenticated `POST /api-keys/default` endpoint. ModelGate alone owns the registered answer-model catalog, per-model capabilities, current-model selection, context/output limits and request profiles; `GET /v1/models` returns configured models, `current`, and each model's `inputs`/`supports_tools`/`context_window`/`max_output_tokens`, and `POST /v1/models/select` updates the selection. Each run reads one catalog snapshot, pins the gateway's current model and capabilities at submit time, builds `model.profile` from them, and sends one canonical request (`messages`, `stream`, `tools`, optional `tool_choice`, explicit `reasoning`); ModelGate compiles per-model output limits and profiles, and local `llm_options`/capability switches do not exist. ModelGate owns provider connections (`provider.json`), model profiles (`config.yaml`), Usage, rate limiting and API Key management, and there is no project token. `/api-keys` and `/v1/usage/*` authenticate with JWT; `/v1/chat/completions`, `/v1/models` and `/v1/models/select` authenticate with the user's API Key. The LLM client always receives that user's `mg_` API key; JWT is never used as a model credential. Optional MCP servers are declared in `server/config/mcp.json`; no MCP is loaded while that file is absent.
+Backend runtime configuration comes from the tracked `server/config.yaml`. Required: `database.url` (`mysql+aiomysql://...`, pointing to the same MySQL schema as ModelGate), `jwt.secret_key`, and `model_gate.base_url` (SDK base ending in `/v1`; the root URL for `/api-keys/default` is derived by stripping `/v1`). ModelGate alone reads `MODELGATE_KEY_ENCRYPTION_KEY` (set on ModelGate only) to encrypt and decrypt each user's default API Key stored in its `api_keys` table; each Key is scoped to its own user. Mentorly obtains only the current user's default Key plaintext through the JWT-authenticated `POST /api-keys/default` endpoint. ModelGate alone owns the registered answer-model catalog, per-model capabilities, current-model selection, context/output limits and each model's own request parameters in `model.json`; `GET /v1/models` returns configured models, `current`, and each model's `inputs`/`supports_tools`/`context_window`/`max_output_tokens`/`input_budget`, and `POST /v1/models/select` updates the selection. Each run reads one catalog snapshot, pins the gateway's current model and capabilities at submit time, builds `model.profile` from them, and sends one canonical request (`messages`, `stream`, `tools`, optional `tool_choice`, explicit `reasoning`); ModelGate compiles per-model output limits and parameters from `model.json`, and local `llm_options`/capability switches do not exist. ModelGate owns provider connections (`provider.json`), model catalog and per-model request parameters (`model.json`), Usage, rate limiting and API Key management, and there is no project token. `/api-keys` and `/v1/usage/*` authenticate with JWT; `/v1/chat/completions`, `/v1/models` and `/v1/models/select` authenticate with the user's API Key. The LLM client always receives that user's `mg_` API key; JWT is never used as a model credential. Optional MCP servers are declared in `server/config/mcp.json`; no MCP is loaded while that file is absent.
 
 ### Database and schema source of truth
 

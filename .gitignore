@@ -104,6 +104,12 @@ model-gate/main
 model-gate/*.tmp
 model-gate/*.log
 
+# Local assistant/IDE state (may contain credentials)
+/.openidea/
+
+# Stray backend-side Vite public copy; generated assets belong to root public/
+server/public/
+
 # graphify knowledge-graph outputs (local artifacts, not versioned)
 graphify-out/
 server/graphify-out/
