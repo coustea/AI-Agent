@@ -1,6 +1,6 @@
 ---
 name: xlsx
-description: "Use this skill any time a spreadsheet file is the primary input or output. This means any task where the user wants to: open, read, edit, or fix an existing .xlsx, .xlsm, .xltx, .csv, or .tsv file (e.g., adding columns, computing formulas, formatting, charting, cleaning messy data); create a new spreadsheet from scratch or from other data sources; or convert between tabular file formats. Trigger especially when the user references a spreadsheet file by name or path — even casually (like \"the xlsx in my downloads\") — and wants something done to it or produced from it. Also trigger for cleaning or restructuring messy tabular data files (malformed rows, misplaced headers, junk data) into proper spreadsheets. The deliverable must be a spreadsheet file. Do NOT trigger when the primary deliverable is a Word document, HTML report, standalone Python script, database pipeline, or Google Sheets API integration, even if tabular data is involved."
+description: Create, edit, analyze, formula-recalculate, or chart spreadsheets (.xlsx/.xlsm/.csv/.tsv).
 license: Complete terms in LICENSE.txt
 ---
 
@@ -14,7 +14,10 @@ license: Complete terms in LICENSE.txt
 | **Read** a model (formulas *and* values) | two `load_workbook` passes — see gotchas |
 
 > `openpyxl`, `pandas`, and `markitdown` are preinstalled — do not run `pip install` first; write the script and import directly. Only if an import fails (or the `markitdown` command is missing): `pip install` the missing package.
+>
+> Preinstalled tools (`python` with `openpyxl`/`pandas`, `scripts/recalc.py`, LibreOffice `soffice`, system fonts) are ready to use: do not probe versions, module paths, `fc-list`, or installed packages before running; inspect once only after a real command or import error.
 
+> **Mentorly default output path:** Always write final deliverables directly to `output/<name>.xlsx` (top level of `output/`, no subdirectories, even if the user did not specify a path). Put intermediate scripts and drafts under `.temp/`.
 > Script paths below are relative to this skill's directory.
 
 ## Requirements for every output
@@ -34,8 +37,10 @@ formula cell reads back as `None` to anything reading cached values — `pandas`
 `load_workbook(data_only=True)`, and most previewers.
 
 ```bash
-python scripts/recalc.py output.xlsx [timeout_seconds]   # default 30
+python scripts/recalc.py output/<name>.xlsx [timeout_seconds]   # default 30
 ```
+
+Run scripts with `python`/`python3` directly from the preinstalled project Python environment; do not create a virtual environment or run `pip install` first.
 
 LibreOffice computes the formulas **on a copy**, only their values go into your file, and you get JSON:
 `status` (`success` | `errors_found`), `total_formulas`, `total_errors`, and an

@@ -1,13 +1,6 @@
 ---
 name: ppt-master
-description: >
-  AI-driven presentation workflow for generating editable PPTX decks and slides,
-  reconstructing page visuals, creating reusable Brand/Style/Layout/Deck
-  workspaces, filling native PPTX templates, and enhancing finished PPTX files.
-  Use when the user asks to create, generate, reconstruct, regenerate, beautify,
-  redesign, template, fill, or enhance a presentation, PPT, PPTX, slide deck, or
-  courseware — including adding narration or animation to one — requests a
-  presentation-authored narrated/self-running video, or mentions ppt-master.
+description: 仅在用户明确要求 PPTX 模板套用、旁白配音/叙事或复杂模板重构时使用的进阶路由工作流；普通新建/编辑 .pptx 使用 pptx 技能。
 metadata:
   version: "6.10.1"
   copyright: "Copyright (c) 2025-2026 Hugo He"
@@ -21,6 +14,10 @@ metadata:
 # PPT Master Skill
 
 PPT Master is a routed presentation workflow. This entry owns global execution discipline and route selection only; each selected route owns its procedure.
+
+> **适用边界：** 仅在用户明确要求 PPTX 模板套用、旁白配音/叙事或复杂模板重构时使用本技能；普通新建或编辑 `.pptx` 直接使用 `/skills/pptx/SKILL.md`，不要同时加载两个技能。
+
+> **Mentorly default output path:** Always export the final `.pptx` directly to `output/<name>.pptx` (top level of `output/`, no subdirectories, even if the user did not specify a path). Keep working project files, drafts, and QA renders under `.temp/`.
 
 ## Mandatory Load Order
 

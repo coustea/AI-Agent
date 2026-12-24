@@ -1,6 +1,6 @@
 ---
 name: pptx
-description: "Use this skill any time a .pptx or .potx file is involved in any way — as input, output, or both. This includes: creating slide decks, pitch decks, or presentations; reading, parsing, or extracting text from any .pptx or .potx file (even if the extracted content will be used elsewhere, like in an email or summary); editing, modifying, or updating existing presentations; combining or splitting slide files; working with templates (.potx), layouts, speaker notes, or comments. Trigger whenever the user mentions \"deck,\" \"slides,\" \"presentation,\" or references a .pptx or .potx filename, regardless of what they plan to do with the content afterward. If a .pptx or .potx file needs to be opened, created, or touched, use this skill."
+description: Create, edit, read, or validate PowerPoint (.pptx/.potx) slide decks and templates. Default choice for ordinary .pptx creation.
 license: Proprietary. LICENSE.txt has complete terms
 ---
 
@@ -14,9 +14,11 @@ A `.pptx` is a ZIP archive of XML files. Choose your approach by task:
 | **Edit** an existing deck, or build from a template | unzip → edit `ppt/slides/slideN.xml` → zip |
 | **Read** content | `markitdown deck.pptx` (one block per slide under `<!-- Slide number: N -->` markers); visual grid: `python scripts/thumbnail.py deck.pptx` |
 
+> **Mentorly default output path:** Always write final `.pptx` decks directly to `output/<name>.pptx` (top level of `output/`, no subdirectories, even if the user did not specify a path). Put unpacked XML, thumbnail grids, QA PDFs, and preview images under `.temp/`.
+
 ## Scripts
 
-Paths are relative to this skill's directory. Everything else is plain Python, `node`, or shell.
+Paths are relative to this skill's directory. Everything else is plain Python, `node`, or shell. Run Python scripts with `python`/`python3` from the preinstalled project Python environment (`python-pptx`, `lxml`, `defusedxml`, `Pillow` are available); do not create a virtual environment or run `pip install` first. Only install a missing package if an import actually fails.
 
 | Script | What it does |
 |---|---|
@@ -28,7 +30,7 @@ Paths are relative to this skill's directory. Everything else is plain Python, `
 
 ## Creating with pptxgenjs — gotchas
 
-`pptxgenjs` is preinstalled — do not run `npm install` first; write the script and `require('pptxgenjs')` directly. Only if that require fails: `npm install pptxgenjs`. The model knows the API; these are the footguns:
+`pptxgenjs` is preinstalled — do not run `npm install` first; write the script and `require('pptxgenjs')` directly. Only if that require fails: `npm install pptxgenjs`. The skill's tools (`python` with `python-pptx`/`Pillow`, `node` with `pptxgenjs`/`sharp`/`react-icons`, LibreOffice `soffice`, `pdftoppm`, and system CJK fonts) are ready to use: do not probe versions, module paths, `fc-list`, or font directories before building; inspect once only after a real command/require/render failure. The model knows the API; these are the footguns:
 
 - **Set `pres.layout` before adding slides.** The default canvas is `LAYOUT_16x9` = **10" × 5.625"**, not 13.3" wide. Coordinates past the edge are written, not clamped — the shape just isn't on the slide. (`LAYOUT_WIDE` is 13.3" × 7.5".)
 - **Hex colors: never `#`, never 8 digits.** `color: "FF0000"`. Both `"#FF0000"` and alpha baked into the hex (`"00000020"`) **corrupt the file**. For translucency: `transparency: 0-100` on fills and images, `opacity: 0.0-1.0` on shadows — each is silently ignored on the other.
@@ -54,13 +56,13 @@ Paths are relative to this skill's directory. Everything else is plain Python, `
 Pick layouts first: `python scripts/thumbnail.py template.pptx template-thumbs` writes a labeled grid of every slide and prints the file(s) it created — `template-thumbs.jpg`, split into `template-thumbs-N.jpg` past 12 slides. **Always pass that second argument, named after the deck.** It defaults to `thumbnails`, so two decks thumbnailed in one directory silently overwrite each other's grids — the first deck's are simply gone (template analysis only — visual QA needs the full-resolution renders from [Converting to Images](#converting-to-images); it only accepts `.pptx`, so copy a `.potx` to a `.pptx` name first). Use it with `markitdown` to map each content section onto a template slide, and vary the layouts — don't put every section on the same title-and-bullets slide.
 
 ```bash
-python3 -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall('unpacked')" deck.pptx
-python scripts/add_slide.py unpacked/ slide2.xml --after slide2.xml   # duplicate a slide (or slideLayoutN.xml); prints the new slide's path
+python3 -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall('.temp/unpacked')" deck.pptx
+python scripts/add_slide.py .temp/unpacked/ slide2.xml --after slide2.xml   # duplicate a slide (or slideLayoutN.xml); prints the new slide's path
 # reorder / delete slides = edit <p:sldIdLst> in ppt/presentation.xml
-python scripts/clean.py unpacked/                                     # after deletions: removes orphaned slides, media, rels
-# edit slide content in ppt/slides/slideN.xml
-(cd unpacked && rm -f ../out.pptx && zip -Xr ../out.pptx .)           # zip from INSIDE the dir; rm first or deleted parts survive
-python scripts/office/validate.py out.pptx --original deck.pptx
+python scripts/clean.py .temp/unpacked/                                     # after deletions: removes orphaned slides, media, rels
+# edit slide content in .temp/unpacked/ppt/slides/slideN.xml
+(cd .temp/unpacked && rm -f ../../output/deck.pptx && zip -Xr ../../output/deck.pptx .)           # zip from INSIDE the dir; rm first or deleted parts survive
+python scripts/office/validate.py output/deck.pptx --original deck.pptx
 ```
 
 - **Do all structural work — add, delete, reorder — before editing any slide's content.** `add_slide.py` copies a slide file verbatim, so duplicating after you edit clones the edited content; and `clean.py` deletes any slide missing from `<p:sldIdLst>`, including one you just wrote.
@@ -203,7 +205,7 @@ passes them. Every failure names its fix. Fix it in the generator and rebuild.
 
 ### Visual QA
 
-Convert the slides to images (see [Converting to Images](#converting-to-images)) and inspect every one. After staring at the generating code you tend to see what you expect rather than what rendered, so look at the images fresh (a subagent works well for this if you have one). User-visible defects to look for:
+Validate every slide structurally first (`markitdown`, python-pptx text/shape geometry checks, `validate.py`). Then do one visual spot-check of 1–2 representative slides (for example the densest text slide and the first content slide): convert and call the `review` tool at most 1–2 times in total for the whole deck. Do not render or review every slide, do not delegate visual QA, and do not re-render for optional spacing, color, or aesthetic suggestions. User-visible defects to look for:
 
 - **Text overflow or text cut off at a box or slide boundary — check this first.** It is the most common defect and always user-visible. (For a font the previewer renders unreliably per Typography, the preview is approximate: trust the ~10% slack you left, not its apparent fit.)
 - Overlapping elements (text through shapes, lines through words, stacked elements)
@@ -220,18 +222,18 @@ Convert the slides to images (see [Converting to Images](#converting-to-images))
 
 ## Converting to Images
 
-Convert presentations to individual slide images for visual inspection:
+Convert the deck to a PDF and render only the 1–2 slides selected for the visual spot-check (do not generate every slide image):
 
 ```bash
 python scripts/office/soffice.py --headless --convert-to pdf output.pptx
 rm -f slide-*.jpg
-pdftoppm -jpeg -r 150 output.pdf slide
+pdftoppm -jpeg -r 150 -f 1 -l 1 output.pdf slide   # example: render one representative slide
 ls -1 "$PWD"/slide-*.jpg
 ```
 
-**Pass the absolute paths printed above directly to the view tool.** The `rm` clears stale images from prior runs. `pdftoppm` zero-pads based on page count: `slide-1.jpg` for decks under 10 pages, `slide-01.jpg` for 10-99, `slide-001.jpg` for 100+.
+**Pass the absolute paths printed above directly to the `review` tool.** The `rm` clears stale images from prior runs. `pdftoppm` zero-pads based on page count: `slide-1.jpg` for decks under 10 pages, `slide-01.jpg` for 10-99, `slide-001.jpg` for 100+.
 
-**After fixes, rerun all four commands above** — the PDF must be regenerated from the edited `.pptx` before `pdftoppm` can reflect your changes.
+**After a blocking fix, rerun the conversion and re-render only the affected slide for at most one follow-up `review` call** — the PDF must be regenerated from the edited `.pptx` before `pdftoppm` can reflect your changes.
 
 ## Dependencies
 

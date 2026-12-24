@@ -207,8 +207,8 @@ test("resolveKokoroRuntime derives bundled server paths and honors env overrides
     assert.match(
       defaults.serverPython,
       process.platform === "win32"
-        ? /server[\\/]\.venv[\\/]Scripts[\\/]python\.exe$/
-        : /server[\\/]\.venv[\\/]bin[\\/]python$/,
+        ? /server[\\/]myvenv[\\/]Scripts[\\/]python\.exe$/
+        : /server[\\/]myvenv[\\/]bin[\\/]python$/,
     );
 
     process.env.SERVER_PYTHON = "/custom/python";

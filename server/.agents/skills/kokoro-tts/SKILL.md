@@ -9,12 +9,12 @@ description: 使用本地 Kokoro 模型生成中文、英文及中英文混合�
 
 ## 执行方式
 
-先通过 Bash 查询实际可用的后端解释器：根据 `execution_paths.project` 检查已有的 `.venv/bin/python`，不要假设必须使用 uv 或某个固定启动器。
+直接使用 Shell 的 `python3`：`PATH` 首位已指向项目预装 Python 环境（包含本技能依赖），无需查找 `.venv` 或假设固定解释器路径。
 
-在打开本技能后，于当前会话工作区通过 `execute` 运行。以下 `$SERVER_PYTHON`、`$SKILLS_DIR` 需先根据查询结果和 `execution_paths.shell_skills` 在同次命令中自行设置，后端不注入这些变量：
+在打开本技能后，于当前会话工作区通过 `execute` 运行。以下 `$SKILLS_DIR` 需根据 `execution_paths.shell_skills` 在同次命令中设置，后端不注入该变量：
 
 ```bash
-"$SERVER_PYTHON" "$SKILLS_DIR/kokoro-tts/scripts/kokoro_tts.py" \
+python3 "$SKILLS_DIR/kokoro-tts/scripts/kokoro_tts.py" \
   --text-file .temp/audio/<slug>/scene_01.txt \
   --output .temp/audio/<slug>/scene_01.wav \
   --voice zf_001 \
@@ -31,14 +31,14 @@ description: 使用本地 Kokoro 模型生成中文、英文及中英文混合�
 
 ```bash
 # 直接传入文本生成独立音频成品
-"$SERVER_PYTHON" "$SKILLS_DIR/kokoro-tts/scripts/kokoro_tts.py" \
+python3 "$SKILLS_DIR/kokoro-tts/scripts/kokoro_tts.py" \
   --text "今天我们来学习 Worker Pool。" --output output/intro.wav
 
 # 查看真实存在的本地音色
-"$SERVER_PYTHON" "$SKILLS_DIR/kokoro-tts/scripts/kokoro_tts.py" --list-voices
+python3 "$SKILLS_DIR/kokoro-tts/scripts/kokoro_tts.py" --list-voices
 
 # 指定音色、语速与设备（写入视频中间素材目录）
-"$SERVER_PYTHON" "$SKILLS_DIR/kokoro-tts/scripts/kokoro_tts.py" \
+python3 "$SKILLS_DIR/kokoro-tts/scripts/kokoro_tts.py" \
   --text-file .temp/video/<slug>/assets/narration/scene_02.txt --output .temp/video/<slug>/assets/audio/scene_02.wav \
   --voice zm_010 --speed 1.1 --device cpu
 ```
@@ -46,7 +46,7 @@ description: 使用本地 Kokoro 模型生成中文、英文及中英文混合�
 `--device` 支持 `auto`、`cpu`、`cuda`、`mps`，默认 `auto`。普通任务直接用 `auto`，不要为每段音频重复探测硬件。需要判断显卡或显存时，可按需通过 `execute` 查询：
 
 ```bash
-"$SERVER_PYTHON" -c 'import torch; print(torch.__version__, torch.cuda.is_available(), torch.backends.mps.is_available())'
+python3 -c 'import torch; print(torch.__version__, torch.cuda.is_available(), torch.backends.mps.is_available())'
 ffmpeg -encoders | grep -E 'nvenc|videotoolbox|vaapi|qsv'
 ```
 

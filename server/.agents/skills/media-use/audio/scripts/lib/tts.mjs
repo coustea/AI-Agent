@@ -15,8 +15,8 @@ export function resolveKokoroRuntime() {
   const serverDir = resolve(HERE, "..", "..", "..", "..", "..", "..");
   const defaultPython =
     process.platform === "win32"
-      ? join(serverDir, ".venv", "Scripts", "python.exe")
-      : join(serverDir, ".venv", "bin", "python");
+      ? join(serverDir, "myvenv", "Scripts", "python.exe")
+      : join(serverDir, "myvenv", "bin", "python");
   const serverPython = process.env.SERVER_PYTHON ?? defaultPython;
   return { serverPython, skillsDir };
 }

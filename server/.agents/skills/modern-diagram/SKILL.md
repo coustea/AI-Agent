@@ -1,77 +1,44 @@
 ---
 name: modern-diagram
-description: 全领域教学与工程图解说明指南。指导 Agent 根据结构与交互需求选择内联 HTML 图解（主力，支持 CSS Grid/Flex 自动排版、内嵌 SVG 与交互推演）、Mermaid 轻量拓扑、原生 SVG 几何矢量或独立 /output/*.html 产物，覆盖系统架构、流程闭环、时序泳道、协议帧、内存与指针数据结构、概念对比、象限层级、时间线路线图、AI 与数理原理示意，以及基于真实数据的柱状图、折线图、饼图与散点图。不用于可编辑白板（excalidraw-diagram）或商业信息长图（antv-infographic）。
+description: 仅用于对话内联 HTML/CSS/JS/SVG/Canvas 交互图解与模拟器（```html），不用于 PDF/DOCX/PPTX/XLSX 内嵌图表；严禁 Mermaid 与文字卡片墙。
 ---
 
-# Modern Diagram：全领域图解说明技能
+# Modern Diagram：可操控的混合视觉图解与模拟器
 
-本技能用于将抽象知识、工程架构、数据流转、协议格式、对比关系与学科原理解构为**高清晰度、自动排版不重叠、支持亮/暗主题与交互探索**的教学与工程图解。
+> **核心原则：把抽象机制变成“看得见、能亲手操作”的图形或模拟器，而不是给文字套卡片。**
+> 自由组合 **HTML + CSS + JS**（交互实体、队列/内存格槽、封包飞行轨道、甘特图、用户操控台）、**内嵌 `<svg>`**（状态环路、箭头连线、生命线、指针弯弧、树形/函数曲线）与 **`<canvas>`**（高频物理/网格动画）。
 
-> **渐进加载约束**：本技能挂载在虚拟路径 `/skills/modern-diagram/`。根据下表决策后，仅用 `read_file` 按需读取本次制图所需的 **1~2 个参考文件**，切勿预读全部参考文档。
-
----
-
-## 1. 系统内绘图技能分工边界
-
-在开始画图前，先确认职责归属：
-
-| 技能 | 核心定位 | 何时选用 | 触发路径 / 方式 |
-| :--- | :--- | :--- | :--- |
-| **`modern-diagram`（本技能）** | **知识图解、真实数据可视化与交互推演** | 架构、流程、时序、状态、协议、内存、数据结构、概念对比、象限权衡、层级模型、路线图、AI/数理示意、单步交互演示、真实数据的柱状图/折线图/饼图/散点图 | 对话内联 ` ```html `（主力）/ ` ```mermaid ` / ` ```svg `，或导出 `/output/*.html` |
-| **`excalidraw-diagram`** | **手绘/可编辑白板源文件** | 用户明确要求生成可拖拽二次编辑的 `.excalidraw` 文件 | 读取 `/skills/excalidraw-diagram/SKILL.md` |
-| **`antv-infographic`** | **信息长图与榜单海报** | 用户明确要求生成宣传/汇报式 Infographic HTML 长图 | 读取 `/skills/antv-infographic/SKILL.md` |
+> **唯一载体铁律**：随文图解**一律使用 ` ```html ` 输出**，**严禁输出 ` ```mermaid ` 或独立 ` ```svg ` 代码块**。  
+> **适用范围**：仅处理对话内联图解与导出独立网页；PDF/DOCX/PPTX/XLSX 内嵌图表、架构图和流程框图不加载本技能，使用对应文档技能方案。  
+> **渐进加载**：按当前场景只读取下表中的 **1 个**参考文件（`limit=500`），不要预读其余参考；引用知识库结论时直接使用 `search_knowledge` 返回来源，不额外联网核对仓库或页面。  
+> **极速交付铁律（严禁对内联图解截图）**：随文内联 ` ```html ` 图解直接输出交由前端实时渲染，**严禁**写入 `.temp/` 再启动 `agent-browser` 或调用 `review` 反复截图检查（仅磁盘产物如 PDF/DOCX/PPTX/MP4 才按需抽查）。
 
 ---
 
-## 2. 全类型图解 × 最佳载体决策矩阵
+## 1. 场景路由与参考文件
 
-前端对标准 **` ```html `**、**` ```mermaid `**、**` ```svg `** 均提供静谧编辑风卡片、`预览 | 代码` 切换、源码高亮、下载及 **右侧分屏 Canvas 画布 / 全屏查看**：
-- **主力优先用内联 ` ```html `**：宿主自动注入亮/暗语义变量、`--chart-1..6`、`--font-serif`、原生控件美化与可选 `.g-*` 原子类，支持自动提取 `<h2 class="g-title">` / `<title>` 作为卡片与 Canvas 标题，彻底告别粗糙灰框与文字重叠；
-- **简明拓扑快绘用 ` ```mermaid `**：≤ 8~10 节点的规整流程图、状态机、ER 图、UML 类图、Git 分支图，最省 Token；
-- **纯几何/数学曲线用 ` ```svg `**：函数曲线、定积分面积、受力矢量、光路电路等纯坐标路径图，或用户明确要求 `.svg` 矢量文件。
-
-| 图解场景 | 推荐载体 | 必读参考文件（`read_file` 虚拟路径） |
+| 教学场景 | 推荐实现方式 | 参考文件（虚拟路径） |
 | :--- | :--- | :--- |
-| **系统分层架构 / 微服务 / 多 Agent 编排 / 流水线与反馈闭环 / 时序泳道** | ` ```html `（主力） | `/skills/modern-diagram/references/html_diagrams.md` |
-| **A vs B 对比 / 2×2 象限权衡 / 金字塔与同心圆层级 / 时间线路线图 / 知识卡片树** | ` ```html `（主力） | `/skills/modern-diagram/references/html_diagrams.md` 或 `concepts_and_comparison.md` |
-| **网络协议 32-bit 报文标尺 / 虚拟内存与栈帧 / 链表・树・哈希结构** | ` ```html `（Grid+内嵌 SVG） | `/skills/modern-diagram/references/html_diagrams.md` 或 `structures_and_protocols.md` |
-| **交互式单步推演（算法/TCP 握手/状态机）/ 滑块调参 / Tab 切换演示** | ` ```html `（内联原生 JS） | `/skills/modern-diagram/references/html_diagrams.md` |
-| **真实数值图表（柱状/条形图、折线图、饼图/构成图、散点图）** | ` ```html `（CSS Grid + 内嵌 SVG） | `/skills/modern-diagram/references/html_diagrams.md`（第 5 节） |
-| **标准拓扑快绘（≤ 8~10 节点流程图、状态机、简明时序、ER、类图、Git 分支）** | ` ```mermaid ` | `/skills/modern-diagram/references/architecture_and_flow.md`（第 4 节） |
-| **数学几何与函数定性示意 / 物理受力光路电路 / 纯矢量 AI 框图** | ` ```svg `（或 ` ```html ` 内嵌 SVG） | `/skills/modern-diagram/references/science_and_interactive.md` |
-| **用户明确要求导出独立网页文件，或体量庞大的多面板专题模拟器** | `write_file` → `/output/*.html` | `/skills/modern-diagram/references/science_and_interactive.md`（第 3 节） |
-
-> **目录隔离**：常规随文图解直接内联输出，不落盘；仅独立导出成品写入 `/output/` 顶层，过程脚本放 `/.temp/diagrams/`。
-
-通用视觉与图标参考按需查阅：
-- **亮/暗主题 CSS 令牌、SVG 色板与渲染安全红线**：`/skills/modern-diagram/references/visual_system.md`
-- **20 个纯 SVG 24×24 微图标库（HTML 中可直接 `stroke="currentColor"`）**：`/skills/modern-diagram/references/icon_library.md`
+| **网络协议演示、数据结构操作台、OS 调度/分页内存**（TCP 握手/挥手/丢包、环形队列/栈/滑窗、LRU 置换、RR 甘特图） | **HTML + CSS + JS** 交互实体（`.g-cell` / `.g-badge` / `.g-status` / `.g-tone-*` + `上一步/下一步/自动播放/点击访问/滑块`） | `/skills/modern-diagram/references/interactive_simulators.md` |
+| **结构拓扑、状态环路、时序生命线、链表指针、位域、决策树** | **内嵌 `<svg viewBox="...">`** + 轻量 JS 步进/高亮 | `/skills/modern-diagram/references/svg_diagrams.md` |
+| **数学函数与滑块、物理/算法动态动画、真实数据图表** | **`<svg>` / `<canvas>`** + JS（`<canvas>` 监听 `themechange`） | `/skills/modern-diagram/references/science_and_charts.md` |
+| **亮/暗语义令牌、宿主原语表与防重叠规则** | — | `/skills/modern-diagram/references/visual_system.md` |
+| **用户明确要求导出可编辑 `.excalidraw` / Infographic 长图** | 写入 `/output/` 顶层 | `/skills/excalidraw-diagram/SKILL.md` / `/skills/antv-infographic/SKILL.md` |
 
 ---
 
-## 3. 核心设计原则与渲染安全红线
+## 2. 视觉优先硬红线（严禁文字墙）
 
-### ① 构图即语义（Visual Isomorphism）
-- **结构服从概念**：对比用双栏、协议位宽用 32 列 CSS Grid、内存用地址轴+生长方向、演进用时间主干轴、循环用闭环回流、层级用嵌套或金字塔、指针用曲线连线。
-- **拒绝“万物皆方框”与装饰噪音**：用字号、字重、留白和低饱和语义底色建立层级，不堆砌花哨霓虹渐变或无意义边框套边框。
-
-### ② 内联 ` ```html ` 规范与安全红线（核心）
-前端使用严格隔离沙箱 `<iframe sandbox="allow-scripts">` + 零外联 CSP 渲染内联 ` ```html `，并**自动注入亮/暗双主题语义变量、`@layer mentorly-ui` 原子类（`.g-*`）、`themechange` 主题同步事件与零跳动高度自适应脚本**：
-1. **触发默认预览与标题提取**：代码块内包含 `<style>`（或 `<!doctype html>` / `<svg>` / `<canvas>`）即默认进入**预览**态；顶部写 `<h2 class="g-title">图解标题</h2>` 即可让卡片顶栏与右侧 Canvas 画布自动显示真实标题；无需重复写 `<!doctype html><head>` 样板。
-2. **亮/暗主题与编辑质感**：优先使用宿主注入的语义变量（`var(--card)`、`var(--surface)`、`var(--fg)`、`var(--muted)`、`var(--border)`、`var(--accent)`、`var(--chart-1..6)`、`var(--tone-*)`）与可选 `.g-*` 原子类（详见 `visual_system.md`）；若使用 `<canvas>`，监听 `window.addEventListener("themechange", draw)` 保证切换主题实时重绘。
-3. **绝对零外联**：严格禁止 `<script src="https://...">`、外链 CSS/Google Fonts、外部图片 URL、`fetch()` 等网络请求（会被沙箱 CSP 直接拦截）；图标直接用内联 `<svg>`，交互逻辑用轻量原生 JS。
-4. **控制尺寸与容器响应式**：`body` 已开启 `container-type: inline-size`，网格使用 `.g-grid-2` / `.g-grid-3` 或 `repeat(auto-fit, minmax(...))`，兼顾聊天气泡内联、宽屏 Canvas 分屏和手机端；整体高度保持紧凑克制（建议 ≤ 640px，复杂多面板用 Tab/步进控件收拢）。
-5. **不滥用 HTML 图解**：讲解基础 HTML 语法示例时只写简洁标签片段（不加 `<style>`），前端会自动默认展示高亮源码供学习，同时允许学生一键点「预览」。
-
-### ③ 纯 ` ```svg ` 与 ` ```mermaid ` 安全红线
-- **` ```svg `**：前端通过 Blob + `<img>` 静态隔离渲染——必须含 `xmlns="http://www.w3.org/2000/svg"` 与 `viewBox`；严格转义 `&amp;` / `&lt;` / `&gt;`；禁止 `var(--...)`、`<script>` 与外链；不画最外层整图边框。
-- **` ```mermaid `**：流程图/拓扑图中的所有节点标签、子图标题及含符号的边标签一律用英文双引号包裹（如 `A["函数值 f(x)"] -->|"决定"| B["微元矩形高度"]`，严禁裸写 `A[函数值 f(x)]`；标签内英文双引号转义为 `&quot;`）；不硬编码大段 `style`/`classDef` 覆盖主站暗/亮主题变量。
+1. **视觉实体 + 操控反馈占主体**：用空间位置、格槽、轨道、甘特条、箭头、运动状态与颜色编码表达机制；节点/槽位只放**核心词/符号（≤ 8 字）、状态码（`.g-badge`）或数值**，单行事件条（`.g-status`）只写 1 行实时播报。
+2. **禁止文字卡片墙**：严禁在图内塞入长句解释、段落摘要框、要点清单卡片或 A vs B 双栏说明卡；详细原理与纯文字对比表一律写在图外的 Markdown 正文/表格中。
+3. **优先做“用户可操控”的演示**：涉及动态过程时，提供直接控制（`上一步/下一步/自动播放/重置`、点击状态/页号/入队出队、滑块调参或异常开关），让学习者亲手验证因果。
 
 ---
 
-## 4. 交付前质量自检清单
+## 3. 安全、主题与落盘规范
 
-- [ ] **载体最优**：真实数据图表、架构/对比/协议/内存/交互推演用内联 `html`；简明拓扑用 `mermaid`；纯几何曲线用 `svg`。
-- [ ] **零外联与暗亮兼容**：内联 `html` 无任何外部链接，使用 `var(--...)` 语义变量适配亮/暗双主题；带 `<style>` 确保默认即展示预览。
-- [ ] **排版清爽无遮挡**：无横向爆框、无文字截断或压线，交互按钮与状态反馈清晰可达。
-- [ ] **图文互补**：图解下方用 **1~2 句精炼文字**点明核心因果、关键取舍或学习要点，不机械复述图内全部文字。
+1. **零外联 CSP**：禁止外部 `<script src>`、CDN、外链字体/图片或 `fetch()`。
+2. **亮/暗双主题**：全程使用 `var(--fg)`、`var(--muted)`、`var(--card)`、`var(--surface)`、`var(--accent)`、`var(--tone-*)`、`var(--chart-1..6)`，禁止写死纯白背景。
+3. **首行语义标题**：写 `<div class="g-header"><h2 class="g-title">图解标题</h2>...</div>`；含 `g-root`/`<svg>`/`<canvas>`/`<style>` 即自动进入预览态。
+4. **防重叠与均衡构图**：SVG 用固定整数 `viewBox`、双向弯弧控制点错开与 `.g-svg-edge-label` 光晕描边；HTML 动画用 `transform` / `left` 过渡，流动虚线用 `.g-flow-line`；面板、节点与时间线在画布内均衡分布并充分利用宽度，连线与文字保持足够对比度，不要把节点堆在一侧而留下大面积空白。
+5. **默认落盘**：常规随文图解直接内联输出 ` ```html `；需导出独立网页时默认直接写入 `/output/<语义文件名>.html`（无需用户额外声明路径）。

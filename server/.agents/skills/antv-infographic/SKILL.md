@@ -366,7 +366,7 @@ Reference HTML template:
 </script>
 ```
 
-2. Use the Write tool to generate HTML file, named as `<title>-infographic.html`
+2. Use the Write tool to generate HTML file, saved directly to `/output/<title>-infographic.html` (top level of `/output/`, even if the user did not specify a path).
 
 3. Show to user:
    - Generate file path and prompt: "Open directly with a browser to view and save as SVG"
