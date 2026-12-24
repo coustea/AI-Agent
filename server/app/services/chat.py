@@ -140,6 +140,12 @@ async def list_messages(
     ]
     attachments = await repo.find_attachments(session, conversation_id, attachment_ids)
     by_id = {attachment.id: attachment_response(attachment) for attachment in attachments}
+    failed_run_ids = [
+        row.run_id
+        for row in rows
+        if row.role == repo.ROLE_ASSISTANT and row.status in {"failed", "interrupted"} and row.run_id
+    ]
+    run_errors = await repo.find_run_errors(session, failed_run_ids)
     messages: list[MessageResp] = []
     for row in rows:
         assert row.id is not None
@@ -152,16 +158,24 @@ async def list_messages(
             for ref in row.attachments
             if (aid := str(ref.get("attachment_id") or "")) in by_id
         ]
+        run_error, run_error_code = (
+            run_errors.get(row.run_id, ("", ""))
+            if row.role == repo.ROLE_ASSISTANT and row.status in {"failed", "interrupted"}
+            else ("", "")
+        )
         messages.append(MessageResp(
             id=int(row.id),
             role=row.role,
             content=row.content,
+            thinking=row.thinking,
             attachments=refs,
             tool_calls=list(row.tool_calls),
             tool_call_id=row.tool_call_id,
             tool_name=row.tool_name,
             status=row.status,
             run_id=row.run_id,
+            run_error=run_error,
+            run_error_code=run_error_code,
             created_at=row.created_at,
         ))
     return messages
@@ -186,7 +200,7 @@ async def list_outputs(
             modified_at=entry.modified_at,
             download_url=(
                 f"/api/v1/conversations/{quote(conversation_id, safe='')}"
-                f"/outputs/{quote(entry.name, safe='')}"
+                f"/outputs/{quote(entry.name, safe='/')}"
             ),
         )
         for entry in entries

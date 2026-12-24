@@ -111,10 +111,9 @@ class RagSettings:
 class ExecutionSettings:
     """Agent 执行边界：调用次数、并发与超时。"""
 
-    # 主 Agent 单轮运行允许发起的模型调用次数上限。
+    # Tutor 主 Agent 单次运行（一次 Tutor 图执行）的正常模型调用上限；Worker、Explorer、
+    # 上下文摘要与 review 的直接模型请求不计入该预算。
     max_model_calls: int = 200
-    # 子 Agent（Explorer/Worker）单次委派允许发起的模型调用次数上限。
-    subagent_max_model_calls: int = 40
     # 单轮图执行中允许同时运行的工具/子任务并发上限。
     max_concurrency: int = 6
     # 单次本地 Shell 命令的默认超时及 execute 可指定上限（秒）。
@@ -123,10 +122,22 @@ class ExecutionSettings:
 
 @dataclass(frozen=True)
 class ContextSettings:
-    """Tutor、Explorer、Worker 共用的历史工具结果清理策略。"""
+    """主 Agent（Tutor）上下文治理策略：全部阈值由后端配置驱动，0 表示禁用对应动作。"""
 
-    # 清理旧工具历史时，最近保留多少条工具结果。
-    tool_results_keep: int = 3
+    clear_tools_ratio: float = 0.72
+    summarize_ratio: float = 0.85
+    tool_results_keep: int = 5
+    summarize_keep_messages: int = 8
+
+    def __post_init__(self) -> None:
+        """校验阈值比例与保留条数的合法区间。"""
+        for name in ("clear_tools_ratio", "summarize_ratio"):
+            value = getattr(self, name)
+            if value < 0.0 or value > 1.0:
+                raise ValueError(f"agent.context.{name} 必须在 0.0 到 1.0 之间")
+        for name in ("tool_results_keep", "summarize_keep_messages"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"agent.context.{name} 不能为负数")
 
 
 @dataclass(frozen=True)
@@ -193,7 +204,7 @@ class SecuritySettings:
 
 @dataclass(frozen=True)
 class RedisSettings:
-    """用户模型选择与运行实时事件流配置。"""
+    """运行实时事件流配置；模型选择由 ModelGate 独占保存，不在 Mentorly Redis 中维护。"""
 
     # Redis 连接 URL；生产环境可通过 MENTORLY_REDIS_URL 覆写。
     url: str = "redis://127.0.0.1:6379/0"

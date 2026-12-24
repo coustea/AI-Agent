@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import re
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
@@ -17,6 +16,7 @@ from uuid import uuid4
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from loguru import logger
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.agent.roles.tutor import TutorAgent
 from app.agent.execution.contracts import (
@@ -29,7 +29,8 @@ from app.agent.execution.contracts import (
     PersistMessage,
     RunResult,
 )
-from app.agent.execution.errors import format_run_error
+from app.agent.execution.errors import classify_run_error
+from app.agent.model.client import extract_reasoning_text
 from app.agent.model.runtime import (
     ACTIVE_RUN_ID,
     ModelGateError,
@@ -38,7 +39,7 @@ from app.agent.model.runtime import (
 from app.agent.execution.stream import apply_message_event, join_message_segments
 from app.core.cancellation import await_uninterruptible
 from app.core.config import AppSettings, settings
-from app.core.database import readonly_session, session_scope
+from app.core.database import readonly_session, session_scope, utcnow
 from app.core.logger import error_reason, log_exception
 from app.core.redis import STREAM_READ_BLOCK_MS, get_redis
 from app.repositories import chat as repo
@@ -50,6 +51,7 @@ from app.repositories.chat import (
     StoredMessage,
 )
 from app.schemas.chat import (
+    ConversationContextResp,
     RegenerateRunReq,
     ResumeRunReq,
     RunResp,
@@ -72,7 +74,7 @@ class RunService:
         self,
         *,
         agent: TutorAgent,
-        runtime_for: Callable[[str, str], Awaitable[Any]] | None = None,
+        runtime_for: Callable[[str], Awaitable[ModelRuntime]] | None = None,
         profile_updater: learner_profile_service.LearnerProfileUpdater | None = None,
     ) -> None:
         """保存 Agent、模型目标解析与画像更新入口，不持有跨请求数据库会话。"""
@@ -108,7 +110,8 @@ class RunService:
                 run_id,
                 status="interrupted",
                 error="服务已关闭；未自动重放命令",
-                fallback_text="服务已关闭；未自动重放命令",
+                error_code="service_interrupted",
+                fallback_text="",
             )
         if self._profile_updater is not None:
             await self._profile_updater.close()
@@ -151,7 +154,7 @@ class RunService:
             if self._closing:
                 raise ModelGateError("服务正在关闭")
             # 在创建运行前固定当前模型；之后切换选择不会改变这次运行的目标。
-            runtime = await self._runtime_for(user_id, conversation_id)
+            runtime = await self._runtime_for(user_id)
             async with session_scope() as session:
                 run = await repo.create_run_turn(
                     session,
@@ -253,6 +256,7 @@ class RunService:
                                     run_id=run_id,
                                     role=fields["role"],
                                     content=fields["content"],
+                                    thinking=fields["thinking"],
                                     tool_calls=fields["tool_calls"],
                                     tool_call_id=fields["tool_call_id"],
                                     tool_name=fields["tool_name"],
@@ -273,30 +277,46 @@ class RunService:
                     elif isinstance(output, RunResult):
                         result = output
         except asyncio.CancelledError:
-            result = RunResult(STATUS_CANCELLED, "任务已停止")
+            result = RunResult(STATUS_CANCELLED, "任务已停止", "cancelled")
         except Exception as exc:
-            error = format_run_error(exc)
-            result = RunResult(STATUS_FAILED, error)
+            category, user_error, is_operational = classify_run_error(exc)
+            result = RunResult(STATUS_FAILED, user_error, category)
             log_exception(
-                exc, "对话执行终止；原因：{}", error_reason(exc),
-                user_id=claimed.user_id if claimed else "", run_id=run_id,
+                exc,
+                "对话执行终止 category={} model={}；原因：{}",
+                category,
+                runtime.model,
+                error_reason(exc),
+                include_traceback=not is_operational,
+                user_id=claimed.user_id if claimed else "",
+                conversation_id=claimed.conversation_id if claimed else "",
+                run_id=run_id,
+                category=category,
+                model=runtime.model,
             )
         finally:
             try:
-                final = result or RunResult(STATUS_FAILED, "运行异常中断")
-                status, error = final.status, final.error
+                final = result or RunResult(STATUS_FAILED, "运行异常中断", "internal_error")
+                status, error, error_code = final.status, final.error, final.error_code
                 if status == STATUS_COMPLETED and not final_persisted:
-                    status, error = STATUS_FAILED, "运行结束但未保存最终回答"
+                    status, error, error_code = STATUS_FAILED, "运行结束但未保存最终回答", "empty_response"
                 if self._closing and status != STATUS_COMPLETED:
-                    status, error = "interrupted", "服务已关闭；未自动重放命令"
+                    status, error, error_code = "interrupted", "服务已关闭；未自动重放命令", "service_interrupted"
                 partial = join_message_segments(segments)
                 fallback: str | None = None
                 if status != STATUS_COMPLETED and not final_persisted:
-                    fallback = partial or error or "[本轮生成已停止]"
+                    # 错误提示由 AgentRun.error/error_code 与前端错误卡片承载，严禁写入助手正文。
+                    fallback = partial
                 finalized_completed = False
                 with contextlib.suppress(asyncio.CancelledError):
                     finalized_completed = await await_uninterruptible(
-                        self._finalize(run_id, status=status, error=error, fallback_text=fallback)
+                        self._finalize(
+                            run_id,
+                            status=status,
+                            error=error,
+                            error_code=error_code,
+                            fallback_text=fallback,
+                        )
                     )
                 if (
                     finalized_completed
@@ -319,18 +339,19 @@ class RunService:
         *,
         status: str,
         error: str,
+        error_code: str = "",
         fallback_text: str | None,
     ) -> bool:
         """提交唯一终态；仅本次真正完成状态转移时广播并返回是否成功完成。"""
         async with session_scope() as session:
             run, changed = await repo.finalize_run(
                 session, run_id,
-                status=status, error=error, fallback_text=fallback_text,
+                status=status, error=error, error_code=error_code, fallback_text=fallback_text,
             )
         if run is None or not changed:
             return False
         await self._hub.publish_event(
-            run_id, "end", {"status": run.status, "error": run.error},
+            run_id, "end", {"status": run.status, "error": run.error, "error_code": run.error_code},
         )
         await self._hub.broadcast_status(run.user_id, run_status_payload(run))
         return run.status == STATUS_COMPLETED
@@ -339,6 +360,89 @@ class RunService:
         """在建立 SSE 响应前校验运行归属，越权返回普通 404。"""
         async with readonly_session() as session:
             await repo.get_owned_run(session, user_id, run_id)
+
+    async def get_conversation_context(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: str,
+        conversation_id: str,
+    ) -> ConversationContextResp:
+        """按当前所选模型返回会话主 Agent 的实时上下文占用；空白会话直接返回 0。"""
+        await repo.assert_conversation_access(session, conversation_id, user_id)
+        rows = await repo.list_messages(session, conversation_id)
+        runtime = await self._runtime_for(user_id)
+        caps = runtime.capabilities
+        ctx_cfg = self.cfg.agent.context
+
+        def empty_context() -> ConversationContextResp:
+            """构造无历史或估算不可用时的零用量上下文响应。"""
+            return ConversationContextResp(
+                model=runtime.model,
+                input_tokens=0,
+                input_budget=caps.input_budget,
+                context_window=caps.context_window,
+                exceeds=False,
+                breakdown=None,
+                clear_tools_ratio=ctx_cfg.clear_tools_ratio,
+                summarize_ratio=ctx_cfg.summarize_ratio,
+            )
+
+        if not rows:
+            return empty_context()
+        attachment_ids = [
+            str(ref.get("attachment_id") or "")
+            for row in rows
+            for ref in row.attachments
+        ]
+        attachments = await repo.find_attachments(session, conversation_id, attachment_ids)
+        stored = tuple(repo._stored_message(row) for row in rows)
+        latest_user_id = max(
+            (msg.id for msg in stored if msg.role == ROLE_USER),
+            default=None,
+        )
+        snapshot = RunExecution(
+            run_id="",
+            user_id=user_id,
+            conversation_id=conversation_id,
+            action="estimate",
+            created_at=utcnow(),
+            messages=stored,
+            attachments={att.id: repo._attachment_meta(att) for att in attachments},
+            latest_user_message_id=latest_user_id,
+        )
+        workspace_dir = safe_join(
+            self.cfg.chat_workspace_dir, user_id, conversation_id,
+        )
+        principal = ChatPrincipal(
+            user_id,
+            conversation_id,
+            workspace_dir,
+            safe_join(self.cfg.memory_dir, user_id),
+        )
+        history = await load_llm_history(
+            snapshot,
+            workspace_dir=workspace_dir,
+            text_budget=self.cfg.chat.max_extract_chars,
+        )
+        facts = await self._agent.estimate_conversation_context(
+            history,
+            principal=principal,
+            runtime=runtime,
+            tools=RunToolBridge(snapshot),
+        )
+        if facts is None:
+            return empty_context()
+        return ConversationContextResp(
+            model=str(facts.get("model") or runtime.model),
+            input_tokens=int(facts["input_tokens"]),
+            input_budget=int(facts["input_budget"]),
+            context_window=int(facts["context_window"]),
+            exceeds=bool(facts.get("exceeds", False)),
+            breakdown=facts.get("breakdown"),
+            clear_tools_ratio=ctx_cfg.clear_tools_ratio,
+            summarize_ratio=ctx_cfg.summarize_ratio,
+        )
 
     async def cancel_run(self, user_id: str, run_id: str) -> RunResp:
         """仅当前进程持有的活动运行可取消，并等待任务清理与终态落盘完成。"""
@@ -357,7 +461,8 @@ class RunService:
                     run_id,
                     status=STATUS_CANCELLED,
                     error="任务已停止",
-                    fallback_text="任务已停止",
+                    error_code="cancelled",
+                    fallback_text="",
                 ))
         async with readonly_session() as session:
             finished = await repo.get_owned_run(session, user_id, run_id)
@@ -382,7 +487,9 @@ class RunService:
         async with readonly_session() as session:
             run = await repo.get_owned_run(session, user_id, run_id)
         yield RunStreamEvent(
-            cursor=cursor, name="end", data={"status": run.status, "error": run.error},
+            cursor=cursor,
+            name="end",
+            data={"status": run.status, "error": run.error, "error_code": run.error_code},
         )
 
     async def user_run_events(
@@ -403,12 +510,14 @@ class RunService:
             yield event
 
 
-_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think\s*>", re.IGNORECASE | re.DOTALL)
-
-
 def extract_clean_text(text: str) -> str:
-    """从消息 `.text` 中剥离思考标签，生成本地持久化的纯文本。"""
-    return _THINK_BLOCK_RE.sub("", text).strip()
+    """规范化助手或工具文本，仅去除首尾空白。"""
+    return text.strip()
+
+
+def extract_thinking_text(message: AIMessage) -> str:
+    """提取助手消息的思考文本（仅用于前端回看展示，严禁回填 LLM 上下文）。"""
+    return extract_reasoning_text(message).strip()
 
 
 def _ordered_user_blocks(message: StoredMessage) -> list[dict[str, Any]]:
@@ -432,11 +541,12 @@ def _ordered_user_blocks(message: StoredMessage) -> list[dict[str, Any]]:
 
 
 def persisted_message_fields(message: AIMessage | ToolMessage) -> dict[str, Any]:
-    """构造单一消息落库所需的角色、无思考正文与工具字段。"""
+    """构造单一消息落库所需的角色、纯净正文、展示用思考文本与工具字段。"""
     if isinstance(message, AIMessage):
         return {
             "role": ROLE_ASSISTANT,
             "content": extract_clean_text(str(message.text)),
+            "thinking": extract_thinking_text(message),
             "tool_calls": [
                 {
                     "id": str(call.get("id") or ""),
@@ -452,6 +562,7 @@ def persisted_message_fields(message: AIMessage | ToolMessage) -> dict[str, Any]
     return {
         "role": ROLE_TOOL,
         "content": extract_clean_text(str(message.text)),
+        "thinking": "",
         "tool_calls": [],
         "tool_call_id": message.tool_call_id,
         "tool_name": message.name or "",
@@ -555,6 +666,7 @@ def run_status_event(
     action: str,
     created_at: datetime,
     error: str = "",
+    error_code: str = "",
 ) -> dict[str, Any]:
     """构造跨进程运行状态事件。"""
     return {
@@ -565,6 +677,7 @@ def run_status_event(
         "action": action,
         "created_at": created_at.isoformat(),
         "error": error,
+        "error_code": error_code,
     }
 
 
@@ -577,6 +690,7 @@ def run_status_payload(run: Any) -> dict[str, Any]:
         action=run.action,
         created_at=run.created_at,
         error=run.error,
+        error_code=run.error_code,
     )
 
 

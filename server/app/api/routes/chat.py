@@ -86,6 +86,20 @@ async def list_messages(
     return ok(items)
 
 
+@router.get("/conversations/{conversation_id}/context")
+async def get_conversation_context(
+    conversation_id: str,
+    identity: CurrentUser,
+    session: DbSession,
+    runs: RunServiceDep,
+) -> JSONResponse:
+    """返回当前会话在当前所选模型下的主 Agent 上下文占用快照。"""
+    data = await runs.get_conversation_context(
+        session, user_id=identity.user_id, conversation_id=conversation_id,
+    )
+    return ok(data)
+
+
 @router.post("/conversations/{conversation_id}/runs")
 async def start_run(
     conversation_id: str,

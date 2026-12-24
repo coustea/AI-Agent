@@ -14,7 +14,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.agent.prompts.loader import load_prompt
 from app.agent.model.client import build_model, close_model_client
-from app.agent.model.runtime import ACTIVE_RUN_ID, ModelRuntime
+from app.agent.model.runtime import ModelRuntime
 from app.core.config import AppSettings, settings
 from app.core.database import readonly_session, session_scope, utcnow
 from app.core.logger import error_reason
@@ -234,7 +234,7 @@ async def _extract_profile(
         },
         ensure_ascii=False,
     )
-    model = build_model(runtime, streaming=False, reasoning=reasoning)
+    model = build_model(runtime, streaming=False, reasoning=reasoning, record_usage=False)
     try:
         response = await model.ainvoke([
             SystemMessage(content=prompt.body),
@@ -272,8 +272,6 @@ async def update_profile_for_user(
         )
         await _save_profile(user_id, updated, latest_id, memory_root)
         return True
-    except asyncio.CancelledError:
-        raise
     except Exception as exc:
         logger.bind(user_id=user_id).warning(
             "学习画像更新失败，保留旧画像与同步游标；原因：{}", error_reason(exc),
@@ -333,7 +331,6 @@ class LearnerProfileUpdater:
         """串行消费该用户的待刷新请求，不阻塞对话回复或终态事件。"""
         try:
             while request := self._pending.pop(user_id, None):
-                token = ACTIVE_RUN_ID.set(request.run_id)
                 try:
                     await update_profile_for_user(
                         user_id,
@@ -341,14 +338,10 @@ class LearnerProfileUpdater:
                         reasoning=request.reasoning,
                         memory_root=self._cfg.memory_dir,
                     )
-                except asyncio.CancelledError:
-                    raise
                 except Exception as exc:
                     logger.bind(user_id=user_id, run_id=request.run_id).warning(
                         "后台学习画像更新异常；原因：{}", error_reason(exc),
                     )
-                finally:
-                    ACTIVE_RUN_ID.reset(token)
         finally:
             self._tasks.pop(user_id, None)
 

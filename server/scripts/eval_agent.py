@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
 import json
 import mimetypes
 import os
@@ -82,7 +81,6 @@ class TurnRecord:
     # 模型响应元数据中的输入 Token 快照，不是模型调用 Usage。
     context_tokens: int
     model_calls: int
-    tool_history_cleared: int
     tool_calls: list[str]
     elapsed_sec: float
 
@@ -101,7 +99,6 @@ class CaseEvalResult:
     deterministic_checks: list[dict[str, Any]]
     judge_result: dict[str, Any]
     turns: list[TurnRecord] = field(default_factory=list)
-    tool_history_triggered: bool = False
     total_model_calls: int = 0
     total_context_tokens: int = 0
     elapsed_sec: float = 0.0
@@ -1445,7 +1442,6 @@ class _EvalToolBridge:
                 kind=item.kind,
                 mime=mimetypes.guess_type(item.filename)[0] or "application/octet-stream",
                 stored=stored_rel,
-                sha256=hashlib.sha256(stored_file.read_bytes()).hexdigest(),
                 extracted_path=extracted_rel or None,
                 text_length=(
                     len(extracted_file.read_text(encoding="utf-8"))
@@ -1726,7 +1722,6 @@ async def _run_single_case(
                             reply_text="",
                             context_tokens=context_tokens,
                             model_calls=model_calls,
-                            tool_history_cleared=0,
                             tool_calls=list(dict.fromkeys(tool_calls)),
                             elapsed_sec=round(elapsed_turn, 2),
                         )
@@ -1744,11 +1739,6 @@ async def _run_single_case(
                     str(final_reply.text).strip()
                     if final_reply is not None else ""
                 )
-                cleared_cnt = sum(
-                    1 for message in persisted
-                    if isinstance(message, ToolMessage)
-                    and message.response_metadata.get("context_editing", {}).get("cleared")
-                )
                 turn_records.append(
                     TurnRecord(
                         turn_index=turn_idx,
@@ -1757,7 +1747,6 @@ async def _run_single_case(
                         reply_text=reply_text,
                         context_tokens=context_tokens,
                         model_calls=model_calls,
-                        tool_history_cleared=cleared_cnt,
                         tool_calls=list(dict.fromkeys(tool_calls)),
                         elapsed_sec=round(elapsed_turn, 2),
                     )
@@ -1785,7 +1774,6 @@ async def _run_single_case(
                 deterministic_checks=det_checks,
                 judge_result=judge_res,
                 turns=turn_records,
-                tool_history_triggered=any(t.tool_history_cleared > 0 for t in turn_records),
                 total_model_calls=sum(t.model_calls for t in turn_records),
                 total_context_tokens=sum(t.context_tokens for t in turn_records),
                 elapsed_sec=round(time.perf_counter() - t_case_start, 2),
@@ -1793,7 +1781,6 @@ async def _run_single_case(
             status_tag = "PASS" if passed else "FAIL"
             print(
                 f"[{case.case_id}] {status_tag} | calls={result.total_model_calls} "
-                f"clear={int(result.tool_history_triggered)} "
                 f"context_tokens={result.total_context_tokens} "
                 f"time={result.elapsed_sec}s | {case.title}",
                 flush=True,
@@ -1817,7 +1804,6 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
             execution=replace(
                 settings.agent.execution,
                 max_model_calls=25,
-                subagent_max_model_calls=12,
             ),
         ),
     )
@@ -1904,7 +1890,6 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
             "total_model_calls": total_model_calls,
             "avg_model_calls_per_turn": avg_model_calls_per_turn,
             "total_context_tokens": total_context_tokens,
-            "cases_with_tool_history_cleared": sum(1 for r in results if r.tool_history_triggered),
         },
         "failed_cases": failed_cases,
         "cases": [asdict(r) for r in results],

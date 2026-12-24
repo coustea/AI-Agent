@@ -43,7 +43,6 @@ def _run_ctx(
     return AgentRunContext(
         principal=ChatPrincipal(user_id, "conversation", workspace, tmp_path / "memory"),
         cfg=replace(settings, skills_dir=tmp_path / "skills", personal_kb_dir=tmp_path / "personal"),
-        reasoning="off",
         tools=tools,
     )
 
@@ -70,7 +69,7 @@ async def test_singleton_tools_isolate_concurrent_request_contexts(tmp_path: Pat
         rows = store.document_rows("私人笔记", {
             "source_type": "personal", "user_id": owner,
             "document_id": owner, "filename": f"{owner}.md",
-        }, 800)
+        })
         store.write_chunks(rows)
 
     async def call_attachments(user_id: str) -> list[dict[str, Any]]:

@@ -107,7 +107,7 @@ def test_review_registration_binds_workspace_without_loading_client(
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     runtime = get_default_model_runtime()
     graphs = [
-        build_tutor_agent(build_model(), AgentRunContext(principal, local_cfg, reasoning="off", runtime=runtime))
+        build_tutor_agent(build_model(), AgentRunContext(principal, local_cfg, runtime=runtime))
         for _ in range(2)
     ]
     for graph in graphs:
@@ -125,16 +125,11 @@ async def test_vision_retry_budget_comes_from_llm_and_failure_is_tool_error(
     from tests.token_support import make_runtime
 
     runtime = make_runtime(model="test/model", api_key="test-only")
-    monkeypatch.setattr(
-        "app.agent.tools.vision.settings",
-        replace(settings, agent=replace(
-            settings.agent, vision=replace(settings.agent.vision, model="test/model"),
-        )),
-    )
     run_ctx = AgentRunContext(
         principal=ChatPrincipal("u", "c", tmp_path, tmp_path / "memory"),
-        cfg=replace(settings, skills_dir=tmp_path / "skills"),
-        reasoning="off",
+        cfg=replace(settings, skills_dir=tmp_path / "skills", agent=replace(
+            settings.agent, vision=replace(settings.agent.vision, model="test/model"),
+        )),
         runtime=runtime,
     )
     fake_vision.failures = 99
@@ -207,7 +202,9 @@ def test_prompts_require_batched_operations_and_no_repeated_work() -> None:
     assert "并行发出" in explorer
     # 不可逆操作确认、完成与停止、技能确认边界不得因压缩提示词而丢失。
     assert "不可逆操作" in tutor and "不为了确认" in tutor
-    assert "阻塞错误与核心验收失败必须修复" in workspace and "非阻塞警告或润色修复最多两轮" in workspace
+    assert "阻塞错误与核心验收失败必须修复" in workspace
+    assert "修复阻断问题后再交付" in workspace
+    assert "不因可选配色、审美建议无限重渲染打磨" in workspace
     skills = load_prompt("middleware/skills").body
     assert "不重复确认" in skills and "区分阻断与非阻断" in skills
     # Todo 不再要求每个细粒度步骤单独更新。

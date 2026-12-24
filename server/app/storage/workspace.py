@@ -1,4 +1,4 @@
-"""业务与 Agent 共用的路径解析、原子写入及产物文件访问。"""
+"""业务与 Agent 共用的路径解析、原子写入、产物文件扫描与安全下载。"""
 
 from __future__ import annotations
 
@@ -16,6 +16,9 @@ from typing import BinaryIO
 from uuid import uuid4
 
 MAX_OUTPUT_BYTES = 128 * 1024 * 1024
+# output 递归扫描只服务于交付目录：限制深度与文件数，避免异常目录树拖慢列表和终态校验。
+_MAX_OUTPUT_DEPTH = 16
+_MAX_OUTPUT_FILES = 1000
 mimetypes.add_type("application/json", ".excalidraw")
 _PATH_LOCKS: weakref.WeakValueDictionary[Path, asyncio.Lock] = weakref.WeakValueDictionary()
 
@@ -36,7 +39,7 @@ class UnsafePathError(ValueError):
 
 @dataclass(frozen=True)
 class OutputFileEntry:
-    """可下载产物的文件信息。"""
+    """可下载产物的相对路径与基础文件信息。"""
 
     name: str
     size: int
@@ -133,38 +136,61 @@ def _is_valid_output(info: os.stat_result) -> bool:
     return info.st_nlink == 1 and 0 < info.st_size <= MAX_OUTPUT_BYTES
 
 
+def scan_output_files(output_dir: Path) -> list[OutputFileEntry]:
+    """递归扫描受管 output 下的可交付普通文件，跳过隐藏项、链接与无效文件。
+
+    目录遍历只发生在 output 内并受深度、文件数约束，不触碰用户附件或 .temp 中间文件。
+    """
+    if not output_dir.is_dir():
+        return []
+    entries: list[OutputFileEntry] = []
+    stack: list[tuple[Path, int]] = [(output_dir, 0)]
+    while stack and len(entries) < _MAX_OUTPUT_FILES:
+        directory, depth = stack.pop()
+        try:
+            with os.scandir(directory) as iterator:
+                children = sorted(iterator, key=lambda item: item.name)
+        except OSError:
+            continue
+        subdirectories: list[Path] = []
+        for child in children:
+            if child.name.startswith("."):
+                continue
+            try:
+                # 不跟随符号链接，避免嵌套链接目录把扫描带到工作区之外。
+                info = child.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                if depth < _MAX_OUTPUT_DEPTH:
+                    subdirectories.append(Path(child.path))
+                continue
+            if not stat.S_ISREG(info.st_mode) or not _is_valid_output(info):
+                continue
+            entries.append(OutputFileEntry(
+                name=Path(child.path).relative_to(output_dir).as_posix(),
+                size=info.st_size,
+                modified_at=datetime.fromtimestamp(info.st_mtime, tz=timezone.utc),
+            ))
+            if len(entries) >= _MAX_OUTPUT_FILES:
+                break
+        # 反转压栈顺序，保持按文件名深度优先的可预测遍历顺序。
+        stack.extend((path, depth + 1) for path in reversed(subdirectories))
+    return entries
+
+
 def list_output_files(
     workspace_root: Path,
     user_id: str,
     conversation_id: str,
 ) -> list[OutputFileEntry]:
-    """列出 output 顶层可下载的普通文件。"""
+    """列出 output 内（含语义子目录）可下载的普通文件，按修改时间倒序返回。"""
     try:
         output = safe_join(workspace_root, user_id, conversation_id, "output")
     except UnsafePathError:
         return []
 
-    if not output.is_dir():
-        return []
-
-    entries: list[OutputFileEntry] = []
-    for path in output.iterdir():
-        if path.name.startswith("."):
-            continue
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            continue
-        if not stat.S_ISREG(info.st_mode) or not _is_valid_output(info):
-            continue
-        entries.append(
-            OutputFileEntry(
-                name=path.name,
-                size=info.st_size,
-                modified_at=datetime.fromtimestamp(info.st_mtime, tz=timezone.utc),
-            )
-        )
-
+    entries = scan_output_files(output)
     return sorted(entries, key=lambda entry: entry.modified_at, reverse=True)
 
 
@@ -174,23 +200,32 @@ def resolve_output_file(
     conversation_id: str,
     file_path: str,
 ) -> Path:
-    """解析 HTTP 下载路径，只允许 output 顶层的合法普通文件。"""
+    """解析 output 下载路径，仅允许非隐藏相对路径与受验证的普通文件。"""
     output = safe_join(workspace_root, user_id, conversation_id, "output")
-    file_path = file_path.strip()
-    parts = Path(file_path).parts
+    normalized = file_path.strip()
+    relative = Path(normalized)
+    parts = relative.parts
     if (
-        len(parts) != 1
-        or parts[0].startswith(".")
-        or parts[0] in {"", ".", ".."}
-        or "/" in file_path
-        or "\\" in file_path
+        not normalized
+        or "\\" in normalized
+        or "\x00" in normalized
+        or relative.is_absolute()
+        or not parts
+        or len(parts) > _MAX_OUTPUT_DEPTH
+        or any(
+            part in {"", ".", ".."} or part.startswith(".")
+            for part in parts
+        )
     ):
-        raise UnsafePathError("仅允许访问 output 顶层的非隐藏文件")
+        raise UnsafePathError("仅允许访问 output 内的非隐藏相对文件路径")
 
-    path = safe_join(output, file_path)
-    info = path.stat()
+    path = safe_join(output, *parts)
+    try:
+        info = path.lstat()
+    except FileNotFoundError as exc:
+        raise FileNotFoundError("产物不存在") from exc
     if not stat.S_ISREG(info.st_mode):
-        raise FileNotFoundError("产物不存在")
+        raise UnsafePathError("仅允许访问 output 内的普通文件")
     if not _is_valid_output(info):
         raise UnsafePathError("产物不可下载")
     return path

@@ -1,4 +1,4 @@
-"""装配具备完整工作区执行权限与检索业务工具的 Explorer 子智能体。"""
+"""装配只读研究型 Explorer 子智能体，仅暴露检索、读取与联网研究工具。"""
 
 from __future__ import annotations
 
@@ -9,11 +9,7 @@ from deepagents.middleware.skills import SkillsMiddleware
 from deepagents.middleware.unsupported_content import UnsupportedContentMiddleware
 from langchain.agents.middleware import (
     AgentMiddleware,
-    ClearToolUsesEdit,
-    ContextEditingMiddleware,
-    ModelCallLimitMiddleware,
     ModelRefusalMiddleware,
-    SummarizationMiddleware,
     ToolErrorMiddleware,
 )
 from langchain_core.language_models import BaseChatModel
@@ -27,7 +23,6 @@ from app.agent.sandbox import build_backend
 from app.agent.execution.contracts import AgentRunContext
 from app.agent.execution.errors import format_tool_error
 from app.agent.mcp.runtime import mcp_policy_for
-from app.agent.model.client import model_gate_context_counter
 from app.agent.tools.attachments import list_attachments, read_document
 from app.agent.tools.knowledge_search import search_knowledge
 from app.agent.tools.vision import review
@@ -39,7 +34,7 @@ def build_explorer_agent(
     model: BaseChatModel,
     run_ctx: AgentRunContext,
 ) -> SubAgent:
-    """使用本轮共享上下文显式装配研究型子智能体。"""
+    """使用本轮共享上下文显式装配只读研究型子智能体。"""
     cfg = run_ctx.cfg
     execution = cfg.agent.execution
     prompt = load_prompt("roles/explorer")
@@ -63,10 +58,6 @@ def build_explorer_agent(
             sources=["/skills/"],
             system_prompt=load_prompt("middleware/skills").body,
         ),
-        ModelCallLimitMiddleware(
-            run_limit=execution.subagent_max_model_calls,
-            exit_behavior="error",
-        ),
         ObservabilityMiddleware("explorer", principal=run_ctx.principal),
         ToolScopeMiddleware("explorer", run_ctx),
         ToolErrorMiddleware(on_error=format_tool_error),
@@ -78,30 +69,11 @@ def build_explorer_agent(
     middleware.extend([
         FilesystemMiddleware(
             backend=backend,
-            tools=["ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep", "execute"],
-            max_execute_timeout=execution.shell_timeout,
-            tool_token_limit_before_evict=4096,
+            # 研究角色只读工作区资料：不提供写入、删除或 Shell 执行工具，避免形成下载/脚本循环。
+            tools=["ls", "read_file", "glob", "grep"],
+            tool_token_limit_before_evict=16384,
             # 内联图片由框架自动卸载为内容寻址 Blob，调用模型前再恢复校验。
             offload_binary_content=True,
-        ),
-        ContextEditingMiddleware(
-            edits=[
-                ClearToolUsesEdit(
-                    # 网关上下文占比按百万刻度映射，先清理旧工具结果再触发摘要。
-                    trigger=720_000,
-                    keep=cfg.agent.context.tool_results_keep,
-                    clear_tool_inputs=True,
-                    placeholder="[早先工具结果已清理]",
-                ),
-            ],
-            token_counter=model_gate_context_counter,
-        ),
-        SummarizationMiddleware(
-            model=model,
-            trigger=("tokens", 850_000),
-            keep=("messages", 8),
-            token_counter=model_gate_context_counter,
-            trim_tokens_to_summarize=None,
         ),
         PatchToolCallsMiddleware(),
         UnsupportedContentMiddleware(),

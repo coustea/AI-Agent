@@ -10,6 +10,7 @@ from typing import Any
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, ToolMessage
 from langgraph.errors import GraphBubbleUp
 from langgraph.graph.state import CompiledStateGraph
+from loguru import logger
 
 from app.agent.execution.contracts import (
     STATUS_CANCELLED,
@@ -21,7 +22,6 @@ from app.agent.execution.contracts import (
     PersistMessage,
     RunResult,
 )
-from app.agent.execution.errors import format_run_error
 from app.agent.model.client import extract_reasoning_text
 from app.core.config import AppSettings
 
@@ -138,10 +138,13 @@ class _StreamAccumulator:
         namespace: tuple[Any, ...],
         payload: Any,
     ) -> list[AgentOutput]:
-        """只转发已由观测层脱敏和裁剪过的进度事件，不在 SSE 边界重解释工具结果。"""
-        if not isinstance(payload, dict) or payload.get("type") != "progress":
+        """转发观测层的进度事件与主 Agent 上下文水位事件。"""
+        if not isinstance(payload, dict):
             return []
-        return [LiveEvent("progress", dict(payload))]
+        event_type = payload.get("type")
+        if event_type not in {"progress", "context"}:
+            return []
+        return [LiveEvent(str(event_type), dict(payload))]
 
 
 async def stream_graph(
@@ -180,14 +183,11 @@ async def stream_graph(
                     yield output
 
         if acc.final_message is None or not str(acc.final_message.text).strip():
-            err_msg = format_run_error(ValueError("Agent 未返回有效的最终回答"))
-            yield RunResult(STATUS_FAILED, err_msg)
+            logger.bind(phase="model").warning("Agent 运行结束但未返回有效正文")
+            yield RunResult(STATUS_FAILED, "本轮未能生成有效回答，请重新生成", "empty_response")
             return
         yield RunResult(STATUS_COMPLETED)
     except GraphBubbleUp:
         raise
     except asyncio.CancelledError:
-        yield RunResult(STATUS_CANCELLED, "任务已停止")
-    except Exception as exc:
-        err_msg = format_run_error(exc)
-        yield RunResult(STATUS_FAILED, err_msg)
+        yield RunResult(STATUS_CANCELLED, "任务已停止", "cancelled")

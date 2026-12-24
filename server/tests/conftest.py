@@ -149,7 +149,7 @@ def make_test_client(
         personal_kb_dir=workspace_root.parent / "knowledge",
         chroma_dir=workspace_root.parent / "chroma",
     )
-    async def resolve_runtime(_user_id: str, _conversation_id: str) -> Any:
+    async def resolve_runtime(_user_id: str) -> Any:
         return get_default_model_runtime()
 
     with (

@@ -7,13 +7,14 @@ import email.utils
 import json
 import math
 import random
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timezone
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
+import httpx
 import httpx2
 import openai
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun
@@ -25,9 +26,11 @@ from langchain_core.exceptions import (
     ModelTimeoutError,
 )
 from langchain_core.language_models import BaseChatModel, LanguageModelInput
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_openai import ChatOpenAI
+from langchain_openai.chat_models.base import _convert_message_to_dict
 from pydantic import Field, field_validator
 
 from app.agent.model.runtime import (
@@ -35,7 +38,6 @@ from app.agent.model.runtime import (
     ACTIVE_RUN_ID,
     ModelGateError,
     ModelRuntime,
-    model_usage_suppressed,
 )
 from app.core.config import settings
 from app.core.logger import CURRENT_CALL_ID, error_reason, logger
@@ -48,10 +50,9 @@ async def close_model_client(model: BaseChatModel) -> None:
 
 
 _CONTEXT_HEADER = "X-ModelGate-Context"
-# 网关上下文占比以百万分之一为整数单位，框架阈值只接受整数 Token 计数。
-_CONTEXT_RATIO_SCALE = 1_000_000
+_BREAKDOWN_KEYS = ("system", "tools", "summary", "user", "assistant", "tool_results")
 # 物理调用返回前的上下文事实按 X-Call-ID 暂存；请求结束后必须移除。
-_PENDING_CONTEXT: dict[str, dict[str, int]] = {}
+_PENDING_CONTEXT: dict[str, dict[str, Any]] = {}
 # 供应商在 OpenAI 兼容响应中把思考放在扩展字段或内容块里，这里统一提取供流式事件使用。
 _REASONING_FIELDS = ("reasoning_content",)
 _REASONING_BLOCK_TYPES = frozenset({"thinking", "reasoning", "reasoning_content"})
@@ -75,13 +76,26 @@ def extract_reasoning_text(message: BaseMessage) -> str:
     return ""
 
 
-def _parse_gate_context(raw: str) -> dict[str, int] | None:
+def _parse_breakdown(raw: Any) -> dict[str, int] | None:
+    """校验并提取可选的 6 项上下文 Token 分桶字典。"""
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, int] = {}
+    for key in _BREAKDOWN_KEYS:
+        value = raw.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        out[key] = value
+    return out
+
+
+def _parse_gate_context(raw: str) -> dict[str, Any] | None:
     """解析网关响应头中的上下文事实；格式错误时忽略而不是破坏模型调用。"""
     try:
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             raise ValueError("context must be an object")
-        values = {
+        values: dict[str, Any] = {
             key: payload[key]
             for key in ("input_tokens", "input_budget", "context_window")
         }
@@ -93,26 +107,102 @@ def _parse_gate_context(raw: str) -> dict[str, int] | None:
         return None
     if values["input_tokens"] < 0 or values["input_budget"] <= 0 or values["context_window"] <= 0:
         return None
+    if (breakdown := _parse_breakdown(payload.get("breakdown"))) is not None:
+        values["breakdown"] = breakdown
     return values
 
 
-def model_gate_context_counter(messages: list[BaseMessage]) -> int:
-    """用最近一次网关响应返回的上下文占比反推预算占用，供框架清理与摘要判断。
+def _clean_message_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    """将 LangChain 转换后的消息字典对齐到 ModelGate 估算契约。"""
+    cleaned = {k: v for k, v in raw.items() if v is not None}
+    if cleaned.get("role") == "developer":
+        cleaned["role"] = "system"
+    return cleaned
 
-    网关拥有真实 Token 预算；本地不重复估算。最近一次响应没有上下文事实时返回 0，
-    让框架跳过本轮清理。
-    """
-    for message in reversed(messages):
-        if not isinstance(message, AIMessage):
-            continue
-        context = message.response_metadata.get("model_gate_context")
-        if not isinstance(context, dict):
-            continue
-        tokens = context.get("input_tokens")
-        budget = context.get("input_budget")
-        if isinstance(tokens, int) and isinstance(budget, int) and budget > 0:
-            return round(tokens * _CONTEXT_RATIO_SCALE / budget)
-    return 0
+
+def serialize_context_payload(
+    messages: Sequence[BaseMessage],
+    *,
+    system_prompt: str | SystemMessage | None = None,
+    tools: Sequence[Any] | None = None,
+    tool_choice: Any = None,
+    model: str | None = None,
+) -> dict[str, Any]:
+    """把 LangChain 消息与工具定义序列化为 ModelGate `/v1/context/estimate` 请求体。"""
+    serialized: list[dict[str, Any]] = []
+    if isinstance(system_prompt, SystemMessage):
+        serialized.append(_clean_message_dict(_convert_message_to_dict(system_prompt)))
+    elif isinstance(system_prompt, str) and system_prompt:
+        serialized.append({"role": "system", "content": system_prompt})
+    for message in messages:
+        entry = _clean_message_dict(_convert_message_to_dict(message))
+        if message.additional_kwargs.get("lc_source") == "summarization":
+            entry["category"] = "summary"
+        serialized.append(entry)
+    payload: dict[str, Any] = {"messages": serialized}
+    if model:
+        payload["model"] = model
+    if tools:
+        converted_tools: list[dict[str, Any]] = []
+        for tool in tools:
+            if isinstance(tool, dict):
+                converted_tools.append(tool)
+            else:
+                converted_tools.append(convert_to_openai_tool(tool))
+        payload["tools"] = converted_tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
+    return payload
+
+
+async def estimate_context(
+    runtime: ModelRuntime,
+    payload: dict[str, Any],
+    *,
+    timeout: float = 3.0,
+) -> dict[str, Any] | None:
+    """调用 ModelGate 无状态估算接口取得实时上下文水位；网络或协议异常时返回 None。"""
+    url = f"{settings.model_gate.base_url.rstrip('/')}/context/estimate"
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(
+                url,
+                headers={"Authorization": f"Bearer {runtime.api_key}", "Accept": "application/json"},
+                json=payload,
+            )
+    except httpx.HTTPError as exc:
+        logger.bind(phase="model").warning("ModelGate 上下文估算请求失败，已降级忽略：{}", error_reason(exc))
+        return None
+    if response.status_code != 200:
+        logger.bind(phase="model").warning(
+            "ModelGate 上下文估算返回非 200 status={}", response.status_code,
+        )
+        return None
+    try:
+        body = response.json()
+    except ValueError:
+        logger.bind(phase="model").warning("ModelGate 上下文估算响应非合法 JSON，已忽略")
+        return None
+    data = body.get("data") if isinstance(body, dict) and body.get("code") == 0 else None
+    if not isinstance(data, dict):
+        return None
+    tokens = data.get("input_tokens")
+    budget = data.get("input_budget")
+    window = data.get("context_window")
+    if any(isinstance(v, bool) or not isinstance(v, int) for v in (tokens, budget, window)):
+        return None
+    if tokens < 0 or budget <= 0 or window <= 0:
+        return None
+    result: dict[str, Any] = {
+        "model": str(data.get("model") or runtime.model),
+        "input_tokens": tokens,
+        "input_budget": budget,
+        "context_window": window,
+        "exceeds": bool(data.get("exceeds", tokens > budget)),
+    }
+    if (breakdown := _parse_breakdown(data.get("breakdown"))) is not None:
+        result["breakdown"] = breakdown
+    return result
 
 
 def _gateway_model_missing(exc: BaseException) -> bool:
@@ -196,7 +286,7 @@ async def _verify_model_gate_response_headers(response: httpx2.Response) -> None
             raise ModelProtocolError(f"ModelGate 响应缺少 {header}")
         raise ModelProtocolError(f"ModelGate 响应头 {header} 与请求不一致")
     call_id = response.request.headers.get("X-Call-ID")
-    if response.is_success and call_id:
+    if call_id:
         raw = response.headers.get(_CONTEXT_HEADER)
         if raw:
             parsed = _parse_gate_context(raw)
@@ -333,7 +423,7 @@ def validate_model_response(message: AIMessage) -> None:
 
 
 def attach_call_id(exc: BaseException, call_id: str | None) -> None:
-    """把本次物理模型请求的 call_id 附加到异常，供上层 Usage 事件精确关联。"""
+    """把本次物理模型请求的 call_id 附加到异常，供错误日志关联具体请求。"""
     if not call_id:
         return
     try:
@@ -360,7 +450,8 @@ class ReasoningChatOpenAI(ChatOpenAI):
     owned_http_client: httpx2.AsyncClient | None = Field(default=None, exclude=True)
     # 公开统一请求只包含能力开关和显式思考模式，不再透传任意厂商参数。
     supports_tools: bool = Field(default=True, exclude=True)
-    reasoning_mode: str = Field(default="off", exclude=True)
+    reasoning_mode: Literal["off", "low", "high", "max"] = Field(exclude=True)
+    record_usage: bool = Field(default=True, exclude=True)
     retry_limit: int = Field(default=0, ge=0, exclude=True)
     max_retries: int | None = Field(default=0, exclude=True)
 
@@ -569,12 +660,12 @@ class ReasoningChatOpenAI(ChatOpenAI):
                 f"模型流状态：chunks_received={attempt.chunks} "
                 f"finish_received={attempt.finished}"
             )
-            # 结束帧和工具参数已完整，缺失可选的用量帧不应触发模型重放。
+            # 结束帧和工具参数已完整，收尾连接中断不应触发模型重放；用量由 ModelGate 按其实际收到的流记录。
             if attempt.finished and isinstance(
                 exc, (ModelConnectionError, ModelTimeoutError, TimeoutError)
             ):
                 logger.bind(phase="model").warning(
-                    "模型响应已完整，收尾连接中断；保留响应，用量按实际收到的统计记录：{}",
+                    "模型响应已完整，收尾连接中断；保留已接收响应：{}",
                     error_reason(exc),
                 )
                 return
@@ -617,7 +708,7 @@ class ReasoningChatOpenAI(ChatOpenAI):
         response: dict[str, Any] | openai.BaseModel,
         generation_info: dict[str, Any] | None = None,
     ) -> ChatResult:
-        """在非流式响应解析中保留 `message.reasoning_content` / `message.reasoning`。"""
+        """在非流式响应解析中保留上游思考字段与模型来源标识。"""
         result = super()._create_chat_result(response, generation_info)
         # 非流式响应需要先还原成 dict 才能读到供应商私有字段；generations 与 choices 一一对应。
         raw = response if isinstance(response, dict) else response.model_dump(warnings=False)
@@ -666,14 +757,11 @@ class ReasoningChatOpenAI(ChatOpenAI):
                 if payload.get(key) is not None:
                     request[key] = payload[key]
         # 统一字段通过 SDK 的 extra_body 进入 JSON 请求体，不依赖 Chat Completions 类型声明。
-        extra_body: dict[str, Any] = {}
-        if self.reasoning_mode:
-            extra_body["reasoning"] = self.reasoning_mode
-        if extra_body:
-            request["extra_body"] = extra_body
+        # reasoning_mode 必填且已由调用方校验，每轮始终发送前端选择的思考模式，不做本地默认省略。
+        request["extra_body"] = {"reasoning": self.reasoning_mode}
 
         headers: dict[str, str] = {}
-        if model_usage_suppressed():
+        if not self.record_usage:
             headers["X-Usage-Mode"] = "off"
         else:
             if run_id := ACTIVE_RUN_ID.get():
@@ -686,10 +774,11 @@ def build_model(
     runtime: ModelRuntime,
     *,
     streaming: bool,
-    reasoning: str = "off",
+    reasoning: Literal["off", "low", "high", "max"],
     model: str | None = None,
+    record_usage: bool = True,
 ) -> ReasoningChatOpenAI:
-    """构造持有独立连接池的模型客户端；调用方显式传入流式模式和统一思考模式。"""
+    """构造持有独立连接池的模型客户端；思考模式由调用方显式传入，仅主 Agent 传 record_usage=True 记账。"""
     base_url = settings.model_gate.base_url
     http_timeout = _build_http_timeout(settings.model_gate.timeout_seconds)
     http_async_client = _build_async_http_client(base_url, http_timeout)
@@ -719,5 +808,6 @@ def build_model(
         },
         supports_tools=capabilities.supports_tools,
         reasoning_mode=reasoning,
+        record_usage=record_usage,
         retry_limit=settings.model_gate.max_retries,
     )

@@ -68,12 +68,37 @@ def test_static_prompt_loading_and_tutor_environment() -> None:
     workspace = load_prompt("workspace").body
     assert "`write_file` 写入完整内容" in workspace and "1000" not in workspace
     assert "当前会话工作目录内完整的任务执行权限" in workspace and "不可覆盖的安全规则" in workspace
+    assert "不要为文档技能新建虚拟环境" in workspace and "/skills/<skill>/" in workspace
+    assert "使用对应官方 Skill 的检查方法与现有工具验证交付物" in workspace
+    assert "不因可选配色、审美建议无限重渲染打磨" in workspace
+    assert "academic-document-style" in load_prompt("middleware/skills").body
     assert "不得通过脚本、程序、符号链接、路径穿越、子进程、MCP、Skills、外部服务或其他 Agent 间接突破权限边界" in workspace
     shell = load_prompt("local_shell").body
-    assert "command -v python3" in shell and "按任务需要自主探测" in shell and "错误区分" in shell
+    assert "不要在任务开始前" in shell and "错误区分" in shell
+    assert "PATH` 首位是后端项目 Python 环境的 `bin`" in shell
+    assert "不要先创建 `.venv` 或重复 `pip install`" in shell
     assert "Permission denied" in shell and "Command not found" in shell
-    assert "1000" not in load_prompt("middleware/skills").body
+    skills_body = load_prompt("middleware/skills").body
+    assert "1000" not in skills_body
+    assert "主技能单选" in skills_body and "禁止同时加载路由重叠的技能" in skills_body
+    assert "不要预先用" in skills_body
+    assert "只读研究角色" in load_prompt("roles/explorer").body
     assert "续" in tutor and "已有产物" in tutor
+    assert "无需用户说明路径" in tutor and "/output/" in tutor
+    assert "无需用户或主智能体额外声明路径" in worker.body and "/output/" in worker.body
+    assert "无需用户声明路径" in workspace and "/output/<语义目录>/" in workspace
+    diagram_dir = config_mod.settings.skills_dir / "modern-diagram"
+    diagram_skill = (diagram_dir / "SKILL.md").read_text(encoding="utf-8")
+    assert "svg_diagrams.md" in diagram_skill and "html_diagrams.md" not in diagram_skill
+    assert "interactive_simulators.md" in diagram_skill
+    assert "不用于 PDF/DOCX/PPTX/XLSX 内嵌图表" in diagram_skill
+    ppt_master_skill = (
+        config_mod.settings.skills_dir / "ppt-master" / "SKILL.md"
+    ).read_text(encoding="utf-8")
+    assert "普通新建或编辑 `.pptx` 直接使用 `/skills/pptx/SKILL.md`" in ppt_master_skill
+    assert (diagram_dir / "references" / "svg_diagrams.md").is_file()
+    assert (diagram_dir / "references" / "interactive_simulators.md").is_file()
+    assert not (diagram_dir / "references" / "html_diagrams.md").exists()
     media = (config_mod.settings.skills_dir / "media-use" / "SKILL.md").read_text()
     for library in ("HyperFrames", "HTML/CSS/SVG", "GSAP", "Kokoro", "FFmpeg"):
         assert library in media

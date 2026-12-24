@@ -5,7 +5,10 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+# 前端与网关共享的唯一规范思考模式；旧伪档位和任意字符串不再接受。
+ReasoningMode = Literal["off", "low", "high", "max"]
 
 
 class RenameConversationReq(BaseModel):
@@ -29,9 +32,11 @@ class AttachmentContent(BaseModel):
 
 
 class RunOptions(BaseModel):
-    """每轮运行显式上传统一的思考模式，不再透传任意厂商参数。"""
+    """每轮运行必须显式上传规范思考模式；拒绝旧选项与任意扩展字段。"""
 
-    reasoning: str = "off"
+    model_config = ConfigDict(extra="forbid")
+
+    reasoning: ReasoningMode
 
 
 class SendRunReq(RunOptions):
@@ -73,6 +78,7 @@ class RunResp(BaseModel):
     status: str
     action: str
     error: str = ""
+    error_code: str = ""
     created_at: datetime
     finished_at: datetime | None = None
 
@@ -121,12 +127,15 @@ class MessageResp(BaseModel):
     id: int
     role: Literal["user", "assistant", "tool"]
     content: str
+    thinking: str = ""
     attachments: list[AttachmentRefResp] = Field(default_factory=list)
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     tool_call_id: str = ""
     tool_name: str = ""
     status: str
     run_id: str = ""
+    run_error: str = ""
+    run_error_code: str = ""
     created_at: datetime
 
 
@@ -137,3 +146,16 @@ class OutputFileResp(BaseModel):
     size: int
     modified_at: datetime
     download_url: str
+
+
+class ConversationContextResp(BaseModel):
+    """当前会话在当前所选模型下的主 Agent 上下文占用快照（由 ModelGate 实时估算）。"""
+
+    model: str
+    input_tokens: int
+    input_budget: int
+    context_window: int
+    exceeds: bool = False
+    breakdown: dict[str, int] | None = None
+    clear_tools_ratio: float
+    summarize_ratio: float

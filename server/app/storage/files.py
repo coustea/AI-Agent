@@ -47,7 +47,6 @@ class AttachmentMeta:
     kind: str
     mime: str
     stored: str
-    sha256: str
     extracted_path: str | None = None
     text_length: int = 0
     extract_error: str | None = None

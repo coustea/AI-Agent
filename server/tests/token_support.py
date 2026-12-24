@@ -32,13 +32,20 @@ def make_capabilities(
     supports_tools: bool = True,
     context_window: int = 204800,
     max_output_tokens: int = 32768,
+    input_budget: int | None = None,
 ) -> ModelCapabilities:
     """构造默认或指定能力，供模型 profile 与能力分支测试使用。"""
+    resolved_budget = (
+        input_budget
+        if input_budget is not None
+        else max(1, int(context_window * 0.95) - max_output_tokens)
+    )
     return ModelCapabilities(
         inputs=frozenset(inputs),
         supports_tools=supports_tools,
         context_window=context_window,
         max_output_tokens=max_output_tokens,
+        input_budget=resolved_budget,
     )
 
 

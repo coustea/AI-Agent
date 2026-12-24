@@ -89,7 +89,13 @@ def load_prompt(name: str) -> Prompt:
 def build_workspace_prompt(
     cfg: AppSettings, *, role: Literal["tutor", "worker", "explorer"],
 ) -> str:
-    """所有角色统一加载公共权限规则、Shell 使用说明与精简路径块。"""
+    """按角色装配工作区规则、可执行角色的 Shell 说明与虚拟挂载路径块。"""
+    blocks = [load_prompt("workspace").body]
+    shell_skills: Path | None = None
+    if role != "explorer":
+        # Explorer 没有 Shell/execute 工具，跳过 Shell 说明与真实技能路径，避免提示词与能力不一致。
+        blocks.append(load_prompt("local_shell").body)
+        shell_skills = cfg.skills_dir.resolve()
     # 虚拟文件路径为所有角色共用；记忆文件入口仅 Tutor 拥有（其余角色传 None 被省略）。
     paths = build_xml_block(
         "execution_paths",
@@ -99,6 +105,7 @@ def build_workspace_prompt(
         files_output="/output/",
         files_skills="/skills/",
         files_memory="/memory/AGENTS.md" if role == "tutor" else None,
-        shell_skills=cfg.skills_dir.resolve(),
+        shell_skills=shell_skills,
     )
-    return join_blocks(load_prompt("workspace").body, load_prompt("local_shell").body, paths)
+    blocks.append(paths)
+    return join_blocks(*blocks)

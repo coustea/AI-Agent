@@ -18,12 +18,15 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlmodel import Field, SQLModel
 
 from app.core.database import UtcDateTime, utcnow
 
 # SQLite 主键自增要求 INTEGER 类型，MySQL 侧保持 BIGINT。
 _PK_BIGINT = BigInteger().with_variant(Integer, "sqlite")
+# MySQL TEXT 仅 64 KB，助手正文、工具结果与思考过程都可能超过该上限；MySQL 用 LONGTEXT 保存完整文本。
+_LONG_TEXT = Text().with_variant(LONGTEXT(), "mysql")
 
 
 class User(SQLModel, table=True):
@@ -104,7 +107,7 @@ class Conversation(SQLModel, table=True):
 
 
 class Message(SQLModel, table=True):
-    """对话事实记录：只保存用户输入、无思考助手输出与完整工具结果。"""
+    """对话事实记录：保存用户输入、助手正文、仅用于展示的思考过程与完整工具调用/结果。"""
 
     __tablename__ = "messages"
     __table_args__ = (
@@ -125,7 +128,9 @@ class Message(SQLModel, table=True):
     )
     run_id: str = Field(default="", sa_column=Column(String(36), nullable=False, default=""))
     role: str = Field(sa_column=Column(String(16), nullable=False))
-    content: str = Field(default="", sa_column=Column(Text, nullable=False))
+    content: str = Field(default="", sa_column=Column(_LONG_TEXT, nullable=False))
+    # 仅用于前端回看展示的助手思考过程，严禁回传至 LLM 历史上下文；长推理可能超过 64 KB。
+    thinking: str = Field(default="", sa_column=Column(_LONG_TEXT, nullable=False, default=""))
     # 用户输入中的附件位置与身份；助手与工具消息不填写。
     attachments: list[dict[str, Any]] = Field(
         default_factory=list, sa_column=Column(JSON, nullable=False),
@@ -173,6 +178,7 @@ class AgentRun(SQLModel, table=True):
         default="send", sa_column=Column(String(16), nullable=False, default="send"),
     )
     error: str = Field(default="", sa_column=Column(Text, nullable=False))
+    error_code: str = Field(default="", sa_column=Column(String(32), nullable=False, default=""))
     created_at: datetime = Field(default_factory=utcnow, sa_column=Column(UtcDateTime(), nullable=False))
     finished_at: datetime | None = Field(default=None, sa_column=Column(UtcDateTime()))
 

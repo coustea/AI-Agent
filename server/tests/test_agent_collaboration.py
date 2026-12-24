@@ -106,7 +106,7 @@ def prepare_workspace(tmp_path: Path) -> tuple[ChatPrincipal, Path]:
     return ChatPrincipal("u", "c", tmp_path / "work", memory), skill.parent
 
 
-async def test_parallel_workers_discover_skills_and_preserve_main_context(tmp_path: Path) -> None:
+async def test_parallel_workers_discover_skills_and_preserve_main_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """两个 Worker 并行完成局部文件，主代理自行校验并发布，不委派整体验收。"""
     principal, skills = prepare_workspace(tmp_path)
     arrived: set[str] = set()
@@ -123,8 +123,8 @@ async def test_parallel_workers_discover_skills_and_preserve_main_context(tmp_pa
 
     model = CollaborationModel(root=tmp_path)
     cfg = replace(settings, skills_dir=skills)
-    with patch("app.agent.roles.tutor.build_model", return_value=model):
-        agent = TutorAgent(cfg=cfg, extra_tools=[rendezvous])
+    monkeypatch.setattr("app.agent.roles.tutor.build_model", lambda *_args, **_kwargs: model)
+    agent = TutorAgent(cfg=cfg, extra_tools=[rendezvous])
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
     result: RunResult | None = None
     persisted: list[Any] = []
@@ -164,11 +164,11 @@ async def test_parallel_workers_discover_skills_and_preserve_main_context(tmp_pa
     assert any(isinstance(item, ToolMessage) for item in persisted)
 
 
-async def test_cancel_parallel_workers_stops_graph_waiting(tmp_path: Path) -> None:
+async def test_cancel_parallel_workers_stops_graph_waiting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """取消主 Graph 停止流与子任务等待，本地短命令随后自然结束。"""
     principal, skills = prepare_workspace(tmp_path)
-    with patch("app.agent.roles.tutor.build_model", return_value=CollaborationModel(root=tmp_path, cancel_mode=True)):
-        agent = TutorAgent(cfg=replace(settings, skills_dir=skills))
+    monkeypatch.setattr("app.agent.roles.tutor.build_model", lambda *_args, **_kwargs: CollaborationModel(root=tmp_path, cancel_mode=True))
+    agent = TutorAgent(cfg=replace(settings, skills_dir=skills))
     backend = build_backend(principal, skills_dir=skills, shell_timeout=90, role='tutor')
     result: RunResult | None = None
     persisted: list[Any] = []
@@ -196,7 +196,7 @@ async def test_cancel_parallel_workers_stops_graph_waiting(tmp_path: Path) -> No
     assert result is not None and result.status == "cancelled"
 
 
-async def test_worker_failure_returns_evidence_without_false_delivery(tmp_path: Path) -> None:
+async def test_worker_failure_returns_evidence_without_false_delivery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """工具失败返回子任务上下文，主图能收到阻塞结果及配对的失败事件。"""
     principal, skills = prepare_workspace(tmp_path)
 
@@ -207,8 +207,8 @@ async def test_worker_failure_returns_evidence_without_false_delivery(tmp_path: 
             raise ToolException("测试依赖不可用")
         return "完成"
 
-    with patch("app.agent.roles.tutor.build_model", return_value=CollaborationModel(root=tmp_path)):
-        agent = TutorAgent(cfg=replace(settings, skills_dir=skills), extra_tools=[rendezvous])
+    monkeypatch.setattr("app.agent.roles.tutor.build_model", lambda *_args, **_kwargs: CollaborationModel(root=tmp_path))
+    agent = TutorAgent(cfg=replace(settings, skills_dir=skills), extra_tools=[rendezvous])
     backend = build_backend(principal, skills_dir=skills, shell_timeout=3, role='tutor')
     result: RunResult | None = None
     persisted: list[Any] = []
@@ -230,14 +230,16 @@ async def test_worker_failure_returns_evidence_without_false_delivery(tmp_path: 
 
 
 async def test_child_backends_enforce_readonly_and_memory_boundaries(tmp_path: Path) -> None:
-    """子角色只暴露允许的原生工具，未挂载 Tutor 的私有记忆。"""
+    """子角色只暴露允许的原生工具，Explorer 只读且未挂载 Tutor 私有记忆。"""
     from tests.test_file_writing import filesystem, call, run_tools
     principal, skills = prepare_workspace(tmp_path)
     explorer = build_backend(principal, skills_dir=skills, shell_timeout=2, role="explorer")
     worker = build_backend(principal, skills_dir=skills, shell_timeout=2, role="worker")
-    assert {tool.name for tool in filesystem(explorer, "explorer").tools} == {"ls", "read_file", "glob", "grep", "write_file", "edit_file", "delete", "execute"}
+    assert {tool.name for tool in filesystem(explorer, "explorer").tools} == {"ls", "read_file", "glob", "grep"}
     assert "/memory/" not in explorer.routes and "/memory/" not in worker.routes
     assert (await run_tools(worker, [call("write_file", {"file_path": "/test.txt", "content": "允许"})]))[0].status == "success"
+    blocked = await explorer.awrite("/blocked.txt", "拒绝")
+    assert blocked.error and not (principal.workspace_dir / "blocked.txt").exists()
     result = await run_tools(explorer, [call("read_file", {"file_path": "/memory/AGENTS.md"})], role="explorer")
     assert result[0].status == "error"
     assert (principal.memory_dir / "AGENTS.md").read_text() == "用户私有学习记忆"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import stat
+import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -63,14 +64,13 @@ async def test_workspace_venv_creation_when_python_available(tmp_path: Path) -> 
 
 
 @pytest.mark.usefixtures("disable_default_mcp_config")
-def test_three_roles_share_unified_permission_prompt_and_tools(tmp_path: Path) -> None:
-    """三角色加载同一公共权限提示词并装配相同文件/Shell 工具。"""
+def test_roles_share_security_prompt_and_scope_tools(tmp_path: Path) -> None:
+    """三角色共享安全规则提示词，工具与 Shell 说明按角色边界收敛。"""
     principal, skills = _principal(tmp_path)
     cfg = replace(settings, skills_dir=skills)
     run_ctx = AgentRunContext(
         principal=principal,
         cfg=cfg,
-        reasoning="off",
         runtime=get_default_model_runtime(),
     )
 
@@ -90,17 +90,28 @@ def test_three_roles_share_unified_permission_prompt_and_tools(tmp_path: Path) -
         filesystem = next(
             item for item in spec["middleware"] if isinstance(item, FilesystemMiddleware)
         )
-        assert {"write_file", "edit_file", "delete", "execute"} <= {tool.name for tool in filesystem.tools}, name
+        expected = (
+            {"ls", "read_file", "glob", "grep"}
+            if name == "explorer"
+            else {"ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep", "execute"}
+        )
+        assert {tool.name for tool in filesystem.tools} == expected, name
         prompt = spec["system_prompt"]
         assert prompt.count("当前会话工作目录内完整的任务执行权限") == 1
         assert "不可覆盖的安全规则" in prompt and "越权请求处理" in prompt
-        explorer_prompt = load_prompt("roles/explorer").body
-        assert "完整执行权限" in explorer_prompt and "严格只读" not in explorer_prompt
+        if name == "explorer":
+            assert "# 本地 Shell" not in prompt and "shell_skills=" not in prompt
+        else:
+            assert "# 本地 Shell" in prompt
+    explorer_prompt = load_prompt("roles/explorer").body
+    assert "只读研究角色" in explorer_prompt and "不能创建、修改、删除文件" in explorer_prompt
+    assert "完整执行权限" not in explorer_prompt and "严格只读" not in explorer_prompt
     for role in ("tutor", "worker", "explorer"):
         prompt = build_workspace_prompt(cfg, role=role)
         assert prompt.count("当前会话工作目录内完整的任务执行权限") == 1
         assert "不得通过脚本、程序、符号链接、路径穿越、子进程、MCP、Skills" in prompt
         assert "其他 Agent" in prompt
+        assert ("# 本地 Shell" in prompt) == (role != "explorer")
 
 
 def test_shell_guard_minimal_boundaries(tmp_path: Path) -> None:
@@ -247,10 +258,19 @@ async def test_mcp_session_cwd_and_minimal_env(tmp_path: Path, monkeypatch: pyte
     transport = client.transport
     assert transport.cwd == str(workspace)
     assert transport.args == [str(workspace)]
-    assert transport.env["PATH"] == os.environ["PATH"]
+    expected_path = minimal_shell_env()["PATH"]
+    assert expected_path.split(os.pathsep)[0] == str(Path(sys.prefix) / "bin")
+    assert transport.env["PATH"] == expected_path
     assert transport.env["DEMO_TOKEN"] == "t"
     assert "SECRET_SHOULD_NOT_LEAK" not in transport.env
-    assert set(minimal_shell_env(None, {"PATH": "/bin", "SECRET": "x", "LC_ALL": "C"})) == {"PATH", "LC_ALL"}
+    minimal = minimal_shell_env(None, {"PATH": "/bin", "SECRET": "x", "LC_ALL": "C"})
+    assert set(minimal) <= {
+        "PATH", "LC_ALL", "FONTCONFIG_FILE", "PYTHONDONTWRITEBYTECODE", "SERVER_PYTHON",
+    } and "SECRET" not in minimal
+    assert minimal["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert minimal["SERVER_PYTHON"] == sys.executable
+    if "FONTCONFIG_FILE" in minimal:
+        assert Path(minimal["FONTCONFIG_FILE"]).is_file()
 
 
 def test_unified_prompt_not_duplicated_across_roles() -> None:

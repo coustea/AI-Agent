@@ -34,6 +34,7 @@ async def _auth_headers(client: Any, email: str) -> dict[str, str]:
 @pytest.mark.usefixtures("test_engine", "rag_embeddings")
 async def test_personal_knowledge_api_crud_and_isolation(
     tmp_path: Path, temp_roots: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """验证个人知识库 REST CRUD、多篇自由入库与多用户严格数据隔离。"""
     cfg = replace(
@@ -41,8 +42,8 @@ async def test_personal_knowledge_api_crud_and_isolation(
         skills_dir=tmp_path / "skills",
     )
     cfg.skills_dir.mkdir()
-    with patch("app.agent.roles.tutor.build_model", return_value=None):
-        agent = TutorAgent(cfg=cfg)
+    monkeypatch.setattr("app.agent.roles.tutor.build_model", lambda *_args, **_kwargs: None)
+    agent = TutorAgent(cfg=cfg)
 
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
         headers_a = await _auth_headers(client, "alice@edu.test")
@@ -146,6 +147,7 @@ class _PersonalKBModel(BaseChatModel):
 @pytest.mark.usefixtures("test_engine", "rag_embeddings")
 async def test_tutor_searches_personal_kb_across_conversations(
     tmp_path: Path, temp_roots: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """上传至个人知识库的讲义可在全新空白会话中被 Tutor 检索并在 SSE 与历史中保留个人出处。"""
     cfg = replace(
@@ -155,8 +157,8 @@ async def test_tutor_searches_personal_kb_across_conversations(
         search=replace(settings.search, api_key=""),
     )
     cfg.skills_dir.mkdir()
-    with patch("app.agent.roles.tutor.build_model", return_value=_PersonalKBModel()):
-        agent = TutorAgent(cfg=cfg)
+    monkeypatch.setattr("app.agent.roles.tutor.build_model", lambda *_args, **_kwargs: _PersonalKBModel())
+    agent = TutorAgent(cfg=cfg)
 
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
         headers = await _auth_headers(client, "student@edu.test")
@@ -213,7 +215,6 @@ def test_explorer_agent_registers_search_knowledge_tool(tmp_path: Path) -> None:
     run_ctx = AgentRunContext(
         principal=ChatPrincipal("u", "c", tmp_path / "ws", tmp_path / "mem"),
         cfg=cfg,
-        reasoning="off",
     )
     spec = build_explorer_agent(_PersonalKBModel(), run_ctx)
     assert "search_knowledge" in {tool.name for tool in spec["tools"]}
@@ -247,7 +248,7 @@ async def test_explorer_agent_executes_search_knowledge_tool(tmp_path: Path) -> 
     principal = ChatPrincipal("explorer-user", "conv-1", tmp_path / "ws", tmp_path / "mem")
     principal.workspace_dir.mkdir(parents=True)
     principal.memory_dir.mkdir(parents=True)
-    run_ctx = AgentRunContext(principal=principal, cfg=cfg, reasoning="off")
+    run_ctx = AgentRunContext(principal=principal, cfg=cfg)
     spec = build_explorer_agent(_PersonalKBModel(), run_ctx)
     graph = create_agent(
         model=spec["model"],

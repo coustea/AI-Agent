@@ -27,6 +27,140 @@ from app.core.logger import redact_log
 
 _RAW_RESULT_LIMIT = 2000
 _SOURCES_JSON_LIMIT = 8192
+_ARGS_JSON_LIMIT = 12288
+_ARG_TEXT_LIMIT = 1500
+_ARG_CODE_LIMIT = 4000
+
+
+def _clip_text(value: str, limit: int) -> tuple[str, bool]:
+    """对字符串做日志脱敏并按字符上限裁剪，返回文本及是否发生截断。"""
+    cleaned = redact_log(value)
+    if len(cleaned) > limit:
+        return cleaned[:limit], True
+    return cleaned, False
+
+
+def _redact_and_clip(value: Any, *, max_str: int, depth: int = 0) -> Any:
+    """递归脱敏并限制嵌套参数值大小，防止大载荷或密钥进入 SSE 实时事件。"""
+    if isinstance(value, str):
+        clipped, _ = _clip_text(value, max_str)
+        return clipped
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if depth >= 4:
+        clipped, _ = _clip_text(str(value), max_str)
+        return clipped
+    if isinstance(value, dict):
+        return {
+            str(k): _redact_and_clip(v, max_str=max_str, depth=depth + 1)
+            for k, v in list(value.items())[:30]
+        }
+    if isinstance(value, (list, tuple)):
+        return [
+            _redact_and_clip(item, max_str=max_str, depth=depth + 1)
+            for item in list(value)[:30]
+        ]
+    clipped, _ = _clip_text(str(value), max_str)
+    return clipped
+
+
+def _bounded_args(name: str, raw_args: Any) -> dict[str, Any] | None:
+    """按工具类型提取脱敏且有界的输入参数，供前端在 running 阶段实时展示与还原 Diff/Todo。"""
+    if not isinstance(raw_args, dict) or not raw_args:
+        return None
+    out: dict[str, Any] = {}
+    if name == "write_todos":
+        raw_todos = raw_args.get("todos")
+        if isinstance(raw_todos, list):
+            todos: list[dict[str, Any]] = []
+            for item in raw_todos[:100]:
+                if not isinstance(item, dict):
+                    continue
+                content = item.get("content")
+                if not isinstance(content, str) or not content.strip():
+                    continue
+                cleaned_content, _ = _clip_text(content.strip(), 500)
+                entry: dict[str, Any] = {"content": cleaned_content}
+                status = item.get("status")
+                if isinstance(status, str) and status.strip():
+                    entry["status"] = status.strip()
+                todos.append(entry)
+            out["todos"] = todos
+            return out
+    elif name == "edit_file":
+        for key in ("file_path", "path"):
+            val = raw_args.get(key)
+            if isinstance(val, str):
+                out[key], _ = _clip_text(val, 500)
+        if "replace_all" in raw_args and isinstance(raw_args["replace_all"], bool):
+            out["replace_all"] = raw_args["replace_all"]
+        for key in ("old_string", "new_string"):
+            val = raw_args.get(key)
+            if isinstance(val, str):
+                clipped, truncated = _clip_text(val, _ARG_CODE_LIMIT)
+                out[key] = clipped
+                if truncated:
+                    out[f"{key}_truncated"] = True
+    elif name == "write_file":
+        for key in ("file_path", "path"):
+            val = raw_args.get(key)
+            if isinstance(val, str):
+                out[key], _ = _clip_text(val, 500)
+        content = raw_args.get("content")
+        if isinstance(content, str):
+            out["characters"] = len(content)
+            out["bytes"] = len(content.encode("utf-8"))
+            clipped, truncated = _clip_text(content, _ARG_CODE_LIMIT)
+            out["content"] = clipped
+            if truncated:
+                out["content_truncated"] = True
+        else:
+            for stat_key in ("characters", "bytes"):
+                val = raw_args.get(stat_key)
+                if isinstance(val, int) and not isinstance(val, bool):
+                    out[stat_key] = val
+    elif name == "execute":
+        command = raw_args.get("command")
+        if isinstance(command, str):
+            clipped, truncated = _clip_text(command, _ARG_CODE_LIMIT)
+            out["command"] = clipped
+            if truncated:
+                out["command_truncated"] = True
+        timeout = raw_args.get("timeout")
+        if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
+            out["timeout"] = timeout
+    elif name == "task":
+        subagent = raw_args.get("subagent_type")
+        if isinstance(subagent, str):
+            out["subagent_type"], _ = _clip_text(subagent, 120)
+        desc = raw_args.get("description")
+        if isinstance(desc, str):
+            clipped, truncated = _clip_text(desc, 2000)
+            out["description"] = clipped
+            if truncated:
+                out["description_truncated"] = True
+    else:
+        for key, value in raw_args.items():
+            out[str(key)] = _redact_and_clip(value, max_str=_ARG_TEXT_LIMIT)
+
+    # 强制整体 JSON 字节预算上限，超出时从最长的字符串字段开始收缩或跳过。
+    encoded_size = len(json.dumps(out, ensure_ascii=False, default=str).encode("utf-8"))
+    if encoded_size > _ARGS_JSON_LIMIT:
+        trimmed: dict[str, Any] = {}
+        used = 2
+        for key, value in out.items():
+            item_json = json.dumps({key: value}, ensure_ascii=False, default=str)
+            item_size = len(item_json.encode("utf-8"))
+            if used + item_size <= _ARGS_JSON_LIMIT:
+                trimmed[key] = value
+                used += item_size
+            elif isinstance(value, str):
+                remaining = max(64, (_ARGS_JSON_LIMIT - used) // 2)
+                trimmed[key] = value[:remaining]
+                trimmed[f"{key}_truncated"] = True
+                used = _ARGS_JSON_LIMIT
+        return trimmed or None
+    return out or None
 
 
 def _bounded_sources(artifact: Any) -> list[dict[str, Any]] | None:
@@ -89,13 +223,15 @@ class ObservabilityMiddleware(AgentMiddleware):
         self.principal = principal
 
     def _log(self, phase: str, name: str, call_id: str, state: str, elapsed_ms: int) -> None:
+        """输出调用状态与耗时；终态使用 INFO 便于排查慢调用，启动态保持 DEBUG 降噪。"""
+        level = "DEBUG" if state == "running" else "INFO"
         logger.bind(
             agent=self.role,
             phase=phase,
             call_id=call_id,
             user_id=self.principal.user_id if self.principal is not None else None,
             conversation_id=self.principal.conversation_id if self.principal is not None else None,
-        ).debug("{} {} state={} elapsed_ms={}", phase, name, state, elapsed_ms)
+        ).log(level, "{} {} state={} elapsed_ms={}", phase, name, state, elapsed_ms)
 
     def _emit(
         self,
@@ -105,6 +241,7 @@ class ObservabilityMiddleware(AgentMiddleware):
         call_id: str,
         state: str,
         elapsed_ms: int,
+        args: dict[str, Any] | None = None,
         result: str | None = None,
         sources: list[dict[str, Any]] | None = None,
         exit_code: int | None = None,
@@ -123,6 +260,8 @@ class ObservabilityMiddleware(AgentMiddleware):
             "state": state,
             "elapsed_ms": elapsed_ms,
         }
+        if args is not None:
+            event["args"] = args
         if result is not None:
             event["result"] = result
         if sources is not None:
@@ -145,10 +284,14 @@ class ObservabilityMiddleware(AgentMiddleware):
         name: str,
         call_id: str,
         call: Callable[[], Awaitable[Any]],
+        args: dict[str, Any] | None = None,
     ) -> tuple[Any, int]:
         """执行一次模型或工具调用，统一发送开始与异常事件并返回结果和耗时。"""
         started = time.monotonic()
-        self._emit(phase=phase, name=name, call_id=call_id, state="running", elapsed_ms=0)
+        self._emit(
+            phase=phase, name=name, call_id=call_id, state="running",
+            elapsed_ms=0, args=args,
+        )
         try:
             result = await call()
         except asyncio.CancelledError:
@@ -195,11 +338,13 @@ class ObservabilityMiddleware(AgentMiddleware):
         call = request.tool_call
         name = str(call.get("name") or "tool")
         call_id = str(call.get("id") or uuid4().hex)
+        bounded_args = _bounded_args(name, call.get("args"))
         result, elapsed_ms = await self._observe_call(
             phase="tool",
             name=name,
             call_id=call_id,
             call=lambda: handler(request),
+            args=bounded_args,
         )
         result_text, sources, exit_code = _tool_result(result)
         state = (
