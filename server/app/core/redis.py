@@ -1,4 +1,4 @@
-"""极简 Redis 异步客户端生命周期、键名约定与批量清理工具。"""
+"""极简 Redis 异步客户端生命周期与运行事件流连接管理。"""
 
 from __future__ import annotations
 
@@ -64,8 +64,3 @@ def get_redis() -> Redis:
 async def check_redis_ready() -> None:
     """探活校验 Redis 连接是否就绪。"""
     await get_redis().ping()
-
-
-def user_model_key(user_id: str) -> str:
-    """返回用户当前模型选择 Redis String 键名。"""
-    return f"user:model:{user_id}"

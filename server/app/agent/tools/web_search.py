@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import cache
+import re
 from typing import Any
 
 from langchain_core.tools import ToolException, tool
@@ -30,6 +31,9 @@ def get_search_client() -> TavilySearch:
     )
 
 
+_STATUS_CODE_RE = re.compile(r"\b(401|402|403|429|432)\b")
+
+
 @tool
 async def web_search(query: str) -> str:
     """联网搜索最新资料。用于确认不确定的事实、版本号、API 变更或需要外部资料佐证的问题。
@@ -45,9 +49,19 @@ async def web_search(query: str) -> str:
     """
     payload: dict[str, Any] = await get_search_client().ainvoke({"query": query})
     if "error" in payload:
-        # Tavily 把错误放在返回载荷中而非抛异常，这里转成 ToolException 并保留原始 cause。
+        # Tavily 把错误放在返回载荷中而非抛异常；透传关键状态码避免 Agent 反复无效重试。
         cause = payload["error"]
-        raise ToolException("联网搜索服务调用失败，请稍后重试") from (
+        raw_err = str(cause)
+        code_match = _STATUS_CODE_RE.search(raw_err)
+        if code_match:
+            code = code_match.group(1)
+            msg = (
+                f"联网搜索服务不可用（HTTP {code}，配额/鉴权受限）。"
+                "本轮请勿重试 web_search，请改用 search_knowledge、webfetch 已知官方文档或现有知识作答"
+            )
+        else:
+            msg = "联网搜索服务调用失败，请勿连续重试相同查询"
+        raise ToolException(msg) from (
             cause if isinstance(cause, BaseException) else None
         )
     answer = payload.get("answer")

@@ -22,7 +22,7 @@ def make_session_dir(root: Path, user: str, conversation: str) -> Path:
 
 
 def test_list_output_files_filters_hidden_and_symlinks(tmp_path: Path) -> None:
-    """只列举 output 顶层非隐藏、非链接的常规文件，跳过嵌套目录与中间目录。"""
+    """递归列举 output 内非隐藏、非链接的常规文件，跳过隐藏目录、.temp 与工作区其他目录。"""
     session = make_session_dir(tmp_path, "u", "c")
     output = session / "output"
     (output / "报告.md").write_text("a")
@@ -43,25 +43,32 @@ def test_list_output_files_filters_hidden_and_symlinks(tmp_path: Path) -> None:
     (session / "script.cjs").write_text("script")
 
     entries = list_output_files(tmp_path, "u", "c")
-    assert {entry.name for entry in entries} == {"报告.md", "讲义.pdf"}
-    assert {entry.name for entry in entries} == {"报告.md", "讲义.pdf"}
+    assert {entry.name for entry in entries} == {
+        "报告.md", "讲义.pdf", "第一份/报告.md", "video/index.html",
+    }
     assert {entry.name: entry.size for entry in entries} == {
         "报告.md": 1,
         "讲义.pdf": 4,
+        "第一份/报告.md": 2,
+        "video/index.html": 13,
     }
 
 
 def test_resolve_output_file_enforces_scope_and_size(tmp_path: Path) -> None:
-    """下载路径必须位于 output 顶层，拒绝嵌套子目录、隐藏项、符号链接、空文件与超限文件。"""
+    """下载路径允许 output 内相对子目录，拒绝隐藏项、穿越、符号链接、空文件与超限文件。"""
     session = make_session_dir(tmp_path, "u", "c")
     output = session / "output"
     (output / "ok.md").write_text("ok")
     (output / "第一份").mkdir()
     (output / "第一份" / "报告.md").write_text("nested")
     assert resolve_output_file(tmp_path, "u", "c", "ok.md") == output / "ok.md"
+    assert resolve_output_file(tmp_path, "u", "c", "第一份/报告.md") == output / "第一份" / "报告.md"
 
     (tmp_path / "secret.md").write_text("secret")
-    for bad in ("../secret.md", ".dot", ".hidden/raw.md", "/etc/passwd", "第一份/报告.md", "assets/audio.wav", "a\\b.txt"):
+    for bad in (
+        "../secret.md", ".dot", ".hidden/raw.md", "/etc/passwd",
+        "第一份/../../secret.md", "第一份/../ok.md", "assets/audio.wav", "a\\b.txt",
+    ):
         with pytest.raises(UnsafePathError):
             resolve_output_file(tmp_path, "u", "c", bad)
 
@@ -86,7 +93,7 @@ def test_resolve_output_file_enforces_scope_and_size(tmp_path: Path) -> None:
 async def test_outputs_http_listing_download_and_permissions(
     test_engine: Any, temp_roots: tuple[Path, Path]
 ) -> None:
-    """只列举并下载 output 顶层中文成品；忽略嵌套工程目录、.temp，其他用户与删除后返回 404。"""
+    """递归列举并下载 output 中文成品；忽略 .temp，其他用户与删除后返回 404。"""
     async with make_test_client(
         agent=ScriptAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1]
     ) as client:
@@ -106,14 +113,14 @@ async def test_outputs_http_listing_download_and_permissions(
         other_headers = {"Authorization": "Bearer " + other.json()["data"]["token"]}
 
         files = (await client.get(f"/api/v1/conversations/{conv}/outputs", headers=headers)).json()["data"]
-        assert {item["name"] for item in files} == {"报告.md", "讲义.pdf"}
+        assert {item["name"] for item in files} == {"报告.md", "讲义.pdf", "工程/index.html"}
         for item in files:
             response = await client.get(item["download_url"], headers=headers)
             assert response.status_code == 200 and len(response.content) == item["size"]
             assert "filename*=utf-8''" in response.headers["content-disposition"].lower()
             assert (await client.get(item["download_url"], headers=other_headers)).status_code == 404
         assert (await client.get(f"/api/v1/conversations/{conv}/outputs", headers=other_headers)).status_code == 404
-        assert (await client.get(f"/api/v1/conversations/{conv}/outputs/file?path=%E5%B7%A5%E7%A8%8B/index.html", headers=headers)).status_code in {400, 403, 404}
+        assert (await client.get(f"/api/v1/conversations/{conv}/outputs/missing/index.html", headers=headers)).status_code == 404
 
         target = next(item for item in files if item["name"] == "报告.md")
         assert (await client.get(target["download_url"], headers=headers)).text == "第一份正文"

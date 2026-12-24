@@ -1,15 +1,14 @@
-"""ModelGate 模型能力快照、目标模型标识与工具内模型调用的 Usage 开关。
+"""ModelGate 模型能力快照与目标模型调用标识。
 
 Token 估算、上下文预算与 Usage 记账全部由 ModelGate 持有；本模块保存服务层从
-`GET /v1/models` 取得的目录能力快照，供模型客户端 profile 和视觉覆盖模型查询，
+`GET /v1/models` 取得的目录能力快照，供模型客户端 profile 与上下文展示查询，
 不再维护本地模型能力配置或重复计算预算。
 """
 
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
@@ -29,6 +28,7 @@ class ModelCapabilities:
     supports_tools: bool
     context_window: int
     max_output_tokens: int
+    input_budget: int = 0
 
     @property
     def supports_images(self) -> bool:
@@ -36,27 +36,10 @@ class ModelCapabilities:
         return "image" in self.inputs
 
 
-# 当前 Chat Run 的稳定标识，透传到每个物理模型请求的 X-Run-ID 请求头。
+# 当前 Chat Run 的稳定标识，透传到每个主模型物理请求的 X-Run-ID 请求头。
 ACTIVE_RUN_ID: ContextVar[str | None] = ContextVar("modelgate_run_id", default=None)
 # 当前物理模型请求的唯一标识，透传到 X-Call-ID 并随响应元数据关联 Usage 事件。
 ACTIVE_MODEL_CALL_ID: ContextVar[str | None] = ContextVar("modelgate_call_id", default=None)
-# 仅工具自身直接发起的模型调用显式关闭 Usage，例如视觉工具的子模型调用。
-_SUPPRESS_MODEL_USAGE: ContextVar[bool] = ContextVar("suppress_model_usage", default=False)
-
-
-def model_usage_suppressed() -> bool:
-    """判断当前模型调用是否被显式标记为不记入 Run Usage。"""
-    return _SUPPRESS_MODEL_USAGE.get()
-
-
-@contextmanager
-def suppress_model_usage() -> Iterator[None]:
-    """在单个工具内部模型调用的作用域内要求网关关闭 Usage 记录。"""
-    token = _SUPPRESS_MODEL_USAGE.set(True)
-    try:
-        yield
-    finally:
-        _SUPPRESS_MODEL_USAGE.reset(token)
 
 
 def _source_id(base_url: str, model: str) -> str:

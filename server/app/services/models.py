@@ -10,10 +10,11 @@ from __future__ import annotations
 from typing import Any
 
 import httpx
+from loguru import logger
 
 from app.agent.model.runtime import ModelCapabilities, ModelGateError, ModelRuntime
 from app.core.config import settings
-from app.core.logger import redact_log
+from app.core.logger import error_reason, redact_log
 from app.services import account as account_service
 
 
@@ -34,21 +35,39 @@ async def _request(api_key: str, method: str, path: str, payload: dict[str, Any]
                 json=payload,
             )
     except httpx.HTTPError as exc:
-        raise ModelGateError(f"无法连接 ModelGate：{redact_log(str(exc))}") from exc
+        logger.warning(
+            "ModelGate 连接失败 method={} path={}；原因：{}",
+            method, path, error_reason(exc),
+        )
+        raise ModelGateError("模型服务连接失败，请稍后重试") from exc
     if response.status_code != 200:
         detail = response.text.strip().replace("\n", " ")[:200]
-        raise ModelGateError(
-            f"ModelGate 请求失败（HTTP {response.status_code}）：{redact_log(detail)}"
+        logger.warning(
+            "ModelGate 请求返回非 200 method={} path={} status_code={} detail={}",
+            method, path, response.status_code, redact_log(detail),
         )
+        raise ModelGateError("模型服务暂时不可用，请稍后重试")
     try:
         body = response.json()
     except ValueError as exc:
-        raise ModelGateError("ModelGate 返回了无法解析的 JSON") from exc
+        logger.warning(
+            "ModelGate 响应 JSON 解析失败 method={} path={}；原因：{}",
+            method, path, error_reason(exc),
+        )
+        raise ModelGateError("模型服务返回异常，请稍后重试") from exc
     if not isinstance(body, dict) or body.get("code") != 0:
-        raise ModelGateError("ModelGate 返回结构不合法")
+        logger.warning(
+            "ModelGate 响应信封异常 method={} path={} code={}",
+            method, path, body.get("code") if isinstance(body, dict) else type(body).__name__,
+        )
+        raise ModelGateError("模型服务返回异常，请稍后重试")
     data = body.get("data")
     if not isinstance(data, dict):
-        raise ModelGateError("ModelGate 返回结构不合法")
+        logger.warning(
+            "ModelGate 响应 data 字段异常 method={} path={} type={}",
+            method, path, type(data).__name__,
+        )
+        raise ModelGateError("模型服务返回异常，请稍后重试")
     return data
 
 
@@ -73,6 +92,7 @@ def _parse_capability(entry: Any) -> tuple[str, ModelCapabilities]:
     supports_tools = entry.get("supports_tools")
     context_window = entry.get("context_window")
     max_output_tokens = entry.get("max_output_tokens")
+    input_budget = entry.get("input_budget")
     if (
         not isinstance(model, str)
         or not model.strip()
@@ -83,6 +103,9 @@ def _parse_capability(entry: Any) -> tuple[str, ModelCapabilities]:
         or isinstance(context_window, bool)
         or not isinstance(max_output_tokens, int)
         or isinstance(max_output_tokens, bool)
+        or not isinstance(input_budget, int)
+        or isinstance(input_budget, bool)
+        or input_budget <= 0
     ):
         raise ModelGateError("ModelGate 模型目录项结构不合法")
     return (
@@ -92,6 +115,7 @@ def _parse_capability(entry: Any) -> tuple[str, ModelCapabilities]:
             supports_tools=supports_tools,
             context_window=context_window,
             max_output_tokens=max_output_tokens,
+            input_budget=input_budget,
         ),
     )
 
@@ -110,8 +134,7 @@ async def runtime_for_api_key(api_key: str) -> ModelRuntime:
     return ModelRuntime(model=selected, api_key=api_key, catalog=capabilities)
 
 
-async def runtime_for_user(user_id: str, conversation_id: str = "") -> ModelRuntime:
+async def runtime_for_user(user_id: str) -> ModelRuntime:
     """取得用户 API Key 与一次模型目录快照，组装一轮运行不可变的模型运行时。"""
-    del conversation_id
     api_key = await account_service.resolve_user_api_key(user_id)
     return await runtime_for_api_key(api_key)

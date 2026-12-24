@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +35,7 @@ def test_env_overrides_and_jwt_validation(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_minimal_shell_env_keeps_only_base_runtime(tmp_path: Path) -> None:
-    """子进程仅保留最小非敏感环境，HOME 与临时目录强制指向会话工作区。"""
+    """子进程仅保留最小非敏感环境，HOME/TMP 指向工作区且 PATH 前置项目 Python 环境。"""
     workspace = tmp_path / "work"
     workspace.mkdir()
     cleaned = minimal_shell_env(workspace, {
@@ -47,14 +49,35 @@ def test_minimal_shell_env_keeps_only_base_runtime(tmp_path: Path) -> None:
         "OPENAI_API_KEY": "sk-123",
         "DATABASE_URL": "mysql://root:pw@localhost/db",
     })
+    # 主机存在字体配置时允许自动注入，但该路径必须是真实存在的配置文件而非任意环境变量泄漏。
+    fontconfig_file = cleaned.pop("FONTCONFIG_FILE", None)
+    if fontconfig_file is not None:
+        assert Path(fontconfig_file).is_file()
+    socket_dir = cleaned.pop("AGENT_BROWSER_SOCKET_DIR", None)
+    assert socket_dir is not None and len(socket_dir) < 40 and Path(socket_dir).is_dir()
+    assert cleaned.pop("WORKSPACE") == str(workspace)
+    assert cleaned.pop("SERVER_PYTHON") == sys.executable
+    assert cleaned.pop("PYTHONDONTWRITEBYTECODE") == "1"
     assert cleaned == {
-        "PATH": "/usr/local/bin:/usr/bin",
+        "PATH": os.pathsep.join([str(Path(sys.prefix) / "bin"), "/usr/local/bin:/usr/bin"]),
         "HOME": str(workspace),
         "TMPDIR": str(workspace / ".temp"),
         "TMP": str(workspace / ".temp"),
         "TEMP": str(workspace / ".temp"),
         "LC_ALL": "en_US.UTF-8",
     }
+    # 显式指定的字体配置应原样保留，同时仍过滤其他宿主变量。
+    custom = minimal_shell_env(workspace, {
+        "PATH": "/usr/bin",
+        "FONTCONFIG_FILE": "/custom/fonts.conf",
+        "SECRET": "x",
+    })
+    assert custom["FONTCONFIG_FILE"] == "/custom/fonts.conf" and "SECRET" not in custom
+    # 传入 skills_dir 时注入 SKILLS_DIR 环境变量供 Shell 脚本直接定位技能。
+    skills = tmp_path / "skills"
+    skills.mkdir()
+    with_skills = minimal_shell_env(workspace, {"PATH": "/usr/bin"}, skills_dir=skills)
+    assert with_skills["SKILLS_DIR"] == str(skills.resolve())
 
 
 def test_shell_guard_rm_workspace_rules(tmp_path: Path) -> None:

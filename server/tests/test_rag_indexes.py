@@ -174,7 +174,11 @@ def test_embed_validates_env_and_retries_transient_errors(monkeypatch: pytest.Mo
             json={"data": [{"index": 1, "embedding": [0.0, 1.0]}, {"index": 0, "embedding": [1.0, 0.0]}]},
         )
 
-    monkeypatch.setattr(httpx, "post", fake_post)
+    class _FakeClient:
+        def post(self, url: str, **kwargs: Any) -> httpx.Response:
+            return fake_post(url, **kwargs)
+
+    monkeypatch.setattr(store, "_http_client", lambda: _FakeClient())
     assert store.embed(["first", "second"]) == [[1.0, 0.0], [0.0, 1.0]]
     assert calls == 3
 

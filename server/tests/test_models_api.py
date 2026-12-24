@@ -134,19 +134,21 @@ async def test_runtime_pins_gateway_current_model(monkeypatch: pytest.MonkeyPatc
                 "supports_tools": True,
                 "context_window": 131072,
                 "max_output_tokens": 16384,
+                "input_budget": 108134,
             }],
             "current": "Qwen/Qwen3.8-Flash-Next",
         }
 
     monkeypatch.setattr(model_service.account_service, "resolve_user_api_key", resolve_key)
     monkeypatch.setattr(model_service, "_request", fake_request)
-    runtime = await model_service.runtime_for_user("u1", "conversation-1")
+    runtime = await model_service.runtime_for_user("u1")
     assert runtime.model == "Qwen/Qwen3.8-Flash-Next"
     assert runtime.api_key == "mg_key"
     assert runtime.capabilities.inputs == frozenset({"text", "image"})
     assert runtime.capabilities.supports_tools is True
     assert runtime.capabilities.context_window == 131072
     assert runtime.capabilities.max_output_tokens == 16384
+    assert runtime.capabilities.input_budget == 108134
     assert not hasattr(runtime, "session_id")
 
 
@@ -156,7 +158,8 @@ async def test_runtime_pins_gateway_current_model(monkeypatch: pytest.MonkeyPatc
     [
         {"data": [], "current": "missing"},
         {"data": [{"id": "text-only", "inputs": ["text"], "supports_tools": True}], "current": "text-only"},
-        {"data": [{"id": "text-only", "inputs": ["text"], "supports_tools": True, "context_window": 1000, "max_output_tokens": 100}], "current": 1},
+        {"data": [{"id": "text-only", "inputs": ["text"], "supports_tools": True, "context_window": 1000, "max_output_tokens": 100, "input_budget": 850}], "current": 1},
+        {"data": [{"id": "text-only", "inputs": ["text"], "supports_tools": True, "context_window": 1000, "max_output_tokens": 100}], "current": "text-only"},
     ],
 )
 async def test_runtime_rejects_invalid_catalog(

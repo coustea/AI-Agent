@@ -44,8 +44,16 @@ def backend(tmp_path: Path) -> CompositeBackend:
 
 
 def filesystem(backend: CompositeBackend, role: str = "tutor") -> FilesystemMiddleware:
-    """按生产契约创建原生文件中间件，权限由后端负责执行。"""
-    del role
+    """按角色创建生产契约的原生文件中间件，权限由后端负责执行。"""
+    if role == "explorer":
+        # 研究角色与生产装配一致：只暴露只读文件工具。
+        tools = ["ls", "read_file", "glob", "grep"]
+        return FilesystemMiddleware(
+            backend=backend,
+            tools=tools,
+            tool_token_limit_before_evict=4096,
+            offload_binary_content=True,
+        )
     return FilesystemMiddleware(
         backend=backend,
         tools=["ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep", "execute"],
@@ -170,7 +178,7 @@ async def test_memory_mount_is_readonly(backend: CompositeBackend) -> None:
 
 
 @pytest.mark.parametrize("delegate", [False, True])
-async def test_production_agents_write_and_edit(backend: CompositeBackend, delegate: bool) -> None:
+async def test_production_agents_write_and_edit(backend: CompositeBackend, delegate: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     """Tutor 和 Worker 均经真实装配使用原生写入及修改工具。"""
     responses = [call("write_file", {"file_path": "/output/a.txt", "content": "初稿"}),
                  call("edit_file", {"file_path": "/output/a.txt", "old_string": "初稿", "new_string": "完成"}, "edit"),
@@ -178,8 +186,8 @@ async def test_production_agents_write_and_edit(backend: CompositeBackend, deleg
     if delegate:
         responses = [call("task", {"subagent_type": "worker", "description": "编写局部文件"}, "task"), *responses, AIMessage(content="验收完成")]
     cfg = replace(settings, skills_dir=backend.routes["/skills/"].cwd)
-    with patch("app.agent.roles.tutor.build_model", return_value=FileModel(responses=responses)):
-        agent = TutorAgent(cfg=cfg)
+    monkeypatch.setattr("app.agent.roles.tutor.build_model", lambda *_args, **_kwargs: FileModel(responses=responses))
+    agent = TutorAgent(cfg=cfg)
     principal = ChatPrincipal("u", "c", backend.default.cwd, backend.routes["/memory/"].cwd)
     result: RunResult | None = None
     async for item in agent.stream_run([HumanMessage(content="编写文件")], principal=principal, runtime=get_default_model_runtime(), reasoning="off"):

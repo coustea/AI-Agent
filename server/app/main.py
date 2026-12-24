@@ -81,11 +81,16 @@ async def _auth_error_handler(request: Request, exc: AuthError) -> JSONResponse:
 
 
 async def _validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
-    """将请求参数校验异常转换为 400 响应。"""
+    """将请求参数校验异常转换为 400 响应，屏蔽原始英文校验文本。"""
     errors = exc.errors()
-    first = errors[0].get("msg", "请求参数不合法") if errors else "请求参数不合法"
+    first = str(errors[0].get("msg", "")).strip() if errors else ""
     request.state.validation_fields = [error["loc"] for error in errors]
-    return fail(400, str(first))
+    message = (
+        first
+        if first and any("\u4e00" <= ch <= "\u9fff" for ch in first)
+        else "请求参数格式不正确，请检查输入后重试"
+    )
+    return fail(400, message)
 
 
 async def _http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:

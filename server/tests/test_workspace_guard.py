@@ -6,6 +6,8 @@ import asyncio
 from dataclasses import replace
 from pathlib import Path
 import os
+import shutil
+import sys
 from typing import Literal
 
 import pytest
@@ -108,7 +110,7 @@ async def test_virtual_paths_share_shell_files_and_search_results(backend: Compo
 def test_role_backend_and_memory_boundaries(
     tmp_path: Path, role: Literal["tutor", "worker", "explorer"],
 ) -> None:
-    """三个角色统一拥有会话工作区、文件工具与本地 Shell 能力，仅记忆挂载按角色区分。"""
+    """三角色共享工作区与安全边界，Explorer 为只读且不加载 Shell 说明。"""
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     cfg = replace(settings, skills_dir=tmp_path / "skills")
     backend = build_backend(
@@ -119,10 +121,55 @@ def test_role_backend_and_memory_boundaries(
     assert ("/memory/" in backend.routes) == (role == "tutor")
     assert isinstance(backend.default, LocalShellBackend)
     assert 'files_temp="/.temp/"' in prompt
-    expected = {"ls", "read_file", "glob", "grep", "write_file", "edit_file", "delete", "execute"}
-    assert f'shell_skills="{cfg.skills_dir.resolve()}"' in prompt
+    expected = (
+        {"ls", "read_file", "glob", "grep"}
+        if role == "explorer"
+        else {"ls", "read_file", "glob", "grep", "write_file", "edit_file", "delete", "execute"}
+    )
+    assert (f'shell_skills="{cfg.skills_dir.resolve()}"' in prompt) == (role != "explorer")
+    assert ("# 本地 Shell" in prompt) == (role != "explorer")
     assert "当前会话工作目录内完整的任务执行权限" in prompt
     assert {t.name for t in middleware.tools} == expected
+
+
+async def test_explorer_backend_rejects_writes(tmp_path: Path) -> None:
+    """Explorer 后端即使被直接调用也拒绝改写工作区。"""
+    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
+    backend = build_backend(
+        principal, skills_dir=tmp_path / "skills", shell_timeout=2, role="explorer",
+    )
+    result = await backend.awrite("/blocked.txt", "不应写入")
+    assert result.error and "只读" in result.error
+    assert not (principal.workspace_dir / "blocked.txt").exists()
+
+
+@pytest.mark.parametrize("operation", ["read_file", "write_file"])
+@pytest.mark.parametrize("path", [
+    "/Users/apple/Code/project/output/report.pdf",
+    "/home/student/work.txt",
+    "/tmp/nested/script.py",
+    "/private/var/folders/temp.txt",
+])
+async def test_host_absolute_paths_are_rejected(
+    backend: CompositeBackend, operation: str, path: str,
+) -> None:
+    """文件工具只接受虚拟路径，宿主绝对路径不会被拼成工作区嵌套目录。"""
+    args: dict[str, str] = {"file_path": path}
+    if operation == "write_file":
+        args["content"] = "x"
+    result = await run_tools(backend, [call(operation, args)])
+    assert result[0].status == "error"
+    assert "虚拟路径" in str(result[0].content) and "宿主机绝对路径" in str(result[0].content)
+    for prefix in ("Users", "home", "tmp", "private"):
+        assert not (backend.default.cwd / prefix).exists()
+
+
+async def test_actual_workspace_absolute_path_is_rejected(backend: CompositeBackend) -> None:
+    """直接传入会话工作区的真实绝对路径同样被拒绝，避免重复嵌套。"""
+    path = str(backend.default.cwd / ".temp" / "report.pdf")
+    result = await run_tools(backend, [call("write_file", {"file_path": path, "content": "x"})])
+    assert result[0].status == "error" and "虚拟路径" in str(result[0].content)
+    assert not (backend.default.cwd / path.lstrip("/")).exists()
 
 
 @pytest.mark.parametrize("operation", ["read_file", "write_file", "edit_file"])
@@ -183,7 +230,7 @@ async def test_delete_root_cannot_remove_attachment_mount(backend: CompositeBack
 async def test_shell_uses_minimal_env_with_original_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Shell 仅获得最小基础环境与宿主机原值 PATH，不复制敏感或被注入变量。"""
+    """Shell 仅获得最小基础环境并前置项目 Python 环境，不复制敏感或被注入变量。"""
     monkeypatch.setenv("HOST_SYSTEM_MARKER", "from-host")
     monkeypatch.setenv("MENTORLY_JWT_SECRET", "secret")
     for key in ("WORKSPACE", "SKILLS_DIR", "SERVER_PYTHON"):
@@ -194,21 +241,53 @@ async def test_shell_uses_minimal_env_with_original_path(
         shell_timeout=1,
         role="tutor",
     )
-    assert backend.default._env.get("PATH") == os.environ["PATH"]
+    runtime_bin = str(Path(sys.prefix) / "bin")
+    shell_path = backend.default._env.get("PATH", "").split(os.pathsep)
+    assert shell_path[0] == runtime_bin
+    assert shell_path[1:] == [
+        part for part in os.environ["PATH"].split(os.pathsep) if part and part != runtime_bin
+    ]
     assert "HOST_SYSTEM_MARKER" not in backend.default._env
     assert "MENTORLY_JWT_SECRET" not in backend.default._env
-    for key in ("WORKSPACE", "SKILLS_DIR", "SERVER_PYTHON"):
-        assert key not in backend.default._env
-    response = await backend.aexecute('printf "%s|%s|%s|%s" "$HOST_SYSTEM_MARKER" "$WORKSPACE" "$SKILLS_DIR" "$SERVER_PYTHON"; pwd')
+    fontconfig_file = backend.default._env.get("FONTCONFIG_FILE")
+    if fontconfig_file is not None:
+        assert Path(fontconfig_file).is_file()
+    expected_workspace = str(backend.default.cwd.resolve())
+    expected_skills = str((tmp_path / "skills").resolve())
+    assert backend.default._env["WORKSPACE"] == expected_workspace
+    assert backend.default._env["SERVER_PYTHON"] == sys.executable
+    assert backend.default._env["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert backend.default._env.get("SKILLS_DIR") == expected_skills
+    response = await backend.aexecute(
+        'printf "%s|%s|%s|%s\\n" "$HOST_SYSTEM_MARKER" "$WORKSPACE" "$SKILLS_DIR" "$SERVER_PYTHON"; pwd'
+    )
     assert response.exit_code == 0
-    assert response.output.startswith("|||") and str(backend.default.cwd) in response.output
+    assert response.output.splitlines() == [
+        f"|{expected_workspace}|{expected_skills}|{sys.executable}",
+        expected_workspace,
+    ]
+    python_check = await backend.aexecute(
+        "python3 -c 'import sys, reportlab, pdfplumber; print(sys.prefix)'"
+    )
+    assert python_check.exit_code == 0 and python_check.output.strip() == sys.prefix
+    socket_dir = backend.default._env.get("AGENT_BROWSER_SOCKET_DIR", "")
+    assert socket_dir and len(socket_dir) < 64 and Path(socket_dir).is_dir()
+    if shutil.which("node"):
+        node_check = await backend.aexecute(
+            "node -e \"console.log(process.env.NODE_PATH || '')\""
+        )
+        assert node_check.exit_code == 0
 
 
 async def test_shell_can_discover_and_set_its_own_environment(backend: CompositeBackend) -> None:
-    """环境按单次调用由 Agent 自行设置，不跨命令持久化。"""
-    first = await backend.aexecute('export WORKSPACE="$(pwd)"; /bin/sh -c \'printf "%s" "$WORKSPACE"\'')
-    second = await backend.aexecute('test -z "$WORKSPACE"')
-    assert str(backend.default.cwd) in first.output and first.exit_code == second.exit_code == 0
+    """Shell 能读取注入的会话环境，单次命令内导出的局部变量不跨调用持久化。"""
+    first = await backend.aexecute(
+        'export SHELL_LOCAL_MARKER="$(pwd)"; printf "%s|%s" "$WORKSPACE" "$SHELL_LOCAL_MARKER"'
+    )
+    second = await backend.aexecute('test -z "$SHELL_LOCAL_MARKER" && printf "%s" "$WORKSPACE"')
+    expected = str(backend.default.cwd.resolve())
+    assert first.exit_code == second.exit_code == 0
+    assert first.output == f"{expected}|{expected}" and second.output == expected
 
 
 async def test_shell_runs_in_workspace_and_captures_nonzero(backend: CompositeBackend) -> None:

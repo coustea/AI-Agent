@@ -41,6 +41,18 @@ def collection() -> chromadb.Collection:
     )
 
 
+@lru_cache(maxsize=1)
+def _http_client() -> httpx.Client:
+    """复用长连接 HTTP 客户端调用嵌入接口，避免每次检索重新做 TCP/TLS 握手。"""
+    return httpx.Client(timeout=60.0)
+
+
+@lru_cache(maxsize=64)
+def _embed_query_cached(base_url: str, model: str, text: str) -> tuple[float, ...]:
+    """缓存单条检索词向量，重复或相近轮次复用结果，降低远程嵌入延迟。"""
+    return tuple(embed([text])[0])
+
+
 def embed(texts: list[str]) -> list[list[float]]:
     """直连 OpenCode Go 嵌入接口生成向量，API Key 从环境变量 OPENCODE_API_KEY 读取。"""
     if not texts:
@@ -53,11 +65,12 @@ def embed(texts: list[str]) -> list[list[float]]:
     url = f"{rag.base_url.rstrip('/')}/embeddings"
     headers = {"Authorization": f"Bearer {key}"}
     payload = {"model": rag.model, "input": texts}
+    client = _http_client()
 
     response: httpx.Response | None = None
     for attempt in range(_EMBED_MAX_ATTEMPTS):
         try:
-            response = httpx.post(url, headers=headers, json=payload, timeout=60)
+            response = client.post(url, headers=headers, json=payload, timeout=60)
             response.raise_for_status()
             break
         except httpx.HTTPStatusError as exc:
@@ -78,10 +91,9 @@ def embed(texts: list[str]) -> list[list[float]]:
 def document_rows(
     text: str,
     metadata: dict[str, str],
-    chunk_chars: int | None = None,
 ) -> Iterator[tuple[str, str, dict[str, str]]]:
     """按标题与段落切分正文，产出 Chroma 写入所需的 (id, body, metadata) 元组。"""
-    limit = chunk_chars or config.settings.rag.chunk_chars
+    limit = config.settings.rag.chunk_chars
     for chunk in split_document(text, limit):
         yield (
             f"{metadata['source_type']}:{metadata['document_id']}:{chunk.chunk_id}",
@@ -154,8 +166,10 @@ def search(
     if not index.get(where=where, limit=1, include=[])["ids"]:
         return []
     top_k = min(max(limit or config.settings.rag.top_k, 1), 20)
+    rag = config.settings.rag
+    query_vec = list(_embed_query_cached(rag.base_url, rag.model, cleaned))
     result = index.query(
-        query_embeddings=embed([cleaned]),
+        query_embeddings=[query_vec],
         where=where,
         n_results=top_k,
         include=["documents", "metadatas", "distances"],

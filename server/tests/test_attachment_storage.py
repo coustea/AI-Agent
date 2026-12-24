@@ -52,7 +52,6 @@ def _tool_context(execution: Any, *, workspace_dir: Path, memory_dir: Path) -> A
     return AgentRunContext(
         principal=ChatPrincipal(execution.user_id, execution.conversation_id, workspace_dir, memory_dir),
         cfg=settings,
-        reasoning="off",
         tools=RunToolBridge(execution),
     )
 
@@ -65,7 +64,6 @@ def attachment_meta(attachment: Attachment) -> AttachmentMeta:
         kind=attachment.kind,
         mime=attachment.mime,
         stored=attachment.stored,
-        sha256=attachment.sha256,
         extracted_path=attachment.extracted_path or None,
         text_length=attachment.text_length,
         extract_error=attachment.extract_error or None,
@@ -683,7 +681,7 @@ async def test_verified_reads_reject_links_and_image_fallback(tmp_path: Path) ->
     (attachments / "a.png").hardlink_to(outside)
     meta = AttachmentMeta(
         attachment_id="a", filename="a.png", kind="image", mime="image/png",
-        stored="attachments/a.png", sha256="x",
+        stored="attachments/a.png",
     )
     message = await build_user_message(
         [{"type": "file", "attachment_id": "a"}],
@@ -702,7 +700,7 @@ async def test_over_budget_document_hint_uses_two_tools(tmp_path: Path) -> None:
     (attachments / "a.extracted.md").write_text(body, encoding="utf-8")
     meta = AttachmentMeta(
         attachment_id="a", filename="a.txt", kind="text", mime="text/plain",
-        stored="attachments/a.txt", sha256="x", extracted_path="attachments/a.extracted.md",
+        stored="attachments/a.txt", extracted_path="attachments/a.extracted.md",
         text_length=len(body),
     )
     content = [{"type": "file", "attachment_id": "a"}]

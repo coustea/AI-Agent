@@ -37,7 +37,7 @@ class AttachmentNotFoundError(Exception):
 
 
 class ConversationBusyError(Exception):
-    """同一会话已有活动运行，或该用户正在运行中切换模型。"""
+    """同一会话已有活动运行。"""
 
 
 class RegenerateUnavailableError(Exception):
@@ -95,7 +95,6 @@ def _attachment_meta(row: Attachment) -> AttachmentMeta:
         kind=row.kind,
         mime=row.mime,
         stored=row.stored,
-        sha256=row.sha256,
         extracted_path=row.extracted_path or None,
         text_length=row.text_length,
         extract_error=row.extract_error or None,
@@ -212,16 +211,6 @@ async def has_active_run(
     return (await session.exec(statement)).first() is not None
 
 
-async def has_user_active_run(session: AsyncSession, user_id: str) -> bool:
-    """检查用户是否存在任一活动运行，供模型切换并发校验使用。"""
-    statement = (
-        select(AgentRun.id)
-        .where(AgentRun.user_id == user_id, col(AgentRun.active_key).is_not(None))
-        .limit(1)
-    )
-    return (await session.exec(statement)).first() is not None
-
-
 async def list_active_runs(session: AsyncSession, user_id: str) -> list[AgentRun]:
     """读取用户订阅状态流时所需的活跃运行快照。"""
     statement = select(AgentRun).where(
@@ -229,7 +218,7 @@ async def list_active_runs(session: AsyncSession, user_id: str) -> list[AgentRun
         col(AgentRun.active_key).is_not(None),
     ).options(load_only(
         AgentRun.id, AgentRun.conversation_id, AgentRun.status,
-        AgentRun.action, AgentRun.created_at, AgentRun.error,
+        AgentRun.action, AgentRun.created_at, AgentRun.error, AgentRun.error_code,
     ))
     return list((await session.exec(statement)).all())
 
@@ -244,6 +233,24 @@ async def get_owned_run(session: AsyncSession, user_id: str, run_id: str) -> Age
     if run is None:
         raise ConversationNotFoundError("运行不存在")
     return run
+
+
+async def find_run_errors(
+    session: AsyncSession, run_ids: Sequence[str],
+) -> dict[str, tuple[str, str]]:
+    """批量读取运行终态错误文本与错误码，供历史失败消息恢复错误卡片。"""
+    unique_ids = list(dict.fromkeys(rid for rid in run_ids if rid))
+    if not unique_ids:
+        return {}
+    statement = select(AgentRun.id, AgentRun.error, AgentRun.error_code).where(
+        col(AgentRun.id).in_(unique_ids)
+    )
+    rows = (await session.exec(statement)).all()
+    return {
+        run_id: (error, error_code)
+        for run_id, error, error_code in rows
+        if error or error_code
+    }
 
 
 async def is_run_active(session: AsyncSession, run_id: str) -> bool:
@@ -481,6 +488,7 @@ async def append_message(
     run_id: str,
     role: str,
     content: str,
+    thinking: str = "",
     tool_calls: Sequence[dict[str, Any]] = (),
     tool_call_id: str = "",
     tool_name: str = "",
@@ -492,6 +500,7 @@ async def append_message(
         run_id=run_id,
         role=role,
         content=content,
+        thinking=thinking,
         tool_calls=list(tool_calls),
         tool_call_id=tool_call_id,
         tool_name=tool_name,
@@ -510,6 +519,7 @@ async def finalize_run(
     *,
     status: str,
     error: str,
+    error_code: str = "",
     fallback_text: str | None = None,
 ) -> tuple[AgentRun | None, bool]:
     """原子释放活动锁并写入唯一终态，返回运行与本次是否真正完成转移。
@@ -535,6 +545,7 @@ async def finalize_run(
         ))
     run.status = status
     run.error = error
+    run.error_code = error_code
     run.active_key = None
     run.finished_at = utcnow()
     session.add(run)
@@ -550,6 +561,7 @@ async def mark_orphaned_runs_interrupted(session: AsyncSession) -> int:
         .values(
             status="interrupted",
             error="服务已重启；未自动重放命令",
+            error_code="service_interrupted",
             active_key=None,
             finished_at=utcnow(),
         )

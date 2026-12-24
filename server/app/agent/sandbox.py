@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import os
 import re
 import shlex
+import shutil
 import signal
+import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Literal
@@ -37,7 +41,13 @@ from app.storage.workspace import (
 )
 
 # Shell 只继承运行所需的基础环境变量；HOME 与临时目录统一指向会话工作区。
-_BASE_ENV_KEYS = frozenset({"PATH", "TERM", "SHELL", "USER", "LOGNAME", "LANG"})
+_BASE_ENV_KEYS = frozenset({"PATH", "TERM", "SHELL", "USER", "LOGNAME", "LANG", "FONTCONFIG_FILE"})
+# 仅定位宿主已有 fontconfig 配置，解决部分环境中文渲染找不到配置的问题；不配置字体家族或样式映射。
+_FONTCONFIG_CANDIDATES = (
+    "/opt/homebrew/etc/fonts/fonts.conf",
+    "/usr/local/etc/fonts/fonts.conf",
+    "/etc/fonts/fonts.conf",
+)
 _DANGEROUS_COMMANDS = frozenset({
     "sudo", "su", "doas", "pkexec",
     "shutdown", "reboot", "poweroff", "halt",
@@ -49,6 +59,11 @@ _SYSTEM_ROOTS = (
     "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/proc", "/sys", "/root", "/var",
     "/System", "/Library", "/Applications",
 )
+# 文件工具只接受工作区虚拟路径；这些宿主机根前缀若被静默拼接会生成递归嵌套目录，必须在入口拒绝。
+_HOST_FILE_PREFIXES = (
+    *_SYSTEM_ROOTS,
+    "/Users", "/home", "/private", "/tmp", "/opt", "/Volumes", "/dev",
+)
 _DEVICE_RE = re.compile(r"/dev/(?:sd|hd|vd|xvd|nvme|mmcblk|disk)[\w/]*")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _MUTATING_COMMANDS = frozenset({
@@ -59,22 +74,74 @@ _MUTATING_COMMANDS = frozenset({
 def minimal_shell_env(
     workspace_dir: Path | None = None,
     source: dict[str, str] | None = None,
+    *,
+    skills_dir: Path | None = None,
 ) -> dict[str, str]:
-    """仅提供 Shell 子进程所需的基础环境；有工作区时强制隔离 HOME 与临时目录。"""
+    """仅提供 Shell 子进程所需最小环境，并补齐 Skills 契约。
+
+    Args:
+        workspace_dir: 当前授权会话工作区；提供时隔离 HOME/TMP 并设置 WORKSPACE。
+        source: 待过滤环境来源，默认宿主环境。
+        skills_dir: 公共 Skills 根目录；提供时注入 SKILLS_DIR。
+
+    Returns:
+        过滤后的最小环境字典，不包含业务密钥或无关宿主机变量。
+    """
     env = os.environ if source is None else source
     cleaned = {
         key: value for key, value in env.items()
         if key in _BASE_ENV_KEYS or key.startswith("LC_")
     }
+    # 强制禁止 Python 在只读 Skills 等目录写入自动字节码；解释器路径来自当前运行环境。
+    cleaned["PYTHONDONTWRITEBYTECODE"] = "1"
+    if sys.executable:
+        cleaned["SERVER_PYTHON"] = sys.executable
+    # 将项目 Python 环境置于 PATH 首位，使技能直接使用预装依赖和 Python 3.13 兼容脚本，无需逐会话建 venv。
+    runtime_bin = str(Path(sys.prefix) / "bin")
+    path_parts = [
+        part for part in cleaned.get("PATH", "").split(os.pathsep)
+        if part and part != runtime_bin
+    ]
+    cleaned["PATH"] = os.pathsep.join([runtime_bin, *path_parts])
+    # 注入全局 Node 模块目录（从当前 node 可执行文件推导），使 docx/pptxgenjs 等预装技能包可直接 require。
+    node_modules_dirs: list[str] = []
+    if existing_node_path := env.get("NODE_PATH", "").strip():
+        node_modules_dirs.extend(part for part in existing_node_path.split(os.pathsep) if part)
+    if node_bin := shutil.which("node", path=cleaned["PATH"]):
+        global_nm = Path(node_bin).resolve().parent.parent / "lib" / "node_modules"
+        if global_nm.is_dir():
+            nm_str = str(global_nm)
+            if nm_str not in node_modules_dirs:
+                node_modules_dirs.append(nm_str)
+    if node_modules_dirs:
+        cleaned["NODE_PATH"] = os.pathsep.join(node_modules_dirs)
+    # 仅复用宿主已有配置路径，不做字体家族或样式重定向。
+    if "FONTCONFIG_FILE" not in cleaned:
+        for candidate in _FONTCONFIG_CANDIDATES:
+            if Path(candidate).is_file():
+                cleaned["FONTCONFIG_FILE"] = candidate
+                break
+    if skills_dir is not None:
+        cleaned["SKILLS_DIR"] = str(skills_dir.resolve())
     if workspace_dir is not None:
         workspace = workspace_dir.resolve()
+        cleaned["WORKSPACE"] = str(workspace)
         temp_dir = workspace / ".temp"
         temp_dir.mkdir(parents=True, exist_ok=True)
+        # macOS Unix domain socket 上限 104 字节，会话工作区路径过长会导致 agent-browser 启动失败；
+        # 仅将 socket 目录指向短哈希私有目录，HOME/TMPDIR 仍保持隔离在工作区内。
+        ws_hash = hashlib.sha256(str(workspace).encode("utf-8")).hexdigest()[:12]
+        socket_root = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
+        socket_dir = socket_root / f"ml-{ws_hash}"
+        socket_dir.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(socket_dir, 0o700)
         cleaned.update({
             "HOME": str(workspace),
             "TMPDIR": str(temp_dir),
             "TMP": str(temp_dir),
             "TEMP": str(temp_dir),
+            "AGENT_BROWSER_SOCKET_DIR": str(socket_dir),
         })
     return cleaned
 
@@ -93,6 +160,21 @@ def workspace_mount_roots(
     return mounts
 
 
+def _reject_host_absolute_path(path: str, roots: tuple[Path, ...] = ()) -> None:
+    """拒绝把宿主机绝对路径当作文件工具虚拟路径，防止被拼成工作区内嵌套目录。"""
+    in_host_prefix = any(
+        path == prefix or path.startswith(f"{prefix}/") for prefix in _HOST_FILE_PREFIXES
+    )
+    in_known_root = any(
+        path == str(root) or path.startswith(f"{root}/") for root in roots
+    )
+    if in_host_prefix or in_known_root:
+        raise UnsafePathError(
+            "文件工具只接受工作区虚拟路径（如 /output/report.pdf、/.temp/script.py），"
+            "禁止传入宿主机绝对路径"
+        )
+
+
 def resolve_workspace_path(
     virtual_path: str,
     *,
@@ -101,8 +183,12 @@ def resolve_workspace_path(
     memory_dir: Path,
     role: str | None,
 ) -> Path:
-    """无状态解析虚拟路径到角色授权目录，并拒绝穿越、symlink 逃逸与硬链接。"""
+    """无状态解析虚拟路径到角色授权目录，并拒绝宿主路径、穿越、symlink 逃逸与硬链接。"""
     normalized = validate_path(virtual_path)
+    _reject_host_absolute_path(
+        normalized,
+        (workspace_dir.resolve(), skills_dir.resolve(), memory_dir.resolve()),
+    )
     mounts = workspace_mount_roots(
         skills_dir=skills_dir,
         memory_dir=memory_dir,
@@ -139,8 +225,12 @@ class _WorkspacePathMixin:
         self._readonly_roots = tuple(Path(item).resolve() for item in readonly_roots)
 
     def _check_path(self, file_path: str, *, write: bool = False, delete: bool = False) -> Path:
-        """解析虚拟路径并验证真实归属、单硬链接、只读根与根目录删除保护。"""
+        """解析虚拟路径并验证宿主路径拒绝、真实归属、单硬链接、只读根与根目录删除保护。"""
         normalized = validate_path(file_path)
+        _reject_host_absolute_path(
+            normalized,
+            (self._guard_root, *self._allowed_roots, Path(self.cwd).resolve()),
+        )
         candidate = (
             Path(self.cwd) / normalized.lstrip("/")
             if getattr(self, "virtual_mode", True)
@@ -164,7 +254,7 @@ class _WorkspacePathMixin:
                 else checked
             )
             if any(mutable == root or mutable.is_relative_to(root) for root in self._readonly_roots):
-                raise UnsafePathError("禁止修改只读共享目录")
+                raise UnsafePathError("禁止修改只读目录")
             if delete and mutable == self._guard_root:
                 raise UnsafePathError("禁止删除当前会话工作区根目录")
         return checked
@@ -175,6 +265,10 @@ class _WorkspacePathMixin:
         """删除工作区内 symlink 时只 unlink 链接本身，不跟随外部目标。"""
         try:
             normalized = validate_path(file_path)
+            _reject_host_absolute_path(
+                normalized,
+                (self._guard_root, *self._allowed_roots, Path(self.cwd).resolve()),
+            )
             candidate = (
                 Path(self.cwd) / normalized.lstrip("/")
                 if getattr(self, "virtual_mode", True)
@@ -185,7 +279,7 @@ class _WorkspacePathMixin:
             checked = ensure_within(candidate, self._allowed_roots, follow=False)
             mutable = checked.parent.resolve() / checked.name
             if any(mutable == root or mutable.is_relative_to(root) for root in self._readonly_roots):
-                raise UnsafePathError("禁止修改只读共享目录")
+                raise UnsafePathError("禁止修改只读目录")
             if mutable == self._guard_root:
                 raise UnsafePathError("禁止删除当前会话工作区根目录")
             checked.unlink()
@@ -791,9 +885,11 @@ def build_backend(
         root_dir=workspace,
         timeout=shell_timeout,
         inherit_env=False,
-        env=minimal_shell_env(workspace),
+        env=minimal_shell_env(workspace, skills_dir=skills),
         workspace_dir=workspace,
         allowed_roots=(workspace,),
+        # Explorer 是只读研究角色：即使未来绕过工具过滤直接调用后端，也不能改写工作区。
+        readonly_roots=(workspace,) if role == "explorer" else (),
         shell_readonly_roots=(skills, memory),
         process_tracker=process_tracker,
         protected_files=(CONFIG_FILE, SERVER_DIR / "config" / "mcp.json"),

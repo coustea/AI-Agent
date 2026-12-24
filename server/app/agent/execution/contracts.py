@@ -78,6 +78,7 @@ class RunResult:
 
     status: RunStatus
     error: str = ""
+    error_code: str = ""
 
 
 AgentOutput = LiveEvent | PersistMessage | RunResult
@@ -89,7 +90,6 @@ class AgentRunContext:
 
     principal: ChatPrincipal
     cfg: AppSettings
-    reasoning: str
     mcp_session: "MCPSession | None" = None
     extra_tools: tuple[BaseTool, ...] = ()
     tools: AgentToolBridge | None = None

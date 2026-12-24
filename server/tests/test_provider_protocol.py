@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
-import yaml
 
 from app.core import config as config_mod
 from app.core.config import AgentSettings, load_settings, settings
@@ -41,18 +41,21 @@ def test_deployment_config_matches_gateway_contract() -> None:
     """本地部署的视觉模型必须属于网关显式登记的模型，模型默认值只由网关决定。"""
     assert settings.model_gate.base_url.rstrip("/").endswith("/v1")
     assert settings.model_gate.root_url == settings.model_gate.base_url.rstrip("/").removesuffix("/v1")
-    gateway_config = Path(__file__).resolve().parents[2] / "model-gate" / "config.yaml"
-    if not gateway_config.exists():
-        pytest.skip("本地未提供 model-gate/config.yaml")
-    gateway = yaml.safe_load(gateway_config.read_text(encoding="utf-8")) or {}
-    ids = {item["id"] for item in gateway.get("models") or []}
+    model_config = Path(__file__).resolve().parents[2] / "model-gate" / "model.json"
+    if not model_config.exists():
+        pytest.skip("本地未提供 model-gate/model.json")
+    catalog = json.loads(model_config.read_text(encoding="utf-8")) or {}
+    ids = {item["id"] for item in catalog.get("models") or []}
     assert settings.agent.vision.model in ids
 
 
 def test_agent_settings_keep_application_policies_only() -> None:
-    """Agent 默认配置只保留应用层策略，静态模型能力与预算字段已删除。"""
+    """Agent 默认配置只保留应用层策略（含动态压缩阈值），静态模型能力与预算字段已删除。"""
     default = AgentSettings()
-    assert default.context.tool_results_keep == 3
+    assert default.context.tool_results_keep == 5
+    assert default.context.clear_tools_ratio == 0.72
+    assert default.context.summarize_ratio == 0.85
+    assert default.context.summarize_keep_messages == 8
     for removed in ("context_window", "max_output_tokens", "supports_vision", "supports_tools"):
         assert not hasattr(default, removed)
         assert not hasattr(settings.agent, removed)

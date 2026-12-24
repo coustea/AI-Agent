@@ -22,7 +22,7 @@ async def test_current_image_uses_standard_block_and_history_reference(tmp_path:
     stored.write_bytes(raw)
     meta = AttachmentMeta(
         attachment_id="a", filename="a.png", kind="image", mime="image/png",
-        stored="attachments/a.png", sha256="x", extracted_path=None,
+        stored="attachments/a.png", extracted_path=None,
         text_length=0, extract_error="",
     )
     content = [{"type": "text", "text": "看图"}, {"type": "file", "attachment_id": "a"}]
@@ -59,7 +59,7 @@ async def test_only_latest_turn_inlines_attachment_text(tmp_path: Path) -> None:
     extracted.write_text("UNIQUE_ATTACHMENT_BODY", encoding="utf-8")
     attachment = AttachmentMeta(
         attachment_id="a", filename="a.txt", kind="text", mime="text/plain",
-        stored="attachments/a.txt", sha256="x", extracted_path="attachments/a.extracted.md",
+        stored="attachments/a.txt", extracted_path="attachments/a.extracted.md",
         text_length=22, extract_error="",
     )
     ref = ({"block_index": 1, "text_offset": 0, "attachment_id": "a"},)

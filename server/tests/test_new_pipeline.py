@@ -70,7 +70,7 @@ async def new_conversation(user_id: str = "u1") -> str:
         await session.flush()
         return conv.id
 
-async def fake_runtime(_user_id: str, _conversation_id: str) -> Any:
+async def fake_runtime(_user_id: str) -> Any:
     """脚本 Agent 不调用模型，运行时只需满足服务传递。"""
     return None
 
@@ -112,7 +112,7 @@ async def test_thinking_live_but_not_persisted(test_engine: Any, temp_roots: Any
 async def test_latest_attachment_inline_history_reference(temp_roots: Any) -> None:
     from app.services.runs import _ordered_user_blocks, extract_clean_text
 
-    assert extract_clean_text("a<think>hidden</think>b") == "ab"
+    assert extract_clean_text("  纯文本正文  ") == "纯文本正文"
     assert extract_clean_text(str(AIMessage(content=[
         {"type": "thinking", "thinking": "x"}, {"type": "text", "text": "ok"},
     ]).text)) == "ok"

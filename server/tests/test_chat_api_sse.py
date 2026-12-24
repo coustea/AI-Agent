@@ -145,23 +145,29 @@ async def test_http_send_stream_and_history(test_engine: Any, temp_roots: tuple[
 
 
 @pytest.mark.asyncio
-async def test_run_accepts_frontend_owned_fields(
-    test_engine: Any, temp_roots: tuple[Path, Path],
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"action": "send", "content": [{"type": "text", "text": "q"}]},
+        {"action": "send", "content": [{"type": "text", "text": "q"}], "reasoning": "xhigh"},
+        {"action": "send", "content": [{"type": "text", "text": "q"}], "reasoning": "off", "llm_options": {}},
+        {"action": "send", "content": [{"type": "text", "text": "q"}], "reasoning": "off", "unknown": True},
+    ],
+    ids=["missing-reasoning", "legacy-xhigh", "legacy-llm-options", "unknown-field"],
+)
+async def test_run_rejects_missing_reasoning_and_legacy_fields(
+    test_engine: Any, temp_roots: tuple[Path, Path], payload: dict[str, Any],
 ) -> None:
-    """合法结构之外的前端字段由前端负责，后端不拒绝额外选项或思考模式值。"""
+    """运行请求必须携带规范思考模式，拒绝缺失、旧伪档位、旧 llm_options 和未知字段。"""
     async with make_test_client(
         agent=HttpScriptAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1],
     ) as client:
         headers = await login(client)
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
-        url = f"/api/v1/conversations/{conv}/runs"
-        response = await client.post(url, headers=headers, json={
-            "action": "send",
-            "content": [{"type": "text", "text": "q"}],
-            "llm_options": {},
-            "reasoning": "xhigh",
-        })
-        assert response.status_code == 202, response.text
+        response = await client.post(
+            f"/api/v1/conversations/{conv}/runs", headers=headers, json=payload,
+        )
+        assert response.status_code == 400, response.text
 
 
 @pytest.mark.asyncio

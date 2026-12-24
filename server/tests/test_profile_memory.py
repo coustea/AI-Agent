@@ -355,8 +355,7 @@ async def test_profile_updater_serializes_and_merges_per_user(
 
     async def fake_update(user_id: str, **kwargs: Any) -> bool:
         """记录第一次调用并阻塞，验证第二个请求被合并到后续执行。"""
-        calls.append({"user_id": user_id, "run_id": profile_service.ACTIVE_RUN_ID.get(),
-                      "reasoning": kwargs["reasoning"]})
+        calls.append({"user_id": user_id, "reasoning": kwargs["reasoning"]})
         if len(calls) == 1:
             started.set()
             await release.wait()
@@ -377,8 +376,7 @@ async def test_profile_updater_serializes_and_merges_per_user(
         await asyncio.sleep(0.01)
     await updater.close()
     assert len(calls) == 2
-    assert [call["run_id"] for call in calls] == ["r1", "r2"]
-    assert calls[1]["reasoning"] == "high"
+    assert [call["reasoning"] for call in calls] == ["low", "high"]
 
 
 def test_profile_schema_rejects_invalid_graph() -> None:

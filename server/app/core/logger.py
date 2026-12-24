@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import traceback
+from collections.abc import Iterator
 from functools import partial
 from contextvars import ContextVar
 from pathlib import Path
@@ -61,9 +62,35 @@ def redact_log(text: str) -> str:
     )
 
 
-def error_reason(exc: BaseException) -> str:
-    """提取异常及其底层原因，展开并行异常，不用空消息掩盖故障。"""
-    reasons: list[str] = []
+def _extract_request_url(exc: BaseException) -> str | None:
+    """从异常携带的响应或请求对象中安全提取目标 URL。"""
+    response = getattr(exc, "response", None)
+    url = getattr(response, "url", None) if response is not None else None
+    if url is None:
+        # 连接或超时异常尚未收到响应对象，但 request 上可能保留目标地址；
+        # httpx2.RequestError 在未绑定请求时访问 .request 属性会抛 RuntimeError。
+        try:
+            request = getattr(exc, "request", None)
+        except RuntimeError:
+            request = None
+        url = getattr(request, "url", None) if request is not None else None
+    return str(url) if url is not None else None
+
+
+def _next_exception_cause(exc: BaseException) -> BaseException | None:
+    """提取下一层显式/隐式异常原因，兼容 httpcore2 保存在 args[0] 的根因。"""
+    cause = exc.__cause__
+    if cause is None and not exc.__suppress_context__:
+        cause = exc.__context__
+    # httpcore2 连接池在重抛时会执行 `raise exc from None` 清除 __cause__，
+    # 原始底层异常（如 EndOfStream / BrokenResourceError / SSLError）仍保存在 args[0]。
+    if cause is None and len(exc.args) == 1 and isinstance(exc.args[0], BaseException):
+        cause = exc.args[0]
+    return cause
+
+
+def iter_exception_chain(exc: BaseException) -> Iterator[BaseException]:
+    """深度优先遍历异常链与并行异常组，统一处理 __cause__、__context__ 与 httpcore2 args[0]。"""
     pending = [exc]
     seen: set[int] = set()
     while pending:
@@ -73,44 +100,68 @@ def error_reason(exc: BaseException) -> str:
         seen.add(id(current))
         if isinstance(current, BaseExceptionGroup):
             pending.extend(reversed(current.exceptions))
-        else:
-            message = str(current).strip() or "底层未提供详细消息"
-            if isinstance(current, (subprocess.CalledProcessError, subprocess.TimeoutExpired)) and current.stderr:
-                stderr = current.stderr
-                message += "\n转换器 stderr：" + (stderr.decode("utf-8", errors="replace") if isinstance(stderr, bytes) else stderr)
-            notes = getattr(current, "__notes__", ())
-            if notes:
-                message += "\n" + "\n".join(notes)
-            fields = []
-            for key in ("status_code", "request_id"):
-                value = getattr(current, key, None)
-                if value is not None:
-                    label = "provider_request_id" if key == "request_id" else key
-                    fields.append(f"{label}={value}")
-            response = getattr(current, "response", None)
-            url = getattr(response, "url", None) if response is not None else None
-            if url is None:
-                # 连接或超时异常尚未收到响应对象，但 request 上可能保留目标地址；
-                # httpx2.RequestError 在未绑定请求时访问 .request 属性会抛 RuntimeError。
-                try:
-                    request = getattr(current, "request", None)
-                except RuntimeError:
-                    request = None
-                url = getattr(request, "url", None) if request is not None else None
-            if url is not None:
-                fields.append(f"url={url}")
+            continue
+        yield current
+        cause = _next_exception_cause(current)
+        if cause is not None:
+            pending.append(cause)
+
+
+def extract_error_meta(exc: BaseException) -> dict[str, Any]:
+    """遍历异常链提取首个有效的结构化诊断字段（异常类型、状态码、请求 ID、URL、call_id）。"""
+    meta: dict[str, Any] = {}
+    for current in iter_exception_chain(exc):
+        meta.setdefault("error_type", type(current).__name__)
+        status_code = getattr(current, "status_code", None)
+        if status_code is not None:
+            meta.setdefault("status_code", status_code)
+        provider_req_id = getattr(current, "request_id", None)
+        if provider_req_id is not None:
+            meta.setdefault("provider_request_id", str(provider_req_id))
+        url = _extract_request_url(current)
+        if url is not None:
+            meta.setdefault("url", url)
+        call_id = getattr(current, "call_id", None)
+        if call_id:
+            meta.setdefault("call_id", str(call_id))
+    return meta
+
+
+def error_reason(exc: BaseException) -> str:
+    """提取异常及其底层原因，展开并行异常并去重重复包裹的异常信息。"""
+    reasons: list[str] = []
+    seen_fingerprints: list[tuple[str, frozenset[str]]] = []
+    for current in iter_exception_chain(exc):
+        core_message = str(current).strip()
+        message = core_message or "底层未提供详细消息"
+        if isinstance(current, (subprocess.CalledProcessError, subprocess.TimeoutExpired)) and current.stderr:
+            stderr = current.stderr
+            message += "\n转换器 stderr：" + (stderr.decode("utf-8", errors="replace") if isinstance(stderr, bytes) else stderr)
+        notes = getattr(current, "__notes__", ())
+        if notes:
+            cleaned_notes = [note.replace("\n", " · ").strip() for note in notes if str(note).strip()]
+            if cleaned_notes:
+                message += " · " + " · ".join(cleaned_notes)
+        fields: list[str] = []
+        for key in ("status_code", "request_id"):
+            value = getattr(current, key, None)
+            if value is not None:
+                label = "provider_request_id" if key == "request_id" else key
+                fields.append(f"{label}={value}")
+        url = _extract_request_url(current)
+        if url is not None:
+            fields.append(f"url={url}")
+        field_set = frozenset(fields)
+        # 当外层封装异常与底层原因拥有完全一致的非空消息且元数据为子集时，跳过重复输出。
+        is_duplicate = bool(core_message) and not notes and any(
+            prev_msg == core_message and field_set <= prev_fields
+            for prev_msg, prev_fields in seen_fingerprints
+        )
+        if not is_duplicate:
             if fields:
                 message += " [" + " · ".join(fields) + "]"
             reasons.append(f"{type(current).__name__}: {message}")
-        cause = current.__cause__
-        if cause is None and not current.__suppress_context__:
-            cause = current.__context__
-        # httpcore2 连接池在重抛时会执行 `raise exc from None` 清除 __cause__，
-        # 原始底层异常（如 EndOfStream / BrokenResourceError / SSLError）仍保存在 args[0]。
-        if cause is None and len(current.args) == 1 and isinstance(current.args[0], BaseException):
-            cause = current.args[0]
-        if cause is not None:
-            pending.append(cause)
+            seen_fingerprints.append((core_message, field_set))
     return "；底层原因：".join(reasons)
 
 
@@ -127,12 +178,22 @@ def logged_error_id(exc: BaseException) -> str:
 
 
 def log_exception(
-    exc: BaseException, message: str, *args: Any, level: str = "ERROR", **fields: Any,
+    exc: BaseException,
+    message: str,
+    *args: Any,
+    level: str = "ERROR",
+    include_traceback: bool = True,
+    **fields: Any,
 ) -> str:
-    """在故障首次出现时记录完整异常链，传播边界只记录同一故障编号与影响。"""
+    """在故障首次出现时记录异常链与结构化诊断字段，传播边界仅关联同一故障编号。"""
     previous = logged_error_id(exc)
     error_id = previous or uuid4().hex
-    logger.bind(error_id=error_id, **fields).opt(depth=1, exception=None if previous else exc).log(
+    meta = extract_error_meta(exc)
+    for key in ("error_type", "status_code", "provider_request_id", "call_id"):
+        if key not in fields and meta.get(key) is not None:
+            fields[key] = meta[key]
+    exception = None if (previous or not include_traceback) else exc
+    logger.bind(error_id=error_id, **fields).opt(depth=1, exception=exception).log(
         level, message, *args,
     )
     return error_id
@@ -156,9 +217,10 @@ def _format_trace(record: dict[str, Any]) -> None:
     fields = []
     for key in (
         "request_id", "user_id", "conversation_id", "run_id", "agent", "phase", "tool",
+        "model", "category", "error_type", "status_code", "provider_request_id",
         "call_id", "parent_call_id", "execution_id", "error_id", "mcp_server",
     ):
-        if extra.get(key):
+        if extra.get(key) is not None and extra.get(key) != "":
             fields.append(f"{key}={extra[key]}")
     if extra.get("http_method"):
         fields.append(f"http={extra['http_method']} {extra['http_path']}")

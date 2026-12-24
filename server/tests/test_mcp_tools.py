@@ -430,7 +430,6 @@ async def test_explorer_mounts_mcp_tools_when_role_is_authorized(
     run_ctx = AgentRunContext(
         principal=ChatPrincipal("u", "c", tmp_path, tmp_path / "memory"),
         cfg=cfg,
-        reasoning="off",
         mcp_session=session,
     )
     agent = build_explorer_agent(
@@ -744,13 +743,18 @@ async def test_end_to_end_load_inject_execute_unload(
     ]))
     with patch("app.agent.roles.tutor.build_model", return_value=model):
         agent = TutorAgent(cfg=cfg, mcp=runtime)
-    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    principal.workspace_dir.mkdir()
-    principal.memory_dir.mkdir()
-    result: RunResult | None = None
-    async for item in agent.stream_run([HumanMessage(content="调用外部工具")], principal=principal, runtime=get_default_model_runtime(), reasoning="off"):
-        if isinstance(item, RunResult):
-            result = item
+        principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
+        principal.workspace_dir.mkdir()
+        principal.memory_dir.mkdir()
+        result: RunResult | None = None
+        async for item in agent.stream_run(
+            [HumanMessage(content="调用外部工具")],
+            principal=principal,
+            runtime=get_default_model_runtime(),
+            reasoning="off",
+        ):
+            if isinstance(item, RunResult):
+                result = item
     assert received == [42]
     assert result is not None and result.status == "completed"
     # Run 结束即释放 run 作用域连接；进程级 runtime 仍可重复使用。

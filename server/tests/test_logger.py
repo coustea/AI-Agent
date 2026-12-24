@@ -421,3 +421,71 @@ with patch("builtins.__import__", load):
     assert "应用装配失败" in result.stderr and "[redacted]" in result.stderr
     assert "private-bootstrap-token" not in result.stderr
     assert result.stderr.count("Traceback (most recent call last)") == 1
+
+
+def test_error_reason_deduplicates_identical_wrapped_exception() -> None:
+    """外层封装异常与底层异常消息和元数据完全一致时，日志原因不重复拼接第二份。"""
+    import httpx
+    import openai
+
+    from app.core.logger import extract_error_meta
+
+    request = httpx.Request("POST", "http://127.0.0.1:9998/v1/chat/completions")
+    response = httpx.Response(429, request=request, headers={"x-request-id": "req-dup-1"})
+    inner = openai.RateLimitError("Too many requests.", response=response, body=None)
+
+    class WrappedRateLimitError(RuntimeError):
+        """模拟上层框架重新包装但保留相同消息与元数据的限流异常。"""
+
+    outer = WrappedRateLimitError(str(inner))
+    outer.status_code = 429  # type: ignore[attr-defined]
+    outer.request_id = "req-dup-1"  # type: ignore[attr-defined]
+    outer.response = response  # type: ignore[attr-defined]
+    outer.call_id = "call-123"  # type: ignore[attr-defined]
+    try:
+        try:
+            raise inner
+        except openai.RateLimitError as cause:
+            raise outer from cause
+    except WrappedRateLimitError as exc:
+        reason = error_reason(exc)
+        meta = extract_error_meta(exc)
+
+    assert reason.count("Too many requests.") == 1
+    assert "；底层原因：" not in reason
+    assert meta["error_type"] == "WrappedRateLimitError"
+    assert meta["status_code"] == 429
+    assert meta["provider_request_id"] == "req-dup-1"
+    assert meta["call_id"] == "call-123"
+    assert meta["url"] == "http://127.0.0.1:9998/v1/chat/completions"
+
+
+def test_log_exception_can_suppress_traceback_for_operational_errors(tmp_path: Path) -> None:
+    """预期外部故障关闭堆栈后，日志文件仍记录 error_id 与结构化诊断标签。"""
+    import httpx
+    import openai
+
+    from app.core.logger import log_exception
+
+    path = setup_logger(tmp_path, settings.logging, enqueue=False)
+    request = httpx.Request("POST", "http://127.0.0.1:9998/v1/chat/completions")
+    response = httpx.Response(429, request=request, headers={"x-request-id": "req-op-1"})
+    exc = openai.RateLimitError("Too many requests.", response=response, body=None)
+
+    error_id = log_exception(
+        exc,
+        "对话执行终止 category={} model={}；原因：{}",
+        "rate_limit",
+        "deepseek/test",
+        error_reason(exc),
+        include_traceback=False,
+        category="rate_limit",
+        model="deepseek/test",
+    )
+    text = path.read_text(encoding="utf-8")
+    assert "Traceback (most recent call last)" not in text
+    assert f"error_id={error_id}" in text
+    assert "category=rate_limit" in text
+    assert "model=deepseek/test" in text
+    assert "status_code=429" in text
+    assert "provider_request_id=req-op-1" in text
