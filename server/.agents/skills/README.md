@@ -4,7 +4,7 @@ All application agents load skills from this directory. Install dependencies dur
 
 - `pptx`: https://github.com/anthropics/skills/tree/fa0fa64bdc967915dc8399e803be67759e1e62b8/skills/pptx (complete upstream directory, including LICENSE.txt). Replace the directory from a pinned revision to update; run the PPT smoke test afterwards.
 - `hyperframes`, `hyperframes-cli`, `hyperframes-registry`: official HyperFrames skills; keep their instructions, scripts, templates and references read-only. Project adaptations belong in agent prompts and the project-maintained `media-use` and `kokoro-tts` skills.
-- `media-use`: project-maintained audio and video delivery pipeline: Kokoro narration, Stable Audio 3 BGM, bundled offline SFX, render and verification. Its instructions and scripts are maintained together; it is not the upstream media acquisition skill.
+- `media-use`: project-maintained audio and video delivery pipeline: Kokoro narration, bundled offline SFX, render and verification. Its instructions and scripts are maintained together; it is not the upstream media acquisition skill.
 - `kokoro-tts`: project-maintained skill for the fixed local Kokoro implementation. The runner is bundled at `kokoro-tts/scripts/kokoro_tts.py`; model files live in `server/models/kokoro/` and are installed by the user, never downloaded by a normal agent task.
 
 Project output conventions belong in agent prompts and project-maintained workflows.
@@ -12,7 +12,7 @@ Project output conventions belong in agent prompts and project-maintained workfl
 ## Video workflow
 
 Video tasks use only HyperFrames, HTML/CSS/SVG, GSAP, local Kokoro narration,
-Stable Audio 3 music, bundled offline SFX and FFmpeg/ffprobe verification.
+bundled offline SFX and FFmpeg/ffprobe verification.
 Read `hyperframes/SKILL.md` and `media-use/SKILL.md` before choosing commands.
 Use `media-use/scripts/video-finalize.mjs` to check, render, verify and deliver.
 Do not install another animation runtime or substitute a TTS provider when a dependency is missing.
@@ -28,6 +28,6 @@ Run `npm ci` at the repository root and `uv sync` in `server/`. Install LibreOff
 
 Each run writes its own directory and LibreOffice profile. Native PPTX objects remain editable; PDF and PNGs are preview artifacts. Rendering requires the same fonts as authoring.
 
-Checks: `uv run pytest tests/shared/test_ppt_agent.py -q` and `npm run build`. A deployment smoke check must generate a real deck with Node, run `scripts/office/validate.py`, convert it with `scripts/office/soffice.py`, then rasterize it with `pdftoppm`.
+Checks: `uv run --no-sync pytest tests/test_academic_document_skill.py -q` and `npm run build`. A deployment smoke check must generate a real deck with Node, run `scripts/office/validate.py`, convert it with `scripts/office/soffice.py`, then rasterize it with `pdftoppm`.
 
 On a macOS headless LibreOffice build that does not discover system CJK fonts, copy the selected font into the run's `lo-profile/user/fonts/` before conversion (use a byte copy, not preservation of macOS file flags). This was verified with `/System/Library/Fonts/Hiragino Sans GB.ttc`. Merely setting the font name or `SAL_FONTPATH` was insufficient in the tested runtime.

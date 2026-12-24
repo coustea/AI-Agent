@@ -7,7 +7,7 @@ description: Create Excalidraw diagram JSON files that make visual arguments. Us
 
 Generate `.excalidraw` JSON files that **argue visually**, not just display information.
 
-**Setup:** This skill is mounted read-only at `/skills/excalidraw-diagram` (`$SKILLS_DIR/excalidraw-diagram` in Shell) in Mentorly. Use `references/` for templates and color guidance; write drafts/scripts to `/.temp/diagrams/` and save final verified `.excalidraw` files to `/output/<name>.excalidraw`.
+**Setup:** This skill is mounted read-only at `/skills/excalidraw-diagram` (in Shell, use the path from `execution_paths.shell_skills` + `/excalidraw-diagram`) in Mentorly. Use `references/` for templates and color guidance; write drafts/scripts to `/.temp/diagrams/` and always save final verified `.excalidraw` files directly to `/output/<name>.excalidraw` (even if the user did not specify a path).
 
 ## Customization
 

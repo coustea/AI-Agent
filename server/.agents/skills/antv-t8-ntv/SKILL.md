@@ -1,6 +1,6 @@
 ---
 name: antv-t8-ntv
-description: Generate structured narrative text visualizations from data using T8 Syntax. Use when users want to create data interpretation reports, summaries, or structured articles with semantic entity annotations. T8 is designed for unstructured data visualization where T stands for Text and 8 represents a byte of 8 bits, symbolizing deep insights beneath the text.
+description: Generate structured narrative text visualizations and semantic entity reports using T8 Syntax.
 ---
 
 # Narrative Text Visualization Skill

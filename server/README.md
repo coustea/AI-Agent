@@ -33,7 +33,7 @@ app/
 ├── core/                         系统公共基础能力
 │   ├── config.py                 强类型配置加载（config.yaml）
 │   ├── database.py               异步引擎、UTC 时间列与会话管理
-│   ├── redis.py                  Redis 客户端、键名约定与运行态清理
+│   ├── redis.py                  Redis 客户端与运行事件流连接管理
 │   ├── cancellation.py           取消屏蔽下的清理与提交等待
 │   ├── logger.py                 脱敏日志、链路追踪与标准库接管
 │   └── security.py               密码哈希、JWT 签发校验与身份上下文
@@ -103,16 +103,16 @@ Agent 检索：agent/tools/knowledge_search.py → rag/store.py
 | 能力/数据 | ModelGate | Mentorly |
 |---|---|---|
 | 模型目录、当前模型与能力 | `GET /v1/models` 返回显式登记模型、当前模型与每模型能力（`inputs`、`supports_tools`、`context_window`、`max_output_tokens`），`POST /v1/models/select` 保存选择 | 接口透传目录 JSON；运行启动时读取一次目录快照，固定当前模型与能力供 profile、媒体过滤和视觉覆盖使用 |
-| 模型请求参数 | 每轮只发送统一字段与显式 `reasoning`，模型差异由网关档案处理 | 后端不保存旧 `llm_options`，也不拼接厂商字段或本地输出上限 |
+| 模型请求参数 | 每轮必须发送统一字段与规范 `reasoning`（`off`/`low`/`high`/`max`），模型差异由网关按 `model.json` 中每个模型自身参数显式映射 | 后端拒绝旧 `llm_options`、未知字段、缺失或旧伪档位；不拼接厂商字段或本地输出上限 |
 | 模型调用 | `POST /v1/chat/completions` 鉴权、转发与用量记录 | `ReasoningChatOpenAI` 直接调用 SDK；物理请求携带 `X-Run-ID` 与唯一 `X-Call-ID`，视觉调用携带 `X-Usage-Mode: off` |
-| 上下文水位 | 成功响应头 `X-ModelGate-Context` 返回 `input_tokens` / `input_budget` / `context_window`，Token 计数与预算由 ModelGate 唯一持有 | LangChain `ContextEditingMiddleware` 与 `SummarizationMiddleware` 通过 `token_counter` 读取 `model_gate_context` 的预算占用比例，分别清理旧工具结果与生成摘要；Mentorly 不做本地 Token 估算 |
-| Usage 归一化、持久化与聚合 | `usage_records` 唯一数据源 | 当前不调用 `/v1/tokenize` 或 `/v1/usage/*`，不在本地聚合或持久化 Usage；`RunResp` / `MessageResp` 不承载用量字段 |
+| 上下文水位 | 成功响应头 `X-ModelGate-Context` 返回 `input_tokens` / `input_budget` / `context_window`，Token 计数与预算由 ModelGate 唯一持有；`POST /v1/context/estimate` 提供无状态估算 | `MainContextMiddleware` 读取 `model_gate_context` 预算占用比例，执行工具结果清理与历史摘要并推送上下文事件；Mentorly 不做本地 Token 估算 |
+| Usage 归一化、持久化与聚合 | `usage_records` 唯一数据源 | 当前不调用 `/v1/usage/*`，不在本地聚合或持久化 Usage；`RunResp` / `MessageResp` 不承载用量字段 |
 
 统一数据流：
 
 1. **模型选择与准备**：`GET /api/v1/models` 与 `POST /api/v1/models/select` 读取 ModelGate 目录并维护用户选择；每轮 Run 用用户 API Key 读取一次 `GET /v1/models`，把 `current` 与全部模型能力保存为不可变 `ModelRuntime` 快照。
-2. **模型调用**：`RunService` 将历史消息、附件和 Agent 工具桥传入 `TutorAgent.stream_run`；`build_model` 从运行快照的目标模型能力生成 `model.profile` 与 `supports_tools`，按需过滤不支持的内容块。请求只发送统一字段与显式 `reasoning`，不发送本地 `max_output_tokens` 覆盖。每个物理请求通过 `X-Run-ID` 与唯一 `X-Call-ID` 关联 Run，重试生成新的 `X-Call-ID`；成功响应校验回显头并解析上下文水位。工具内视觉调用不关联 Run Usage。
-3. **上下文压缩**：ModelGate 返回的 `model_gate_context`（`input_tokens` / `input_budget`）是唯一水位来源；框架 `ContextEditingMiddleware` 按 `0.72` 预算占用清理旧工具结果，LangChain `SummarizationMiddleware` 在 `0.85` 预算占用时保留最近 8 条消息并在工具配对安全边界前生成摘要。摘要复用当前运行模型，只影响本次运行图状态，不写入数据库上下文快照。
+2. **模型调用**：`RunService` 将历史消息、附件和 Agent 工具桥传入 `TutorAgent.stream_run`；`build_model` 从运行快照的目标模型能力生成 `model.profile` 与 `supports_tools`，按需过滤不支持的内容块。请求只发送统一字段与必填规范 `reasoning`（`off`/`low`/`high`/`max`），不发送本地 `max_output_tokens` 覆盖；关闭思考时由 ModelGate 显式写入 `thinking.type=disabled`，不能省略字段让上游使用默认策略。每个物理请求通过 `X-Run-ID` 与唯一 `X-Call-ID` 关联 Run，重试生成新的 `X-Call-ID`；成功响应校验回显头并解析上下文水位。工具内视觉调用不关联 Run Usage。
+3. **上下文压缩**：ModelGate 返回的 `model_gate_context`（`input_tokens` / `input_budget`）是唯一水位来源；`MainContextMiddleware` 按 `agent.context` 配置的清理与摘要比例处理旧工具结果与历史消息，摘要复用当前运行模型，只影响本次运行图状态，不写入数据库上下文快照。
 4. **持久化与收尾**：Agent 流只产出实时事件、已完成消息与终态；完成的助手/工具消息立即写入 `messages`，终态写入 `agent_runs` 并释放活动锁。Usage 的查询与汇总属于 ModelGate 侧职责，不在 Mentorly 本地持久化。
 
 Mentorly 当前使用的 ModelGate 端点：
@@ -141,12 +141,12 @@ Agent 的任务是生成产物，而不是安装环境。技能脚本在缺少�
 
 | 机制 | 代码位置 | 后果 |
 |------|----------|------|
-| Shell 最小基础环境 | `app/agent/sandbox.py::build_backend`（`AsyncLocalShellBackend(..., inherit_env=False, env=minimal_shell_env())`） | 仅提供 `PATH`（宿主机原值）、`HOME`/`TMPDIR`（指向会话工作区及 `.temp/`）与 `LC_*` 等最小非敏感基础环境，不复制完整宿主机环境，不注入/修改 `PATH` |
-| 路径约定 | `app/agent/prompts/loader.py::build_workspace_prompt` | 文件工具用 `files_*` 虚拟路径，Shell 用工作区真实路径与 `shell_skills`；Agent 按需自主探测解释器与软件 |
+| Shell 最小基础环境 | `app/agent/sandbox.py::build_backend`（`AsyncLocalShellBackend(..., inherit_env=False, env=minimal_shell_env())`） | 仅提供 `PATH`（后端 Python `bin` 置首并注入 Node 全局模块目录）、`HOME`/`TMPDIR`（指向会话工作区及 `.temp/`）与 `LC_*` 等最小非敏感基础环境，不复制完整宿主机环境，不注入密钥 |
+| 路径约定 | `app/agent/prompts/loader.py::build_workspace_prompt` | 文件工具用 `files_*` 虚拟路径，Shell 用工作区真实路径与 `shell_skills`；技能文档已列明预装工具链，Agent 直接执行，仅在真实失败后针对性定位，不预检版本/字体/模块路径 |
 | TTS 强制离线 | `.agents/skills/kokoro-tts/scripts/kokoro_tts.py` | 导入 torch 前设置 `HF_HUB_OFFLINE=1`，模型缺失时直接报错并打印下载命令 |
 | 技能文档约定 | `.agents/skills/*/SKILL.md` | 明确“安装属于部署工作，生成任务不下载模型或安装依赖” |
 
-> **部署要求**：Agent Shell 的 `PATH` 为启动服务进程时的宿主机原始 `PATH`（运行时不会修改或追加）；请以安装时同一用户启动服务并确保工具位于该 `PATH` 中，需要时由 Agent 显式探测或使用明确的可执行文件路径。安装与运行用户不一致、`sudo`/systemd 换用户会造成 `Permission denied`。
+> **部署要求**：Agent Shell 的 `PATH` 以项目 Python 环境 `bin` 置首并附带宿主机原始 `PATH` 与 Node 全局模块目录；请以安装时同一用户启动服务并确保工具已预装。技能文档列明依赖后直接执行，Agent 仅在真实执行失败时做一次针对性定位。安装与运行用户不一致、`sudo`/systemd 换用户会造成 `Permission denied`。
 
 ---
 
@@ -186,16 +186,17 @@ bash script/install_system_deps.sh
 
 ### 3.2 Python 依赖
 
-所有后端与 TTS Python 库锁定在 `uv.lock`：
+所有后端与 TTS Python 库锁定在 `uv.lock`。项目虚拟环境为 `server/myvenv`（非默认 `.venv`），执行 uv 命令前需设置 `UV_PROJECT_ENVIRONMENT=myvenv`（相对 `server/` 目录）：
 
 ```bash
 cd "$SERVER_DIR"
+export UV_PROJECT_ENVIRONMENT=myvenv
 uv sync --locked
 # 安装 ppt-master 等锁文件外依赖后，用 --inexact 保留
 uv sync --locked --inexact
 ```
 
-关键组：`deepagents` / `langgraph` / `langchain-*`（Agent）、`torch` / `kokoro` / `misaki[zh]` / `en_core_web_sm` / `soundfile` / `numpy`（TTS）、`PyMuPDF` / `python-docx` / `python-pptx` / `openpyxl` / `Pillow`（文档与图片）。
+关键组：`deepagents` / `langgraph` / `langchain-*`（Agent）、`torch` / `kokoro` / `misaki[zh]` / `en_core_web_sm` / `soundfile` / `numpy`（TTS）、`PyMuPDF` / `python-docx` / `python-pptx` / `openpyxl` / `Pillow` / `pypdf` / `reportlab` / `pdfplumber` / `markitdown`（文档与图片）。
 
 锁文件外补充（安装脚本自动用 `uv pip install` 装入同一 venv，`--inexact` 保证不被后续同步删除）：`skia-pathops`（ppt-master Shape Boolean）、`uharfbuzz`（文字 operand）、`cairosvg`（SVG→PNG 兼容导出）、`edge-tts`（PPTX 内嵌旁白默认后端）。`playwright` 在锁内，其 Chromium 浏览器由安装脚本执行 `playwright install chromium`（Linux 另跑 `playwright install-deps chromium` 装系统库）。
 
@@ -226,7 +227,7 @@ uv sync --locked --inexact
 ```bash
 cd "$SERVER_DIR"
 mkdir -p models/kokoro
-uv run --no-sync hf download hexgrad/Kokoro-82M-v1.1-zh \
+UV_PROJECT_ENVIRONMENT=myvenv uv run --no-sync hf download hexgrad/Kokoro-82M-v1.1-zh \
   --include "config.json" "kokoro-v1_1-zh.pth" "voices/*.pt" \
   --local-dir models/kokoro
 ```
@@ -237,8 +238,8 @@ uv run --no-sync hf download hexgrad/Kokoro-82M-v1.1-zh \
 
 ```bash
 cd "$SERVER_DIR"
-"$PWD/.venv/bin/python" .agents/skills/kokoro-tts/scripts/kokoro_tts.py --list-voices
-"$PWD/.venv/bin/python" .agents/skills/kokoro-tts/scripts/kokoro_tts.py \
+"$PWD/myvenv/bin/python" .agents/skills/kokoro-tts/scripts/kokoro_tts.py --list-voices
+"$PWD/myvenv/bin/python" .agents/skills/kokoro-tts/scripts/kokoro_tts.py \
   --text "测试中文语音合成" --output /tmp/tts-check.wav
 ```
 
@@ -286,7 +287,7 @@ npx --yes hyperframes doctor --json
 
 ```bash
 cd "$SERVER_DIR"
-"$PWD/.venv/bin/python" .agents/skills/media-use/scripts/media-preflight.py --pretty
+"$PWD/myvenv/bin/python" .agents/skills/media-use/scripts/media-preflight.py --pretty
 ```
 
 `ok: true` 表示 ffmpeg / ffprobe / node / npx / hyperframes、Kokoro 模型、离线音效库齐备。
@@ -309,7 +310,7 @@ export PATH="/Applications/LibreOffice.app/Contents/MacOS:$PATH"
 
 ## 8. PATH 与服务环境
 
-Agent 的 Shell 以 `AsyncLocalShellBackend(inherit_env=False, env=minimal_shell_env())` 启动：仅提供最小非敏感基础环境（宿主机原始 `PATH`、`HOME`/`TMPDIR` 指向会话工作区及 `.temp/`、`LC_*` 等），不复制完整 `os.environ`，不在代码中修改或追加 `PATH`。Agent 通过现有 Shell 按需探测 `command -v python3/node/gcc/soffice/ffmpeg`、`uname -s/-m` 等并在工作区内安装依赖或创建虚拟环境。
+Agent 的 Shell 以 `AsyncLocalShellBackend(inherit_env=False, env=minimal_shell_env())` 启动：仅提供最小非敏感基础环境（项目 Python 环境 `bin` 置于 `PATH` 首位、注入 Node 全局模块目录、`HOME`/`TMPDIR` 指向会话工作区及 `.temp/`、`LC_*` 等），不复制完整 `os.environ`；宿主已有 `FONTCONFIG_FILE` 或标准宿主 `fonts.conf` 路径仅用于工具运行环境兼容，不生成任何字体家族、别名或排版映射。技能文档已列明预装工具链，Agent 直接执行，不预检版本、字体或模块路径；仅在真实命令失败后按错误做一次针对性检查，需要额外依赖时在工作区内安装或创建虚拟环境。
 
 因此：
 
@@ -326,21 +327,22 @@ Agent 的 Shell 以 `AsyncLocalShellBackend(inherit_env=False, env=minimal_shell
 
 ```bash
 cd "$SERVER_DIR"
+export UV_PROJECT_ENVIRONMENT=myvenv
 uv sync --locked
 uv sync --locked --inexact
 # 锁文件外补充（ppt-master 进阶依赖；失败仅影响对应功能）
-uv pip install skia-pathops uharfbuzz cairosvg edge-tts
+uv pip install --python myvenv/bin/python skia-pathops uharfbuzz cairosvg edge-tts
 uv run --no-sync playwright install chromium
 ```
 
 仓库根目录 `npm ci` 安装 pptx 技能运行时（`pptxgenjs`、`react-icons`、`sharp` 等）。安装脚本（`script/`）已自动完成以上全部步骤。
 
-服务与技能执行使用 `"$SERVER_PYTHON" -m app.main` 或 `uv run --no-sync`，避免默认同步删除后端环境中的锁文件外依赖。
+服务与技能执行使用 `"$SERVER_PYTHON" -m app.main` 或 `UV_PROJECT_ENVIRONMENT=myvenv uv run --no-sync`，避免默认同步删除后端环境中的锁文件外依赖。
 
 ### 9.2 配置与数据库
 
 - 后端直接读取仓库中的 `server/config.yaml`。
-- 必填项：`database.url`（`mysql+aiomysql://...`，必须与 ModelGate 的 `database.mysql.database` 指向同一个 MySQL schema）、`jwt.secret_key`、`model_gate.base_url`（SDK 基地址，约定以 `/v1` 结尾；控制面 `/api-keys/default` 使用去掉 `/v1` 后的根地址）。`MODELGATE_KEY_ENCRYPTION_KEY` 只由 ModelGate 设置，用于加密与复用默认 API Key，Mentorly 不读取该变量。ModelGate 管理接口、`/v1/tokenize` 与 `/v1/usage/*` 使用 JWT，ModelGate 的 `MODELGATE_JWT_SECRET` 应与签发方保持一致；`/v1/chat/completions`、`/v1/models` 与 `/v1/models/select` 使用用户 API Key。Mentorly 不保存或使用任何项目服务令牌。模型目录、当前模型选择、模型能力（`inputs`、`supports_tools`、`context_window`、`max_output_tokens`）、上下文预算与输出上限全部由 ModelGate 持有；Mentorly 每轮仅读取一次目录快照，不保存静态能力开关，也不接收旧 `llm_options` 或客户端预算字段。
+- 必填项：`database.url`（`mysql+aiomysql://...`，必须与 ModelGate 的 `database.mysql.database` 指向同一个 MySQL schema）、`jwt.secret_key`、`model_gate.base_url`（SDK 基地址，约定以 `/v1` 结尾；控制面 `/api-keys/default` 使用去掉 `/v1` 后的根地址）。`MODELGATE_KEY_ENCRYPTION_KEY` 只由 ModelGate 设置，用于加密与复用默认 API Key，Mentorly 不读取该变量。ModelGate 管理接口与 `/v1/usage/*` 使用 JWT，ModelGate 的 `MODELGATE_JWT_SECRET` 应与签发方保持一致；`/v1/chat/completions`、`/v1/models`、`/v1/models/select` 与 `/v1/context/estimate` 使用用户 API Key。Mentorly 不保存或使用任何项目服务令牌。模型目录、当前模型选择、模型能力（`inputs`、`supports_tools`、`context_window`、`max_output_tokens`、`input_budget`）、上下文预算与输出上限全部由 ModelGate 持有（模型定义位于 `model-gate/model.json`）；Mentorly 每轮仅读取一次目录快照，不保存静态能力开关，也不接收旧 `llm_options` 或客户端预算字段。
 - 数据库可用 `docker compose up -d mysql` 启动；Mentorly 与 ModelGate 使用同一 MySQL schema，`api_keys`/`usage_records` 的 schema 与迁移由 ModelGate 维护，其余业务表由 `SQLModel.metadata.create_all` 启动时创建。`create_all` 与 ModelGate 的 AutoMigrate 都不会删除旧列或修改已有表；结构变更（包括去项目化与单表化后的 `api_keys` schema）不写迁移脚本，直接删除并重建整个开发数据库。
 - 可选 MCP Server 在 `server/config/mcp.json` 中声明；该文件不存在时不加载任何 MCP。
 
@@ -348,7 +350,7 @@ uv run --no-sync playwright install chromium
 
 ```bash
 cd "$SERVER_DIR"
-export PATH="$SERVER_DIR/.venv/bin:$PATH"
+export PATH="$SERVER_DIR/myvenv/bin:$PATH"
 "$SERVER_PYTHON" -m app.main
 ```
 
@@ -360,16 +362,16 @@ export PATH="$SERVER_DIR/.venv/bin:$PATH"
 
 ```bash
 cd "$SERVER_DIR"
-uv run --no-sync pytest -q
+UV_PROJECT_ENVIRONMENT=myvenv uv run --no-sync pytest -q
 ```
 
 ---
 
 ## 10. Agent 工作区与路径
 
-文件工具使用虚拟路径：`/` 为当前会话工作区，`/attachments/` 和 `/skills/` 只读业务资源，`/.temp/` 可存放过程文件，`/output/` 用于向前端展示顶层最终产物（工作区其他位置可自由组织中间文件、项目与依赖）。只有 Tutor 以只读方式挂载 `/memory/AGENTS.md`（系统由画像自动渲染，可能尚不存在）；Worker 与 Explorer 不挂载用户长期记忆。三个角色统一拥有 ls、read_file、write_file、edit_file、delete、glob、grep、execute。
+文件工具使用虚拟路径：`/` 为当前会话工作区，`/attachments/` 为可读写附件目录，`/skills/` 为只读业务资源，`/.temp/` 可存放过程文件，`/output/` 用于向前端展示顶层最终产物（工作区其他位置可自由组织中间文件、项目与依赖）。`paths.skills`（默认 `server/.agents/skills`）是唯一技能来源目录，由 `build_backend` 整体只读挂载到 `/skills/`；官方文档技能与自定义 `academic-document-style`（`SKILL.md` 与 `references/*.md`）共用同一挂载点和现有 `SkillsMiddleware(sources=["/skills/"])`。运行开始只加载 frontmatter 元数据，任务需要时再按 `SKILL.md` 指引读取参考文件，不扫描技能内部实现，也不在运行时或配置文件中维护字体别名、排版或产物检测规则。只有 Tutor 以只读方式挂载 `/memory/AGENTS.md`（系统由画像自动渲染，可能尚不存在）；Worker 与 Explorer 不挂载用户长期记忆。Tutor 与 Worker 拥有 `ls/read_file/write_file/edit_file/delete/glob/grep/execute`；Explorer 是只读研究角色，只拥有 `ls/read_file/glob/grep`，其工作区后端拒绝一切写入，提示词也不包含 Shell 说明。宿主机绝对路径（如 `/Users/...`、`/home/...`、`/tmp/...`）传入文件工具会被共享路径护栏直接拒绝，避免被误拼成工作区内的嵌套目录。
 
-Shell 使用宿主机真实路径，以 `workspace/chat/<user_id>/<conversation_id>/` 为初始目录；工作区内拥有完整读写执行权限。所有文件工具与 Shell 显式路径共享统一的真实路径归属校验（覆盖路径穿越、符号链接逃逸与不可信硬链接）。公共权限规则与越权拒绝规则统一写入 `workspace.md` 并由三角色共同加载；Shell 护栏仅拦截明确越权路径与少量宿主机高危操作（提权、关机、磁盘/挂载/内核/防火墙/系统服务等），默认放行工作区内正常命令。错误应区分 `Permission denied`、`Command not found`、文件不存在、应用层拒绝、依赖缺失、超时与环境配置异常。
+Shell 使用宿主机真实路径，以 `workspace/chat/<user_id>/<conversation_id>/` 为初始目录；Tutor/Worker 在工作区内拥有完整读写执行权限。所有文件工具与 Shell 显式路径共享统一的真实路径归属校验（覆盖路径穿越、符号链接逃逸与不可信硬链接）。公共权限规则与越权拒绝规则统一写入 `workspace.md` 并由三角色共同加载；Shell 护栏仅拦截明确越权路径与少量宿主机高危操作（提权、关机、磁盘/挂载/内核/防火墙/系统服务等），默认放行工作区内正常命令。错误应区分 `Permission denied`、`Command not found`、文件不存在、应用层拒绝、依赖缺失、超时与环境配置异常。
 
 **部署边界**：当前方案是应用层工作区约束与常见误操作防护，不提供操作系统级隔离，无法防御任意恶意程序读取宿主机文件，配置文件/密钥等仍需在部署层面保护；面向不可信的多租户提供任意代码执行前必须引入真实隔离环境。每轮运行通过 `ProcessTracker` 和独立 POSIX 进程组跟踪自己启动的前台命令：用户取消、命令超时或服务关闭时，先终止本轮拥有的前台进程组并等待回收，再释放会话占用，不扫描也不触碰其他会话进程；原生输出超限会截断。启动自检仅检查核心目录，不探测 Agent 软件依赖。
 
@@ -403,7 +405,7 @@ POST /conversations/{id}/runs
 }
 ```
 
-重新生成只提交 `{"action":"regenerate","reasoning":"off"}`。`reasoning` 是每轮唯一的显式模型选项，默认 `off`；旧 `llm_options`、客户端预算字段、空 content 隐式重生成、字符串 content 与独立 attachment_ids 数组不再支持。
+重新生成只提交 `{"action":"regenerate","reasoning":"off"}`。`reasoning` 是每轮必填的唯一显式模型选项，只接受 `off`/`low`/`high`/`max`；前端关闭深度思考时发送 `off`，ModelGate 必须显式映射 `thinking.type=disabled`。缺失 `reasoning`、旧 `xhigh`/`medium`、旧 `llm_options`、未知字段、客户端预算字段、空 content 隐式重生成、字符串 content 与独立 attachment_ids 数组均被拒绝。
 
 | 数据 | 保存位置 | 用途 |
 |---|---|---|
@@ -421,29 +423,32 @@ POST /conversations/{id}/runs
 
 ### 模型请求经过哪些处理
 
-各角色在 `roles/{tutor,explorer,worker}.py` 内分别装配完整中间件栈，不复用共享装配函数：自身提示词、工具集合、模型调用上限、观测/工具作用域、工具错误处理、可选动态 MCP，以及 `SkillsMiddleware`、`FilesystemMiddleware(offload_binary_content=True)`、`ContextEditingMiddleware`、`SummarizationMiddleware`、`PatchToolCallsMiddleware`、`UnsupportedContentMiddleware` 与 `ModelRefusalMiddleware`。请求只发送统一字段与显式 `reasoning`，不发送本地 `llm_options` 或输出覆盖。
+各角色在 `roles/{tutor,explorer,worker}.py` 内分别装配完整中间件栈，不复用共享装配函数：自身提示词、工具集合、模型调用上限、观测/工具作用域、工具错误处理、可选动态 MCP、`MainContextMiddleware`（仅 Tutor）、`SkillsMiddleware`、`FilesystemMiddleware(offload_binary_content=True)`（Explorer 只暴露只读子集）、`PatchToolCallsMiddleware`、`UnsupportedContentMiddleware` 与 `ModelRefusalMiddleware`。请求只发送统一字段与显式 `reasoning`，不发送本地 `llm_options` 或输出覆盖。
 
 `model_gate.timeout_seconds` 控制 SDK HTTP 分阶段超时，建连超时单独限制为 15 秒；模型层统一负责重试与协议校验。SDK 自带重试被强制关闭，`model_gate.max_retries` 是唯一重试次数来源（总尝试数 = 1 + max_retries）。可重试连接/超时、429、408/409 与 5xx 采用约 0.5→8 秒指数退避并向下抖动，遵守服务端 `Retry-After`（单次等待上限 30 秒）；鉴权错误、400、上下文溢出与协议错误不重试。
 
 流式响应以合法 `finish_reason` 和完整工具参数作为完成边界；结束帧之后仅收尾连接失败时保留完整响应，缺失可选用量不影响重放。出现任何可见思考、正文、工具参数、结束帧等有效产出后都不自动重放，残缺工具参数不执行；未收到结束标记按连接错误终止。客户端消费流时校验 ModelGate 回显的 `X-Run-ID`/`X-Call-ID`。每个物理请求携带 `X-Run-ID` 和唯一 `X-Call-ID`，模型层重试每次生成新的 `X-Call-ID`；视觉审核等工具内模型调用携带 `X-Usage-Mode: off`。`review` 使用同一运行目录快照解析 `agent.vision.model` 的能力，调用独立的非流式客户端并在结束时关闭连接池。
 
-上下文压缩使用 LangChain 官方中间件，水位只读取 ModelGate 响应元数据中的 `model_gate_context`（`input_tokens` / `input_budget`），Mentorly 不本地估算 Token：
+上下文压缩由 `MainContextMiddleware` 读取 ModelGate 响应元数据中的 `model_gate_context`（`input_tokens` / `input_budget`），在调用主模型前通过 `POST /v1/context/estimate` 实测水位，Mentorly 不本地估算 Token：
 
-1. `ContextEditingMiddleware` + `ClearToolUsesEdit` 在预算占用达到 `0.72` 时清理除最近 `tool_results_keep` 条外的旧工具结果，并把对应旧工具调用参数置空；只修改本次请求副本，不改写原始历史消息。
-2. `SummarizationMiddleware` 在预算占用达到 `0.85` 时，由框架在保留最近 8 条消息及 AI/工具配对的安全边界前生成摘要；摘要模型复用当前运行模型，使用框架默认摘要提示词。
-3. 框架中间件只接受整数阈值，`model_gate_context_counter` 将 ModelGate 返回的预算占用比例映射为固定刻度供阈值比较；摘要只影响本次运行图状态，压缩过程不写入数据库快照，也不归档派生文件。
+1. 水位达到 `clear_tools_ratio` 时，将除最近 `tool_results_keep` 条外的旧工具结果替换为占位文本，并清空对应旧工具调用参数；只修改本次请求副本，不改写原始历史消息。
+2. 水位达到 `summarize_ratio` 或标记超出预算时，在不拆散 AI/工具调用配对的安全切分点前，使用当前模型生成摘要，并保留最近 `summarize_keep_messages` 条消息。
+3. 阈值、保留条数与 `0` 禁用语义均来自 `agent.context` 配置；压缩仅影响本次运行的内存请求副本，过程通过 SSE `context` 事件反馈，不写入数据库快照，也不归档派生文件。
 
 `stream_graph` 将 LangGraph 流转为实时 `LiveEvent`、待落盘 `PersistMessage` 与唯一 `RunResult` 终态：模型分片按消息 ID 对齐思考/正文，根图 `model`/`tools` 节点新增的 AI/工具消息立即由 `RunService` 落库，中间件钩子节点对图状态的内存改写（如补齐中断工具回执、摘要）不写入数据库；运行结束后在单一事务中释放活动锁并写入终态，子代理进度事件通过父调用标识关联展示，但子代理状态不写入 Tutor 的对话历史。
 
 ### `agent.context` 参数
 
-| 参数 | 语义 |
-|---|---|
-| `tool_results_keep` | 工具历史清理时保留的最近工具返回条数，不是对话轮数 |
+| 参数 | 默认值 | 语义 |
+|---|---|---|
+| `clear_tools_ratio` | `0.72` | 达到输入预算占用比例时清理旧工具结果；`0` 禁用 |
+| `summarize_ratio` | `0.85` | 达到输入预算占用比例或超预算时生成历史摘要；`0` 禁用 |
+| `tool_results_keep` | `5` | 工具历史清理时保留的最近工具返回条数，不是对话轮数 |
+| `summarize_keep_messages` | `8` | 生成摘要时保留的最近消息条数，切分点不拆散工具调用配对 |
 
-上下文压缩水位由上述框架中间件按 ModelGate 响应中的输入预算占用比例控制：`ContextEditingMiddleware` 先清理旧工具结果，`SummarizationMiddleware` 在更高水位生成摘要。压缩不会超过模型上下文预算。
+上下文压缩水位由 `MainContextMiddleware` 按 ModelGate 响应中的输入预算占用比例控制：先按 `clear_tools_ratio` 清理旧工具结果，再按 `summarize_ratio` 生成摘要，压缩不会超过模型上下文预算。
 
-模型能力不再由 Mentorly `agent` 顶层静态配置决定：每轮从 ModelGate 目录快照读取当前模型与视觉覆盖模型的 `inputs`、`supports_tools`、`context_window`、`max_output_tokens`，`build_model` 据此生成 `model.profile` 与工具开关；模型输出上限由 ModelGate 模型档案统一编译，Mentorly 不在请求中注入本地输出上限。旧 `agent.context_window`、`agent.max_output_tokens`、`agent.supports_vision`、`agent.supports_tools` 与 `llm_options` 已删除。用户默认 API Key 由 ModelGate 签发、加密保存并按用户返回，Mentorly 仅在创建模型客户端时通过用户 JWT 获取明文，聊天调用只使用该 API Key，不使用全局 Key 或 JWT。
+模型能力不再由 Mentorly `agent` 顶层静态配置决定：每轮从 ModelGate 目录快照读取当前模型与视觉覆盖模型的 `inputs`、`supports_tools`、`context_window`、`max_output_tokens`，`build_model` 据此生成 `model.profile` 与工具开关；模型输出上限与各模型请求参数由 ModelGate 按 `model.json` 中该模型自身的配置编译，Mentorly 不在请求中注入本地输出上限。旧 `agent.context_window`、`agent.max_output_tokens`、`agent.supports_vision`、`agent.supports_tools` 与 `llm_options` 已删除。用户默认 API Key 由 ModelGate 签发、加密保存并按用户返回，Mentorly 仅在创建模型客户端时通过用户 JWT 获取明文，聊天调用只使用该 API Key，不使用全局 Key 或 JWT。
 
 固定提示词和工具定义本身超过预算时，摘要无法解决，直接报错；不会删除用户当前问题来伪装成功。
 

@@ -8,6 +8,7 @@ wheels/
 
 # Virtual environments
 .venv
+myvenv
 
 # Local Kokoro model weights and voices
 models/kokoro/

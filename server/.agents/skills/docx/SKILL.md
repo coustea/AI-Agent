@@ -1,6 +1,6 @@
 ---
 name: docx
-description: "Use this skill whenever the user wants to create, read, edit, or manipulate Word documents (.docx files) or Word templates (.dotx files). Triggers include: any mention of 'Word doc', 'word document', '.docx', '.dotx', or requests to produce professional documents with formatting like tables of contents, headings, page numbers, or letterheads. Also use when extracting or reorganizing content from .docx or .dotx files, inserting or replacing images in documents, performing find-and-replace in Word files, working with tracked changes or comments, or converting content into a polished Word document. If the user asks for a 'report', 'memo', 'letter', 'template', or similar deliverable as a Word or .docx file, use this skill. Do NOT use for PDFs, spreadsheets, Google Docs, or general coding tasks unrelated to document generation."
+description: Create, read, edit, validate, or comment on Word (.docx/.dotx) documents.
 license: Complete terms in LICENSE.txt
 ---
 
@@ -14,11 +14,12 @@ A `.docx` is a ZIP archive of XML files. Choose your approach by task:
 | **Edit** an existing document | unpack → edit `word/document.xml` → `zip` (docx-js cannot open existing files) |
 | **Read** content | `pandoc -t markdown file.docx` |
 
+> **Mentorly default output path:** Always write final deliverables directly to `output/<name>.docx` (top level of `output/`, no subdirectories, even if the user did not specify a path). Put unpacked XML, helper scripts, LibreOffice QA PDFs, and `pdftoppm` preview images under `.temp/`.
 > Script paths below are relative to this skill's directory.
 
 ## Creating with docx-js — gotchas
 
-`docx` is preinstalled — do not run `npm install` first; write the script and `require('docx')` directly. Only if that require fails: `npm install docx`. The model knows the API; these are the footguns:
+`docx` is preinstalled — do not run `npm install` first; write the script and `require('docx')` directly. Only if that require fails: `npm install docx`. The skill's preinstalled tools (`node`/`docx`, `pandoc`, `soffice`, `pdftoppm`, `python` with Pillow, and system CJK fonts) are ready to use: do not probe versions, module paths, `fc-list`, or font directories before running; inspect once only after a real command/import/render error. For embedded diagrams or line charts, draw them directly with preinstalled Pillow (`PIL.ImageDraw` + a system CJK TTF/TTC font) into a PNG under `.temp/` and insert it with `ImageRun`; do not probe or try to install matplotlib, cairosvg, or ImageMagick first. The model knows the API; these are the footguns:
 
 - **Page size defaults to A4.** For US Letter set `page: { size: { width: 12240, height: 15840 } }` (DXA; 1440 = 1″).
 - **Landscape:** pass portrait dimensions and `orientation: PageOrientation.LANDSCAPE` — docx-js swaps width/height internally.
@@ -35,13 +36,19 @@ A `.docx` is a ZIP archive of XML files. Choose your approach by task:
 
 ## Verify the output
 
-After writing a `.docx`, render it and look at it:
+After writing a `.docx`, run structural/text validation first, then one visual spot-check:
+
+- Structural checks cover every page: verify ZIP/XML, headings, tables and TOC page numbers with scripts and `pdftotext -layout` after PDF conversion; fix blocking defects visible in extracted text or structure without rendering images.
+- Visual spot-check covers only 1–2 representative pages (for example the first content page and the densest table/diagram page): render those pages and call the `review` tool at most 1–2 times in total for the whole document. Do not render or review every page, and do not re-render for optional spacing, color, or aesthetic suggestions.
+- Deliver once required validation passes and no blocking defect remains (missing glyphs, clipping, overflow, overlap, broken tables, missing TOC page numbers). After a fix, re-check only the affected page with at most one additional `review` call.
 
 ```bash
-zip -d output.docx '*/' >/dev/null || true   # drop the ZIP's folder entries: Word has refused a file that has them when opened through a cloud co-editing service
-python scripts/office/soffice.py --headless --convert-to pdf output.docx
-pdftoppm -jpeg -r 100 output.pdf page
-ls page-*.jpg   # then Read the images
+mkdir -p .temp output
+zip -d output/report.docx '*/' >/dev/null || true   # drop the ZIP's folder entries: Word has refused a file that has them when opened through a cloud co-editing service
+python scripts/office/soffice.py --headless --convert-to pdf --outdir .temp output/report.docx
+pdftotext -layout .temp/report.pdf .temp/out.txt
+pdftoppm -jpeg -r 100 -f 1 -l 1 .temp/report.pdf .temp/page   # example: render only a representative page for review
+# call review on 1–2 representative pages only (do not read_file on images)
 ```
 
 `pdftoppm` zero-pads page numbers to the width of the page count (`page-01.jpg`…`page-12.jpg`).
@@ -51,11 +58,11 @@ ls page-*.jpg   # then Read the images
 Legacy `.doc` files must be converted first: `python scripts/office/soffice.py --headless --convert-to docx file.doc`.
 
 ```bash
-python3 -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall('unpacked')" doc.docx   # not unzip, which restores symlinks — docx from external parties is untrusted
-python scripts/merge_runs.py unpacked/   # coalesce fragmented runs so text is findable
-# edit unpacked/word/document.xml in place — do NOT reformat or pretty-print
-(cd unpacked && rm -f ../out.docx && zip -XrDy ../out.docx .)
-python scripts/office/validate.py out.docx --original doc.docx   # XSD checks; --auto-repair fixes common issues
+python3 -c "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall('.temp/unpacked')" doc.docx   # not unzip, which restores symlinks — docx from external parties is untrusted
+python scripts/merge_runs.py .temp/unpacked/   # coalesce fragmented runs so text is findable
+# edit .temp/unpacked/word/document.xml in place — do NOT reformat or pretty-print
+(cd .temp/unpacked && rm -f ../../output/report.docx && zip -XrDy ../../output/report.docx .)
+python scripts/office/validate.py output/report.docx --original doc.docx   # XSD checks; --auto-repair fixes common issues
 # redlining? add --author "<the name you redlined under>" to check every edit is tracked
 ```
 

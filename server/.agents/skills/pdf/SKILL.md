@@ -1,14 +1,46 @@
 ---
 name: pdf
-description: Use this skill whenever the user wants to do anything with PDF files. This includes reading or extracting text/tables from PDFs, combining or merging multiple PDFs into one, splitting PDFs apart, rotating pages, adding watermarks, creating new PDFs, filling PDF forms, encrypting/decrypting PDFs, extracting images, and OCR on scanned PDFs to make them searchable. If the user mentions a .pdf file or asks to produce one, use this skill.
+description: Create, read, merge, split, extract tables, or fill forms in PDF files.
 license: Complete terms in LICENSE.txt
 ---
 
 # PDF Processing Guide
 
+> **Mentorly default output path:** Always write final PDF deliverables directly to `output/<name>.pdf` (top level of `output/`, no subdirectories, even if the user did not specify a path). Put helper scripts, intermediate PDFs, and `pdftoppm` preview images under `.temp/`.
+
 ## Overview
 
 This guide covers essential PDF processing operations using Python libraries and command-line tools. For advanced features, JavaScript libraries, and detailed examples, see REFERENCE.md. If you need to fill out a PDF form, read FORMS.md and follow its instructions.
+
+Project Python environment (`python`/`python3`) already includes `pypdf`, `pdfplumber`, and `reportlab`; do not create a virtual environment or run `pip install` first. Only install a missing package in a workspace-local environment if an import actually fails.
+
+## Chinese / CJK Font Embedding (Mandatory for Chinese PDFs)
+
+**NEVER use `UnicodeCIDFont('STSong-Light')` or other non-embedded CID fonts** — they pass `pypdf` text extraction yet render **completely blank** in browser PDFium/Chromium viewers! Always register and embed a real TrueType/TTC font via `TTFont` and verify `/FontDescriptor` + `/FontFile2` exist in the output PDF:
+
+```python
+from pathlib import Path
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+
+CJK_CANDIDATES = (
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/Supplemental/Songti.ttc",
+    "/Library/Fonts/Arial Unicode.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+)
+font_path = next((p for p in CJK_CANDIDATES if Path(p).is_file()), None)
+if font_path is None:
+    raise RuntimeError("No embedded CJK TrueType font found")
+kwargs = {"subfontIndex": 0} if font_path.endswith(".ttc") else {}
+pdfmetrics.registerFont(TTFont("CJK", font_path, **kwargs))
+```
+
+Use `"CJK"` for all Chinese text styles, and confirm the saved PDF has an embedded font (`any("/FontFile2" in str(f.get_object().get("/FontDescriptor") or {}) or "/FontFile" in str(f.get_object().get("/FontDescriptor") or {}) for ...)`).
+
+候选字体路径与 `TTFont` 嵌入方式已预装并由本技能给出：直接按上面代码注册字体，不要在写正文前用脚本枚举字体文件、TTC 子字体索引或依赖版本；只有实际注册失败、渲染报错或出现缺字时，才做一次针对性的字体定位。
 
 ## Quick Start
 
@@ -39,7 +71,7 @@ for pdf_file in ["doc1.pdf", "doc2.pdf", "doc3.pdf"]:
     for page in reader.pages:
         writer.add_page(page)
 
-with open("merged.pdf", "wb") as output:
+with open("output/merged.pdf", "wb") as output:
     writer.write(output)
 ```
 
@@ -115,7 +147,7 @@ with pdfplumber.open("document.pdf") as pdf:
 # Combine all tables
 if all_tables:
     combined_df = pd.concat(all_tables, ignore_index=True)
-    combined_df.to_excel("extracted_tables.xlsx", index=False)
+    combined_df.to_excel("output/extracted_tables.xlsx", index=False)
 ```
 
 ### reportlab - Create PDFs
@@ -125,7 +157,7 @@ if all_tables:
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
-c = canvas.Canvas("hello.pdf", pagesize=letter)
+c = canvas.Canvas("output/hello.pdf", pagesize=letter)
 width, height = letter
 
 # Add text
@@ -145,7 +177,7 @@ from reportlab.lib.pagesizes import letter
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, PageBreak
 from reportlab.lib.styles import getSampleStyleSheet
 
-doc = SimpleDocTemplate("report.pdf", pagesize=letter)
+doc = SimpleDocTemplate("output/report.pdf", pagesize=letter)
 styles = getSampleStyleSheet()
 story = []
 
