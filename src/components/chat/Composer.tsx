@@ -19,6 +19,7 @@ import {
   CopyPlus,
   Loader2,
   Paperclip,
+  RefreshCw,
   Shuffle,
   Square,
   Upload,
@@ -44,14 +45,18 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Toggle } from "@/components/ui/toggle";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { ContextUsageBadge } from "@/components/chat/ContextUsageBadge";
 import { useModelSelection } from "@/hooks/useModelSelection";
 import { api } from "@/lib/api";
+import { formatUserError } from "@/lib/errors";
 import {
   ALLOWED_ATTACHMENT_EXTS,
   MAX_ATTACHMENTS_PER_MESSAGE,
+  canAttachWithinLimit,
   validateAttachmentFile,
 } from "@/lib/files";
 import {
+  canMoveDraftBlock,
   draftTextLength,
   draftUniqueAttachmentIds,
   hasDraftContent,
@@ -62,7 +67,13 @@ import {
 } from "@/lib/draftBlocks";
 import { cn } from "@/lib/utils";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
-import type { Attachment, ComposerDraftBlock, ModelOption, ReasoningEffort } from "@/types/api";
+import type {
+  Attachment,
+  ComposerDraftBlock,
+  ContextUsageSnapshot,
+  ModelOption,
+  ReasoningEffort,
+} from "@/types/api";
 
 const MAX_TEXT_CHARS = 20000;
 
@@ -118,7 +129,7 @@ function ComposerModelSelector({ disabled }: { disabled: boolean }) {
         aria-label="重试加载模型目录"
         className="h-8 max-w-[140px] gap-1.5 rounded-xl px-2 text-xs text-muted-foreground hover:text-foreground"
       >
-        <Loader2 className="size-3 shrink-0 animate-spin" aria-hidden="true" />
+        <RefreshCw className="size-3 shrink-0" aria-hidden="true" />
         <span className="truncate">重试模型</span>
       </Button>
     );
@@ -155,9 +166,10 @@ function ComposerModelSelector({ disabled }: { disabled: boolean }) {
       >
         <DropdownMenuLabel>选择回答模型</DropdownMenuLabel>
         <DropdownMenuRadioGroup value={modelName} onValueChange={(v) => void selectModel(v)}>
-          {modelGroups.map(([provider, items]) => (
+          {modelGroups.map(([provider, items], groupIdx) => (
             <DropdownMenuGroup key={provider}>
-              <DropdownMenuLabel className="font-semibold text-foreground/75">
+              {groupIdx > 0 && <DropdownMenuSeparator />}
+              <DropdownMenuLabel className="px-2.5 pt-1.5 pb-1 text-[10.5px] font-semibold tracking-wider text-muted-foreground/75 uppercase">
                 {provider}
               </DropdownMenuLabel>
               {items.map((option) => (
@@ -207,6 +219,7 @@ interface ComposerProps {
   onEnableThinkingChange: (enabled: boolean) => void;
   onReasoningEffortChange: (effort: ReasoningEffort) => void;
   ensureConversationId: () => Promise<string | null>;
+  contextUsage?: ContextUsageSnapshot | null;
   onSend: (blocks: ComposerDraftBlock[]) => Promise<boolean>;
   onStop: () => void;
 }
@@ -223,11 +236,27 @@ export const Composer = memo(function Composer({
   onEnableThinkingChange,
   onReasoningEffortChange,
   ensureConversationId,
+  contextUsage = null,
   onSend,
   onStop,
 }: ComposerProps) {
+  const { currentOption } = useModelSelection();
   const canvasEnabled = useWorkspaceStore((s) => s.canvasEnabled);
   const toggleCanvasMode = useWorkspaceStore((s) => s.toggleCanvasMode);
+  const effectiveContextUsage: ContextUsageSnapshot | null = useMemo(() => {
+    if (contextUsage && contextUsage.input_budget > 0) return contextUsage;
+    if (currentOption && currentOption.input_budget > 0) {
+      return {
+        model: currentOption.id,
+        input_tokens: 0,
+        input_budget: currentOption.input_budget,
+        context_window: currentOption.context_window,
+        exceeds: false,
+        breakdown: null,
+      };
+    }
+    return null;
+  }, [contextUsage, currentOption]);
   const [uploadingByConv, setUploadingByConv] = useState<Record<string, number>>({});
   const [creatingForUpload, setCreatingForUpload] = useState(0);
 
@@ -237,12 +266,12 @@ export const Composer = memo(function Composer({
   const uniqueAttachmentIds = draftUniqueAttachmentIds(blocks);
   const hasAttachments = blocks.some((b) => b.type !== "text");
 
-  const formRef = useRef<HTMLFormElement>(null);
   const blocksRef = useRef<ComposerDraftBlock[]>(blocks);
   const prevConvIdRef = useRef<string | null>(conversationId);
   const activeCursorRef = useRef<DraftCursorTarget | null>(null);
   const pendingFocusIdRef = useRef<string | null>(null);
   const textareaRefs = useRef<Map<string, HTMLTextAreaElement>>(new Map());
+  const uploadBatchRef = useRef(false);
 
   blocksRef.current = blocks;
 
@@ -288,6 +317,7 @@ export const Composer = memo(function Composer({
     onChangeBlocks((prev) => updateDraftTextBlock(prev, blockId, clamped));
   };
 
+  /** 串行受理附件批次：先只读查重，再按当前草稿的 5 个不同附件上限在 POST 前准入。 */
   const uploadFiles = useCallback(
     async (fileList: FileList | File[]) => {
       const incoming = Array.from(fileList);
@@ -304,57 +334,82 @@ export const Composer = memo(function Composer({
       }
       if (validFiles.length === 0) return;
 
-      setCreatingForUpload((n) => n + 1);
-      let convId: string | null = null;
-      try {
-        convId = await ensureConversationId();
-      } finally {
-        setCreatingForUpload((n) => Math.max(0, n - 1));
+      // 限额在 POST 之前按当前草稿判定；并发批次可能读到同一旧快照，必须串行化准入。
+      if (uploadBatchRef.current) {
+        toast.warning("附件正在上传，请等待当前批次完成");
+        return;
       }
-      if (!convId) return;
-
-      let currentTarget = prevConvIdRef.current === convId ? activeCursorRef.current : null;
-      const knownUniqueIds = new Set(
-        prevConvIdRef.current === convId ? draftUniqueAttachmentIds(blocksRef.current) : [],
-      );
-
-      for (const file of validFiles) {
-        setUploadingByConv((prev) => ({ ...prev, [convId]: (prev[convId] ?? 0) + 1 }));
+      uploadBatchRef.current = true;
+      try {
+        setCreatingForUpload((n) => n + 1);
+        let convId: string | null = null;
         try {
-          const uploaded = await api.uploadAttachment(convId, file);
-          const latestIds =
-            prevConvIdRef.current === convId
-              ? new Set([...knownUniqueIds, ...draftUniqueAttachmentIds(blocksRef.current)])
-              : knownUniqueIds;
-          if (!latestIds.has(uploaded.id) && latestIds.size >= MAX_ATTACHMENTS_PER_MESSAGE) {
-            toast.warning(`单条消息最多附带 ${MAX_ATTACHMENTS_PER_MESSAGE} 个不同附件`);
-            continue;
-          }
-          knownUniqueIds.add(uploaded.id);
-          const nextFocusId = onInsertAttachment(convId, uploaded, currentTarget);
-          if (nextFocusId) {
-            currentTarget = { blockId: nextFocusId, selectionStart: 0, selectionEnd: 0 };
-            if (prevConvIdRef.current === convId) {
-              pendingFocusIdRef.current = nextFocusId;
-              activeCursorRef.current = currentTarget;
-            }
-          }
-          if (uploaded.extract_error) {
-            toast.warning(`《${uploaded.filename}》文本提取失败：${uploaded.extract_error}`);
-          }
-        } catch (err) {
-          toast.error(`${file.name} 上传失败：${err instanceof Error ? err.message : "未知错误"}`);
+          convId = await ensureConversationId();
         } finally {
-          setUploadingByConv((prev) => {
-            const next = Math.max(0, (prev[convId] ?? 1) - 1);
-            if (next === 0) {
-              const copy = { ...prev };
-              delete copy[convId];
-              return copy;
-            }
-            return { ...prev, [convId]: next };
-          });
+          setCreatingForUpload((n) => Math.max(0, n - 1));
         }
+        if (!convId) return;
+
+        let currentTarget = prevConvIdRef.current === convId ? activeCursorRef.current : null;
+        const knownUniqueIds = new Set(
+          prevConvIdRef.current === convId ? draftUniqueAttachmentIds(blocksRef.current) : [],
+        );
+
+        for (const file of validFiles) {
+          setUploadingByConv((prev) => ({ ...prev, [convId]: (prev[convId] ?? 0) + 1 }));
+          try {
+            // 先只计算摘要并查询复用；命中已有附件或超限时都不会写入新文件。
+            const reusable = await api.lookupAttachment(convId, file);
+            const latestIds =
+              prevConvIdRef.current === convId
+                ? new Set([...knownUniqueIds, ...draftUniqueAttachmentIds(blocksRef.current)])
+                : knownUniqueIds;
+
+            let attachment: Attachment;
+            if (reusable) {
+              if (!canAttachWithinLimit(latestIds, reusable.id)) {
+                toast.warning(`单条消息最多附带 ${MAX_ATTACHMENTS_PER_MESSAGE} 个不同附件`);
+                continue;
+              }
+              attachment = reusable;
+            } else {
+              // 未命中复用说明上传会新建附件，必须先校验名额，禁止先 POST 再丢弃。
+              if (latestIds.size >= MAX_ATTACHMENTS_PER_MESSAGE) {
+                toast.warning(`单条消息最多附带 ${MAX_ATTACHMENTS_PER_MESSAGE} 个不同附件`);
+                continue;
+              }
+              attachment = await api.uploadAttachment(convId, file);
+            }
+            knownUniqueIds.add(attachment.id);
+            const nextFocusId = onInsertAttachment(convId, attachment, currentTarget);
+            if (nextFocusId) {
+              currentTarget = { blockId: nextFocusId, selectionStart: 0, selectionEnd: 0 };
+              if (prevConvIdRef.current === convId) {
+                pendingFocusIdRef.current = nextFocusId;
+                activeCursorRef.current = currentTarget;
+              }
+            }
+            if (attachment.extract_error) {
+              toast.warning(
+                `《${attachment.filename}》文本提取失败：${formatUserError(attachment.extract_error, "暂无法提取该文件文本")}`,
+              );
+            }
+          } catch (err) {
+            toast.error(`${file.name} 上传失败：${formatUserError(err, "请稍后重试")}`);
+          } finally {
+            setUploadingByConv((prev) => {
+              const next = Math.max(0, (prev[convId] ?? 1) - 1);
+              if (next === 0) {
+                const copy = { ...prev };
+                delete copy[convId];
+                return copy;
+              }
+              return { ...prev, [convId]: next };
+            });
+          }
+        }
+      } finally {
+        uploadBatchRef.current = false;
       }
     },
     [ensureConversationId, onInsertAttachment],
@@ -405,11 +460,7 @@ export const Composer = memo(function Composer({
     if (e.key === "Enter" && !e.shiftKey) {
       if (e.nativeEvent.isComposing || e.keyCode === 229) return;
       e.preventDefault();
-      if (typeof formRef.current?.requestSubmit === "function") {
-        formRef.current.requestSubmit();
-      } else {
-        void triggerSend();
-      }
+      void triggerSend();
     }
   };
 
@@ -439,7 +490,6 @@ export const Composer = memo(function Composer({
     >
       <form
         {...getRootProps()}
-        ref={formRef}
         onSubmit={handleSubmit}
         className={cn(
           "@container composer-surface relative mx-auto w-full max-w-[740px] overflow-hidden rounded-[24px] bg-elevated transition-shadow",
@@ -510,14 +560,7 @@ export const Composer = memo(function Composer({
             attachmentSeq += 1;
             const currentOrder = attachmentSeq;
             const canMoveUp = idx > 0;
-            const nextBlock = blocks[idx + 1];
-            const canMoveDown =
-              idx < blocks.length - 1 &&
-              !(
-                idx === blocks.length - 2 &&
-                nextBlock?.type === "text" &&
-                nextBlock.text.length === 0
-              );
+            const canMoveDown = canMoveDraftBlock(blocks, idx, 1);
 
             return (
               <div
@@ -644,6 +687,8 @@ export const Composer = memo(function Composer({
                 {totalChars} / {MAX_TEXT_CHARS}
               </span>
             )}
+
+            {effectiveContextUsage && <ContextUsageBadge usage={effectiveContextUsage} />}
 
             <ComposerModelSelector disabled={streaming} />
 

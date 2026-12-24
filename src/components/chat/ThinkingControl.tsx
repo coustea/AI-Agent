@@ -12,7 +12,8 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Toggle } from "@/components/ui/toggle";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { REASONING_EFFORTS, isReasoningEffort, reasoningEffortLabel } from "@/lib/thinking";
+import { REASONING_EFFORTS, reasoningEffortLabel } from "@/lib/thinking";
+import { cn } from "@/lib/utils";
 import type { ReasoningEffort } from "@/types/api";
 
 interface ThinkingControlProps {
@@ -22,7 +23,7 @@ interface ThinkingControlProps {
   onReasoningEffortChange: (effort: ReasoningEffort) => void;
 }
 
-/** 深度思考开关与条件强度菜单：关闭思考时隐藏强度胶囊，减少输入栏冗余与低对比度禁用态。 */
+/** 深度思考开关与条件强度菜单：开启时合并为单一激活胶囊，关闭时收起强度下拉。 */
 export function ThinkingControl({
   enableThinking,
   reasoningEffort,
@@ -32,7 +33,12 @@ export function ThinkingControl({
   const effortText = reasoningEffortLabel(reasoningEffort);
 
   return (
-    <div className="flex shrink-0 items-center gap-1">
+    <div
+      className={cn(
+        "flex shrink-0 items-center rounded-full transition-colors",
+        enableThinking && "bg-accent-soft/85 text-accent dark:bg-accent-soft",
+      )}
+    >
       <Tooltip>
         <TooltipTrigger asChild>
           <Toggle
@@ -40,7 +46,10 @@ export function ThinkingControl({
             pressed={enableThinking}
             onPressedChange={onEnableThinkingChange}
             aria-label={enableThinking ? "关闭深度思考" : "开启深度思考"}
-            className="h-8 shrink-0 gap-1.5 whitespace-nowrap px-2.5 text-xs"
+            className={cn(
+              "h-8 shrink-0 gap-1.5 whitespace-nowrap px-2.5 text-xs",
+              enableThinking && "bg-transparent text-accent hover:bg-accent-soft/90 data-[state=on]:bg-transparent data-[state=on]:text-accent",
+            )}
           >
             <Brain className="size-3.5 shrink-0" aria-hidden="true" />
             <span className="hidden @[440px]:inline">深度思考</span>
@@ -60,7 +69,7 @@ export function ThinkingControl({
               size="sm"
               aria-label={`思考强度：${effortText}`}
               title="选择思考强度"
-              className="h-7 shrink-0 gap-0.5 whitespace-nowrap rounded-full bg-accent-soft/80 px-2.5 text-[11.5px] font-medium text-accent hover:bg-accent-soft hover:text-accent"
+              className="h-8 shrink-0 gap-0.5 whitespace-nowrap rounded-full pr-2.5 pl-1 text-[11.5px] font-medium text-accent hover:bg-accent-soft hover:text-accent"
             >
               <span>{effortText}</span>
               <ChevronDown className="size-3 shrink-0 opacity-75" aria-hidden="true" />
@@ -70,9 +79,7 @@ export function ThinkingControl({
             <DropdownMenuLabel>思考强度</DropdownMenuLabel>
             <DropdownMenuRadioGroup
               value={reasoningEffort}
-              onValueChange={(value) => {
-                if (isReasoningEffort(value)) onReasoningEffortChange(value);
-              }}
+              onValueChange={(value) => onReasoningEffortChange(value as ReasoningEffort)}
             >
               {REASONING_EFFORTS.map((effort) => (
                 <DropdownMenuRadioItem key={effort} value={effort} className="gap-2">

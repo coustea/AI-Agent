@@ -8,6 +8,7 @@ import { BrandMark } from "@/components/BrandMark";
 import { CopyButton } from "@/components/chat/CopyButton";
 import { MarkdownContent } from "@/components/chat/MarkdownContent";
 import { MessageErrorCard } from "@/components/chat/MessageErrorCard";
+import { TaskPlanCard } from "@/components/chat/TaskPlanCard";
 import { ThinkingBlock } from "@/components/chat/ThinkingBlock";
 import { ToolExecutionLedger } from "@/components/chat/ToolExecutionLedger";
 import { FileCard } from "@/components/files/FileCard";
@@ -15,10 +16,12 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useNowTicker } from "@/hooks/useNowTicker";
+import { formatUserError } from "@/lib/errors";
 import { downloadAuthenticatedFile, previewModeOf } from "@/lib/files";
-import { formatElapsed } from "@/lib/format";
+import { formatElapsed, resolveLiveElapsedMs } from "@/lib/format";
 import {
   extractCopyText,
+  extractLatestTodos,
   formatAgentLabel,
   groupUserContentBlocks,
   isIncompleteStatus,
@@ -50,10 +53,12 @@ function AgentLiveStatus({ calls }: { calls: ProgressEventData[] }) {
     <div className="space-y-1.5">
       {calls.map((call) => {
         const isRunning = call.state === "running";
-        const liveMs =
-          isRunning && now !== null && call.startedAt !== undefined
-            ? Math.max(call.elapsed_ms, now - call.startedAt)
-            : call.elapsed_ms;
+        const liveMs = resolveLiveElapsedMs(
+          isRunning,
+          now,
+          call.startedAt,
+          call.elapsed_ms,
+        );
         const isSubAgent = call.agent !== "tutor";
         const RoleIcon =
           call.agent === "explorer" ? Compass : call.agent === "worker" ? Cpu : Sparkles;
@@ -63,7 +68,7 @@ function AgentLiveStatus({ calls }: { calls: ProgressEventData[] }) {
           <div
             key={`${call.agent}:${call.parent_call_id ?? ""}:${call.call_id}`}
             role="status"
-            className="flex items-center gap-2.5 rounded-xl border border-primary/25 bg-accent-soft/35 px-3 py-2 text-xs text-foreground"
+            className="flex items-center gap-2.5 rounded-xl bg-accent-soft/45 px-3 py-2 text-xs text-foreground"
           >
             <span className="flex size-5 shrink-0 items-center justify-center rounded-md bg-accent-soft text-accent">
               <Loader2
@@ -110,7 +115,7 @@ function MessageAttachmentItem({
     try {
       await downloadAuthenticatedFile(item.download_url, item.filename);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "下载附件失败");
+      toast.error(formatUserError(err, "下载附件失败"));
     } finally {
       setBusy(false);
     }
@@ -251,10 +256,11 @@ const MessageRow = memo(function MessageRow({
   const livePhase = isStreamingMsg
     ? deriveAgentPhaseLabel(hasActiveThinking, hasRunningTool, progress.length > 0)
     : null;
+  const latestTodos = extractLatestTodos(blocks);
 
   return (
     <article className={cn("group flex items-start gap-3", rowClass)}>
-      <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-xl bg-accent-soft text-primary ring-1 ring-primary/20">
+      <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-xl bg-accent-soft/85 text-primary">
         <BrandMark className="size-4" />
       </div>
 
@@ -275,6 +281,13 @@ const MessageRow = memo(function MessageRow({
             </Badge>
           )}
         </div>
+
+        {latestTodos && (
+          <TaskPlanCard
+            todos={latestTodos}
+            streaming={isStreamingMsg}
+          />
+        )}
 
         {blocks.map((block, blockIdx) => {
           if (block.type === "thinking") {
@@ -310,7 +323,7 @@ const MessageRow = memo(function MessageRow({
         {showPendingSpinner && (
           <div
             role="status"
-            className="inline-flex items-center gap-2 rounded-xl bg-card px-3 py-2 text-xs text-muted-foreground shadow-control ring-1 ring-foreground/[0.05] dark:ring-white/[0.07]"
+            className="inline-flex items-center gap-2 py-1 text-[13px] text-muted-foreground"
           >
             <Loader2 className="size-3.5 animate-spin text-primary" aria-hidden="true" />
             <span>正在生成回答…</span>
@@ -320,6 +333,7 @@ const MessageRow = memo(function MessageRow({
         {msg.errorMessage && (
           <MessageErrorCard
             message={msg.errorMessage}
+            errorCode={msg.errorCode}
             runId={msg.run_id}
             showActions={showErrorActions}
             onContinue={() => onRetry(msg.clientId, "resume")}
@@ -381,15 +395,17 @@ export function MessageList({
 
   if (loading) {
     return (
-      <div className="mx-auto w-full max-w-[740px] space-y-7 px-4 py-8 sm:px-6">
-        <Skeleton className="ml-auto h-11 w-3/5 rounded-2xl" />
-        <div className="flex items-start gap-3">
-          <Skeleton className="size-7 shrink-0 rounded-xl" />
-          <div className="flex-1 space-y-2.5 pt-1">
-            <Skeleton className="h-3.5 w-24" />
-            <Skeleton className="h-4 w-5/6" />
-            <Skeleton className="h-4 w-full" />
-            <Skeleton className="h-4 w-2/3" />
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto w-full max-w-[740px] space-y-7 px-4 py-8 sm:px-6">
+          <Skeleton className="ml-auto h-11 w-3/5 rounded-2xl" />
+          <div className="flex items-start gap-3">
+            <Skeleton className="size-7 shrink-0 rounded-xl" />
+            <div className="flex-1 space-y-2.5 pt-1">
+              <Skeleton className="h-3.5 w-24" />
+              <Skeleton className="h-4 w-5/6" />
+              <Skeleton className="h-4 w-full" />
+              <Skeleton className="h-4 w-2/3" />
+            </div>
           </div>
         </div>
       </div>
@@ -434,7 +450,7 @@ export function MessageList({
           aria-label="滚动到底部"
           title="回到底部"
           className={cn(
-            "absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-card/95 text-foreground shadow-floating ring-1 ring-foreground/[0.08] backdrop-blur-md hover:bg-card dark:ring-white/[0.1]",
+            "absolute right-5 bottom-3 z-20 rounded-full bg-card/95 text-foreground shadow-floating ring-1 ring-foreground/[0.08] backdrop-blur-md hover:bg-card dark:ring-white/[0.1]",
             streaming ? "h-8 gap-1.5 px-3 text-xs" : "size-8",
           )}
         >

@@ -4,6 +4,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { api, parseErrorResponse } from "@/lib/api";
 import { MessageList } from "@/components/chat/MessageList";
+import { buildReasoning, DEFAULT_REASONING_EFFORT, REASONING_EFFORTS } from "@/lib/thinking";
 import type { StartRunPayload } from "@/types/api";
 
 describe("chat run content contract", () => {
@@ -22,6 +23,15 @@ describe("chat run content contract", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("maps the frontend thinking toggle to canonical reasoning modes only", () => {
+    expect(REASONING_EFFORTS).toEqual(["low", "high", "max"]);
+    expect(DEFAULT_REASONING_EFFORT).toBe("high");
+    expect(buildReasoning(false, "max")).toBe("off");
+    expect(buildReasoning(true, "low")).toBe("low");
+    expect(buildReasoning(true, "high")).toBe("high");
+    expect(buildReasoning(true, "max")).toBe("max");
   });
 });
 
@@ -48,7 +58,16 @@ describe("auth registration contract", () => {
 describe("model catalog contract", () => {
   it("lists ModelGate models with providers and posts the selected model", async () => {
     const catalog = {
-      models: [{ model: "nvidia/model-a", provider: "nvidia" }],
+      data: [{
+        id: "nvidia/model-a",
+        object: "model",
+        owned_by: "nvidia",
+        inputs: ["text", "image"],
+        supports_tools: true,
+        context_window: 131072,
+        max_output_tokens: 4096,
+        input_budget: 120000,
+      }],
       current: "nvidia/model-a",
     };
     const fetcher = vi.fn()
@@ -77,8 +96,7 @@ describe("failure correlation", () => {
       status: 502, statusText: "Bad Gateway", headers: { "X-Request-ID": "request-test" },
     }));
     expect(error.requestId).toBe("request-test");
-    expect(error.message).toContain(expected);
-    expect(error.message).toContain("请求编号：request-test");
+    expect(error.message).toBe(expected);
   });
 
   it("shows a copyable run identifier alongside the failed answer", () => {

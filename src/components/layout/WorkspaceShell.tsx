@@ -196,6 +196,7 @@ export default function WorkspaceShell() {
       onEnableThinkingChange={setEnableThinking}
       onReasoningEffortChange={setReasoningEffort}
       ensureConversationId={ensureConversationId}
+      contextUsage={isEmpty ? null : activeSession.contextUsage}
       onSend={sendMessage}
       onStop={stopGeneration}
     />
@@ -298,40 +299,44 @@ export default function WorkspaceShell() {
       </Sheet>
 
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
-        {showSidecarCanvas && canvasArtifact ? (
-          <ResizablePanelGroup orientation="horizontal" className="size-full">
-            <ResizablePanel defaultSize="45%" minSize="32%">
-              {mainStageNode}
-            </ResizablePanel>
-            <ResizableHandle withHandle />
-            <ResizablePanel defaultSize="55%" minSize="34%">
-              <HtmlCanvasPanel
-                key={canvasArtifact.code}
-                title={canvasArtifact.title}
-                code={canvasArtifact.code}
-                initialTheme={canvasArtifact.initialTheme}
-                presentation="sidecar"
-                onExpandCentered={() => setCanvasPresentation("centered")}
-                onClose={closeCanvas}
-              />
-            </ResizablePanel>
-          </ResizablePanelGroup>
-        ) : isDesktopXl && desktopWorkspaceOpen ? (
-          <ResizablePanelGroup orientation="horizontal" className="size-full">
-            <ResizablePanel defaultSize="70%" minSize="45%">
-              {mainStageNode}
-            </ResizablePanel>
-            <ResizableHandle withHandle />
-            <ResizablePanel defaultSize="30%" minSize="22%" maxSize="48%">
-              <WorkspacePanel
-                {...workspaceProps}
-                onCollapseDesktop={() => setDesktopWorkspaceOpen(false)}
-              />
-            </ResizablePanel>
-          </ResizablePanelGroup>
-        ) : (
-          mainStageNode
-        )}
+        <ResizablePanelGroup orientation="horizontal" className="size-full">
+          <ResizablePanel
+            id="main-stage"
+            defaultSize={showSidecarCanvas ? "45%" : isDesktopXl && desktopWorkspaceOpen ? "70%" : "100%"}
+            minSize="32%"
+          >
+            {mainStageNode}
+          </ResizablePanel>
+
+          {showSidecarCanvas && canvasArtifact && (
+            <>
+              <ResizableHandle withHandle />
+              <ResizablePanel id="sidecar-canvas" defaultSize="55%" minSize="34%">
+                <HtmlCanvasPanel
+                  key={canvasArtifact.code}
+                  title={canvasArtifact.title}
+                  code={canvasArtifact.code}
+                  initialTheme={canvasArtifact.initialTheme}
+                  presentation="sidecar"
+                  onExpandCentered={() => setCanvasPresentation("centered")}
+                  onClose={closeCanvas}
+                />
+              </ResizablePanel>
+            </>
+          )}
+
+          {!showSidecarCanvas && isDesktopXl && desktopWorkspaceOpen && (
+            <>
+              <ResizableHandle withHandle />
+              <ResizablePanel id="desktop-workspace" defaultSize="30%" minSize="22%" maxSize="48%">
+                <WorkspacePanel
+                  {...workspaceProps}
+                  onCollapseDesktop={() => setDesktopWorkspaceOpen(false)}
+                />
+              </ResizablePanel>
+            </>
+          )}
+        </ResizablePanelGroup>
       </div>
 
       {showCenteredCanvas && canvasArtifact && (

@@ -1,14 +1,16 @@
-// LearnerProfileDialog.tsx 基于 TanStack Query 展示自动生成的只读学习画像摘要、知识图谱与节点详情。
+// LearnerProfileDialog.tsx 基于 TanStack Query 展示自动生成的只读学习画像摘要、星图知识图谱与上下文节点检查器。
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlertCircle,
+  ArrowLeft,
   Brain,
   Focus,
   Loader2,
   RefreshCw,
   Search,
   Target,
+  X,
 } from "lucide-react";
 
 import { LearnerProfileGraph } from "@/components/profile/LearnerProfileGraph";
@@ -21,6 +23,7 @@ import { Separator } from "@/components/ui/separator";
 import { Toggle } from "@/components/ui/toggle";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api } from "@/lib/api";
+import { formatUserError } from "@/lib/errors";
 import { formatShortTime } from "@/lib/format";
 import {
   PROFILE_RELATION_META,
@@ -28,7 +31,7 @@ import {
   PROFILE_STATUS_META,
   countNodesByStatus,
   filterLearnerProfileGraph,
-  getNodeRelationLines,
+  getNodeNeighbors,
 } from "@/lib/learnerProfileGraph";
 import { cn } from "@/lib/utils";
 import type { ProfileNodeStatus } from "@/types/api";
@@ -38,12 +41,16 @@ interface LearnerProfileDialogProps {
   onOpenChange: (open: boolean) => void;
 }
 
-function TagList({ items, empty = "暂无" }: { items: string[]; empty?: string }) {
+function PillList({ items, empty = "暂无" }: { items: string[]; empty?: string }) {
   if (items.length === 0) return <span className="text-xs text-muted-foreground">{empty}</span>;
   return (
     <div className="flex flex-wrap gap-1.5">
       {items.map((item) => (
-        <Badge key={item} variant="secondary" className="px-2 py-0.5 text-[11px] font-normal">
+        <Badge
+          key={item}
+          variant="secondary"
+          className="h-auto max-w-full whitespace-normal break-words px-2.5 py-1 text-left text-[11px] leading-snug font-normal"
+        >
           {item}
         </Badge>
       ))}
@@ -51,12 +58,79 @@ function TagList({ items, empty = "暂无" }: { items: string[]; empty?: string 
   );
 }
 
+function BulletList({ items, empty = "暂无" }: { items: string[]; empty?: string }) {
+  if (items.length === 0) return <span className="text-xs text-muted-foreground">{empty}</span>;
+  return (
+    <ul className="space-y-2">
+      {items.map((item) => (
+        <li
+          key={item}
+          className="flex items-start gap-2 text-xs leading-relaxed text-foreground/90"
+        >
+          <span
+            className="mt-[7px] size-1.5 shrink-0 rounded-full bg-primary/75"
+            aria-hidden="true"
+          />
+          <span className="min-w-0 flex-1 break-words">{item}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <section className="space-y-1.5">
-      <h3 className="text-[11.5px] font-semibold text-muted-foreground">{title}</h3>
+    <section className="space-y-2">
+      <h3 className="text-[11px] font-semibold tracking-wide text-muted-foreground">{title}</h3>
       <div className="text-xs leading-relaxed text-foreground">{children}</div>
     </section>
+  );
+}
+
+/** 知识点掌握进度比例条，直观呈现各状态分布。 */
+function MasteryProgressBar({ counts }: { counts: Record<"all" | ProfileNodeStatus, number> }) {
+  const total = counts.all;
+  if (total === 0) return null;
+  const segments: { status: ProfileNodeStatus; count: number; pct: number }[] = [
+    { status: "mastered", count: counts.mastered, pct: (counts.mastered / total) * 100 },
+    { status: "learning", count: counts.learning, pct: (counts.learning / total) * 100 },
+    { status: "weak", count: counts.weak, pct: (counts.weak / total) * 100 },
+  ];
+  return (
+    <div className="space-y-2 rounded-xl bg-card p-3 shadow-control ring-1 ring-foreground/[0.05] dark:ring-white/[0.07]">
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="text-[11px] font-semibold text-muted-foreground">知识掌握进度</span>
+        <span className="text-[11px] font-medium text-foreground tabular-nums">
+          共 {total} 个知识点
+        </span>
+      </div>
+      <div className="flex h-2 w-full overflow-hidden rounded-full bg-secondary">
+        {segments.map((seg) =>
+          seg.count > 0 ? (
+            <div
+              key={seg.status}
+              className="h-full transition-all duration-300"
+              style={{
+                width: `${seg.pct}%`,
+                backgroundColor: PROFILE_STATUS_META[seg.status].color,
+              }}
+              title={`${PROFILE_STATUS_META[seg.status].label} ${seg.count}`}
+            />
+          ) : null,
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] text-muted-foreground">
+        {segments.map((seg) => (
+          <span key={seg.status} className="inline-flex items-center gap-1 tabular-nums">
+            <span
+              className={cn("size-1.5 rounded-full", PROFILE_STATUS_META[seg.status].dotClass)}
+              aria-hidden="true"
+            />
+            {PROFILE_STATUS_META[seg.status].label} {seg.count}
+          </span>
+        ))}
+      </div>
+    </div>
   );
 }
 
@@ -82,7 +156,7 @@ export function LearnerProfileDialog({ open, onOpenChange }: LearnerProfileDialo
   const profile = data?.profile ?? null;
   const loaded = data !== undefined;
   const loading = isFetching;
-  const error = queryError instanceof Error ? queryError.message : queryError ? "加载学习画像失败" : "";
+  const error = queryError ? formatUserError(queryError, "加载学习画像失败") : "";
 
   useEffect(() => {
     if (!open) return;
@@ -103,6 +177,10 @@ export function LearnerProfileDialog({ open, onOpenChange }: LearnerProfileDialo
         : { nodes: [], edges: [] },
     [profile, statusFilter, query, focusOnly],
   );
+  const visibleNodeIds = useMemo(
+    () => new Set(filteredGraph.nodes.map((node) => node.id)),
+    [filteredGraph],
+  );
   const counts = useMemo(
     () => countNodesByStatus(profile?.graph.nodes ?? []),
     [profile],
@@ -111,8 +189,8 @@ export function LearnerProfileDialog({ open, onOpenChange }: LearnerProfileDialo
     () => profile?.graph.nodes.find((node) => node.id === selectedNodeId) ?? null,
     [profile, selectedNodeId],
   );
-  const relationLines = useMemo(
-    () => (selectedNode && profile ? getNodeRelationLines(selectedNode.id, profile.graph) : []),
+  const neighbors = useMemo(
+    () => (selectedNode && profile ? getNodeNeighbors(selectedNode.id, profile.graph) : []),
     [profile, selectedNode],
   );
   const focusNodes = useMemo(
@@ -129,9 +207,19 @@ export function LearnerProfileDialog({ open, onOpenChange }: LearnerProfileDialo
     setSelectedNodeId(null);
   };
 
+  /** 点击概览标签或邻居卡片时选中节点；若目标被当前筛选隐藏则自动放开筛选。 */
+  const handleSelectAndRevealNode = (nodeId: string) => {
+    if (!visibleNodeIds.has(nodeId)) {
+      setStatusFilter("all");
+      setFocusOnly(false);
+      setQuery("");
+    }
+    setSelectedNodeId(nodeId);
+  };
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex h-[88dvh] w-[calc(100%-2rem)] max-w-[1180px] flex-col gap-0 overflow-hidden p-0">
+      <DialogContent className="flex h-[88dvh] w-[calc(100%-2rem)] max-w-[1200px] flex-col gap-0 overflow-hidden p-0">
         <DialogHeader className="shrink-0 gap-1 border-b border-foreground/[0.05] px-5 py-4 pr-14 dark:border-white/[0.06]">
           <div className="flex items-center justify-between gap-3">
             <div className="flex min-w-0 items-center gap-2.5">
@@ -204,8 +292,19 @@ export function LearnerProfileDialog({ open, onOpenChange }: LearnerProfileDialo
                   aria-label="按学习状态筛选"
                 >
                   {PROFILE_STATUS_FILTERS.map((option) => (
-                    <ToggleGroupItem key={option.value} value={option.value} className="h-7 px-2.5 text-[11px]">
-                      {option.label} {counts[option.value]}
+                    <ToggleGroupItem
+                      key={option.value}
+                      value={option.value}
+                      className="h-7 gap-1.5 px-2.5 text-[11px]"
+                    >
+                      {option.value !== "all" && (
+                        <span
+                          className={cn("size-1.5 rounded-full", PROFILE_STATUS_META[option.value].dotClass)}
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span>{option.label}</span>
+                      <span className="text-muted-foreground tabular-nums">{counts[option.value]}</span>
                     </ToggleGroupItem>
                   ))}
                 </ToggleGroup>
@@ -218,54 +317,53 @@ export function LearnerProfileDialog({ open, onOpenChange }: LearnerProfileDialo
                     setFocusOnly(next);
                     setSelectedNodeId(null);
                   }}
-                  className="h-8 bg-secondary/75 px-3 text-[11px] hover:bg-secondary"
+                  className="h-8 bg-secondary/75 px-3 text-[11px] hover:bg-secondary data-[state=on]:bg-accent-soft data-[state=on]:text-accent data-[state=on]:ring-1 data-[state=on]:ring-accent/25"
                 >
                   <Focus className="size-3" aria-hidden="true" />
                   仅当前关注
                 </Toggle>
 
-                <label className="relative ml-auto flex min-w-[150px] flex-1 items-center sm:max-w-[220px]">
+                <label className="relative ml-auto flex min-w-[160px] flex-1 items-center sm:max-w-[230px]">
                   <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" aria-hidden="true" />
                   <Input
                     value={query}
                     onChange={(event) => setQuery(event.target.value)}
                     placeholder="搜索知识点"
                     aria-label="搜索知识点"
-                    className="h-8 pl-8 text-xs"
+                    className={cn("h-8 pl-8 text-xs", query.length > 0 && "pr-7")}
                   />
+                  {query.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setQuery("")}
+                      className="absolute right-1.5 flex size-5 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+                      aria-label="清空搜索"
+                    >
+                      <X className="size-3" aria-hidden="true" />
+                    </button>
+                  )}
                 </label>
               </div>
 
-              <div className="relative h-[52dvh] min-h-[340px] lg:h-auto lg:min-h-0 lg:flex-1">
+              <div className="relative h-[54dvh] min-h-[360px] lg:h-auto lg:min-h-0 lg:flex-1">
                 {filteredGraph.nodes.length > 0 ? (
-                  <LearnerProfileGraph graph={filteredGraph} onSelectNode={setSelectedNodeId} />
+                  <LearnerProfileGraph
+                    graph={filteredGraph}
+                    selectedNodeId={selectedNodeId}
+                    onSelectNode={setSelectedNodeId}
+                  />
                 ) : (
-                  <div className="flex h-full min-h-[320px] items-center justify-center rounded-2xl bg-sidebar/55 px-4 text-center text-xs text-muted-foreground">
+                  <div className="flex h-full min-h-[340px] items-center justify-center rounded-2xl bg-sidebar/55 px-4 text-center text-xs text-muted-foreground">
                     {profile.graph.nodes.length === 0
                       ? "暂无知识点，继续聊天后会自动补充"
                       : "没有符合筛选条件的知识点"}
                   </div>
                 )}
                 {loading && loaded && (
-                  <div className="absolute inset-0 flex items-center justify-center rounded-xl bg-background/55 backdrop-blur-[1px]">
+                  <div className="absolute inset-0 flex items-center justify-center rounded-2xl bg-background/55 backdrop-blur-[1px]">
                     <Loader2 className="size-4 animate-spin text-primary" aria-hidden="true" />
                   </div>
                 )}
-              </div>
-
-              <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10.5px] text-muted-foreground">
-                {(Object.keys(PROFILE_RELATION_META) as Array<keyof typeof PROFILE_RELATION_META>).map((relation) => (
-                  <span key={relation} className="inline-flex items-center gap-1.5">
-                    <span
-                      className="h-px w-5"
-                      style={{
-                        borderTop: `1.5px ${PROFILE_RELATION_META[relation].dash ? "dashed" : "solid"} ${PROFILE_RELATION_META[relation].color}`,
-                      }}
-                      aria-hidden="true"
-                    />
-                    {PROFILE_RELATION_META[relation].label}
-                  </span>
-                ))}
               </div>
             </section>
 
@@ -276,57 +374,84 @@ export function LearnerProfileDialog({ open, onOpenChange }: LearnerProfileDialo
                   <AlertDescription>刷新失败，当前显示上次加载的画像。</AlertDescription>
                 </Alert>
               )}
-              <Section title="画像摘要">
-                <p className="whitespace-pre-wrap text-foreground/90">{profile.summary || "暂无"}</p>
-              </Section>
-              <Section title="学习目标">
-                <TagList items={profile.learning_goals} />
-              </Section>
-              <Section title="背景与经验">
-                <p className="whitespace-pre-wrap text-foreground/90">{profile.background || "暂无"}</p>
-              </Section>
-              <Section title="讲解偏好">
-                <TagList items={profile.explanation_preferences} />
-              </Section>
-              <Section title="常用编程语言">
-                <TagList items={profile.preferred_languages} />
-              </Section>
-
-              <Separator />
 
               {selectedNode ? (
-                <div className="space-y-3" aria-live="polite">
-                  <div className="flex items-start justify-between gap-2">
-                    <h3 className="text-sm font-semibold leading-snug text-foreground">{selectedNode.label}</h3>
-                    <span
-                      className={cn(
-                        "shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium",
-                        PROFILE_STATUS_META[selectedNode.status].badgeClass,
+                <div className="space-y-4" aria-live="polite">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedNodeId(null)}
+                    className="-ml-1 inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+                  >
+                    <ArrowLeft className="size-3.5" aria-hidden="true" />
+                    返回画像概览
+                  </button>
+
+                  <div className="space-y-2">
+                    <h3 className="font-serif text-[17px] font-medium leading-snug text-foreground">
+                      {selectedNode.label}
+                    </h3>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        className={cn(
+                          "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10.5px] font-medium",
+                          PROFILE_STATUS_META[selectedNode.status].badgeClass,
+                        )}
+                      >
+                        <span
+                          className={cn("size-1.5 rounded-full", PROFILE_STATUS_META[selectedNode.status].dotClass)}
+                          aria-hidden="true"
+                        />
+                        {PROFILE_STATUS_META[selectedNode.status].label}
+                      </span>
+                      {selectedNode.is_current_focus && (
+                        <Badge variant="accent" className="rounded-full px-2 py-0.5 text-[10.5px]">
+                          <Target className="size-3" aria-hidden="true" />
+                          当前关注
+                        </Badge>
                       )}
-                    >
-                      {PROFILE_STATUS_META[selectedNode.status].label}
-                    </span>
+                    </div>
                   </div>
-                  {selectedNode.is_current_focus && (
-                    <Badge variant="accent" className="rounded-full px-2 py-0.5 text-[10px]">
-                      <Target className="size-3" aria-hidden="true" />
-                      当前关注
-                    </Badge>
-                  )}
-                  <p className="text-xs leading-relaxed text-foreground/90">
+
+                  <div className="rounded-xl bg-card p-3 text-xs leading-relaxed text-foreground/90 shadow-control ring-1 ring-foreground/[0.05] dark:ring-white/[0.07]">
                     {selectedNode.note || "暂无补充说明"}
-                  </p>
-                  <div className="space-y-1.5">
-                    <h4 className="text-[11.5px] font-semibold text-muted-foreground">
-                      关联主题
+                  </div>
+
+                  <div className="space-y-2">
+                    <h4 className="text-[11px] font-semibold tracking-wide text-muted-foreground">
+                      关联主题 ({neighbors.length})
                     </h4>
-                    {relationLines.length > 0 ? (
-                      <ul className="space-y-1 text-xs text-foreground/90">
-                        {relationLines.map((line) => (
-                          <li key={line.key} className="rounded-lg bg-card px-2.5 py-1.5 shadow-control ring-1 ring-foreground/[0.04] dark:ring-white/[0.06]">
-                            {line.text}
-                          </li>
-                        ))}
+                    {neighbors.length > 0 ? (
+                      <ul className="space-y-1.5">
+                        {neighbors.map((neighbor) => {
+                          const relMeta = PROFILE_RELATION_META[neighbor.relation];
+                          const statusMeta = PROFILE_STATUS_META[neighbor.status];
+                          return (
+                            <li key={neighbor.key}>
+                              <button
+                                type="button"
+                                onClick={() => handleSelectAndRevealNode(neighbor.nodeId)}
+                                className="flex w-full items-center gap-2 rounded-xl bg-card px-2.5 py-2 text-left shadow-control ring-1 ring-foreground/[0.05] transition-all hover:bg-secondary/60 hover:ring-foreground/[0.12] dark:ring-white/[0.07]"
+                              >
+                                <span
+                                  className={cn(
+                                    "shrink-0 rounded-full px-1.5 py-px text-[9.5px] font-medium ring-1",
+                                    relMeta.pillClass,
+                                  )}
+                                >
+                                  {neighbor.roleLabel}
+                                </span>
+                                <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+                                  {neighbor.label}
+                                </span>
+                                <span
+                                  className={cn("size-2 shrink-0 rounded-full", statusMeta.dotClass)}
+                                  title={statusMeta.label}
+                                  aria-label={statusMeta.label}
+                                />
+                              </button>
+                            </li>
+                          );
+                        })}
                       </ul>
                     ) : (
                       <p className="text-xs text-muted-foreground">暂无关联主题</p>
@@ -334,18 +459,80 @@ export function LearnerProfileDialog({ open, onOpenChange }: LearnerProfileDialo
                   </div>
                 </div>
               ) : (
-                <div className="space-y-3">
-                  <h3 className="text-xs font-semibold text-foreground">画像概览</h3>
-                  <div className="space-y-1.5">
-                    <h4 className="text-[11px] font-medium text-muted-foreground">当前关注</h4>
-                    <TagList items={focusNodes.map((node) => node.label)} />
-                  </div>
-                  <div className="space-y-1.5">
-                    <h4 className="text-[11px] font-medium text-muted-foreground">待加强</h4>
-                    <TagList items={weakNodes.map((node) => node.label)} />
-                  </div>
+                <div className="flex flex-col gap-4">
+                  <MasteryProgressBar counts={counts} />
+
+                  {(focusNodes.length > 0 || weakNodes.length > 0) && (
+                    <div className="space-y-3">
+                      {focusNodes.length > 0 && (
+                        <div className="space-y-1.5">
+                          <h4 className="text-[11px] font-semibold tracking-wide text-muted-foreground">
+                            当前关注
+                          </h4>
+                          <div className="flex flex-wrap gap-1.5">
+                            {focusNodes.map((node) => (
+                              <button
+                                key={node.id}
+                                type="button"
+                                onClick={() => handleSelectAndRevealNode(node.id)}
+                                className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-accent-soft px-2.5 py-1 text-left text-[11px] font-medium text-accent ring-1 ring-accent/20 transition-colors hover:bg-accent/15"
+                              >
+                                <span className="size-1.5 shrink-0 rounded-full bg-primary" aria-hidden="true" />
+                                <span className="truncate">{node.label}</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {weakNodes.length > 0 && (
+                        <div className="space-y-1.5">
+                          <h4 className="text-[11px] font-semibold tracking-wide text-muted-foreground">
+                            待加强
+                          </h4>
+                          <div className="flex flex-wrap gap-1.5">
+                            {weakNodes.map((node) => (
+                              <button
+                                key={node.id}
+                                type="button"
+                                onClick={() => handleSelectAndRevealNode(node.id)}
+                                className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-[var(--warning-soft)] px-2.5 py-1 text-left text-[11px] font-medium text-[var(--warning)] ring-1 ring-[var(--warning)]/25 transition-opacity hover:opacity-85"
+                              >
+                                <span className="size-1.5 shrink-0 rounded-full bg-[var(--warning)]" aria-hidden="true" />
+                                <span className="truncate">{node.label}</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <Separator />
+
+                  <Section title="画像摘要">
+                    <div className="rounded-xl bg-card p-3 text-xs leading-relaxed text-foreground/90 shadow-control ring-1 ring-foreground/[0.05] dark:ring-white/[0.07]">
+                      <p className="whitespace-pre-wrap">{profile.summary || "暂无"}</p>
+                    </div>
+                  </Section>
+
+                  <Section title="学习目标">
+                    <BulletList items={profile.learning_goals} />
+                  </Section>
+
+                  <Section title="背景与经验">
+                    <p className="whitespace-pre-wrap text-foreground/90">{profile.background || "暂无"}</p>
+                  </Section>
+
+                  <Section title="讲解偏好">
+                    <BulletList items={profile.explanation_preferences} />
+                  </Section>
+
+                  <Section title="常用编程语言">
+                    <PillList items={profile.preferred_languages} />
+                  </Section>
+
                   <p className="text-[11px] leading-relaxed text-muted-foreground">
-                    点击图中的知识点可查看学习表现与关联主题。
+                    点击图中节点查看详细笔记与关联路径，悬停可高亮邻接关系。
                   </p>
                 </div>
               )}

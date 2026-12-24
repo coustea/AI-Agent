@@ -35,8 +35,6 @@ import { cjk } from "@streamdown/cjk";
 import {
   DiagramLightbox,
   HtmlDiagramBlock,
-  MermaidDiagramBlock,
-  SvgDiagramBlock,
 } from "@/components/chat/DiagramBlock";
 import { sharedCodePlugin } from "@/components/chat/VisualBlockFrame";
 
@@ -50,8 +48,6 @@ const plugins = {
   cjk,
   renderers: [
     { language: ["html"], component: HtmlDiagramBlock },
-    { language: ["svg"], component: SvgDiagramBlock },
-    { language: ["mermaid"], component: MermaidDiagramBlock },
   ],
 };
 

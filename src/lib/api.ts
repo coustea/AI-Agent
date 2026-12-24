@@ -1,3 +1,4 @@
+// api.ts 统一封装后端鉴权请求、SSE/二进制下载与附件摘要查重上传边界。
 import type {
   ApiEnvelope,
   Attachment,
@@ -29,7 +30,7 @@ export class ApiError extends Error {
     message: string,
     requestId: string | null,
   ) {
-    super(requestId ? `${message}（请求编号：${requestId}）` : message);
+    super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
@@ -201,6 +202,13 @@ export const api = {
     );
   },
 
+  getConversationContext(conversationId: string, signal?: AbortSignal) {
+    return requestJson<import("@/types/api").ContextUsageSnapshot>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/context`,
+      { signal },
+    );
+  },
+
   listModels(signal?: AbortSignal) {
     return requestJson<ModelCatalog>("/api/v1/models", { signal });
   },
@@ -212,7 +220,8 @@ export const api = {
     });
   },
 
-  async uploadAttachment(conversationId: string, file: File): Promise<Attachment> {
+  /** 计算摘要并查询会话内可复用附件；只读查询，不向工作区写入文件。 */
+  async lookupAttachment(conversationId: string, file: File): Promise<Attachment | null> {
     const sha256 = await computeFileSha256(file);
     if (!sha256) {
       throw new Error("浏览器无法计算文件摘要，请通过 HTTPS 或 localhost 访问");
@@ -221,7 +230,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ conversation_id: conversationId, sha256 }),
     });
-    if (found.attachment) return found.attachment;
+    return found.attachment;
+  },
+
+  /** 上传附件字节；调用方须已完成复用查询与限额准入，避免产生超限孤儿文件。 */
+  uploadAttachment(conversationId: string, file: File): Promise<Attachment> {
     const form = new FormData();
     form.append("conversation_id", conversationId);
     form.append("file", file);

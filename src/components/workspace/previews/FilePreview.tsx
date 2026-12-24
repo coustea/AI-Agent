@@ -4,13 +4,13 @@ import { useQuery } from "@tanstack/react-query";
 import { ExternalLink, Moon, RotateCw, Sun } from "lucide-react";
 import { ErrorBoundary } from "react-error-boundary";
 
-import { MermaidDiagramBlock } from "@/components/chat/DiagramBlock";
 import { HtmlSandboxFrame } from "@/components/chat/HtmlSandboxFrame";
 import { MarkdownContent } from "@/components/chat/MarkdownContent";
 import { Button } from "@/components/ui/button";
 import { PreviewStatus } from "@/components/workspace/previews/PreviewStatus";
 import { useTheme } from "@/hooks/useTheme";
 import { fetchAuthenticatedBlob, fetchAuthenticatedText } from "@/lib/api";
+import { formatUserError } from "@/lib/errors";
 import {
   formatBytes,
   MAX_INLINE_TEXT_PREVIEW_BYTES,
@@ -30,19 +30,18 @@ export type DualViewMode = "preview" | "code";
 
 interface FilePreviewProps {
   file: PreviewableFile;
-  /** 受控双视图状态（Markdown / HTML / SVG / Mermaid 支持渲染态与源码态切换）。 */
+  /** 受控双视图状态（Markdown / HTML / SVG 支持渲染态与源码态切换）。 */
   dualView: DualViewMode;
   onDownload?: () => void;
 }
 
 export function supportsDualView(mode: PreviewMode): boolean {
-  return mode === "markdown" || mode === "mermaid" || mode === "html" || mode === "svg";
+  return mode === "markdown" || mode === "html" || mode === "svg";
 }
 
 function isTextBasedMode(mode: PreviewMode): boolean {
   return (
     mode === "markdown" ||
-    mode === "mermaid" ||
     mode === "html" ||
     mode === "svg" ||
     mode === "code" ||
@@ -62,58 +61,51 @@ function WorkspaceHtmlViewer({ code, title }: { code: string; title: string }) {
   const effectiveDark = canvasTheme === "auto" ? docDark : canvasTheme === "dark";
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-sidebar/70 px-3 text-xs text-muted-foreground">
-        <span className="truncate">沙箱安全预览</span>
-        <div className="flex items-center gap-1">
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            onClick={() => setCanvasTheme((prev) => nextCanvasTheme(prev, docDark))}
-            aria-label={effectiveDark ? "切换为浅色预览画布" : "切换为深色预览画布"}
-            title={effectiveDark ? "切换为浅色画布" : "切换为深色画布"}
-            className="h-6 text-[11px] text-muted-foreground hover:text-foreground"
-          >
-            {effectiveDark ? <Sun className="size-3" aria-hidden="true" /> : <Moon className="size-3" aria-hidden="true" />}
-            <span>{effectiveDark ? "深色画布" : "浅色画布"}</span>
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            onClick={() => setReloadKey((n) => n + 1)}
-            aria-label="重新运行 HTML"
-            title="重新运行"
-            className="h-6 text-[11px] text-muted-foreground hover:text-foreground"
-          >
-            <RotateCw className="size-3" aria-hidden="true" />
-            <span>重载</span>
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            onClick={() => openHtmlInNewTab(code, effectiveDark)}
-            aria-label="在新标签页中打开 HTML"
-            title="新标签页打开"
-            className="h-6 text-[11px] text-muted-foreground hover:text-foreground"
-          >
-            <ExternalLink className="size-3" aria-hidden="true" />
-            <span>新标签页</span>
-          </Button>
-        </div>
-      </div>
-      <div className="min-h-0 flex-1">
-        <HtmlSandboxFrame
-          code={code}
-          title={title}
-          strictCsp={false}
-          autoHeight={false}
-          canvasTheme={canvasTheme}
-          reloadKey={reloadKey}
-          onReload={() => setReloadKey((n) => n + 1)}
-        />
+    <div className="relative h-full min-h-0 w-full">
+      <HtmlSandboxFrame
+        code={code}
+        title={title}
+        strictCsp={false}
+        autoHeight={false}
+        canvasTheme={canvasTheme}
+        reloadKey={reloadKey}
+        onReload={() => setReloadKey((n) => n + 1)}
+      />
+
+      <div className="absolute right-4 bottom-4 z-10 flex items-center gap-0.5 rounded-full bg-card/85 p-1 shadow-floating backdrop-blur-md dark:bg-card/90">
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          onClick={() => setCanvasTheme((prev) => nextCanvasTheme(prev, docDark))}
+          aria-label={effectiveDark ? "切换为浅色预览画布" : "切换为深色预览画布"}
+          title={effectiveDark ? "切换为浅色画布" : "切换为深色画布"}
+          className="rounded-full text-muted-foreground hover:text-foreground"
+        >
+          {effectiveDark ? <Sun className="size-3.5" aria-hidden="true" /> : <Moon className="size-3.5" aria-hidden="true" />}
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          onClick={() => setReloadKey((n) => n + 1)}
+          aria-label="重新运行 HTML"
+          title="重新运行"
+          className="rounded-full text-muted-foreground hover:text-foreground"
+        >
+          <RotateCw className="size-3.5" aria-hidden="true" />
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          onClick={() => openHtmlInNewTab(code, effectiveDark)}
+          aria-label="在新标签页中打开 HTML"
+          title="新标签页打开"
+          className="rounded-full text-muted-foreground hover:text-foreground"
+        >
+          <ExternalLink className="size-3.5" aria-hidden="true" />
+        </Button>
       </div>
     </div>
   );
@@ -186,7 +178,7 @@ export function FilePreview({
       return (
         <PreviewStatus
           kind="error"
-          message={error instanceof Error ? error.message : "加载预览失败"}
+          message={formatUserError(error, "加载预览失败")}
           onDownload={onDownload}
         />
       );
@@ -211,18 +203,11 @@ export function FilePreview({
       }
       if (mode === "markdown") {
         return dualView === "preview" ? (
-          <div className="h-full overflow-auto overscroll-contain bg-background px-6 py-8 thin-scrollbar [scrollbar-gutter:stable]">
-            <div className="mx-auto max-w-[74ch]">
+          <div className="h-full overflow-auto overscroll-contain bg-background px-6 py-7 sm:px-10 sm:py-9 thin-scrollbar [scrollbar-gutter:stable]">
+            <div className="mx-auto max-w-[78ch]">
               <MarkdownContent content={data.text} />
             </div>
           </div>
-        ) : (
-          <CodePreview code={data.text} filename={file.name} />
-        );
-      }
-      if (mode === "mermaid") {
-        return dualView === "preview" ? (
-          <MermaidDiagramBlock code={data.text} language="mermaid" isIncomplete={false} embedded />
         ) : (
           <CodePreview code={data.text} filename={file.name} />
         );
@@ -252,10 +237,10 @@ export function FilePreview({
     <div className="h-full min-h-0 overflow-hidden">
       <ErrorBoundary
         resetKeys={[file.download_url]}
-        fallbackRender={({ error: boundaryError }) => (
+        fallbackRender={() => (
           <PreviewStatus
             kind="error"
-            message={`预览渲染失败：${boundaryError instanceof Error ? boundaryError.message : "预览组件渲染异常"}。可下载后使用本地应用打开。`}
+            message="当前文件预览出现异常，可下载后使用本地应用打开。"
             onDownload={onDownload}
           />
         )}

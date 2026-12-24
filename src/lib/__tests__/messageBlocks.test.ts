@@ -5,7 +5,9 @@ import {
   appendThinking,
   clearTutorModelProgress,
   extractCopyText,
+  extractLatestTodos,
   finalizeBlocks,
+  summarizeThinkingPreview,
   updateProgress,
   updateTimelineProgress,
 } from "@/lib/messageTimeline";
@@ -291,9 +293,136 @@ describe("backend fact message conversion", () => {
     ]);
   });
 
+  it("merges consecutive multi-round tool calls into a single ledger block when no text intervenes", () => {
+    const rows: Message[] = [
+      userRow(1, "检索 Raft 资料"),
+      assistantRow(2, "", {
+        tool_calls: [{ id: "c1", name: "search_knowledge", args: { query: "Raft" }, type: "tool_call" }],
+      }),
+      {
+        id: 3,
+        role: "tool",
+        content: "doc-1",
+        attachments: [],
+        tool_calls: [],
+        tool_call_id: "c1",
+        tool_name: "search_knowledge",
+        status: "completed",
+        run_id: "run-1",
+        created_at: "2026-12-15T00:00:02Z",
+      },
+      assistantRow(4, "", {
+        tool_calls: [{ id: "c2", name: "read_file", args: { path: "raft.md" }, type: "tool_call" }],
+      }),
+      {
+        id: 5,
+        role: "tool",
+        content: "# Raft",
+        attachments: [],
+        tool_calls: [],
+        tool_call_id: "c2",
+        tool_name: "read_file",
+        status: "completed",
+        run_id: "run-1",
+        created_at: "2026-12-15T00:00:03Z",
+      },
+      assistantRow(6, "检索完成"),
+    ];
+
+    const converted = toClientMessages(rows);
+    expect(converted[1].blocks?.map((b) => b.type)).toEqual(["tools", "text"]);
+    expect(converted[1].blocks?.[0]).toMatchObject({
+      type: "tools",
+      steps: [
+        { callId: "c1", name: "search_knowledge", status: "completed" },
+        { callId: "c2", name: "read_file", status: "completed" },
+      ],
+    });
+  });
+
   it("returns only the user item while an active run has no assistant rows yet", () => {
     const converted = toClientMessages([userRow(1, "问题")]);
     expect(converted).toHaveLength(1);
     expect(converted[0].role).toBe("user");
+  });
+
+  it("preserves live tool args in updateTimelineProgress and aggregates latest todos", () => {
+    let blocks: MessageBlock[] = [];
+    blocks = updateTimelineProgress(blocks, {
+      type: "progress",
+      agent: "tutor",
+      phase: "tool",
+      call_id: "t1",
+      name: "write_todos",
+      state: "running",
+      elapsed_ms: 0,
+      args: {
+        todos: [
+          { content: "设计方案", status: "in_progress" },
+          { content: "编写代码", status: "pending" },
+        ],
+      },
+    });
+    blocks = updateTimelineProgress(blocks, {
+      type: "progress",
+      agent: "tutor",
+      phase: "tool",
+      call_id: "t1",
+      name: "write_todos",
+      state: "completed",
+      elapsed_ms: 12,
+      result: "ok",
+    });
+    blocks = updateTimelineProgress(blocks, {
+      type: "progress",
+      agent: "tutor",
+      phase: "tool",
+      call_id: "t2",
+      name: "write_todos",
+      state: "running",
+      elapsed_ms: 0,
+      args: {
+        todos: [
+          { content: "设计方案", status: "completed" },
+          { content: "编写代码", status: "in_progress" },
+        ],
+      },
+    });
+
+    const latest = extractLatestTodos(blocks);
+    expect(latest).toEqual([
+      { content: "设计方案", status: "completed" },
+      { content: "编写代码", status: "in_progress" },
+    ]);
+  });
+
+  it("restores persisted row.thinking in exact chronological order without duplicating", () => {
+    const rows: Message[] = [
+      userRow(1, "帮我改代码"),
+      assistantRow(2, "", {
+        thinking: "先查看目标文件结构。",
+        tool_calls: [{ id: "c1", name: "read_file", args: { file_path: "a.py" }, type: "tool_call" }],
+      }),
+      {
+        id: 3,
+        role: "tool",
+        content: "print(1)",
+        attachments: [],
+        tool_calls: [],
+        tool_call_id: "c1",
+        tool_name: "read_file",
+        status: "completed",
+        run_id: "run-1",
+        created_at: "2026-12-15T00:00:02Z",
+      },
+      assistantRow(4, "修改完成。", {
+        thinking: "已确认问题并完成修复。",
+      }),
+    ];
+    const converted = toClientMessages(rows);
+    expect(converted[1].blocks?.map((b) => b.type)).toEqual(["thinking", "tools", "thinking", "text"]);
+    expect(converted[1].blocks?.[0]).toMatchObject({ type: "thinking", text: "先查看目标文件结构。" });
+    expect(converted[1].blocks?.[2]).toMatchObject({ type: "thinking", text: "已确认问题并完成修复。" });
+    expect(summarizeThinkingPreview("## 先查看目标文件结构。\n再修改逻辑")).toBe("先查看目标文件结构。");
   });
 });

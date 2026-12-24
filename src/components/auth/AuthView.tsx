@@ -1,18 +1,19 @@
-import { useEffect, useState } from "react";
+// AuthView.tsx 提供登录与注册双模式认证界面，包含表单校验、错误展示与主题切换。
+import { useEffect, useRef, useState } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { AlertCircle, Eye, EyeOff, Loader2, Moon, Sun } from "lucide-react";
+import { AlertCircle, Eye, EyeOff, Loader2 } from "lucide-react";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
 
 import authHeroImg from "@/assets/auth-hero.jpg";
 import { BrandMark } from "@/components/BrandMark";
+import { ThemeToggle } from "@/components/layout/ThemeToggle";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useTheme } from "@/hooks/useTheme";
+import { formatUserError } from "@/lib/errors";
 import { useAuthStore } from "@/stores/authStore";
 
 type Mode = "login" | "register";
@@ -47,10 +48,10 @@ function FieldError({ id, message }: { id: string; message?: string }) {
 export function AuthView() {
   const login = useAuthStore((s) => s.login);
   const registerAccount = useAuthStore((s) => s.register);
-  const { isDark, setTheme } = useTheme();
   const [mode, setMode] = useState<Mode>("login");
   const [showPassword, setShowPassword] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const submittingRef = useRef(false);
 
   const {
     register,
@@ -65,10 +66,13 @@ export function AuthView() {
 
   useEffect(() => {
     setSubmitError(null);
-    reset(undefined, { keepValues: true, keepErrors: false, keepTouched: false });
+    setShowPassword(false);
+    reset({ username: "", email: "", password: "" });
   }, [mode, reset]);
 
   const onSubmit = async (values: AuthFormValues) => {
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitError(null);
     try {
       if (mode === "login") {
@@ -77,7 +81,11 @@ export function AuthView() {
         await registerAccount((values.username ?? "").trim(), values.email.trim(), values.password);
       }
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : "认证失败，请重试");
+      setSubmitError(
+        formatUserError(err, mode === "login" ? "登录失败，请稍后重试" : "注册失败，请稍后重试"),
+      );
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -98,25 +106,7 @@ export function AuthView() {
             </span>
           </div>
 
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                aria-label={isDark ? "切换到浅色模式" : "切换到深色模式"}
-                onClick={() => setTheme(isDark ? "light" : "dark")}
-                className="text-muted-foreground hover:text-foreground"
-              >
-                {isDark ? (
-                  <Sun className="size-4" aria-hidden="true" />
-                ) : (
-                  <Moon className="size-4" aria-hidden="true" />
-                )}
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>{isDark ? "切换到浅色模式" : "切换到深色模式"}</TooltipContent>
-          </Tooltip>
+          <ThemeToggle />
         </header>
 
         <div className="mx-auto my-auto w-full max-w-[388px] py-8">
@@ -235,7 +225,7 @@ export function AuthView() {
                       variant="ghost"
                       size="icon-sm"
                       aria-pressed={showPassword}
-                      aria-label={showPassword ? "隐藏密码" : "显示密码"}
+                      aria-label={showPassword ? "隐藏输入内容" : "显示输入内容"}
                       onClick={() => setShowPassword((v) => !v)}
                       className="absolute inset-y-1 right-1 size-8 text-muted-foreground hover:bg-transparent hover:text-foreground"
                     >
