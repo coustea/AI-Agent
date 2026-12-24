@@ -1,3 +1,4 @@
+// DiagramLightbox.tsx 按需懒加载图片/矢量图解全屏灯箱，避免首屏引入额外脚本与样式。
 import Lightbox, { type SlideImage } from "yet-another-react-lightbox";
 import DownloadPlugin from "yet-another-react-lightbox/plugins/download";
 import Fullscreen from "yet-another-react-lightbox/plugins/fullscreen";
@@ -13,7 +14,6 @@ export interface DiagramLightboxProps {
   src: string;
   alt: string;
   download?: SlideImage["download"];
-  imageClassName?: string;
 }
 
 /** 按需懒加载的图片与矢量图解全屏灯箱，避免首屏引入 Lightbox 脚本与样式。 */
@@ -23,7 +23,6 @@ export default function DiagramLightbox({
   src,
   alt,
   download,
-  imageClassName,
 }: DiagramLightboxProps) {
   return (
     <Lightbox
@@ -31,10 +30,7 @@ export default function DiagramLightbox({
       close={onClose}
       slides={[{ src, alt, download }]}
       plugins={LIGHTBOX_PLUGINS}
-      carousel={{
-        finite: true,
-        ...(imageClassName ? { imageProps: { className: imageClassName } } : {}),
-      }}
+      carousel={{ finite: true }}
       render={LIGHTBOX_RENDER}
       zoom={{ maxZoomPixelRatio: 5, scrollToZoom: true }}
     />

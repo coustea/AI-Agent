@@ -23,7 +23,8 @@ export const HTML_DIAGRAM_MSG_THEME = "mentorly-diagram-theme";
 export const STRICT_SANDBOX_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;";
 
-const VISUAL_HTML_RE = /<!doctype\b|<html[\s>]|<style[\s>]|<svg[\s>]|<canvas[\s>]/i;
+const VISUAL_HTML_RE =
+  /<!doctype\b|<html[\s>]|<style[\s>]|<svg[\s>]|<canvas[\s>]|\bclass\s*=\s*["'][^"']*\bg-root\b|\bdata-diagram\b/i;
 const FULL_HTML_DOC_RE = /^\s*(?:<!doctype\b|<html[\s>])/i;
 
 const TITLE_PATTERNS = [
@@ -67,12 +68,50 @@ export function extractHtmlDiagramTitle(rawHtml: string): string | null {
   return null;
 }
 
+const INLINE_HEADING_RE =
+  /<h[1-3]\b[^>]*>|\bclass\s*=\s*["'][^"']*\bg-title\b[^"']*["']/i;
+
+/** 判断 HTML 图解正文是否已自带可见标题（h1~h3 或 .g-title），用于避免卡片顶栏与图内主标题重复展示。 */
+export function hasInlineDiagramHeading(rawHtml: string): boolean {
+  const withoutScriptsAndStyles = rawHtml
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ");
+  return INLINE_HEADING_RE.test(withoutScriptsAndStyles);
+}
+
 /**
  * 判断 `html` 代码块是否为可视化图解或完整页面。
- * 含样式/文档根/矢量/画布标签时默认进入预览态；纯 HTML 教学小片段默认进入代码态（仍可一键切换预览）。
+ * 含样式、文档根、矢量/画布标签或宿主 `.g-root` 图解容器时默认进入预览态；
+ * 纯 HTML 教学小片段默认进入代码态（仍可一键切换预览）。
  */
 export function isVisualHtml(code: string): boolean {
   return VISUAL_HTML_RE.test(code);
+}
+
+export type DiagramBuildStage = 0 | 1 | 2;
+
+const STREAMING_VISUAL_PREFIX_RE = /^(?:$|<!|<html|<st|<sv|<ca|<div|<sec|<main|<art)/i;
+const SCRIPT_TAG_RE = /<script[\s>]/i;
+const STYLE_BLOCK_RE = /<style\b[^>]*>[\s\S]*?(?:<\/style>|$)/gi;
+const GRAPHIC_TAG_RE = /<svg[\s>]|<canvas[\s>]/i;
+
+/**
+ * 流式未闭合期间的宽松图解识别：
+ * 除已命中 `isVisualHtml` 外，若内容尚处于开头前缀（如注释、文档根或容器起手），
+ * 提前进入等待动画，避免首段 token 短暂闪现原始 HTML 源码。
+ */
+export function isStreamingVisualHtml(code: string): boolean {
+  if (isVisualHtml(code)) return true;
+  const trimmed = code.trimStart();
+  return trimmed.length < 96 && STREAMING_VISUAL_PREFIX_RE.test(trimmed);
+}
+
+/** 根据已生成的 HTML 结构静默推导当前构建阶段（0=构思结构，1=绘制视觉，2=编排交互）。 */
+export function getDiagramBuildStage(code: string): DiagramBuildStage {
+  if (SCRIPT_TAG_RE.test(code)) return 2;
+  const withoutStyle = code.replace(STYLE_BLOCK_RE, " ");
+  if (GRAPHIC_TAG_RE.test(withoutStyle) || withoutStyle.trim().length > 160) return 1;
+  return 0;
 }
 
 /** 钳制沙箱上报的文档高度，避免无效数值或极端高度撑爆聊天滚动流。 */
@@ -347,34 +386,47 @@ html[data-theme="dark"] {
 }
 
 @layer mentorly-ui {
-  .g-root { display: grid; gap: 16px; min-width: 0; }
-  .g-header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 16px; }
-  .g-title { font-family: var(--font-serif); font-size: 1.15rem; font-weight: 600; color: var(--fg); letter-spacing: -0.02em; margin: 0; }
-  .g-subtitle { font-size: 12.5px; color: var(--muted); margin: 2px 0 0; }
-  .g-card { background: var(--card); border: 0; border-radius: var(--radius-md); padding: 14px 16px; box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--ring-subtle); transition: box-shadow 180ms ease, background-color 180ms ease; }
-  .g-panel { background: var(--surface); border: 0; border-radius: var(--radius-md); padding: 14px 16px; }
-  .g-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: var(--radius-pill); font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; background: var(--accent-soft); color: var(--accent-fg); border: 0; }
-  .g-control-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; padding: 10px 14px; border-radius: var(--radius-md); background: var(--surface); border: 0; }
-  .g-btn { border: 0; background: var(--card); color: var(--fg); border-radius: var(--radius-sm); padding: 6px 12px; font-size: 12.5px; font-weight: 500; box-shadow: var(--shadow-xs), inset 0 0 0 1px var(--ring-subtle); }
+  .g-root { display: grid; gap: 12px; min-width: 0; }
+  .g-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; }
+  .g-title { font-family: var(--font-serif); font-size: 1.08rem; font-weight: 600; color: var(--fg); letter-spacing: -0.02em; margin: 0; }
+  .g-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: var(--radius-pill); font: 600 11px var(--font-mono); font-variant-numeric: tabular-nums; background: var(--accent-soft); color: var(--accent-fg); border: 0; }
+  .g-stage { position: relative; border-radius: var(--radius-lg); background: var(--surface); padding: 14px; overflow: hidden; }
+  .g-stage svg, .g-stage canvas { display: block; width: 100%; height: auto; }
+  .g-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 8px 12px; border-radius: var(--radius-md); background: var(--surface); border: 0; }
+  .g-btn { border: 0; background: var(--card); color: var(--fg); border-radius: var(--radius-sm); padding: 5px 11px; font-size: 12px; font-weight: 500; box-shadow: var(--shadow-xs), inset 0 0 0 1px var(--ring-subtle); }
   .g-btn-primary { background: var(--accent); border: 0; color: #FFFFFF; font-weight: 500; box-shadow: 0 2px 8px -2px color-mix(in oklab, var(--accent) 45%, transparent); }
   .g-btn-primary:hover:not(:disabled) { background: color-mix(in oklab, var(--accent) 88%, #000); box-shadow: 0 3px 10px -2px color-mix(in oklab, var(--accent) 55%, transparent); }
-  .g-tabs { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 3px; border-radius: 10px; background: var(--surface); border: 0; }
-  .g-tab { border: 0; background: transparent; box-shadow: none; padding: 5px 11px; border-radius: 7px; font-size: 12px; color: var(--muted); }
-  .g-tab:hover:not(:disabled) { background: color-mix(in oklab, var(--card) 60%, transparent); color: var(--fg); box-shadow: none; }
-  .g-tab[aria-selected="true"], .g-tab.active { background: var(--card); color: var(--fg); box-shadow: var(--shadow-xs); }
-  .g-kpi { display: grid; gap: 2px; padding: 12px 14px; border-radius: var(--radius-md); background: var(--surface); border: 0; }
-  .g-kpi-label { font-size: 11.5px; color: var(--muted); }
-  .g-kpi-value { font-family: var(--font-mono); font-size: 1.2rem; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--fg); }
-  .g-note { background: var(--surface); border-left: 3px solid var(--accent); border-radius: 0 var(--radius-sm) var(--radius-sm) 0; padding: 10px 14px; font-size: 13px; color: var(--fg); line-height: 1.6; }
-  .g-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-  .g-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
-  @container (max-width: 560px) {
-    .g-grid-2, .g-grid-3 { grid-template-columns: minmax(0, 1fr); }
-  }
-  @keyframes g-fade-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+  .g-tabs { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 3px; border-radius: 10px; background: var(--card); border: 0; box-shadow: var(--shadow-xs); }
+  .g-tab { border: 0; background: transparent; box-shadow: none; padding: 4px 10px; border-radius: 7px; font-size: 11.5px; color: var(--muted); }
+  .g-tab:hover:not(:disabled) { background: var(--surface-hover); color: var(--fg); box-shadow: none; }
+  .g-tab[aria-selected="true"], .g-tab.active { background: var(--accent-soft); color: var(--accent-fg); box-shadow: none; }
+  .g-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; font-size: 11.5px; color: var(--muted); }
+  .g-legend-item { display: inline-flex; align-items: center; gap: 6px; }
+  .g-dot { width: 8px; height: 8px; border-radius: 999px; flex-shrink: 0; }
+  .g-kpi-strip { display: flex; flex-wrap: wrap; gap: 8px; }
+  .g-kpi { flex: 1 1 110px; display: grid; gap: 2px; padding: 8px 12px; border-radius: var(--radius-sm); background: var(--surface); border: 0; }
+  .g-kpi-label { font-size: 11px; color: var(--muted); }
+  .g-kpi-value { font: 600 1.05rem var(--font-mono); font-variant-numeric: tabular-nums; color: var(--fg); }
+  /* 交互式模拟器实体原语（内存页帧、队列槽位、封包、状态码与单行实时状态条） */
+  .g-tone-accent { background: var(--accent-soft); color: var(--accent-fg); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--accent-border) 65%, transparent); }
+  .g-tone-blue { background: var(--tone-blue-bg); color: var(--tone-blue-fg); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--tone-blue-border) 65%, transparent); }
+  .g-tone-green { background: var(--tone-green-bg); color: var(--tone-green-fg); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--tone-green-border) 65%, transparent); }
+  .g-tone-amber { background: var(--tone-amber-bg); color: var(--tone-amber-fg); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--tone-amber-border) 65%, transparent); }
+  .g-tone-purple { background: var(--tone-purple-bg); color: var(--tone-purple-fg); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--tone-purple-border) 65%, transparent); }
+  .g-tone-red { background: var(--tone-red-bg); color: var(--tone-red-fg); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--tone-red-border) 65%, transparent); }
+  .g-cell { display: grid; place-items: center; gap: 2px; min-height: 52px; padding: 8px 10px; border-radius: var(--radius-md); background: var(--card); color: var(--fg); text-align: center; box-shadow: var(--shadow-xs), inset 0 0 0 1px var(--ring-subtle); transition: transform 180ms ease, background-color 180ms ease, box-shadow 180ms ease; }
+  .g-cell.active { transform: translateY(-2px); box-shadow: var(--shadow-md), inset 0 0 0 1.5px var(--accent); }
+  .g-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: var(--radius-pill); font: 600 10.5px var(--font-mono); font-variant-numeric: tabular-nums; background: var(--card); color: var(--fg); box-shadow: inset 0 0 0 1px var(--ring-subtle); white-space: nowrap; }
+  .g-status { padding: 7px 12px; border-radius: var(--radius-sm); background: var(--surface); color: var(--fg); font: 500 12px var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* SVG 矢量排版与防撞字光晕（paint-order: stroke 让边标注永远清晰可读、不与连线粘连） */
+  .g-svg-label { font-family: var(--font-sans); font-size: 12.5px; font-weight: 600; fill: var(--fg); }
+  .g-svg-sub { font-family: var(--font-sans); font-size: 10.5px; font-weight: 500; fill: var(--muted); }
+  .g-svg-code { font-family: var(--font-mono); font-size: 10.5px; font-weight: 600; fill: var(--accent-fg); }
+  .g-svg-edge-label { font-family: var(--font-sans); font-size: 10.5px; font-weight: 600; fill: var(--muted); paint-order: stroke; stroke: var(--surface); stroke-width: 5px; stroke-linejoin: round; }
   @keyframes g-dash-flow { from { stroke-dashoffset: 24; } to { stroke-dashoffset: 0; } }
-  .g-animate-in { animation: g-fade-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+  @keyframes g-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
   .g-flow-line { stroke-dasharray: 6 6; animation: g-dash-flow 1.2s linear infinite; }
+  .g-pulse { animation: g-pulse 1.8s ease-in-out infinite; }
 }
 `.trim();
 
@@ -426,8 +478,8 @@ function buildBridgeScript(id: string, measureHeight: boolean): string {
     var rectH = b.getBoundingClientRect ? b.getBoundingClientRect().height : 0;
     var contentH = Math.max(rectH, b.offsetHeight);
     var overflowH = b.scrollHeight > contentH + 2 ? b.scrollHeight : contentH;
-    var h = Math.ceil(overflowH);
-    if (h > 0 && h !== lastH) {
+    var h = Math.ceil(overflowH) + 12;
+    if (h > 12 && h !== lastH) {
       lastH = h;
       post({ type: ${resizeMsg}, id: ID, height: h });
     }

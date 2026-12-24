@@ -512,6 +512,107 @@
     color: #141413;
   }
 
+  .profile-graph .react-flow__node:focus,
+  .profile-graph .react-flow__node:focus-visible {
+    outline: none;
+  }
+
+  .profile-focus-pulse {
+    animation: profile-focus-pulse 2.6s ease-in-out infinite;
+  }
+
+  @keyframes profile-focus-pulse {
+    0%,
+    100% {
+      transform: scale(1);
+      opacity: 0.9;
+    }
+    50% {
+      transform: scale(1.22);
+      opacity: 0.5;
+    }
+  }
+
+  .diagram-drafting-grid {
+    background-image: radial-gradient(
+      circle,
+      color-mix(in oklab, var(--foreground) 9%, transparent) 1px,
+      transparent 1px
+    );
+    background-size: 18px 18px;
+    mask-image: radial-gradient(ellipse 78% 74% at 50% 48%, black 38%, transparent 100%);
+    -webkit-mask-image: radial-gradient(ellipse 78% 74% at 50% 48%, black 38%, transparent 100%);
+  }
+
+  .diagram-halo-breathe {
+    transform-origin: center;
+    transform-box: fill-box;
+    animation: diagram-halo-breathe 3.2s ease-in-out infinite;
+  }
+
+  .diagram-node-float {
+    animation: diagram-node-float 2.8s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  }
+
+  .diagram-signal-pulse {
+    transform-origin: center;
+    transform-box: fill-box;
+    animation: diagram-signal-pulse 1.8s ease-in-out infinite;
+  }
+
+  .diagram-sheen-sweep {
+    animation: diagram-sheen-sweep 2.4s cubic-bezier(0.23, 1, 0.32, 1) infinite;
+  }
+
+  @keyframes diagram-halo-breathe {
+    0%,
+    100% {
+      transform: scale(0.94);
+      opacity: 0.4;
+    }
+    50% {
+      transform: scale(1.06);
+      opacity: 0.85;
+    }
+  }
+
+  @keyframes diagram-node-float {
+    0%,
+    100% {
+      transform: translateY(0);
+    }
+    50% {
+      transform: translateY(-4px);
+    }
+  }
+
+  @keyframes diagram-signal-pulse {
+    0%,
+    100% {
+      transform: scale(0.85);
+      opacity: 0.35;
+    }
+    50% {
+      transform: scale(1.18);
+      opacity: 1;
+    }
+  }
+
+  @keyframes diagram-sheen-sweep {
+    0% {
+      transform: translateX(-120%);
+      opacity: 0;
+    }
+    18%,
+    62% {
+      opacity: 0.72;
+    }
+    100% {
+      transform: translateX(120%);
+      opacity: 0;
+    }
+  }
+
   @media (hover: hover) {
     .hover-reveal {
       opacity: 0;
@@ -535,6 +636,10 @@
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+
+  .diagram-sheen-sweep {
+    opacity: 0;
   }
 }
 

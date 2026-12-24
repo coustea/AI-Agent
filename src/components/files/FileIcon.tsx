@@ -20,7 +20,6 @@ import jsonIcon from "@iconify-icons/vscode-icons/file-type-json";
 import kotlinIcon from "@iconify-icons/vscode-icons/file-type-kotlin";
 import lessIcon from "@iconify-icons/vscode-icons/file-type-less";
 import logIcon from "@iconify-icons/vscode-icons/file-type-log";
-import mermaidIcon from "@iconify-icons/vscode-icons/file-type-mermaid";
 import pdfIcon from "@iconify-icons/vscode-icons/file-type-pdf2";
 import phpIcon from "@iconify-icons/vscode-icons/file-type-php";
 import powerpointIcon from "@iconify-icons/vscode-icons/file-type-powerpoint";
@@ -44,32 +43,27 @@ import xmlIcon from "@iconify-icons/vscode-icons/file-type-xml";
 import yamlIcon from "@iconify-icons/vscode-icons/file-type-yaml-official";
 import { FileText } from "lucide-react";
 
-import { getExtension } from "@/lib/files";
+import { getExtension, mapExtensions } from "@/lib/files";
 
 type IconData = typeof defaultFileIcon;
 
-function mapExts(exts: readonly string[], icon: IconData): Record<string, IconData> {
-  return Object.fromEntries(exts.map((ext) => [ext, icon]));
-}
-
 const EXT_ICON_MAP: Record<string, IconData> = {
   ".pdf": pdfIcon,
-  ...mapExts([".doc", ".docx", ".docm", ".dot", ".dotx", ".odt", ".rtf"], wordIcon),
-  ...mapExts([".ppt", ".pot", ".pptx", ".pptm", ".potx", ".potm", ".ppsx", ".ppsm", ".odp"], powerpointIcon),
-  ...mapExts([".xls", ".xlsx", ".xlsm", ".xlsb", ".ods"], excelIcon),
-  ...mapExts([".csv", ".tsv"], csvIcon),
+  ...mapExtensions([".doc", ".docx", ".docm", ".dot", ".dotx", ".odt", ".rtf"], wordIcon),
+  ...mapExtensions([".ppt", ".pot", ".pptx", ".pptm", ".potx", ".potm", ".ppsx", ".ppsm", ".odp"], powerpointIcon),
+  ...mapExtensions([".xls", ".xlsx", ".xlsm", ".xlsb", ".ods"], excelIcon),
+  ...mapExtensions([".csv", ".tsv"], csvIcon),
   ".excalidraw": excalidrawIcon,
-  ...mapExts([".mmd", ".mermaid"], mermaidIcon),
   ".svg": svgIcon,
-  ...mapExts([".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi", ".flv", ".mpeg", ".mpg", ".m2ts", ".mts", ".ogv"], videoIcon),
-  ...mapExts([".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus"], audioIcon),
-  ...mapExts([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"], imageIcon),
-  ...mapExts([".js", ".mjs", ".cjs"], jsIcon),
-  ...mapExts([".html", ".htm"], htmlIcon),
-  ...mapExts([".c", ".h"], cIcon),
-  ...mapExts([".cpp", ".hpp"], cppIcon),
-  ...mapExts([".sh", ".bash", ".zsh"], shellIcon),
-  ...mapExts([".yaml", ".yml"], yamlIcon),
+  ...mapExtensions([".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi", ".flv", ".mpeg", ".mpg", ".m2ts", ".mts", ".ogv"], videoIcon),
+  ...mapExtensions([".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus"], audioIcon),
+  ...mapExtensions([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"], imageIcon),
+  ...mapExtensions([".js", ".mjs", ".cjs"], jsIcon),
+  ...mapExtensions([".html", ".htm"], htmlIcon),
+  ...mapExtensions([".c", ".h"], cIcon),
+  ...mapExtensions([".cpp", ".hpp"], cppIcon),
+  ...mapExtensions([".sh", ".bash", ".zsh"], shellIcon),
+  ...mapExtensions([".yaml", ".yml"], yamlIcon),
   ".go": goIcon,
   ".py": pythonIcon,
   ".ts": tsIcon,

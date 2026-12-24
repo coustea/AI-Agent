@@ -1,3 +1,4 @@
+// messageTimeline.ts 将 SSE 与历史消息块整理为消息时间线、工具步骤与任务计划快照。
 import type {
   AttachmentBrief,
   MessageBlock,
@@ -154,6 +155,7 @@ export function updateTimelineProgress(
       ...steps[index],
       status: data.state,
       elapsedMs: data.elapsed_ms,
+      ...(data.args !== undefined ? { args: data.args } : {}),
       ...(data.result !== undefined ? { result: data.result } : {}),
       ...(data.exit_code !== undefined ? { exitCode: data.exit_code } : {}),
       ...(data.sources && { sources: data.sources }),
@@ -165,6 +167,7 @@ export function updateTimelineProgress(
     agent: data.agent,
     parentCallId: data.parent_call_id,
     name: data.name,
+    ...(data.args !== undefined ? { args: data.args } : {}),
     result: data.result,
     ...(data.exit_code !== undefined ? { exitCode: data.exit_code } : {}),
     sources: data.sources,
@@ -215,4 +218,54 @@ export function extractCopyText(
     .filter((b): b is { type: "text"; text: string } => b.type === "text" && Boolean(b.text.trim()))
     .map((b) => b.text.trim());
   return parts.length > 0 ? parts.join("\n\n") : fallbackContent;
+}
+
+export interface TodoEntry {
+  content: string;
+  status?: string;
+}
+
+/** 从 write_todos 工具参数中提取有效的任务条目列表。 */
+export function extractTodosFromArgs(rawArgs?: Record<string, unknown>): TodoEntry[] | null {
+  if (!rawArgs || !Array.isArray(rawArgs.todos)) return null;
+  const rows: TodoEntry[] = [];
+  for (const item of rawArgs.todos) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const content = typeof rec.content === "string" ? rec.content.trim() : "";
+    if (!content) continue;
+    rows.push({
+      content,
+      status: typeof rec.status === "string" ? rec.status.trim() : undefined,
+    });
+  }
+  return rows.length > 0 ? rows : null;
+}
+
+/** 扫描整轮消息时间线，聚合最后一次有效 write_todos 快照。 */
+export function extractLatestTodos(blocks: ReadonlyArray<MessageBlock>): TodoEntry[] | null {
+  let latest: TodoEntry[] | null = null;
+  for (const block of blocks) {
+    if (block.type !== "tools") continue;
+    for (const step of block.steps) {
+      if (step.name !== "write_todos") continue;
+      const parsed = extractTodosFromArgs(step.args);
+      if (parsed) latest = parsed;
+    }
+  }
+  return latest;
+}
+
+/** 提取思考过程首句有效摘要，供折叠态单行预览使用。 */
+export function summarizeThinkingPreview(text: string, maxChars = 54): string {
+  const cleaned = text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/[#>*_`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  const firstBreak = cleaned.search(/[。！？\n]/);
+  const firstSentence = firstBreak >= 4 ? cleaned.slice(0, firstBreak + 1) : cleaned;
+  if (firstSentence.length <= maxChars) return firstSentence;
+  return `${firstSentence.slice(0, maxChars).trimEnd()}…`;
 }

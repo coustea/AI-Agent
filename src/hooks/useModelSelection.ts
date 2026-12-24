@@ -4,6 +4,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import { api } from "@/lib/api";
+import { formatUserError } from "@/lib/errors";
+import { useChatStore } from "@/stores/chatStore";
 import type { ModelCatalog, ModelOption } from "@/types/api";
 
 const MODEL_CATALOG_KEY = ["models"] as const;
@@ -55,9 +57,17 @@ export function useModelSelection() {
       if (applied) {
         toast.success(`已切换到 ${applied.owned_by} · ${applied.id}`);
       }
+      const chatState = useChatStore.getState();
+      const activeId = chatState.activeId;
+      if (activeId) {
+        const session = chatState.sessions[activeId];
+        if (session && !session.activeRun && session.messages.length > 0) {
+          void chatState.refreshContextUsage(activeId);
+        }
+      }
     },
     onError(err: unknown) {
-      toast.error(err instanceof Error ? err.message : "切换模型失败");
+      toast.error(formatUserError(err, "切换模型失败"));
     },
   });
 
@@ -79,7 +89,7 @@ export function useModelSelection() {
     currentOption,
     loading: isLoading,
     switching: mutation.isPending,
-    error: error instanceof Error ? error.message : error ? "模型目录加载失败" : null,
+    error: error ? formatUserError(error, "模型目录加载失败") : null,
     reload: async () => {
       await refetch();
     },

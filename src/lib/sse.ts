@@ -3,6 +3,7 @@ import { EventSourceParserStream, type EventSourceMessage } from "eventsource-pa
 
 import { ApiError, authHeaders, notifyUnauthorized, parseErrorResponse } from "@/lib/api";
 import type {
+  ContextUsageSnapshot,
   MessageEventData,
   ProgressEventData,
   RunEndEventData,
@@ -14,12 +15,43 @@ import type {
 export interface StreamHandlers {
   onOpen?: (runId: string) => void;
   onProgress?: (data: ProgressEventData) => void;
+  onContext?: (data: ContextUsageSnapshot) => void;
   onThinking?: (data: ThinkingEventData) => void;
   onMessage?: (data: MessageEventData) => void;
   onEnd?: (data: RunEndEventData) => void;
 }
 
 const MAX_RECONNECT_DELAY_MS = 15_000;
+
+/** 将 Redis Stream ID 解析为数值时间与序号，避免按字符串比较时 1-9 > 1-10。 */
+function parseStreamCursor(raw: string): readonly [bigint, bigint] | null {
+  const value = raw.trim();
+  if (!value) return null;
+  const dash = value.indexOf("-");
+  const timeText = dash < 0 ? value : value.slice(0, dash);
+  const sequenceText = dash < 0 ? "0" : value.slice(dash + 1);
+  // 只接受标准无符号整数段，拒绝额外分隔符或服务端损坏游标污染续订位置。
+  if (!/^\d+$/.test(timeText) || !/^\d+$/.test(sequenceText)) return null;
+  if (dash >= 0 && value.indexOf("-", dash + 1) >= 0) return null;
+  return [BigInt(timeText), BigInt(sequenceText)] as const;
+}
+
+/** 规范化客户端游标；空值或非法值回退到流起点，避免把损坏游标发给服务端。 */
+function normalizeStreamCursor(raw: string | undefined): string | null {
+  if (raw === undefined) return null;
+  const value = raw.trim();
+  return parseStreamCursor(value) ? value : null;
+}
+
+/** 按数值比较两个有效游标：负数表示 left 更旧，0 表示重复，正数表示 left 更新。 */
+function compareStreamCursor(left: string, right: string): number | null {
+  const parsedLeft = parseStreamCursor(left);
+  const parsedRight = parseStreamCursor(right);
+  if (!parsedLeft || !parsedRight) return null;
+  if (parsedLeft[0] !== parsedRight[0]) return parsedLeft[0] < parsedRight[0] ? -1 : 1;
+  if (parsedLeft[1] !== parsedRight[1]) return parsedLeft[1] < parsedRight[1] ? -1 : 1;
+  return 0;
+}
 
 function parseSseJson(raw: string): unknown {
   try {
@@ -99,6 +131,9 @@ function dispatchRunEvent(event: string, data: Record<string, unknown>, handlers
     case "progress":
       handlers.onProgress?.(data as unknown as ProgressEventData);
       break;
+    case "context":
+      handlers.onContext?.(data as unknown as ContextUsageSnapshot);
+      break;
     case "thinking":
       handlers.onThinking?.(data as unknown as ThinkingEventData);
       break;
@@ -113,6 +148,35 @@ interface StreamRunOptions {
   onCursor?: (cursor: string) => void;
 }
 
+/** 消费一条 SSE 流并按统一退避策略重连，直到 isFinished 为真或被取消。 */
+async function streamWithReconnect(
+  url: string | (() => string),
+  onFrame: (frame: EventSourceMessage) => void,
+  isFinished: () => boolean,
+  signal: AbortSignal | undefined,
+  disconnectedMessage: string,
+): Promise<void> {
+  let reconnectAttempt = 0;
+  while (!isFinished()) {
+    signal?.throwIfAborted();
+    try {
+      await consumeSseResponse(
+        typeof url === "function" ? url() : url,
+        (frame) => {
+          reconnectAttempt = 0;
+          onFrame(frame);
+        },
+        signal,
+      );
+      if (!isFinished()) throw new TypeError(disconnectedMessage);
+    } catch (error) {
+      if (signal?.aborted || !isTransientSseError(error)) throw error;
+      await waitReconnectDelay(reconnectAttempt, signal);
+      reconnectAttempt += 1;
+    }
+  }
+}
+
 /** 订阅单次运行详情流；断连时仅按游标续订观察流，绝不重新提交运行。 */
 export async function streamRun(
   runId: string,
@@ -120,49 +184,46 @@ export async function streamRun(
   signal?: AbortSignal,
   options?: StreamRunOptions,
 ): Promise<void> {
-  let cursor = options?.after ?? "0";
+  let cursor = normalizeStreamCursor(options?.after) ?? "0";
   let ended = false;
-  let reconnectAttempt = 0;
   handlers.onOpen?.(runId);
 
-  while (!ended) {
-    signal?.throwIfAborted();
-    try {
-      await consumeSseResponse(
-        `/api/v1/runs/${encodeURIComponent(runId)}/events?after=${encodeURIComponent(cursor)}`,
-        (frame) => {
-          reconnectAttempt = 0;
-          const eventName = frame.event || "message";
-          const data = parseSseJson(frame.data) as Record<string, unknown>;
-          const nextCursor = typeof data.cursor === "string" ? data.cursor : undefined;
+  await streamWithReconnect(
+    () => `/api/v1/runs/${encodeURIComponent(runId)}/events?after=${encodeURIComponent(cursor)}`,
+    (frame) => {
+      const eventName = frame.event || "message";
+      const data = parseSseJson(frame.data) as Record<string, unknown>;
+      const rawCursor = typeof data.cursor === "string" ? data.cursor : undefined;
+      const nextCursor = normalizeStreamCursor(rawCursor);
 
-          if (eventName === "end") {
-            ended = true;
-            handlers.onEnd?.({
-              status: data.status as RunEndEventData["status"],
-              error: typeof data.error === "string" && data.error ? data.error : undefined,
-              cursor: nextCursor,
-            });
-            return;
-          }
-          if (nextCursor !== undefined && cursor !== "0" && nextCursor <= cursor) {
-            return;
-          }
-          dispatchRunEvent(eventName, data, handlers);
-          if (nextCursor !== undefined) {
-            cursor = nextCursor;
-            options?.onCursor?.(cursor);
-          }
-        },
-        signal,
-      );
-      if (!ended) throw new TypeError("事件连接已断开");
-    } catch (error) {
-      if (signal?.aborted || !isTransientSseError(error)) throw error;
-      await waitReconnectDelay(reconnectAttempt, signal);
-      reconnectAttempt += 1;
-    }
-  }
+      if (eventName === "end") {
+        ended = true;
+        handlers.onEnd?.({
+          status: data.status as RunEndEventData["status"],
+          error: typeof data.error === "string" && data.error ? data.error : undefined,
+          error_code:
+            typeof data.error_code === "string" && data.error_code
+              ? data.error_code
+              : undefined,
+          cursor: rawCursor,
+        });
+        return;
+      }
+      // 服务端重复帧或旧帧按数值游标丢弃；缺失或损坏游标的事件仍转发但不推进续订位置。
+      if (nextCursor !== null) {
+        const order = compareStreamCursor(nextCursor, cursor);
+        if (order !== null && order <= 0) return;
+      }
+      dispatchRunEvent(eventName, data, handlers);
+      if (nextCursor !== null) {
+        cursor = nextCursor;
+        options?.onCursor?.(cursor);
+      }
+    },
+    () => ended,
+    signal,
+    "事件连接已断开",
+  );
 }
 
 interface UserRunStreamHandlers {
@@ -175,29 +236,18 @@ export async function streamUserRunEvents(
   handlers: UserRunStreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
-  let reconnectAttempt = 0;
-  while (!signal?.aborted) {
-    signal?.throwIfAborted();
-    try {
-      await consumeSseResponse(
-        "/api/v1/runs/stream",
-        (frame) => {
-          reconnectAttempt = 0;
-          const parsed = parseSseJson(frame.data);
-          if (frame.event === "snapshot") {
-            handlers.onSnapshot?.(parsed as UserRunSnapshotEvent);
-          } else if (frame.event === "run_status") {
-            handlers.onStatus?.(parsed as UserRunStatusEvent);
-          }
-        },
-        signal,
-      );
-      if (signal?.aborted) return;
-      throw new TypeError("状态连接已断开");
-    } catch (error) {
-      if (signal?.aborted || !isTransientSseError(error)) throw error;
-      await waitReconnectDelay(reconnectAttempt, signal);
-      reconnectAttempt += 1;
-    }
-  }
+  await streamWithReconnect(
+    "/api/v1/runs/stream",
+    (frame) => {
+      const parsed = parseSseJson(frame.data);
+      if (frame.event === "snapshot") {
+        handlers.onSnapshot?.(parsed as UserRunSnapshotEvent);
+      } else if (frame.event === "run_status") {
+        handlers.onStatus?.(parsed as UserRunStatusEvent);
+      }
+    },
+    () => Boolean(signal?.aborted),
+    signal,
+    "状态连接已断开",
+  );
 }

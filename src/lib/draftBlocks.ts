@@ -1,3 +1,4 @@
+// draftBlocks.ts 管理有序多模态草稿块、附件插入上限与移动/规范化规则。
 import type {
   Attachment,
   ComposerDraftBlock,
@@ -155,6 +156,23 @@ export function removeDraftBlock(
   return normalizeDraftBlocks(filtered);
 }
 
+/** 判断草稿块能否向指定方向移动；附件不能向下越过末尾空白文字块。 */
+export function canMoveDraftBlock(
+  blocks: ComposerDraftBlock[],
+  idx: number,
+  direction: -1 | 1,
+): boolean {
+  const targetIdx = idx + direction;
+  if (targetIdx < 0 || targetIdx >= blocks.length) return false;
+  const target = blocks[targetIdx];
+  return !(
+    direction === 1 &&
+    targetIdx === blocks.length - 1 &&
+    target.type === "text" &&
+    target.text.length === 0
+  );
+}
+
 /** 将草稿中的附件块向前或向后移动一个位置，保持 DOM 顺序与发送顺序一致。 */
 export function moveDraftBlock(
   blocks: ComposerDraftBlock[],
@@ -162,18 +180,8 @@ export function moveDraftBlock(
   direction: -1 | 1,
 ): ComposerDraftBlock[] {
   const idx = blocks.findIndex((b) => b.id === blockId);
-  if (idx < 0) return blocks;
+  if (idx < 0 || !canMoveDraftBlock(blocks, idx, direction)) return blocks;
   const targetIdx = idx + direction;
-  if (targetIdx < 0 || targetIdx >= blocks.length) return blocks;
-  const target = blocks[targetIdx];
-  if (
-    direction === 1 &&
-    targetIdx === blocks.length - 1 &&
-    target.type === "text" &&
-    target.text.length === 0
-  ) {
-    return blocks;
-  }
   const next = [...blocks];
   const [moved] = next.splice(idx, 1);
   next.splice(targetIdx, 0, moved);

@@ -35,6 +35,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Sheet, SheetClose, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
+import { formatUserError } from "@/lib/errors";
 import {
   ALLOWED_DOCUMENT_EXTS,
   formatBytes,
@@ -124,7 +125,7 @@ export function KnowledgeBaseSheet({
       await invalidateKnowledge(created.id);
     },
     onError(err: unknown) {
-      toast.error(err instanceof Error ? err.message : "创建知识库失败");
+      toast.error(formatUserError(err, "创建知识库失败"));
     },
   });
 
@@ -149,7 +150,7 @@ export function KnowledgeBaseSheet({
       setPendingDelete(null);
     },
     onError(err: unknown) {
-      toast.error(err instanceof Error ? err.message : "删除失败");
+      toast.error(formatUserError(err, "删除失败"));
     },
   });
 
@@ -157,7 +158,7 @@ export function KnowledgeBaseSheet({
     mutationFn: (payload: { query: string; collection_id?: string; limit: number }) =>
       api.searchKnowledgeBases(payload),
     onError(err: unknown) {
-      toast.error(err instanceof Error ? err.message : "检索失败");
+      toast.error(formatUserError(err, "检索失败"));
     },
   });
 
@@ -190,9 +191,9 @@ export function KnowledgeBaseSheet({
           try {
             const doc = await api.uploadKnowledgeDocument(selectedId, file);
             if (doc.status === "ready") okCount += 1;
-            else toast.warning(`${file.name}：${doc.error || "未能提取有效文本"}`);
+            else toast.warning(`${file.name}：${formatUserError(doc.error, "未能提取有效文本")}`);
           } catch (err) {
-            toast.error(`${file.name}：${err instanceof Error ? err.message : "上传失败"}`);
+            toast.error(`${file.name}：${formatUserError(err, "上传失败")}`);
           }
         }
         if (okCount > 0) {
@@ -370,7 +371,7 @@ export function KnowledgeBaseSheet({
                   <div
                     {...getRootProps()}
                     className={cn(
-                      "space-y-3 rounded-xl border border-transparent border-t-foreground/[0.06] pt-3.5 transition-colors dark:border-t-white/[0.07]",
+                      "mt-3 space-y-3 rounded-xl border border-transparent border-t-foreground/[0.06] pt-4 transition-colors dark:border-t-white/[0.07]",
                       isDragActive && "border-dashed border-primary bg-accent-soft/40 p-3",
                     )}
                   >
@@ -446,7 +447,7 @@ export function KnowledgeBaseSheet({
                                   ) : doc.status === "failed" ? (
                                     <span className="inline-flex items-center gap-1 text-destructive">
                                       <CircleAlert className="size-3" aria-hidden="true" />
-                                      {doc.error || "索引失败"}
+                                      {formatUserError(doc.error, "索引失败")}
                                     </span>
                                   ) : (
                                     <span>索引中…</span>

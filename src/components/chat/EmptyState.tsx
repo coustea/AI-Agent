@@ -73,7 +73,7 @@ export const EmptyState = memo(function EmptyState({
             {greeting}，{username}
           </h2>
         </div>
-        <p className="max-w-[44ch] text-[13.5px] leading-relaxed text-muted-foreground">
+        <p className="max-w-[46ch] text-balance text-[13.5px] leading-relaxed text-muted-foreground">
           今天想深入研习什么主题？支持多智能体协作、个人知识库检索与交互图解交付。
         </p>
       </div>

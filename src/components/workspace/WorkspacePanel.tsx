@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { formatUserError } from "@/lib/errors";
 import {
   classifyFile,
   downloadAuthenticatedFile,
@@ -82,7 +83,7 @@ export const WorkspacePanel = memo(function WorkspacePanel({
     try {
       await downloadAuthenticatedFile(file.download_url, file.name);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "下载文件失败");
+      toast.error(formatUserError(err, "下载文件失败"));
     } finally {
       setDownloading(null);
     }

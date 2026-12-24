@@ -2,18 +2,16 @@
 import { memo } from "react";
 import {
   Menu,
-  Moon,
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   SquarePen,
-  Sun,
 } from "lucide-react";
 
+import { ThemeToggle } from "@/components/layout/ThemeToggle";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useTheme } from "@/hooks/useTheme";
 import { cn } from "@/lib/utils";
 
 interface ChatHeaderProps {
@@ -44,8 +42,6 @@ export const ChatHeader = memo(function ChatHeader({
   onCreateConversation,
   onToggleWorkspace,
 }: ChatHeaderProps) {
-  const { isDark, setTheme } = useTheme();
-
   return (
     <header
       className={cn(
@@ -120,25 +116,7 @@ export const ChatHeader = memo(function ChatHeader({
       </div>
 
       <div className="flex shrink-0 items-center gap-1">
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              aria-label={isDark ? "切换到浅色模式" : "切换到深色模式"}
-              onClick={() => setTheme(isDark ? "light" : "dark")}
-              className="text-muted-foreground hover:text-foreground"
-            >
-              {isDark ? (
-                <Sun className="size-4" aria-hidden="true" />
-              ) : (
-                <Moon className="size-4" aria-hidden="true" />
-              )}
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>{isDark ? "切换到浅色模式" : "切换到深色模式"}</TooltipContent>
-        </Tooltip>
+        <ThemeToggle />
 
         <Button
           type="button"

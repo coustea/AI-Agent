@@ -39,10 +39,10 @@ import {
   type HtmlCanvasTheme,
 } from "@/lib/htmlDiagram";
 import { cn } from "@/lib/utils";
+import type { CanvasPresentation } from "@/stores/workspaceStore";
 
 type CanvasViewMode = VisualBlockMode | "split";
 type ViewportPreset = "fluid" | "tablet" | "mobile";
-type CanvasPresentation = "centered" | "sidecar";
 
 const VIEWPORT_PRESETS: Array<{
   value: ViewportPreset;
@@ -244,11 +244,7 @@ export function HtmlCanvasPanel({
         )}
       >
         {mode === "code" ? (
-          <HighlightedCodeView
-            code={code}
-            language="html"
-            className="h-full max-h-none p-5"
-          />
+          <HighlightedCodeView code={code} className="h-full max-h-none p-5" />
         ) : mode === "split" ? (
           <ResizablePanelGroup orientation="horizontal" className="size-full">
             <ResizablePanel defaultSize="58%" minSize="32%">
@@ -267,11 +263,7 @@ export function HtmlCanvasPanel({
             </ResizablePanel>
             <ResizableHandle withHandle />
             <ResizablePanel defaultSize="42%" minSize="25%">
-              <HighlightedCodeView
-                code={code}
-                language="html"
-                className="h-full max-h-none p-4"
-              />
+              <HighlightedCodeView code={code} className="h-full max-h-none p-4" />
             </ResizablePanel>
           </ResizablePanelGroup>
         ) : (

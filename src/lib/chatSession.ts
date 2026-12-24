@@ -3,10 +3,10 @@ import { extractCopyText, finalizeBlocks } from "@/lib/messageTimeline";
 import type {
   ChatMessageItem,
   ComposerDraftBlock,
+  ContextUsageSnapshot,
   Message,
   MessageBlock,
   MessageContentBlock,
-  RunAction,
   ToolStep,
   WorkspaceFile,
 } from "@/types/api";
@@ -28,10 +28,7 @@ export function isActiveStatus(status: string): status is "queued" | "running" {
 
 export interface ActiveRunState {
   id: string | null;
-  action: RunAction;
-  status: "queued" | "running";
   assistantClientId: string;
-  userClientId?: string;
   lastCursor: string;
   ended: boolean;
   cancelRequested: boolean;
@@ -50,6 +47,7 @@ export interface ConversationSession {
   newOutputPaths: Set<string>;
   outputError: string | null;
   draftBlocks: ComposerDraftBlock[];
+  contextUsage: ContextUsageSnapshot | null;
 }
 
 const INITIAL_EMPTY_TEXT_BLOCK: ComposerDraftBlock = Object.freeze({
@@ -74,6 +72,7 @@ export function createEmptySession(): ConversationSession {
     newOutputPaths: new Set(),
     outputError: null,
     draftBlocks: INITIAL_EMPTY_DRAFT_BLOCKS,
+    contextUsage: null,
   };
 }
 
@@ -140,6 +139,9 @@ function assistantTurnBlocks(rows: Message[]): MessageBlock[] {
       }
       continue;
     }
+    if (row.thinking?.trim()) {
+      blocks.push({ type: "thinking", text: row.thinking, streaming: false });
+    }
     if (row.content.trim()) {
       blocks.push({ type: "text", text: row.content });
     }
@@ -155,7 +157,12 @@ function assistantTurnBlocks(rows: Message[]): MessageBlock[] {
         stepsByCallId.set(call.id, step);
         return step;
       });
-      blocks.push({ type: "tools", steps });
+      const prev = blocks[blocks.length - 1];
+      if (prev?.type === "tools") {
+        prev.steps.push(...steps);
+      } else {
+        blocks.push({ type: "tools", steps });
+      }
     }
   }
   return blocks;
@@ -204,7 +211,8 @@ export function toClientMessages(
       const runId = lastAssistant?.run_id || userRow?.run_id || "";
       const prev = runId ? prevByRunId.get(runId) : undefined;
       let mergedBlocks = blocks;
-      if (prev?.blocks?.some((block) => block.type === "thinking")) {
+      const hasPersistedThinking = blocks.some((block) => block.type === "thinking");
+      if (!hasPersistedThinking && prev?.blocks?.some((block) => block.type === "thinking")) {
         const thinkingBlocks = prev.blocks.filter((block) => block.type === "thinking");
         mergedBlocks = [...thinkingBlocks, ...blocks];
       }
@@ -218,7 +226,10 @@ export function toClientMessages(
         blocks: mergedBlocks,
         run_id: runId || undefined,
         created_at: lastAssistant?.created_at ?? userRow?.created_at ?? "",
-        errorMessage: status === "cancelled" ? undefined : prev?.errorMessage,
+        errorMessage:
+          status === "cancelled" ? undefined : (lastAssistant?.run_error || prev?.errorMessage),
+        errorCode:
+          status === "cancelled" ? undefined : (lastAssistant?.run_error_code || prev?.errorCode),
         localOnly: false,
       });
     }

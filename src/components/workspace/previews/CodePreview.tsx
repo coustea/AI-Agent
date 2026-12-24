@@ -45,9 +45,24 @@ export default function CodePreview({ code, filename }: CodePreviewProps) {
     const list: Extension[] = [
       EditorView.editable.of(false),
       EditorView.theme({
-        "&": { height: "100%", fontSize: "13px", fontFamily: "var(--font-mono)" },
-        ".cm-scroller": { overflow: "auto", fontFamily: "var(--font-mono)", lineHeight: "1.6" },
-        ".cm-gutters": { borderRight: "1px solid var(--border)" },
+        "&": {
+          height: "100%",
+          fontSize: "13px",
+          fontFamily: "var(--font-mono)",
+          backgroundColor: "var(--background)",
+        },
+        ".cm-scroller": {
+          overflow: "auto",
+          fontFamily: "var(--font-mono)",
+          lineHeight: "1.68",
+          paddingTop: "8px",
+          paddingBottom: "16px",
+        },
+        ".cm-gutters": {
+          backgroundColor: "var(--background)",
+          borderRight: "none",
+          color: "var(--muted-foreground)",
+        },
       }),
     ];
     if (langExtension) list.push(langExtension);
@@ -55,8 +70,8 @@ export default function CodePreview({ code, filename }: CodePreviewProps) {
   }, [langExtension]);
 
   return (
-    <div className="relative h-full overflow-hidden bg-card">
-      <div className="absolute top-2 right-3 z-10 rounded-md border border-border bg-card/90 backdrop-blur-xs">
+    <div className="relative h-full overflow-hidden bg-background">
+      <div className="absolute top-3 right-4 z-10 rounded-full bg-card/85 p-0.5 shadow-floating backdrop-blur-md">
         <CopyButton text={code} label="复制代码" />
       </div>
       <CodeMirror

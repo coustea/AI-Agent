@@ -1,3 +1,4 @@
+// files.ts 维护前后端一致的文件扩展名/预览注册表、上传校验与附件名额约束。
 import { fetchAuthenticatedBlob } from "@/lib/api";
 
 /** 与后端 storage/files.py 完全对齐的非图片文档与代码扩展名白名单（供个人知识库与对话附件共用）。 */
@@ -42,6 +43,14 @@ const ALLOWED_ATTACHMENT_EXT_SET: ReadonlySet<string> = new Set(ALLOWED_ATTACHME
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 export const MAX_ATTACHMENTS_PER_MESSAGE = 5;
 
+/** 判断再插入指定附件 ID 后是否仍满足单条消息不同附件上限；同一 ID 的重复引用不占新名额。 */
+export function canAttachWithinLimit(
+  attachmentIds: ReadonlySet<string>,
+  attachmentId: string,
+): boolean {
+  return attachmentIds.has(attachmentId) || attachmentIds.size < MAX_ATTACHMENTS_PER_MESSAGE;
+}
+
 export const MAX_INLINE_TEXT_PREVIEW_BYTES = 5 * 1024 * 1024;
 
 export type FileCategory = "document" | "slides" | "diagram" | "video" | "image" | "code" | "other";
@@ -53,7 +62,6 @@ export type PreviewMode =
   | "video"
   | "audio"
   | "markdown"
-  | "mermaid"
   | "html"
   | "code"
   | "text"
@@ -65,39 +73,43 @@ interface FileTypeSpec {
   label?: string;
 }
 
-function mapExts(exts: readonly string[], spec: FileTypeSpec): Record<string, FileTypeSpec> {
-  return Object.fromEntries(exts.map((ext) => [ext, spec]));
+/** 将扩展名列表映射为统一的扩展名到值注册表，避免各模块重复实现同一转换。 */
+export function mapExtensions<T>(exts: readonly string[], value: T): Record<string, T> {
+  return Object.fromEntries(exts.map((ext) => [ext, value]));
 }
+
+const VIDEO_EXTS = [".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi", ".flv", ".mpeg", ".mpg", ".m2ts", ".mts", ".ogv"] as const;
+const AUDIO_EXTS = [".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus"] as const;
+/** 浏览器原生低延迟播放支持的视频扩展名（不含需 WASM 解码的容器）。 */
+export const NATIVE_VIDEO_EXTS: ReadonlySet<string> = new Set([".mp4", ".m4v", ".webm", ".mov", ".ogv"]);
+/** 浏览器原生低延迟播放支持的音频扩展名，与文件类型注册表共用同一列表。 */
+export const NATIVE_AUDIO_EXTS: ReadonlySet<string> = new Set(AUDIO_EXTS);
 
 const FILE_TYPES: Record<string, FileTypeSpec> = {
   // 文档与表格
-  ...mapExts(
+  ...mapExtensions(
     [".doc", ".docx", ".docm", ".dot", ".dotx", ".odt", ".rtf", ".xls", ".xlsx", ".xlsm", ".xlsb", ".ods", ".csv", ".tsv"],
     { category: "document", preview: "office" },
   ),
   ".pdf": { category: "document", preview: "pdf" },
   ".md": { category: "document", preview: "markdown", label: "Markdown" },
-  ...mapExts([".txt", ".log"], { category: "document", preview: "text" }),
+  ...mapExtensions([".txt", ".log"], { category: "document", preview: "text" }),
   // 课件
-  ...mapExts(
+  ...mapExtensions(
     [".ppt", ".pot", ".pptx", ".pptm", ".potx", ".potm", ".ppsx", ".ppsm", ".odp"],
     { category: "slides", preview: "office" },
   ),
   // 图解
   ".excalidraw": { category: "diagram", preview: "code", label: "Excalidraw" },
-  ...mapExts([".mmd", ".mermaid"], { category: "diagram", preview: "mermaid", label: "Mermaid" }),
   ".svg": { category: "diagram", preview: "svg" },
   // 音视频
-  ...mapExts(
-    [".mp4", ".webm", ".mov", ".m4v", ".mkv", ".avi", ".flv", ".mpeg", ".mpg", ".m2ts", ".mts", ".ogv"],
-    { category: "video", preview: "video" },
-  ),
-  ...mapExts([".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus"], { category: "video", preview: "audio" }),
+  ...mapExtensions(VIDEO_EXTS, { category: "video", preview: "video" }),
+  ...mapExtensions(AUDIO_EXTS, { category: "video", preview: "audio" }),
   // 图片
-  ...mapExts([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"], { category: "image", preview: "image" }),
+  ...mapExtensions([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"], { category: "image", preview: "image" }),
   // 网页与代码
-  ...mapExts([".html", ".htm"], { category: "code", preview: "html" }),
-  ...mapExts(
+  ...mapExtensions([".html", ".htm"], { category: "code", preview: "html" }),
+  ...mapExtensions(
     [
       ".css", ".scss", ".less", ".json", ".py", ".js", ".jsx", ".mjs", ".cjs",
       ".ts", ".tsx", ".go", ".java", ".kt", ".c", ".cpp", ".h", ".hpp",

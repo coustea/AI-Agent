@@ -22,6 +22,8 @@ interface HtmlSandboxFrameProps {
   autoHeight?: boolean;
   canvasTheme?: HtmlCanvasTheme;
   reloadKey?: number;
+  hideLoader?: boolean;
+  onReady?: () => void;
   onSwitchToCode?: () => void;
   onReload?: () => void;
   onExpand?: () => void;
@@ -40,6 +42,8 @@ export function HtmlSandboxFrame({
   autoHeight = true,
   canvasTheme = "auto",
   reloadKey = 0,
+  hideLoader = false,
+  onReady,
   onSwitchToCode,
   onReload,
   onExpand,
@@ -50,6 +54,8 @@ export function HtmlSandboxFrame({
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const latestDarkRef = useRef(effectiveDark);
   latestDarkRef.current = effectiveDark;
+  const onReadyRef = useRef(onReady);
+  onReadyRef.current = onReady;
 
   const [height, setHeight] = useState(DEFAULT_DIAGRAM_HEIGHT);
   const [measured, setMeasured] = useState(!autoHeight);
@@ -117,6 +123,10 @@ export function HtmlSandboxFrame({
     return () => window.removeEventListener("message", handleMessage);
   }, [instanceId, autoHeight]);
 
+  useEffect(() => {
+    if (measured) onReadyRef.current?.();
+  }, [measured]);
+
   return (
     <div
       className={cn(
@@ -129,13 +139,11 @@ export function HtmlSandboxFrame({
         !autoHeight && "h-full min-h-0",
       )}
     >
-      {autoHeight && !measured && (
+      {autoHeight && !measured && !hideLoader && (
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-card/85 transition-opacity"
-        >
-          <div className="h-24 w-[88%] animate-pulse rounded-xl bg-secondary/70" />
-        </div>
+          className="pointer-events-none absolute inset-0 z-10 bg-card/75 transition-opacity duration-200 ease-[cubic-bezier(0.23,1,0.32,1)]"
+        />
       )}
 
       <iframe
@@ -148,9 +156,9 @@ export function HtmlSandboxFrame({
         onLoad={() => syncThemeToFrame(latestDarkRef.current)}
         style={autoHeight ? { height: `${height}px` } : undefined}
         className={cn(
-          "block w-full border-0 bg-transparent transition-[height,opacity] duration-200 ease-out",
+          "block w-full border-0 bg-transparent transition-[height,opacity,transform] duration-[220ms] ease-[cubic-bezier(0.23,1,0.32,1)]",
           autoHeight ? "min-h-[120px]" : "h-full min-h-0 flex-1",
-          autoHeight && !measured ? "opacity-0" : "opacity-100",
+          autoHeight && !measured ? "scale-[0.988] opacity-0" : "scale-100 opacity-100",
         )}
       />
 
@@ -177,7 +185,7 @@ export function HtmlSandboxFrame({
         >
           <span className="flex min-w-0 flex-1 items-center gap-1.5">
             <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
-            <span className="truncate">交互脚本运行提示：{runtimeError}</span>
+            <span className="truncate">交互脚本运行异常，可尝试重试或查看源码</span>
           </span>
           <div className="flex shrink-0 items-center gap-1.5">
             {onReload && (

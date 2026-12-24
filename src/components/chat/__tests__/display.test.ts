@@ -5,9 +5,16 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
 import { Composer } from "@/components/chat/Composer";
+import {
+  ContextUsageBadge,
+  formatTokenCount,
+  resolveContextTone,
+} from "@/components/chat/ContextUsageBadge";
 import { MarkdownContent } from "@/components/chat/MarkdownContent";
 import { MessageErrorCard } from "@/components/chat/MessageErrorCard";
 import { MessageList } from "@/components/chat/MessageList";
+import { TaskPlanCard } from "@/components/chat/TaskPlanCard";
+import { ThinkingBlock } from "@/components/chat/ThinkingBlock";
 import { ThinkingControl } from "@/components/chat/ThinkingControl";
 import { ToolExecutionLedger } from "@/components/chat/ToolExecutionLedger";
 import { VisualBlockFrame } from "@/components/chat/VisualBlockFrame";
@@ -19,6 +26,7 @@ import {
   DRAFT_KEY,
   EMPTY_SESSION,
   getDraftSession,
+  toClientMessages,
   type ConversationSession,
 } from "@/lib/chatSession";
 import {
@@ -49,7 +57,7 @@ describe("display components SSR rendering", () => {
     const html = renderWithProviders(createElement(Composer, {
       conversationId: "c1", blocks: [{ id: "draft", type: "text", text: "保留的草稿" }],
       onChangeBlocks: vi.fn(), onInsertAttachment: () => "", streaming: true,
-      enableThinking: false, reasoningEffort: "medium",
+      enableThinking: false, reasoningEffort: "high",
       onEnableThinkingChange: vi.fn(), onReasoningEffortChange: vi.fn(),
       ensureConversationId: async () => "c1", onSend: async () => true, onStop: vi.fn(),
     }));
@@ -59,6 +67,37 @@ describe("display components SSR rendering", () => {
     expect(html).toContain('aria-label="选择模型"');
     expect(html).not.toContain('type="submit"');
     expect(html.match(/<textarea[^>]*>/)?.[0]).not.toContain("disabled");
+  });
+
+  it("renders ContextUsageBadge for blank 0% state and dynamic threshold tones", () => {
+    const blankHtml = renderToStaticMarkup(createElement(ContextUsageBadge, {
+      usage: {
+        input_tokens: 0,
+        input_budget: 566_000,
+        context_window: 1_000_000,
+        clear_tools_ratio: 0.72,
+        summarize_ratio: 0.85,
+      },
+    }));
+    expect(blankHtml).toContain("0%");
+    expect(blankHtml).toContain("0 / 566K (0%)");
+    expect(formatTokenCount(566_000)).toBe("566K");
+    expect(formatTokenCount(1_000_000)).toBe("1M");
+    expect(resolveContextTone({ input_tokens: 50, input_budget: 100, context_window: 200, clear_tools_ratio: 0.4, summarize_ratio: 0.8 })).toBe("warn");
+    expect(resolveContextTone({ input_tokens: 80, input_budget: 100, context_window: 200, clear_tools_ratio: 0.4, summarize_ratio: 0.8 })).toBe("danger");
+    const warnHtml = renderToStaticMarkup(createElement(ContextUsageBadge, {
+      usage: {
+        input_tokens: 75_000,
+        input_budget: 100_000,
+        context_window: 200_000,
+        clear_tools_ratio: 0.72,
+        summarize_ratio: 0.85,
+        compacted: true,
+      },
+    }));
+    expect(warnHtml).toContain("75%");
+    expect(warnHtml).toContain("text-amber-600");
+    expect(warnHtml).toContain("已自动压缩历史");
   });
 
   it.each(["cancelled", "interrupted", "failed"] as const)("offers resume and regenerate actions for an empty %s response", (status) => {
@@ -77,36 +116,72 @@ describe("display components SSR rendering", () => {
     expect(html).not.toContain("复制回答");
   });
 
-  it("summarizes permission failures and keeps diagnostics expandable", () => {
+  it("renders friendly permission failure card using errorCode", () => {
     const html = renderToStaticMarkup(createElement(MessageErrorCard, {
-      message: "生成失败：OpenAIPermissionDeniedError: Error code: 403\n模型调用最终失败：attempt=1/9",
+      message: "模型服务鉴权失败，请联系管理员检查模型配置",
+      errorCode: "auth_error",
       runId: "run-test",
       showActions: true,
       onContinue: vi.fn(),
       onRegenerate: vi.fn(),
     }));
     expect(html).toContain("模型调用被拒绝");
-    expect(html).toContain("模型鉴权失败");
-    expect(html).toContain("查看错误详情");
-    expect(html).toContain("OpenAIPermissionDeniedError: Error code: 403");
+    expect(html).toContain("鉴权失败");
+    expect(html).toContain("运行编号：run-test");
     expect(html).toContain("复制错误信息");
     expect(html).toContain("继续执行");
     expect(html).toContain("重新生成");
   });
 
-  it("classifies over-budget errors before numeric permission or rate-limit patterns", () => {
+  it("renders context overflow card using errorCode", () => {
     const html = renderToStaticMarkup(createElement(MessageErrorCard, {
-      message: "input tokens 4032 exceed input budget 115000",
+      message: "当前对话内容超出模型上下文上限，请精简提问或新建会话后重试",
+      errorCode: "context_overflow",
       runId: null,
       showActions: false,
       onContinue: vi.fn(),
       onRegenerate: vi.fn(),
     }));
-    expect(html).toContain("输入超过上下文预算");
-    expect(html).not.toContain("模型鉴权失败");
+    expect(html).toContain("对话内容超出上下文限制");
+    expect(html).not.toContain("鉴权失败");
   });
 
-  it("renders backend-pushed model progress in StreamingStatusPill", () => {
+  it("restores run_error and run_error_code on historical failed messages", () => {
+    const restored = toClientMessages([
+      {
+        id: 1,
+        role: "user",
+        content: "解释 Raft",
+        attachments: [],
+        tool_calls: [],
+        tool_call_id: "",
+        tool_name: "",
+        status: "completed",
+        run_id: "r-1",
+        created_at: "",
+      },
+      {
+        id: 2,
+        role: "assistant",
+        content: "",
+        attachments: [],
+        tool_calls: [],
+        tool_call_id: "",
+        tool_name: "",
+        status: "failed",
+        run_id: "r-1",
+        run_error: "模型当前请求过多，正在限流，请稍等片刻后继续或切换其他模型",
+        run_error_code: "rate_limit",
+        created_at: "",
+      },
+    ]);
+    const assistant = restored[1];
+    expect(assistant.content).toBe("");
+    expect(assistant.errorMessage).toBe("模型当前请求过多，正在限流，请稍等片刻后继续或切换其他模型");
+    expect(assistant.errorCode).toBe("rate_limit");
+  });
+
+  it("renders backend-pushed model progress in AgentLiveStatus", () => {
     const messages: ChatMessageItem[] = [
       { id: 1, clientId: "u", role: "user", status: "completed", created_at: "", content: "写文档" },
       {
@@ -165,22 +240,22 @@ describe("display components SSR rendering", () => {
   it("renders the thinking toggle and only reveals effort selector when enabled", () => {
     const off = renderWithProviders(createElement(ThinkingControl, {
       enableThinking: false,
-      reasoningEffort: "medium",
+      reasoningEffort: "high",
       onEnableThinkingChange: vi.fn(),
       onReasoningEffortChange: vi.fn(),
     }));
     expect(off).toContain("深度思考");
-    expect(off).not.toContain('aria-label="思考强度：中"');
+    expect(off).not.toContain('aria-label="思考强度：高"');
     const on = renderWithProviders(createElement(ThinkingControl, {
       enableThinking: true,
-      reasoningEffort: "xhigh",
+      reasoningEffort: "max",
       onEnableThinkingChange: vi.fn(),
       onReasoningEffortChange: vi.fn(),
     }));
     expect(on).toContain('aria-pressed="true"');
-    expect(on).toContain('aria-label="思考强度：很高"');
-    expect(on).toContain("很高");
-    expect(on).not.toMatch(/<button[^>]*disabled[^>]*aria-label="思考强度：很高"/);
+    expect(on).toContain('aria-label="思考强度：最高"');
+    expect(on).toContain("最高");
+    expect(on).not.toMatch(/<button[^>]*disabled[^>]*aria-label="思考强度：最高"/);
   });
 
   it("preserves interleaved text/image order across draft editing, payload serialization, and message rendering", () => {
@@ -382,7 +457,7 @@ describe("display components SSR rendering", () => {
     expect(html).not.toContain('disabled=""');
   });
 
-  it("renders GFM callouts and unified preview/code diagram blocks cleanly", () => {
+  it("renders GFM callouts and unified HTML diagram blocks while treating mermaid as plain code", () => {
     const calloutHtml = renderToStaticMarkup(
       createElement(MarkdownContent, {
         content: "> [!WARNING]\n> 注意边界条件。",
@@ -392,52 +467,52 @@ describe("display components SSR rendering", () => {
     expect(calloutHtml).toContain("注意");
     expect(calloutHtml).toContain("注意边界条件。");
 
-    const streamingSvgHtml = renderToStaticMarkup(
-      createElement(MarkdownContent, {
-        streaming: true,
-        content: "```svg\n<svg viewBox=\"0 0 100 100\">",
-      }),
-    );
-    expect(streamingSvgHtml).toContain("正在绘制矢量图解");
-    expect(streamingSvgHtml).toContain("预览");
-    expect(streamingSvgHtml).toContain("代码");
-
-    const completeSvgHtml = renderToStaticMarkup(
-      createElement(MarkdownContent, {
-        content: "```svg\n<svg viewBox=\"0 0 200 100\"><rect width=\"10\" height=\"10\"/></svg>\n```",
-      }),
-    );
-    expect(completeSvgHtml).toContain('aria-label="SVG 图解"');
-    expect(completeSvgHtml).toContain("aspect-ratio:200 / 100");
-    expect(completeSvgHtml).toContain("复制 SVG 源码");
-    expect(completeSvgHtml).toContain('aria-label="切换预览与代码"');
-
-    const streamingMermaidHtml = renderToStaticMarkup(
-      createElement(MarkdownContent, {
-        streaming: true,
-        content: "```mermaid\ngraph TD\n  A-->B",
-      }),
-    );
-    expect(streamingMermaidHtml).toContain('aria-label="Mermaid 图解"');
-    expect(streamingMermaidHtml).toContain("正在绘制矢量图解");
-
-    const completeMermaidHtml = renderToStaticMarkup(
+    // Mermaid 渲染器已彻底移除，残留 mermaid 代码块按普通代码块展示
+    const plainMermaidHtml = renderToStaticMarkup(
       createElement(MarkdownContent, {
         content: "```mermaid\ngraph TD\n  A-->B\n```",
       }),
     );
-    expect(completeMermaidHtml).toContain('aria-label="Mermaid 图解"');
-    expect(completeMermaidHtml).toContain('aria-label="切换预览与代码"');
+    expect(plainMermaidHtml).not.toContain('aria-label="Mermaid 图解"');
 
-    // 带 <style> 的标准 html 代码块：流式阶段展示骨架而不挂载 iframe，闭合后默认预览态渲染隔离沙箱
+    // 零样板宿主原语（仅含 class="g-root"，无需 <style>）同样默认进入预览态
+    const zeroBoilerplateHtml = renderToStaticMarkup(
+      createElement(MarkdownContent, {
+        content: "```html\n<div class=\"g-root\"><h2 class=\"g-title\">Term 裁决</h2></div>\n```",
+      }),
+    );
+    expect(zeroBoilerplateHtml).toContain('aria-label="HTML 图解"');
+    expect(zeroBoilerplateHtml).toContain("Term 裁决");
+    expect(zeroBoilerplateHtml).toContain('sandbox="allow-scripts"');
+
+    // 带 <style> 的标准 html 代码块：流式阶段展示蓝图等待动画、不挂载 iframe、不泄露源码与行数且隐藏操作按钮
     const streamingVisualHtml = renderToStaticMarkup(
       createElement(MarkdownContent, {
         streaming: true,
         content: "```html\n<style>.box{display:grid}</style><div class='box'>A",
       }),
     );
-    expect(streamingVisualHtml).toContain("正在构建交互式图解");
+    expect(streamingVisualHtml).toContain("绘制中");
+    expect(streamingVisualHtml).toContain("正在构思图解结构");
     expect(streamingVisualHtml).not.toContain("<iframe");
+    expect(streamingVisualHtml).not.toContain("display:grid");
+    expect(streamingVisualHtml).not.toContain(".box");
+    expect(streamingVisualHtml).not.toContain("<code");
+    expect(streamingVisualHtml).not.toContain(" 行");
+    expect(streamingVisualHtml).not.toContain('aria-label="切换预览与代码"');
+
+    // 流式首段前缀（尚未出现 <style> 或 g-root）也直接进入等待动画，避免短暂闪现源码
+    const earlyPrefixHtml = renderToStaticMarkup(
+      createElement(MarkdownContent, {
+        streaming: true,
+        content: "```html\n<!-- Raft -->\n<div class=\"g-",
+      }),
+    );
+    expect(earlyPrefixHtml).toContain("绘制中");
+    expect(earlyPrefixHtml).toContain("正在构思图解结构");
+    expect(earlyPrefixHtml).not.toContain("<iframe");
+    expect(earlyPrefixHtml).not.toContain("Raft --&gt;");
+    expect(earlyPrefixHtml).not.toContain('aria-label="切换预览与代码"');
 
     const completeVisualHtml = renderToStaticMarkup(
       createElement(MarkdownContent, {
@@ -448,8 +523,7 @@ describe("display components SSR rendering", () => {
     expect(completeVisualHtml).toContain('sandbox="allow-scripts"');
     expect(completeVisualHtml).toContain("HTML 图解");
     expect(completeVisualHtml).toContain('aria-label="切换预览与代码"');
-    expect(completeVisualHtml).toContain('aria-label="重置 HTML 沙箱"');
-    expect(completeVisualHtml).toContain('aria-label="在新标签页中打开 HTML"');
+    expect(completeVisualHtml).toContain('aria-label="更多图解操作"');
     expect(completeVisualHtml).toContain('aria-label="居中展开查看"');
     expect(completeVisualHtml).not.toContain('aria-label="在画布中展开"');
 
@@ -472,7 +546,6 @@ describe("display components SSR rendering", () => {
         title: "交互图解",
         ariaLabel: "HTML 图解",
         code: "<div>A</div>",
-        highlightLanguage: "html",
         mode: "preview",
         onModeChange: vi.fn(),
         copyLabel: "复制 HTML 源码",
@@ -575,5 +648,69 @@ describe("display components SSR rendering", () => {
     ]);
     // 未知块 ID 不得降级修改第一个文本块。
     expect(updateDraftTextBlock(editedMid, "non-existent-id", "误改")).toBe(editedMid);
+  });
+
+  it("renders minimal TaskPlanCard, edit_file diff args, execute terminal args, and ThinkingBlock preview", () => {
+    const planHtml = renderToStaticMarkup(
+      createElement(TaskPlanCard, {
+        streaming: true,
+        todos: [
+          { content: "梳理全链路代码", status: "completed" },
+          { content: "重构展示组件", status: "in_progress" },
+          { content: "运行构建验证", status: "pending" },
+        ],
+      }),
+    );
+    expect(planHtml).toContain("梳理全链路代码");
+    expect(planHtml).toContain("重构展示组件");
+    expect(planHtml).toContain("运行构建验证");
+    expect(planHtml).toContain('aria-label="执行计划"');
+
+    const ledgerHtml = renderToStaticMarkup(
+      createElement(ToolExecutionLedger, {
+        steps: [
+          {
+            callId: "e1",
+            agent: "tutor",
+            name: "edit_file",
+            args: {
+              file_path: "/.temp/build.py",
+              old_string: "limit = 50",
+              new_string: "limit = 200",
+            },
+            result: "Successfully replaced 1 instance(s)",
+            status: "completed",
+            elapsedMs: 14,
+          },
+          {
+            callId: "b1",
+            agent: "tutor",
+            name: "execute",
+            args: { command: "python .temp/build.py" },
+            result: "saved ok",
+            exitCode: 0,
+            status: "completed",
+            elapsedMs: 320,
+          },
+        ],
+      }),
+    );
+    expect(ledgerHtml).toContain("输入参数");
+    expect(ledgerHtml).toContain("limit = 50");
+    expect(ledgerHtml).toContain("limit = 200");
+    expect(ledgerHtml).toContain("Successfully replaced 1 instance(s)");
+    expect(ledgerHtml).toContain("python .temp/build.py");
+    expect(ledgerHtml).toContain("exit 0");
+    expect(ledgerHtml).toContain("saved ok");
+
+    const thinkHtml = renderToStaticMarkup(
+      createElement(ThinkingBlock, {
+        thinking: "先排查 SSE 事件缺少参数的原因。\n再检查前端展开区渲染。",
+        thinkingMs: 4200,
+        streaming: false,
+      }),
+    );
+    expect(thinkHtml).toContain("已深度思考");
+    expect(thinkHtml).toContain("先排查 SSE 事件缺少参数的原因。");
   });
 });

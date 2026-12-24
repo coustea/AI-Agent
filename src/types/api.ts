@@ -80,6 +80,30 @@ export interface ModelOption {
   supports_tools: boolean;
   context_window: number;
   max_output_tokens: number;
+  input_budget: number;
+}
+
+/** 按语义分桶的输入 Token 构成（由 ModelGate 计算）。 */
+export interface ContextBreakdown {
+  system: number;
+  tools: number;
+  summary: number;
+  user: number;
+  assistant: number;
+  tool_results: number;
+}
+
+/** 主 Agent 会话上下文占用快照（来自 ModelGate 响应头或无状态估算接口）。 */
+export interface ContextUsageSnapshot {
+  model?: string;
+  input_tokens: number;
+  input_budget: number;
+  context_window: number;
+  exceeds?: boolean;
+  breakdown?: ContextBreakdown | null;
+  clear_tools_ratio?: number;
+  summarize_ratio?: number;
+  compacted?: boolean;
 }
 
 export interface ModelCatalog {
@@ -110,6 +134,7 @@ export interface AgentRun {
   status: AnyRunStatus;
   action: RunAction;
   error: string;
+  error_code?: string;
   created_at: string;
   finished_at?: string | null;
 }
@@ -121,6 +146,7 @@ export interface UserRunStatusEvent {
   action: RunAction;
   created_at: string;
   error: string;
+  error_code?: string;
 }
 
 export interface UserRunSnapshotEvent {
@@ -139,8 +165,8 @@ export type MessageContentBlock =
   | { type: "text"; text: string }
   | { type: "image" | "file"; attachment_id: string; attachment: AttachmentBrief };
 
-export type ReasoningEffort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-export type ReasoningMode = "off" | "low" | "medium" | "high" | "max";
+export type ReasoningEffort = "low" | "high" | "max";
+export type ReasoningMode = "off" | ReasoningEffort;
 
 export type StartRunPayload =
   | { action: "send"; content: InputContentBlock[]; reasoning: ReasoningMode }
@@ -165,12 +191,16 @@ export interface Message {
   id: number;
   role: "user" | "assistant" | "tool";
   content: string;
+  /** 仅用于前端回看展示的思考文本，后端不会回传给 LLM。 */
+  thinking?: string;
   attachments: MessageAttachmentRef[];
   tool_calls: ToolCallRecord[];
   tool_call_id: string;
   tool_name: string;
   status: RunStatus | "interrupted";
   run_id: string;
+  run_error?: string;
+  run_error_code?: string;
   created_at: string;
 }
 
@@ -228,6 +258,7 @@ export interface KnowledgeDocument {
   chunk_count: number;
   status: "indexing" | "ready" | "failed";
   error: string;
+  error_code?: string;
   created_at: string;
   updated_at: string;
 }
@@ -248,6 +279,7 @@ export interface ProgressEventData {
   call_id: string;
   phase: "model" | "tool";
   parent_call_id?: string | null;
+  args?: Record<string, unknown>;
   result?: string;
   exit_code?: number;
   sources?: KnowledgeSource[];
@@ -261,6 +293,7 @@ export interface ProgressEventData {
 export interface RunEndEventData {
   status?: RunStatus | "interrupted";
   error?: string;
+  error_code?: string;
   cursor?: string;
 }
 
@@ -299,6 +332,7 @@ export interface ChatMessageItem {
   clientId: string;
   blocks?: MessageBlock[];
   errorMessage?: string;
+  errorCode?: string;
   localOnly?: boolean;
   progress?: Record<string, ProgressEventData>;
   run_id?: string | null;

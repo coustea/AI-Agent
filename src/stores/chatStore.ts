@@ -28,6 +28,7 @@ import {
   insertAttachmentIntoDraft,
   type DraftCursorTarget,
 } from "@/lib/draftBlocks";
+import { formatRunToastError, formatUserError } from "@/lib/errors";
 import {
   appendText,
   appendThinking,
@@ -62,6 +63,7 @@ type StreamChunk =
 // 运行期句柄保持在模块级，不进入 React 渲染状态。
 let loadAbort: AbortController | null = null;
 let outputsAbort: AbortController | null = null;
+let contextAbort: AbortController | null = null;
 let detailAbort: { convId: string; runId: string; ctrl: AbortController } | null = null;
 let creatingConvPromise: Promise<string | null> | null = null;
 
@@ -80,7 +82,7 @@ function makePendingRunBrief(action: RunAction, createdAt: string): ActiveRunBri
 
 function cancelRunWithToast(runId: string): void {
   void api.cancelRun(runId).catch((err: unknown) => {
-    toast.error(err instanceof Error ? err.message : "停止任务失败");
+    toast.error(formatUserError(err, "停止任务失败"));
   });
 }
 
@@ -102,6 +104,7 @@ interface ChatStoreState {
   renameConversation: (id: string, title: string) => Promise<boolean>;
   deleteConversation: (id: string) => Promise<void>;
   refreshOutputs: (conversationId?: string | null, markNew?: boolean) => Promise<void>;
+  refreshContextUsage: (conversationId?: string | null) => Promise<void>;
   clearOutputNewFlag: (name: string) => void;
   sendMessage: (blocksToSend: ComposerDraftBlock[]) => Promise<boolean>;
   retryMessage: (assistantClientId: string, mode?: "resume" | "regenerate") => Promise<void>;
@@ -168,11 +171,28 @@ export const useChatStore = create<ChatStoreState>()(
           return list;
         } catch (err) {
           if (showErrorToast) {
-            toast.error(err instanceof Error ? err.message : "加载会话列表失败");
+            toast.error(formatUserError(err, "加载会话列表失败"));
           }
           return null;
         } finally {
           set({ loadingConversations: false });
+        }
+      };
+
+      const refreshContextUsage = async (conversationId?: string | null): Promise<void> => {
+        const targetId = conversationId ?? get().activeId;
+        if (!targetId) return;
+        contextAbort?.abort();
+        const ctrl = new AbortController();
+        contextAbort = ctrl;
+        try {
+          const snapshot = await api.getConversationContext(targetId, ctrl.signal);
+          if (ctrl.signal.aborted) return;
+          updateSession(targetId, (s) => ({ ...s, contextUsage: snapshot }));
+        } catch (err) {
+          if ((err as Error).name === "AbortError") return;
+        } finally {
+          if (contextAbort === ctrl) contextAbort = null;
         }
       };
 
@@ -190,10 +210,14 @@ export const useChatStore = create<ChatStoreState>()(
             loaded: true,
             loadingMessages: false,
             needsReload: false,
+            contextUsage: rows.length === 0 ? null : s.contextUsage,
           }));
+          if (rows.length > 0 && get().activeId === conversationId) {
+            void refreshContextUsage(conversationId);
+          }
         } catch (err) {
           if ((err as Error).name === "AbortError") return;
-          toast.error(err instanceof Error ? err.message : "加载消息失败");
+          toast.error(formatUserError(err, "加载消息失败"));
           updateSession(conversationId, (s) => ({ ...s, messages: [], loadingMessages: false }));
         } finally {
           if (loadAbort === ctrl) {
@@ -295,6 +319,17 @@ export const useChatStore = create<ChatStoreState>()(
                   blocks: updateTimelineProgress(m.blocks ?? [], data),
                 }));
               },
+              onContext(data) {
+                if (ctrl.signal.aborted) return;
+                updateSession(convId, (s) => ({
+                  ...s,
+                  contextUsage: {
+                    ...data,
+                    clear_tools_ratio: data.clear_tools_ratio ?? s.contextUsage?.clear_tools_ratio,
+                    summarize_ratio: data.summarize_ratio ?? s.contextUsage?.summarize_ratio,
+                  },
+                }));
+              },
               onThinking(data) {
                 scheduleChunk({ kind: "thinking", data });
               },
@@ -309,6 +344,10 @@ export const useChatStore = create<ChatStoreState>()(
                   status === "completed" || status === "cancelled"
                     ? undefined
                     : data.error || "回答生成中断";
+                const errorCode =
+                  status === "completed" || status === "cancelled"
+                    ? undefined
+                    : data.error_code;
                 patchActiveRun(convId, runId, { ended: true });
                 updateAssistant((m) => {
                   const blocks = finalizeBlocks(m.blocks ?? [], Date.now(), { status });
@@ -320,11 +359,9 @@ export const useChatStore = create<ChatStoreState>()(
                     blocks,
                     content: extractCopyText(blocks, m.content),
                     errorMessage,
+                    errorCode,
                   };
                 });
-                if (status === "failed" || status === "interrupted") {
-                  toast.error(errorMessage ?? "生成失败");
-                }
               },
             },
             ctrl.signal,
@@ -352,7 +389,7 @@ export const useChatStore = create<ChatStoreState>()(
           if (ctrl.signal.aborted) return;
           cancelPendingRaf();
           pendingChunks = [];
-          const errMsg = err instanceof Error ? err.message : "流式生成失败";
+          const errMsg = formatUserError(err, "连接中断，未能确认回答保存状态");
           const restore = get().sessions[convId]?.activeRun?.restoreOnError;
           setConversationActiveRun(convId, null);
           updateSession(convId, (s) => ({
@@ -367,10 +404,13 @@ export const useChatStore = create<ChatStoreState>()(
                 progress: undefined,
                 blocks: finalizeBlocks(m.blocks ?? [], Date.now(), { status: "failed" }),
                 errorMessage: errMsg,
+                errorCode: "upstream_unavailable",
               };
             }),
           }));
-          toast.error(errMsg);
+          if (restore) {
+            toast.error(errMsg);
+          }
           if (get().activeId === convId) {
             void get().refreshOutputs(convId, true);
           }
@@ -389,7 +429,7 @@ export const useChatStore = create<ChatStoreState>()(
         const existing = get().sessions[convId]?.activeRun;
         if (existing) {
           if (existing.id === null || existing.id === brief.id) {
-            patchActiveRun(convId, existing.id, { id: brief.id, status: brief.status });
+            patchActiveRun(convId, existing.id, { id: brief.id });
             if (get().activeId === convId) void attachDetailStream(convId, brief.id);
           }
           return;
@@ -405,8 +445,6 @@ export const useChatStore = create<ChatStoreState>()(
               ),
               activeRun: {
                 id: brief.id,
-                action: brief.action,
-                status: brief.status,
                 assistantClientId: last.clientId,
                 lastCursor: "0",
                 ended: false,
@@ -432,8 +470,6 @@ export const useChatStore = create<ChatStoreState>()(
             messages: [...s.messages, placeholder],
             activeRun: {
               id: brief.id,
-              action: brief.action,
-              status: brief.status,
               assistantClientId: clientId,
               lastCursor: "0",
               ended: false,
@@ -465,7 +501,7 @@ export const useChatStore = create<ChatStoreState>()(
             if (userClientId && m.clientId === userClientId) return { ...m, localOnly: false };
             return m;
           }),
-          activeRun: s.activeRun ? { ...s.activeRun, id: run.id, status: nextStatus } : null,
+          activeRun: s.activeRun ? { ...s.activeRun, id: run.id } : null,
         }));
 
         if (existingRun) {
@@ -606,7 +642,7 @@ export const useChatStore = create<ChatStoreState>()(
         } else {
           if (event.status === "failed") {
             const title = get().conversations.find((c) => c.id === convId)?.title || "会话";
-            toast.error(`「${title}」生成失败：${event.error || "未知错误"}`);
+            toast.error(formatRunToastError(event.error_code, title));
           }
           void loadConversations(false);
         }
@@ -699,7 +735,7 @@ export const useChatStore = create<ChatStoreState>()(
             activateConversation(conv.id);
             return conv;
           } catch (err) {
-            toast.error(err instanceof Error ? err.message : "创建会话失败");
+            toast.error(formatUserError(err, "创建会话失败"));
             return null;
           }
         },
@@ -730,7 +766,7 @@ export const useChatStore = create<ChatStoreState>()(
             toast.success("已更新会话标题");
             return true;
           } catch (err) {
-            toast.error(err instanceof Error ? err.message : "重命名会话失败");
+            toast.error(formatUserError(err, "重命名会话失败"));
             return false;
           }
         },
@@ -753,7 +789,7 @@ export const useChatStore = create<ChatStoreState>()(
               toast.error("该会话正在生成回答，请先停止生成后再删除");
               return;
             }
-            toast.error(err instanceof Error ? err.message : "删除会话失败");
+            toast.error(formatUserError(err, "删除会话失败"));
           }
         },
 
@@ -787,7 +823,7 @@ export const useChatStore = create<ChatStoreState>()(
             if (!ctrl.signal.aborted) {
               updateSession(conversationId, (s) => ({
                 ...s,
-                outputError: err instanceof Error ? err.message : "加载产物失败",
+                outputError: formatUserError(err, "加载产物失败"),
               }));
             }
           } finally {
@@ -849,10 +885,7 @@ export const useChatStore = create<ChatStoreState>()(
             messages: [...s.messages, optimisticUser, optimisticAssistant],
             activeRun: {
               id: null,
-              action: "send",
-              status: "queued",
               assistantClientId,
-              userClientId,
               lastCursor: "0",
               ended: false,
               cancelRequested: false,
@@ -879,7 +912,7 @@ export const useChatStore = create<ChatStoreState>()(
               ),
               draftBlocks: hasDraftContent(s.draftBlocks) ? s.draftBlocks : blocksToSend,
             }));
-            toast.error(err instanceof Error ? err.message : "发送消息失败");
+            toast.error(formatUserError(err, "发送消息失败"));
             return false;
           }
         },
@@ -921,8 +954,6 @@ export const useChatStore = create<ChatStoreState>()(
             ),
             activeRun: {
               id: null,
-              action,
-              status: "queued",
               assistantClientId,
               lastCursor: "0",
               ended: false,
@@ -947,11 +978,10 @@ export const useChatStore = create<ChatStoreState>()(
               messages: s.messages.map((m) => (m.clientId === assistantClientId ? targetMsg : m)),
             }));
             toast.error(
-              err instanceof Error
-                ? err.message
-                : action === "resume"
-                  ? "继续执行失败"
-                  : "重新生成失败",
+              formatUserError(
+                err,
+                action === "resume" ? "继续执行失败" : "重新生成失败",
+              ),
             );
           }
         },
@@ -964,6 +994,8 @@ export const useChatStore = create<ChatStoreState>()(
           patchActiveRun(convId, activeRun.id, { cancelRequested: true });
           if (activeRun.id) cancelRunWithToast(activeRun.id);
         },
+
+        refreshContextUsage,
 
         setDraftBlocks(next) {
           const key = get().activeId ?? DRAFT_KEY;
