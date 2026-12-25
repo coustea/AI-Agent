@@ -16,10 +16,9 @@ import (
 	"time"
 
 	"github.com/coustea/ModelGate/internal/config"
-	"github.com/coustea/ModelGate/internal/llm"
 	"github.com/coustea/ModelGate/internal/logger"
 	"github.com/coustea/ModelGate/internal/metering"
-	"github.com/coustea/ModelGate/internal/proxy"
+	"github.com/coustea/ModelGate/internal/provider"
 	"github.com/coustea/ModelGate/internal/repository/mysql"
 	"github.com/coustea/ModelGate/internal/repository/redis"
 	"github.com/coustea/ModelGate/internal/router"
@@ -82,28 +81,17 @@ func run() error {
 	gin.DefaultWriter = zap.NewStdLog(appLog).Writer()
 	gin.DefaultErrorWriter = ginErrorLog.Writer()
 
-	// 模型目录与供应商连接属于纯配置装配；先完成校验，配置错误时不连接或迁移数据库。
-	providers, err := config.LoadProviders("provider.json")
+	// 仅加载并校验 model.json 实际声明的活跃厂商连接与 API Key，闲置渠道不阻断启动。
+	providers, err := config.LoadProviders("provider.json", registry.ProviderNames())
 	if err != nil {
 		return fmt.Errorf("load providers: %w", err)
 	}
-	// 目录只由 model.json 中显式登记的模型构建，不从上游模型列表自动扩展。
-	// 模型清单加载阶段已校验 ID 唯一、参数完整且预算有效，这里绑定为只读目录并校验 Provider 引用。
-	routes := make(map[string]config.ModelSpec, len(registry.Models))
-	for _, model := range registry.Models {
-		routes[model.ID] = model
-	}
-	// 构建只读模型目录并校验模型到 Provider 与上游模型的引用关系，失败则中止启动。
-	modelCatalog, err := llm.NewCatalog(routes, providers)
+	// 为每个活跃厂商构建一个共享反向代理；关闭回调统一释放 HTTP 连接池。
+	proxies, closeUpstreams, err := provider.Build(registry, providers, appLog)
 	if err != nil {
-		return fmt.Errorf("initialize model catalog: %w", err)
+		return fmt.Errorf("initialize provider proxies: %w", err)
 	}
-	// 按 Provider 预构建反向代理处理器；关闭回调释放共享 HTTP 传输的空闲连接。
-	proxies, closeProxies, err := proxy.NewHandlers(providers, appLog)
-	if err != nil {
-		return fmt.Errorf("initialize provider proxy: %w", err)
-	}
-	defer closeProxies()
+	defer closeUpstreams()
 
 	// 建立数据库访问层并获取底层连接池，连接错误在服务监听前立即暴露。
 	// MySQL 迁移只涉及 ModelGate 自有的 api_keys 与 usage_records 表。
@@ -138,14 +126,14 @@ func run() error {
 	defer func() { _ = rdb.Close() }()
 
 	// JWT 验签通过后由 ActiveUser 查询 users 表确认账号存在且启用。
-	authService := service.NewAuthService(cfg.JWT.SecretKey, mysql.ActiveUser(sqlDB))
+	authService := service.NewAuthService(cfg.App.JWT.SecretKey, mysql.ActiveUser(sqlDB))
 	// Usage 仓储既用于写入计量记录，也用于提供管理端查询。
 	usageRepository := mysql.NewUsageRepository(sqlDB)
 
 	// 安全比例从上下文窗口中预留一段估算余量，避免输入预算贴近模型实际上限。
-	safetyRatio := cfg.Token.SafetyRatio
+	safetyRatio := cfg.App.Token.SafetyRatio
 	// 计量记录器校验仓储依赖，写库超时取自 Usage 配置并独立于请求取消信号。
-	usageRecorder, err := metering.NewUsageRecorder(usageRepository, cfg.Usage.WriteTimeout(), appLog)
+	usageRecorder, err := metering.NewUsageRecorder(usageRepository, cfg.App.Usage.WriteTimeout(), appLog)
 	if err != nil {
 		return fmt.Errorf("initialize usage recorder: %w", err)
 	}
@@ -172,21 +160,21 @@ func run() error {
 		stopRecovery()
 		recoveryWG.Wait()
 	}()
-	// 模型选择仓储把每个用户的当前模型保存在 Redis，未选择时由服务层回退默认模型。
+	// 模型选择仓储把每个用户的当前模型保存在 Redis，未选择或不在目录时由服务层使用默认模型。
 	selection, err := redis.NewModelSelectionRepository(rdb)
 	if err != nil {
 		return fmt.Errorf("initialize model selection: %w", err)
 	}
 	// Usage 查询服务只读取持久化记录；模型服务组合目录、计量、代理与选择仓储，
-	// 并使用 model.json 第一项模型作为未选择时的默认模型（LoadModels 已保证列表非空）。
+	// 并在装配期固化 model.json 显式声明的 default 模型作为默认规格。
 	usageService := service.NewUsageService(usageRepository)
-	// 启动时按目录与安全比例预计算各模型输入预算，配置无法容纳输入时在监听前失败。
-	modelService, err := service.NewModelService(modelCatalog, usageRecorder, proxies, selection, registry.Models[0].ID, safetyRatio, appLog)
+	// 启动时按模型规格与安全比例预计算各模型输入预算，配置无法容纳输入时在监听前失败。
+	modelService, err := service.NewModelService(registry, proxies, usageRecorder, selection, safetyRatio, appLog)
 	if err != nil {
 		return fmt.Errorf("initialize model service: %w", err)
 	}
 	// 限流按用户维度计数，在固定一分钟窗口内限制每用户请求数。
-	rateLimitStore, err := redis.NewRateLimitRepository(rdb, cfg.APIKey.UserRequestsPerMinute, time.Minute)
+	rateLimitStore, err := redis.NewRateLimitRepository(rdb, cfg.App.APIKey.UserRequestsPerMinute, time.Minute)
 	if err != nil {
 		return fmt.Errorf("initialize rate limiter: %w", err)
 	}
@@ -194,7 +182,7 @@ func run() error {
 	engine := router.New(authService, keys, usageService, modelService, rateLimitStore, appLog)
 
 	// 使用 JoinHostPort 拼接监听地址，同时兼容 IPv6 字面量主机。
-	address := net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port))
+	address := net.JoinHostPort(cfg.App.Server.Host, strconv.Itoa(cfg.App.Server.Port))
 	httpServer := newHTTPServer(address, engine)
 	// 将 Gin 运行期错误接入结构化日志器，避免进入脱离级别控制的标准库输出。
 	httpServer.ErrorLog = ginErrorLog

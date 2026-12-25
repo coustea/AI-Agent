@@ -187,8 +187,17 @@ func ResolveCompletionUsage(fields map[string]json.RawMessage, inputTokens int) 
 	result := EstimatedUsage(int64(inputTokens), int64(output))
 	// 同时返回持久化结果与响应 payload；payload 附带估算器名称与来源标识，使客户端能区分本地估算和供应商实测统计。
 	return CompletionUsage{
-		Result:  result,
-		Payload: EstimatedUsagePayload(result, heuristicTokenizer),
+		Result: result,
+		// 额外暴露估算方法，便于客户端与排查人员识别估算口径；该字段只属于响应体，不落库。
+		Payload: map[string]any{
+			"prompt_tokens":         result.InputTokens,
+			"completion_tokens":     result.OutputTokens,
+			"total_tokens":          result.TotalTokens,
+			"prompt_tokens_details": map[string]any{"cached_tokens": result.CachedTokens},
+			"reasoning_tokens":      result.ReasoningTokens,
+			"usage_source":          result.UsageSource,
+			"estimation_method":     heuristicTokenizer,
+		},
 	}, nil
 }
 
@@ -199,21 +208,5 @@ func EstimatedUsage(input, output int64) UsageResult {
 	return UsageResult{
 		InputTokens: input, OutputTokens: output, TotalTokens: input + output,
 		CachedTokens: 0, ReasoningTokens: 0, UsageSource: model.UsageSourceEstimated,
-	}
-}
-
-// EstimatedUsagePayload 把估算 Usage 事实渲染为响应体 usage 对象。
-// method 是估算器名称（当前为 heuristic），仅写入响应提示字段，不改变持久化事实；
-// 返回新的 map，不修改 result。
-func EstimatedUsagePayload(result UsageResult, method string) map[string]any {
-	// 额外暴露估算方法，便于客户端与排查人员识别估算口径；该字段只属于响应体，不落库。
-	return map[string]any{
-		"prompt_tokens":         result.InputTokens,
-		"completion_tokens":     result.OutputTokens,
-		"total_tokens":          result.TotalTokens,
-		"prompt_tokens_details": map[string]any{"cached_tokens": result.CachedTokens},
-		"reasoning_tokens":      result.ReasoningTokens,
-		"usage_source":          result.UsageSource,
-		"estimation_method":     method,
 	}
 }

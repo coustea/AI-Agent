@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
+import asyncio
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool
 
-from app.agent.model.runtime import ModelRuntime
+from app.agent.llm import ModelRuntime
 from app.core.config import AppSettings
 from app.storage.files import AttachmentMeta
 
@@ -83,6 +84,10 @@ class RunResult:
 
 AgentOutput = LiveEvent | PersistMessage | RunResult
 
+# 并发闸门只限制同时在途的工具调用，不限制总调用次数；每次运行单独创建信号量以隔离不同会话。
+SEARCH_CONCURRENCY_LIMIT = 5
+REVIEW_CONCURRENCY_LIMIT = 5
+
 
 @dataclass(frozen=True)
 class AgentRunContext:
@@ -95,6 +100,24 @@ class AgentRunContext:
     tools: AgentToolBridge | None = None
     process_tracker: "ProcessTracker | None" = None
     runtime: ModelRuntime | None = None
+    # 默认每个运行只创建一次；子 Agent 共享同一 run_ctx，dataclasses.replace 会复制同一信号量而不是重置额度。
+    search_slots: asyncio.Semaphore = field(
+        default_factory=lambda: asyncio.Semaphore(SEARCH_CONCURRENCY_LIMIT),
+        compare=False,
+        repr=False,
+    )
+    review_slots: asyncio.Semaphore = field(
+        default_factory=lambda: asyncio.Semaphore(REVIEW_CONCURRENCY_LIMIT),
+        compare=False,
+        repr=False,
+    )
+
+
+@asynccontextmanager
+async def search_slot() -> AsyncIterator[None]:
+    """获取当前运行的检索/抓取并发许可；必须在已绑定 Agent 运行上下文的工具调用中执行。"""
+    async with require_run_context().search_slots:
+        yield
 
 
 _RUN_CONTEXT: ContextVar[AgentRunContext | None] = ContextVar(

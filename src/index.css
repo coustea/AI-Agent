@@ -488,11 +488,6 @@
     color: var(--foreground);
   }
 
-  .message-deferred {
-    content-visibility: auto;
-    contain-intrinsic-size: auto none auto 180px;
-  }
-
   .prose kbd {
     display: inline-block;
     border-radius: 0.375rem;

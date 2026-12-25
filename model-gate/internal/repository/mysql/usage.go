@@ -72,15 +72,22 @@ func (r *UsageRepository) FindCall(ctx context.Context, scope model.UsageScope, 
 	return &record, nil
 }
 
+// pendingScopedQuery 构造 pending 行原子更新共用的范围条件：
+// 同时匹配 id、user_id、api_key_id 与 status=pending，确保不会跨用户更新或覆盖已终结记录。
+func pendingScopedQuery(db *gorm.DB, id int64, scope model.UsageScope) *gorm.DB {
+	// 四列条件在同一条 SQL 生效；租约、计量等附加条件由调用方继续链式追加。
+	return db.Model(&model.UsageRecord{}).
+		Where("id = ? AND user_id = ? AND api_key_id = ? AND status = ?",
+			id, scope.UserID, scope.APIKeyID, model.UsageStatusPending)
+}
+
 // UpdatePendingAsUnknownIfExpired 仅当记录仍为 pending 且租约已过期时原子转为 unknown。
 // 返回 false 表示条件未命中（可能已被其它实例续租或终结），业务层应重新读取状态；数据库错误返回 error。
 func (r *UsageRepository) UpdatePendingAsUnknownIfExpired(ctx context.Context, id int64, scope model.UsageScope, now time.Time) (bool, error) {
 	// 单条条件 UPDATE 把范围、pending 状态与租约过期三个校验合并为原子操作，避免先查后改的竞态。
-	result := r.db.WithContext(ctx).
-		Model(&model.UsageRecord{}).
+	result := pendingScopedQuery(r.db.WithContext(ctx), id, scope).
 		// lease_expires_at <= now 对 NULL 不成立，未持有租约的行不会被误回收；已续租或已终结的行也不会命中。
-		Where("id = ? AND user_id = ? AND api_key_id = ? AND status = ? AND lease_expires_at <= ?",
-			id, scope.UserID, scope.APIKeyID, model.UsageStatusPending, now).
+		Where("lease_expires_at <= ?", now).
 		// 复用统一 unknown 更新定义，确保 Token 清零、usage_source=unknown、重放清空并释放租约。
 		Updates(unknownUsageUpdates(now))
 	if result.Error != nil {
@@ -94,12 +101,8 @@ func (r *UsageRepository) UpdatePendingAsUnknownIfExpired(ctx context.Context, i
 // UpdateLease 仅对仍属于本调用范围的 pending 行续期租约；返回 false 表示该行已被回收或终结。
 // expiresAt 为新租约截止时间，updatedAt 为本次心跳时间；数据库错误返回 error。
 func (r *UsageRepository) UpdateLease(ctx context.Context, id int64, scope model.UsageScope, expiresAt, updatedAt time.Time) (bool, error) {
-	// 只更新 scope 内仍为 pending 的行；回收程序或其它实例若已置终态，条件不命中，避免复活终态。
-	result := r.db.WithContext(ctx).
-		Model(&model.UsageRecord{}).
-		// 状态与范围条件与终态更新保持一致，保证只有当前活跃调用能续约自己的租约。
-		Where("id = ? AND user_id = ? AND api_key_id = ? AND status = ?",
-			id, scope.UserID, scope.APIKeyID, model.UsageStatusPending).
+	// 复用统一 pending 范围条件：回收程序或其它实例若已置终态，条件不命中，避免复活终态。
+	result := pendingScopedQuery(r.db.WithContext(ctx), id, scope).
 		// 同时刷新 lease_expires_at 与 updated_at；后者用于排查最近一次心跳时刻。
 		Updates(map[string]any{"lease_expires_at": expiresAt, "updated_at": updatedAt})
 	if result.Error != nil {
@@ -140,11 +143,7 @@ func (r *UsageRepository) UpdatePendingAsCompleted(ctx context.Context, id int64
 	}
 
 	// 以 status=pending 作为乐观锁条件：只有尚未被回收或终结的行能被完成，冲突时绝不覆盖既有终态。
-	result := r.db.WithContext(ctx).
-		Model(&model.UsageRecord{}).
-		Where("id = ? AND user_id = ? AND api_key_id = ? AND status = ?",
-			id, scope.UserID, scope.APIKeyID, model.UsageStatusPending).
-		Updates(updates)
+	result := pendingScopedQuery(r.db.WithContext(ctx), id, scope).Updates(updates)
 	if result.Error != nil {
 		// 数据库错误返回给 CompleteCall；心跳停止后由 CallSettlement.Complete 记录日志并立即尽力 MarkUnknown 写 unknown，
 		// 只有该兜底也失败时才等待租约过期由恢复程序回收。
@@ -157,12 +156,8 @@ func (r *UsageRepository) UpdatePendingAsCompleted(ctx context.Context, id int64
 // UpdatePendingAsUnknown 原子地把 pending 行转为 unknown 终态；unknown 会清空 Token 与重放快照。
 // now 写入 updated_at；数据库错误返回 error。
 func (r *UsageRepository) UpdatePendingAsUnknown(ctx context.Context, id int64, scope model.UsageScope, now time.Time) (bool, error) {
-	// 仅命中 scope 内仍为 pending 的行，防止覆盖已被其它路径写入的 completed 计量。
-	result := r.db.WithContext(ctx).
-		Model(&model.UsageRecord{}).
-		// 条件与 completed 更新一致，范围不符或已终结的行保持原状。
-		Where("id = ? AND user_id = ? AND api_key_id = ? AND status = ?",
-			id, scope.UserID, scope.APIKeyID, model.UsageStatusPending).
+	// 复用统一 pending 范围条件：仅命中 scope 内仍为 pending 的行，防止覆盖已被其它路径写入的 completed 计量。
+	result := pendingScopedQuery(r.db.WithContext(ctx), id, scope).
 		// 复用统一 unknown 定义，保证 Token 清零与 usage_source=unknown 完全一致。
 		Updates(unknownUsageUpdates(now))
 	if result.Error != nil {

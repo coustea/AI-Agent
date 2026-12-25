@@ -26,12 +26,12 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command
 from loguru import logger
 
-from app.agent.model.client import (
+from app.agent.llm import (
+    ModelRuntime,
     ReasoningChatOpenAI,
     estimate_context,
     serialize_context_payload,
 )
-from app.agent.model.runtime import ModelRuntime
 from app.core.config import ContextSettings
 from app.core.logger import error_reason
 

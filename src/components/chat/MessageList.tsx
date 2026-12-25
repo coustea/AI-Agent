@@ -150,7 +150,6 @@ interface MessageRowProps {
   isLastMessage: boolean;
   hasPrevUser: boolean;
   globalStreaming: boolean;
-  deferred: boolean;
   onRetry: (assistantClientId: string, mode?: "resume" | "regenerate") => void;
   onPreviewAttachment: (file: PreviewableFile) => void;
 }
@@ -171,12 +170,9 @@ const MessageRow = memo(function MessageRow({
   isLastMessage,
   hasPrevUser,
   globalStreaming,
-  deferred,
   onRetry,
   onPreviewAttachment,
 }: MessageRowProps) {
-  const rowClass = deferred ? "message-deferred" : undefined;
-
   if (msg.role === "user") {
     const orderedBlocks: MessageContentBlock[] =
       msg.contentBlocks && msg.contentBlocks.length > 0
@@ -191,7 +187,7 @@ const MessageRow = memo(function MessageRow({
     return (
       <article
         data-role="user"
-        className={cn("group flex flex-col items-end gap-2", rowClass)}
+        className="group flex flex-col items-end gap-2"
       >
         {segments.map((segment, segIdx) =>
           segment.kind === "text" ? (
@@ -246,7 +242,7 @@ const MessageRow = memo(function MessageRow({
     !hasActiveThinking &&
     !hasRunningTool &&
     lastBlock?.type !== "text";
-  const copyText = extractCopyText(blocks, msg.content);
+  const copyText = isStreamingMsg ? "" : extractCopyText(blocks, msg.content);
   const canRetry = isLastMessage && hasPrevUser && !globalStreaming;
   const isIncomplete = isIncompleteStatus(msg.status);
   const showErrorActions = canRetry && Boolean(msg.errorMessage) && isIncomplete;
@@ -259,7 +255,7 @@ const MessageRow = memo(function MessageRow({
   const latestTodos = extractLatestTodos(blocks);
 
   return (
-    <article className={cn("group flex items-start gap-3", rowClass)}>
+    <article className="group flex items-start gap-3">
       <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-xl bg-accent-soft/85 text-primary">
         <BrandMark className="size-4" />
       </div>
@@ -393,7 +389,8 @@ export function MessageList({
     resize: "instant",
   });
 
-  if (loading) {
+  // 只有首次无消息加载才显示骨架屏；已有消息的后台刷新继续保留当前消息与 iframe，避免历史图解被卸载重挂。
+  if (loading && messages.length === 0) {
     return (
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto w-full max-w-[740px] space-y-7 px-4 py-8 sm:px-6">
@@ -413,8 +410,7 @@ export function MessageList({
   }
 
   let seenUser = false;
-  const deferThreshold = messages.length > 10 ? messages.length - 6 : 0;
-
+  // 历史消息不按索引折叠或跳过渲染：HTML 图解依赖 iframe 真实挂载与布局，所有已输出内容必须持续展示。
   return (
     <div className="relative min-h-0 flex-1">
       <div
@@ -432,7 +428,6 @@ export function MessageList({
                 isLastMessage={idx === messages.length - 1}
                 hasPrevUser={hasPrevUser}
                 globalStreaming={streaming}
-                deferred={idx < deferThreshold && msg.status !== "streaming"}
                 onRetry={onRetry}
                 onPreviewAttachment={onPreviewAttachment}
               />

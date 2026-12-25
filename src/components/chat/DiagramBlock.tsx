@@ -1,5 +1,5 @@
 // DiagramBlock.tsx 渲染对话中的 HTML 可视化图解块与图片灯箱，统一通过 workspaceStore 调度居中展开与画布模式。
-import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, memo, Suspense, useMemo, useState } from "react";
 import { Download, ExternalLink, Moon, MoreHorizontal, RotateCw, Sun } from "lucide-react";
 import type { CustomRendererProps } from "streamdown";
 
@@ -170,25 +170,12 @@ const DiagramBlueprintArt = memo(function DiagramBlueprintArt() {
 });
 
 /** 编辑风制图等待画布：仅展示阶段进度与蓝图动效，绝不泄露源码片段或行数。 */
-function HtmlDiagramLoadingStage({
-  stage,
-  overlay = false,
-  fadingOut = false,
-}: {
-  stage: DiagramBuildStage;
-  overlay?: boolean;
-  fadingOut?: boolean;
-}) {
+function HtmlDiagramLoadingStage({ stage }: { stage: DiagramBuildStage }) {
   return (
     <div
       role="status"
       aria-live="polite"
-      className={cn(
-        "relative flex min-h-[240px] w-full flex-col items-center justify-center overflow-hidden bg-card px-5 py-7",
-        overlay &&
-          "absolute inset-0 z-10 transition-opacity duration-200 ease-[cubic-bezier(0.23,1,0.32,1)]",
-        fadingOut && "pointer-events-none opacity-0",
-      )}
+      className="relative flex min-h-[240px] w-full flex-col items-center justify-center overflow-hidden bg-card px-5 py-7"
     >
       <div aria-hidden="true" className="diagram-drafting-grid pointer-events-none absolute inset-0" />
 
@@ -242,7 +229,7 @@ function HtmlDiagramLoadingStage({
   );
 }
 
-/** 渲染内联 HTML 交互图解块：流式期呈献蓝图等待动画且零源码泄露，闭合后平滑交接至隔离沙箱。 */
+/** 渲染内联 HTML 交互图解块：流式期展示蓝图等待动画且零源码泄露，闭合后立即挂载隔离沙箱 iframe 持续展示。 */
 export function HtmlDiagramBlock({ code, isIncomplete }: CustomRendererProps) {
   const { isDark } = useTheme();
   const canvasEnabled = useWorkspaceStore((s) => s.canvasEnabled);
@@ -263,12 +250,9 @@ export function HtmlDiagramBlock({ code, isIncomplete }: CustomRendererProps) {
   const [userMode, setUserMode] = useState<VisualBlockMode | null>(null);
   const [canvasTheme, setCanvasTheme] = useState<HtmlCanvasTheme>("auto");
   const [reloadKey, setReloadKey] = useState(0);
-  const [overlayPhase, setOverlayPhase] = useState<"streaming" | "fading" | "hidden">(() =>
-    isIncomplete ? "streaming" : "hidden",
-  );
 
   const isStreamingDiagram = Boolean(isIncomplete && streamingVisual);
-  const buildStage = isStreamingDiagram ? getDiagramBuildStage(code) : 2;
+  const buildStage = isIncomplete ? getDiagramBuildStage(code) : 0;
   const mode: VisualBlockMode = isStreamingDiagram
     ? "preview"
     : (userMode ?? (visual ? "preview" : "code"));
@@ -282,24 +266,6 @@ export function HtmlDiagramBlock({ code, isIncomplete }: CustomRendererProps) {
     : mode === "preview" && !isIncomplete && hasVisibleHeading
       ? null
       : extractedTitle;
-
-  useEffect(() => {
-    if (isIncomplete) {
-      setOverlayPhase("streaming");
-      return;
-    }
-    if (overlayPhase !== "fading") return;
-    const timer = window.setTimeout(() => setOverlayPhase("hidden"), 220);
-    return () => window.clearTimeout(timer);
-  }, [isIncomplete, overlayPhase]);
-
-  const handleFrameReady = useCallback(() => {
-    setOverlayPhase((prev) => (prev === "streaming" ? "fading" : prev));
-  }, []);
-
-  const showLoadingStage =
-    Boolean(isIncomplete) || (overlayPhase !== "hidden" && visual && mode === "preview");
-  const isOverlayHandoff = !isIncomplete && showLoadingStage;
 
   const handleDownloadHtml = () => downloadHtmlDiagram(code, extractedTitle, effectiveDark);
   const handleExpand = () =>
@@ -367,31 +333,21 @@ export function HtmlDiagramBlock({ code, isIncomplete }: CustomRendererProps) {
         ) : null
       }
     >
-      <div className={showLoadingStage ? "relative min-h-[240px]" : undefined}>
-        {!isIncomplete && (
-          <HtmlSandboxFrame
-            code={code}
-            title={resolvedTitle}
-            strictCsp
-            autoHeight
-            canvasTheme={canvasTheme}
-            reloadKey={reloadKey}
-            hideLoader={overlayPhase !== "hidden"}
-            onReady={handleFrameReady}
-            onSwitchToCode={() => setUserMode("code")}
-            onReload={() => setReloadKey((n) => n + 1)}
-            onExpand={handleExpand}
-          />
-        )}
-        {showLoadingStage && (
-          <HtmlDiagramLoadingStage
-            key="diagram-loading-stage"
-            stage={buildStage}
-            overlay={isOverlayHandoff}
-            fadingOut={overlayPhase === "fading"}
-          />
-        )}
-      </div>
+      {isIncomplete ? (
+        <HtmlDiagramLoadingStage stage={buildStage} />
+      ) : (
+        <HtmlSandboxFrame
+          code={code}
+          title={resolvedTitle}
+          strictCsp
+          autoHeight
+          canvasTheme={canvasTheme}
+          reloadKey={reloadKey}
+          onSwitchToCode={() => setUserMode("code")}
+          onReload={() => setReloadKey((n) => n + 1)}
+          onExpand={handleExpand}
+        />
+      )}
     </VisualBlockFrame>
   );
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/coustea/ModelGate/internal/model"
+	"github.com/coustea/ModelGate/internal/provider"
 )
 
 // requestFingerprint 按网关规则对请求体做规范化 JSON 后计算 SHA-256 指纹。
@@ -58,7 +59,7 @@ func insertUsageRecord(t *testing.T, env *testEnv, record model.UsageRecord) mod
 		record.Model = "test-model"
 	}
 	if record.Provider == "" {
-		record.Provider = "test"
+		record.Provider = provider.OpenCodeGo
 	}
 	// 直接写库绕过路由链路，构造查询、统计或清理测试所需的前置数据。
 	if err := env.db.Create(&record).Error; err != nil {

@@ -26,7 +26,7 @@ if str(SERVER_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVER_ROOT))
 
 from app.agent.roles.tutor import TutorAgent  # noqa: E402
-from app.services.chat import build_user_message  # noqa: E402
+from app.services.chat import build_multimodal_user_message, build_text_user_message  # noqa: E402
 from app.agent.execution.contracts import (  # noqa: E402
     AttachmentMention,
     ChatPrincipal,
@@ -34,7 +34,7 @@ from app.agent.execution.contracts import (  # noqa: E402
     PersistMessage,
     RunResult,
 )
-from app.agent.model.client import (  # noqa: E402
+from app.agent.llm import (  # noqa: E402
     build_model,
     close_model_client,
 )
@@ -1459,6 +1459,8 @@ async def _build_turn1_message(
     case: EvalCaseSpec,
     ws_dir: Path,
     attachments: dict[str, AttachmentMeta],
+    *,
+    vision: bool,
 ) -> HumanMessage:
     """用生产附件消息构建器构造首轮用户消息，覆盖图片与长文档片段。"""
     if not case.attach_images_on_turn1 and not case.attach_doc_excerpt_on_turn1:
@@ -1468,7 +1470,9 @@ async def _build_turn1_message(
         selected_ids.append(case.attach_doc_excerpt_on_turn1)
     content: list[dict[str, Any]] = [{"type": "text", "text": case.turns[0]}]
     content.extend({"type": "file", "attachment_id": aid} for aid in selected_ids)
-    return await build_user_message(
+    # 与生产运行保持一致：按当前模型视觉能力选择多模态或纯文本消息构建器。
+    builder = build_multimodal_user_message if vision else build_text_user_message
+    return await builder(
         content,
         attachments={aid: attachments[aid] for aid in selected_ids},
         workspace_dir=ws_dir,
@@ -1673,7 +1677,12 @@ async def _run_single_case(
 
             for turn_idx, turn_text in enumerate(case.turns, start=1):
                 user_msg = (
-                    await _build_turn1_message(case, ws_dir, tool_bridge.attachments if tool_bridge else {})
+                    await _build_turn1_message(
+                        case,
+                        ws_dir,
+                        tool_bridge.attachments if tool_bridge else {},
+                        vision=runtime.capabilities.vision,
+                    )
                     if turn_idx == 1
                     else HumanMessage(content=turn_text)
                 )
@@ -1869,8 +1878,7 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
             "model": runtime.model,
             "vision_model": eval_cfg.agent.vision.model,
             "model_capabilities": {
-                "inputs": sorted(runtime.capabilities.inputs),
-                "supports_tools": runtime.capabilities.supports_tools,
+                "vision": runtime.capabilities.vision,
                 "context_window": runtime.capabilities.context_window,
                 "max_output_tokens": runtime.capabilities.max_output_tokens,
                 "tool_results_keep": eval_cfg.agent.context.tool_results_keep,

@@ -340,8 +340,13 @@ func (a *outputAccumulator) addToolCalls(out *choiceOutput, raw json.RawMessage)
 			if rawArguments, exists := function["arguments"]; exists && !isJSONNull(rawArguments) {
 				var arguments string
 				if err := json.Unmarshal(rawArguments, &arguments); err != nil {
-					// 少数兼容服务发送对象而非 JSON 字符串，按其紧凑 JSON 作为参数片段。
-					arguments = compactJSONString(rawArguments)
+					// 少数兼容服务发送对象而非 JSON 字符串，按其紧凑 JSON 作为参数片段；
+					// 外层对象已保证语法合法，压缩失败仍返回错误而不是吞掉并截断参数。
+					compacted, compactErr := compactJSON(rawArguments)
+					if compactErr != nil {
+						return fmt.Errorf("tool_call arguments must be a string or JSON value")
+					}
+					arguments = compacted
 				}
 				// 参数片段按到达顺序拼接进同一缓冲，最终规范 JSON 只序列化并计费一次；拼接同样受全局字节预算约束。
 				a.appendText(&merged.arguments, arguments)
@@ -349,15 +354,6 @@ func (a *outputAccumulator) addToolCalls(out *choiceOutput, raw json.RawMessage)
 		}
 	}
 	return nil
-}
-
-// compactJSONString 返回已知合法 JSON 值的紧凑表示；调用方必须保证 raw 已由外层
-// JSON 对象成功解码（例如非字符串的工具参数对象），因为本函数忽略 compactJSON 的语法错误，
-// 非法输入会返回不可用结果而不报错。
-func compactJSONString(raw json.RawMessage) string {
-	// 外层对象解码已校验 JSON 语法，这里 compact 只做去空白；忽略错误仅作为不可达分支的兜底。
-	compacted, _ := compactJSON(raw)
-	return compacted
 }
 
 // canonicalToolCallsJSON 构造最终 tool_calls 数组，消除流式结构重复：index 与重复的

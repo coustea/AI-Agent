@@ -21,7 +21,7 @@ from app.storage.workspace import (
     resolve_output_file,
     safe_join,
 )
-from app.agent.prompts.loader import build_workspace_prompt
+from app.agent.prompts.loader import build_system_prompt
 from app.agent.sandbox import build_backend
 from app.core.config import settings
 from tests.test_file_writing import call, filesystem, run_tools
@@ -117,7 +117,7 @@ def test_role_backend_and_memory_boundaries(
         principal, skills_dir=cfg.skills_dir, shell_timeout=2, role=role,
     )
     middleware = filesystem(backend, role)
-    prompt = build_workspace_prompt(cfg, role=role)
+    prompt = build_system_prompt(cfg, role=role).body
     assert ("/memory/" in backend.routes) == (role == "tutor")
     assert isinstance(backend.default, LocalShellBackend)
     assert 'files_temp="/.temp/"' in prompt

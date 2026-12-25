@@ -8,8 +8,8 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/coustea/ModelGate/internal/llm"
 	"github.com/coustea/ModelGate/internal/middleware"
+	"github.com/coustea/ModelGate/internal/provider"
 	"github.com/coustea/ModelGate/internal/response"
 	"github.com/coustea/ModelGate/internal/service"
 	"github.com/gin-gonic/gin"
@@ -39,7 +39,7 @@ type modelSelectionResponse struct {
 func ChatCompletions(models *service.ModelService) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// 有大小上限解码聊天请求体；失败时 decodeJSONBody 已写出错误响应（当前路由已启用 OpenAI 错误体）。
-		var request llm.ChatRequest
+		var request provider.ChatRequest
 		if !decodeJSONBody(c, maxChatRequestBytes, &request) {
 			return
 		}
@@ -82,7 +82,7 @@ func ChatCompletions(models *service.ModelService) gin.HandlerFunc {
 
 // ListModels 返回仅由显式注册表构建的回答模型与当前用户模型。
 // 路由使用 API Key 鉴权，身份由 APIKeyAuth 写入；目录只暴露显式登记模型能力，不含 Provider 连接或模型参数。
-// 当前模型读取失败（选择存储或默认模型解析失败）返回 503，不掩盖为默认模型；普通 JSON 接口使用统一信封。
+// 选择存储读取失败返回 503，不掩盖为默认模型；普通 JSON 接口使用统一信封。
 func ListModels(models *service.ModelService) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// APIKeyAuth 已写入 Key 归属用户，身份缺失时 currentUser 已写出 401。
@@ -90,10 +90,10 @@ func ListModels(models *service.ModelService) gin.HandlerFunc {
 		if !ok {
 			return
 		}
-		// 读取用户选择；未选择或历史选择已下架时由 service 回退到启动默认模型；存储读取失败或默认模型无法解析都会返回 err。
+		// 读取用户选择；未选择或选择不在当前目录时由 service 使用启动默认模型；存储读取失败返回 err。
 		current, err := models.CurrentModel(c.Request.Context(), userID)
 		if err != nil {
-			// 当前模型不可读时返回 503，避免用默认模型掩盖存储读取或默认模型解析故障。
+			// 选择存储读取失败时返回 503，避免用默认模型掩盖存储故障。
 			response.Error(c, http.StatusServiceUnavailable, "model selection unavailable")
 			return
 		}
@@ -110,6 +110,19 @@ type estimateContextRequest struct {
 	Messages   []json.RawMessage `json:"messages"`
 	Tools      []json.RawMessage `json:"tools"`
 	ToolChoice json.RawMessage   `json:"tool_choice"`
+}
+
+// respondServiceError 把 service.Error 按其状态码与消息写入统一错误信封；其他错误使用 fallback 写 500。
+// 调用后响应已写出，调用方必须立即返回；ChatCompletions 使用 OpenAI 错误体与 code，不走本函数。
+func respondServiceError(c *gin.Context, err error, fallback string) {
+	var svcErr *service.Error
+	// service.Error 已携带面向客户端的状态码与消息，原样写入统一信封。
+	if errors.As(err, &svcErr) {
+		response.Error(c, svcErr.Status, svcErr.Message)
+		return
+	}
+	// 未分类错误对外只暴露通用 500 消息，避免泄露内部细节。
+	response.Error(c, http.StatusInternalServerError, fallback)
 }
 
 // EstimateContext 处理 POST /v1/context/estimate，按指定或当前模型返回无状态上下文估算与构成明细。
@@ -131,12 +144,8 @@ func EstimateContext(models *service.ModelService) gin.HandlerFunc {
 			ToolChoice: input.ToolChoice,
 		})
 		if err != nil {
-			var svcErr *service.Error
-			if errors.As(err, &svcErr) {
-				response.Error(c, svcErr.Status, svcErr.Message)
-				return
-			}
-			response.Error(c, http.StatusInternalServerError, "context estimation failed")
+			// 业务错误保留服务层状态码与消息；未分类错误统一返回通用 500。
+			respondServiceError(c, err, "context estimation failed")
 			return
 		}
 		response.Success(c, http.StatusOK, result)
@@ -160,14 +169,9 @@ func UpdateCurrentModel(models *service.ModelService) gin.HandlerFunc {
 		// 只保存后续运行默认模型，不修改目录或已有 Run 的模型绑定。
 		current, err := models.UpdateCurrentModel(c.Request.Context(), userID, input.Model)
 		if err != nil {
-			// 业务错误（目标模型不在目录 400、选择存储不可用 503）保留服务层状态码与消息。
-			var svcErr *service.Error
-			if errors.As(err, &svcErr) {
-				response.Error(c, svcErr.Status, svcErr.Message)
-				return
-			}
+			// 业务错误（目标模型不在目录 400、选择存储不可用 503）保留服务层状态码与消息；
 			// 未分类错误统一返回通用 500，不向客户端暴露存储细节。
-			response.Error(c, http.StatusInternalServerError, "model selection failed")
+			respondServiceError(c, err, "model selection failed")
 			return
 		}
 		// 返回规范化后的目标模型 ID，便于客户端确认选择结果。

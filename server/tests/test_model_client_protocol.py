@@ -1,4 +1,4 @@
-"""ModelClient 网关协议：上下文响应头、流式元数据与结构化上下文溢出。"""
+"""llm.py 的 ModelGate 协议回归：上下文响应头、流式元数据、重试与结构化上下文溢出。"""
 
 from __future__ import annotations
 
@@ -12,14 +12,14 @@ import pytest
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage, HumanMessage
 
-from app.agent.model.client import (
+from app.agent.llm import (
+    ModelGateError,
     ModelOutputTruncatedError,
     ReasoningChatOpenAI,
-    _PENDING_CONTEXT,
-    _verify_model_gate_response_headers,
+    _build_async_http_client,
+    _build_http_timeout,
     close_model_client,
 )
-from app.agent.model.runtime import ModelGateError
 
 
 class _GatewayHandler(BaseHTTPRequestHandler):
@@ -145,30 +145,26 @@ def gateway_server() -> Any:
 
 
 def _client(
-    base_url: str, *, streaming: bool, retry_limit: int = 0,
-    reasoning_mode: str = "off",
+    base_url: str, *, streaming: bool, max_retries: int = 0,
+    reasoning_mode: str = "off", record_usage: bool = True,
 ) -> tuple[ReasoningChatOpenAI, httpx2.AsyncClient]:
-    transport = httpx2.AsyncClient(
-        base_url=base_url,
-        timeout=10.0,
-        event_hooks={"response": [_verify_model_gate_response_headers]},
-    )
+    transport = _build_async_http_client(base_url, _build_http_timeout(10.0))
     model = ReasoningChatOpenAI(
         model="demo",
         api_key="test-key",
         base_url=base_url,
         http_async_client=transport,
-        owned_http_client=transport,
         streaming=streaming,
         model_source="src",
         reasoning_mode=reasoning_mode,
-        retry_limit=retry_limit,
+        record_usage=record_usage,
+        max_retries=max_retries,
     )
     return model, transport
 
 
 @pytest.mark.asyncio
-async def test_nonstream_response_exposes_gateway_context_without_leaking_pending(gateway_server: Any) -> None:
+async def test_nonstream_response_exposes_gateway_context_without_leaking_headers(gateway_server: Any) -> None:
     base_url, handler = gateway_server
     model, _ = _client(base_url, streaming=False)
     try:
@@ -177,7 +173,7 @@ async def test_nonstream_response_exposes_gateway_context_without_leaking_pendin
         await close_model_client(model)
     assert message.content == "ok"
     assert message.response_metadata["model_gate_context"] == handler.context
-    assert not _PENDING_CONTEXT
+    assert "headers" not in message.response_metadata
     request = handler.requests[-1]
     assert request["path"] == "/v1/chat/completions"
     assert request["headers"].get("authorization") == "Bearer test-key"
@@ -188,6 +184,21 @@ async def test_nonstream_response_exposes_gateway_context_without_leaking_pendin
     assert "temperature" not in request["body"]
     assert request["headers"].get("x-call-id")
     assert "x-session-id" not in request["headers"]
+
+
+@pytest.mark.asyncio
+async def test_usage_off_request_skips_run_and_call_headers(gateway_server: Any) -> None:
+    """不记账的视觉/摘要调用只带 X-Usage-Mode: off，不关联 Run 或物理 X-Call-ID。"""
+    base_url, handler = gateway_server
+    model, _ = _client(base_url, streaming=False, record_usage=False)
+    try:
+        message = await model.ainvoke([HumanMessage(content="hello")])
+    finally:
+        await close_model_client(model)
+    assert message.content == "ok"
+    headers = handler.requests[-1]["headers"]
+    assert headers.get("x-usage-mode") == "off"
+    assert "x-run-id" not in headers and "x-call-id" not in headers
 
 
 @pytest.mark.asyncio
@@ -203,7 +214,7 @@ async def test_client_does_not_forward_provider_session_header(gateway_server: A
 
 
 @pytest.mark.asyncio
-async def test_stream_response_attaches_gateway_context_and_clears_pending(gateway_server: Any) -> None:
+async def test_stream_response_attaches_gateway_context_without_leaking_headers(gateway_server: Any) -> None:
     base_url, handler = gateway_server
     model, _ = _client(base_url, streaming=True)
     try:
@@ -215,9 +226,9 @@ async def test_stream_response_attaches_gateway_context_and_clears_pending(gatew
     assert merged is not None
     assert merged.content == "hello"
     assert merged.response_metadata["model_gate_context"] == handler.context
+    assert "headers" not in merged.response_metadata
     assert [request["path"] for request in handler.requests] == ["/v1/chat/completions"]
     assert handler.requests[-1]["headers"].get("authorization") == "Bearer test-key"
-    assert not _PENDING_CONTEXT
 
 
 @pytest.mark.asyncio
@@ -226,14 +237,13 @@ async def test_gateway_401_is_preserved_and_not_retried(gateway_server: Any) -> 
     import openai
 
     base_url, handler = gateway_server
-    model, _ = _client(base_url, streaming=False, retry_limit=2)
+    model, _ = _client(base_url, streaming=False, max_retries=2)
     try:
         with pytest.raises(openai.AuthenticationError):
             await model.ainvoke([HumanMessage(content="unauth")])
     finally:
         await close_model_client(model)
     assert len(handler.requests) == 1
-    assert not _PENDING_CONTEXT
 
 
 @pytest.mark.asyncio
@@ -247,17 +257,16 @@ async def test_missing_gateway_model_prompts_reselection(gateway_server: Any) ->
     finally:
         await close_model_client(model)
     assert len(handler.requests) == 1
-    assert not _PENDING_CONTEXT
 
 
 @pytest.mark.asyncio
 async def test_retry_uses_new_call_id_and_same_run_id(gateway_server: Any) -> None:
     """可重试的临时失败重放请求，每次物理尝试使用不同 X-Call-ID。"""
-    from app.agent.model.runtime import ACTIVE_MODEL_CALL_ID, ACTIVE_RUN_ID
+    from app.agent.llm import ACTIVE_RUN_ID
 
     base_url, handler = gateway_server
     handler.flaky_remaining = 1
-    model, _ = _client(base_url, streaming=False, retry_limit=1)
+    model, _ = _client(base_url, streaming=False, max_retries=1)
     run_token = ACTIVE_RUN_ID.set("run-retry")
     try:
         message = await model.ainvoke([HumanMessage(content="flaky")])
@@ -269,12 +278,12 @@ async def test_retry_uses_new_call_id_and_same_run_id(gateway_server: Any) -> No
     call_ids = [request["headers"].get("x-call-id") for request in handler.requests]
     assert all(call_ids) and call_ids[0] != call_ids[1]
     assert {request["headers"].get("x-run-id") for request in handler.requests} == {"run-retry"}
-    assert ACTIVE_MODEL_CALL_ID.get() is None
+    assert message.response_metadata["call_id"] == call_ids[-1]
 
 
 def test_gateway_source_id_keeps_root_semantics() -> None:
     """SDK 基地址与根地址表示指向同一模型时生成相同来源标识。"""
-    from app.agent.model.runtime import _source_id
+    from app.agent.llm import _source_id
 
     assert _source_id("http://gateway.test/v1", "model-a") == _source_id("http://gateway.test", "model-a")
     assert _source_id("http://gateway.test/prefix/v1", "model-a") == _source_id(
@@ -283,9 +292,32 @@ def test_gateway_source_id_keeps_root_semantics() -> None:
 
 
 @pytest.mark.asyncio
-async def test_context_overflow_error_is_not_retried_and_clears_pending(gateway_server: Any) -> None:
+async def test_stream_retry_uses_new_call_id_and_same_run_id(gateway_server: Any) -> None:
+    """流式请求在收到响应前遇到 5xx 由 SDK 重放，每次物理尝试使用新的 X-Call-ID。"""
+    from app.agent.llm import ACTIVE_RUN_ID
+
     base_url, handler = gateway_server
-    model, _ = _client(base_url, streaming=False, retry_limit=2)
+    handler.flaky_remaining = 1
+    model, _ = _client(base_url, streaming=True, max_retries=1)
+    run_token = ACTIVE_RUN_ID.set("run-stream-retry")
+    try:
+        merged = None
+        async for chunk in model.astream([HumanMessage(content="flaky")]):
+            merged = chunk if merged is None else merged + chunk
+    finally:
+        ACTIVE_RUN_ID.reset(run_token)
+        await close_model_client(model)
+    assert merged is not None and merged.content == "hello"
+    assert len(handler.requests) == 2
+    call_ids = [request["headers"].get("x-call-id") for request in handler.requests]
+    assert all(call_ids) and call_ids[0] != call_ids[1]
+    assert {request["headers"].get("x-run-id") for request in handler.requests} == {"run-stream-retry"}
+
+
+@pytest.mark.asyncio
+async def test_context_overflow_error_is_not_retried(gateway_server: Any) -> None:
+    base_url, handler = gateway_server
+    model, _ = _client(base_url, streaming=False, max_retries=2)
     try:
         with pytest.raises(ContextOverflowError) as exc_info:
             await model.ainvoke([HumanMessage(content="overflow")])
@@ -293,13 +325,12 @@ async def test_context_overflow_error_is_not_retried_and_clears_pending(gateway_
         await close_model_client(model)
     assert "input budget" in str(exc_info.value)
     assert len(handler.requests) == 1
-    assert not _PENDING_CONTEXT
 
 
 @pytest.mark.asyncio
 async def test_stream_length_finish_raises_truncated_error(gateway_server: Any) -> None:
     base_url, handler = gateway_server
-    model, _ = _client(base_url, streaming=True, retry_limit=2)
+    model, _ = _client(base_url, streaming=True, max_retries=2)
     try:
         with pytest.raises(ModelOutputTruncatedError):
             async for _ in model.astream([HumanMessage(content="truncate")]):
@@ -307,7 +338,6 @@ async def test_stream_length_finish_raises_truncated_error(gateway_server: Any) 
     finally:
         await close_model_client(model)
     assert len(handler.requests) == 1
-    assert not _PENDING_CONTEXT
 
 
 def test_reasoning_is_forwarded_only_for_current_turn_tool_continuation() -> None:

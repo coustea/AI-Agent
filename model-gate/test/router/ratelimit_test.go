@@ -11,17 +11,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coustea/ModelGate/internal/provider"
 	redisrepo "github.com/coustea/ModelGate/internal/repository/redis"
 	"github.com/coustea/ModelGate/internal/router"
 	"github.com/coustea/ModelGate/internal/service"
 	"go.uber.org/zap"
 )
 
-// chatRequest 以固定 a-model 非流式请求体调用给定路由 Handler，key 为请求认证使用的 API Key 明文，
+// chatRequest 以固定 NVIDIA 测试模型非流式请求体调用给定路由 Handler，key 为请求认证使用的 API Key 明文，
 // 返回同步执行后的响应记录器，供调用方断言状态码、限流体与 Retry-After 等响应头。
 func chatRequest(engine http.Handler, key string) *httptest.ResponseRecorder {
-	// 固定 a-model 请求体，避免模型路由与采样参数干扰纯限流断言。
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"a-model","reasoning":"off","messages":[{"role":"user","content":"hi"}]}`))
+	// 固定 NVIDIA 测试模型请求体，避免模型路由与采样参数干扰纯限流断言。
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+testNVIDIAModel+`","reasoning":"off","messages":[{"role":"user","content":"hi"}]}`))
 	// 认证由 Bearer API Key 完成，限流计数维度来自认证后解析出的用户 ID。
 	req.Header.Set("Authorization", "Bearer "+key)
 	rec := httptest.NewRecorder()
@@ -40,7 +41,7 @@ func TestRateLimitPerUserCountsKeysOfSameUserTogether(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	// 限流阈值设为 2，窗口内同一用户仅允许转发两次。
-	env := newTestEnv(t, 2, map[string]http.Handler{"a": upstream}, zap.NewNop())
+	env := newTestEnv(t, 2, map[string]http.Handler{provider.NVIDIA: upstream}, zap.NewNop())
 	// 为 Alice 创建两把 Key、为 Bob 创建一把 Key，检验按 user 维度聚合。
 	aliceKey1, _ := env.createKey(userAlice, "alice-1", 0)
 	aliceKey2, _ := env.createKey(userAlice, "alice-2", 0)
@@ -115,7 +116,7 @@ func TestRateLimitConcurrentGateways(t *testing.T) {
 		forwarded.Add(1)
 		w.WriteHeader(http.StatusOK)
 	})
-	env := newTestEnv(t, limit, map[string]http.Handler{"a": upstream}, zap.NewNop())
+	env := newTestEnv(t, limit, map[string]http.Handler{provider.NVIDIA: upstream}, zap.NewNop())
 	key, _ := env.createKey(userAlice, "concurrent", 0)
 
 	// 第二实例共享同一 SQLite 与 miniredis，仅拥有独立的仓储与路由对象，模拟多副本部署。
@@ -123,7 +124,7 @@ func TestRateLimitConcurrentGateways(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secondGateway, err := service.NewModelService(env.catalog, env.usage, map[string]http.Handler{"a": upstream}, secondSelection, "test-model", 0.05, zap.NewNop())
+	secondGateway, err := service.NewModelService(env.registry, env.proxies, env.usage, secondSelection, 0.05, zap.NewNop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +161,7 @@ func TestRateLimitRedisFailureStopsForwarding(t *testing.T) {
 		forwarded.Add(1)
 		w.WriteHeader(http.StatusOK)
 	})
-	env := newTestEnv(t, 60, map[string]http.Handler{"a": upstream}, zap.NewNop())
+	env := newTestEnv(t, 60, map[string]http.Handler{provider.NVIDIA: upstream}, zap.NewNop())
 	key, _ := env.createKey(userAlice, "redis-failure", 0)
 
 	// 注入脚本执行错误，模拟 Redis 不可用导致限流计数失败。

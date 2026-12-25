@@ -52,7 +52,11 @@ export default function WorkspaceShell() {
   const conversations = useChatStore((s) => s.conversations);
   const loadingConversations = useChatStore((s) => s.loadingConversations);
   const activeId = useChatStore((s) => s.activeId);
-  const sessions = useChatStore((s) => s.sessions);
+  // 只选择当前会话与队列中的草稿分片，背景会话更新不会重渲染整个工作台。
+  const activeSession = useChatStore((s) =>
+    s.activeId ? (s.sessions[s.activeId] ?? EMPTY_SESSION) : EMPTY_SESSION,
+  );
+  const draftBlocks = useChatStore((s) => getDraftSession(s.sessions, s.activeId).draftBlocks);
   const enableThinking = useChatStore((s) => s.enableThinking);
   const reasoningEffort = useChatStore((s) => s.reasoningEffort);
   const initChat = useChatStore((s) => s.init);
@@ -177,8 +181,6 @@ export default function WorkspaceShell() {
 
   if (!user) return null;
 
-  const activeSession = activeId ? (sessions[activeId] ?? EMPTY_SESSION) : EMPTY_SESSION;
-  const draftSession = getDraftSession(sessions, activeId);
   const activeConversation = conversations.find((c) => c.id === activeId) ?? null;
   const streaming = Boolean(activeSession.activeRun);
   const isEmpty = activeSession.messages.length === 0 && !activeSession.loadingMessages;
@@ -186,7 +188,7 @@ export default function WorkspaceShell() {
   const composerNode = (
     <Composer
       conversationId={activeId}
-      blocks={draftSession.draftBlocks}
+      blocks={draftBlocks}
       onChangeBlocks={setDraftBlocks}
       onInsertAttachment={insertAttachment}
       streaming={streaming}

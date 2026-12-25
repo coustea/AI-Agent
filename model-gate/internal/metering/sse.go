@@ -59,17 +59,11 @@ type streamUsage struct {
 }
 
 // newSSEParser 只为真正的 SSE 响应创建解析器及其负载观察器。
-// 每次响应独立创建，不复用缓冲或累计状态，避免跨请求计量污染。
+// 每次响应独立创建，不复用缓冲或累计状态，避免跨请求计量污染；
+// 输出累加器与流状态一一对应，不能共享，否则多个响应的输出与 overflow 状态会相互污染。
 func newSSEParser() *sseParser {
 	// 初始化观察器是必须的：consume/finishLine 会直接访问 p.usage，且需要累计流状态。
-	return &sseParser{usage: newStreamUsage()}
-}
-
-// newStreamUsage 创建单个流响应的 Usage 观察状态与有界输出累加器。
-// 输出的字节预算由 newOutputAccumulator 独立初始化，确保单条流内存有界且互不影响。
-func newStreamUsage() *streamUsage {
-	// output 必须与流响应一一对应，不能共享累加器，否则多个响应的输出与 overflow 状态会相互污染。
-	return &streamUsage{output: newOutputAccumulator()}
+	return &sseParser{usage: &streamUsage{output: newOutputAccumulator()}}
 }
 
 // consume 按已转发的字节块推进 SSE 状态机；支持 LF、CRLF、CR 换行，事件可跨多个分片。

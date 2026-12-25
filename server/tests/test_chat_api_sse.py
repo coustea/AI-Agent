@@ -1,9 +1,10 @@
-"""HTTP/SSE 契约：发送、历史事实、游标续读、终态补帧与并发占用。"""
+"""HTTP/SSE 契约：发送、历史事实、序号续读、终态补帧与并发占用。"""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -14,9 +15,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.agent.execution.contracts import LiveEvent, PersistMessage, RunResult
 from app.core.config import settings
-from app.core.redis import get_redis
 from app.models import AgentRun, Attachment, Conversation, Message, MessageAttachment
-from app.services.runs import run_events_key
 from tests.conftest import make_test_client, run_to_end
 
 
@@ -95,12 +94,18 @@ class ScriptAgent:
 
 
 def parse_sse(raw: str) -> list[tuple[str, dict[str, Any]]]:
-    """解析完整响应中的业务帧，忽略结束帧与心跳。"""
+    """解析完整响应中的业务 SSE 帧，忽略 id 字段与结束帧。"""
     frames: list[tuple[str, dict[str, Any]]] = []
     for block in raw.split("\n\n"):
-        if block.startswith("event: ") and not block.startswith("event: end\n"):
-            event, data = block.split("\n", 1)
-            frames.append((event[7:], json.loads(data[6:])))
+        event = ""
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event: "):
+                event = line[7:]
+            elif line.startswith("data: "):
+                data_lines.append(line[6:])
+        if event and event != "end" and data_lines:
+            frames.append((event, json.loads("\n".join(data_lines))))
     return frames
 
 
@@ -134,6 +139,8 @@ async def test_http_send_stream_and_history(test_engine: Any, temp_roots: tuple[
         assert "event: message" in stream.text
         assert "event: end" in stream.text
         assert "event: done" not in stream.text
+        assert re.search(r"(^|\n)id: \d+", stream.text)
+        assert "cursor" not in stream.text
         history = (await client.get(
             f"/api/v1/conversations/{conv}/messages", headers=headers,
         )).json()["data"]
@@ -203,7 +210,6 @@ async def test_expired_stream_still_yields_end(test_engine: Any, temp_roots: tup
             json={"action": "send", "content": [{"type": "text", "text": "q"}], "reasoning": "off"},
         )).json()["data"]
         await client.get(f"/api/v1/runs/{run['id']}/events", headers=headers)
-        await get_redis().delete(run_events_key(run["id"]))
         response = await client.get(f"/api/v1/runs/{run['id']}/events", headers=headers)
         assert "event: end" in response.text
         assert '"status": "completed"' in response.text

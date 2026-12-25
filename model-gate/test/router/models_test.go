@@ -40,12 +40,11 @@ func TestModelCatalogAndSelection(t *testing.T) {
 		Object  string `json:"object"`
 		Current string `json:"current"`
 		Data    []struct {
-			ID              string   `json:"id"`
-			OwnedBy         string   `json:"owned_by"`
-			Inputs          []string `json:"inputs"`
-			SupportsTools   bool     `json:"supports_tools"`
-			ContextWindow   int      `json:"context_window"`
-			MaxOutputTokens int      `json:"max_output_tokens"`
+			ID              string `json:"id"`
+			OwnedBy         string `json:"owned_by"`
+			Vision          bool   `json:"vision"`
+			ContextWindow   int    `json:"context_window"`
+			MaxOutputTokens int    `json:"max_output_tokens"`
 		} `json:"data"`
 	}
 	// 目录 data 必须是合法 JSON 列表结构，解码失败直接终止测试。
@@ -57,9 +56,12 @@ func TestModelCatalogAndSelection(t *testing.T) {
 		t.Fatalf("unexpected catalog: %+v", catalog)
 	}
 	for _, item := range catalog.Data {
-		// small-model 的窗口、最大输出与工具能力需原样来自模型注册表，而非默认值。
-		if item.ID == "small-model" && (item.ContextWindow != 1000 || item.MaxOutputTokens != 100 || item.SupportsTools) {
+		// small-model 的窗口、最大输出与视觉能力需原样来自模型注册表，而非默认值。
+		if item.ID == "small-model" && (item.ContextWindow != 1000 || item.MaxOutputTokens != 100 || item.Vision) {
 			t.Fatalf("model capabilities not exposed from registry: %+v", item)
+		}
+		if item.ID == "test-model" && !item.Vision {
+			t.Fatalf("test-model should expose vision=true: %+v", item)
 		}
 	}
 

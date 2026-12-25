@@ -130,12 +130,16 @@ func TestNormalizeProviderUsageReasoningAndInvariants(t *testing.T) {
 }
 
 // TestEstimatedUsageNeverClaimsProviderFields 验证估算 Usage 的事实与响应 payload 都标注 estimated、
-// 方法名透传、推理计数为 0，以及结果计数 10/5/15 与 payload prompt_tokens 保持一致。
+// 方法名固定为 heuristic、推理计数为 0，以及结果计数 10/5/15 与 payload prompt_tokens 保持一致。
 func TestEstimatedUsageNeverClaimsProviderFields(t *testing.T) {
 	// 估算事实固定推理计数为 0，避免把未观察到的明细伪造成真实统计。
 	result := metering.EstimatedUsage(10, 5)
-	// 响应 payload 携带估算方法与来源标识，供客户端区分 provider 统计与本地估算。
-	fields := metering.EstimatedUsagePayload(result, "heuristic")
+	// 响应 payload 由 ResolveCompletionUsage 的回退分支构建，供客户端区分 provider 统计与本地估算。
+	estimated, err := metering.ResolveCompletionUsage(rawFields(t, `{"choices":[]}`), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := estimated.Payload
 	// 任一字段错标为 provider 或 total 不等于 10+5 都意味着估算冒充真实用量。
 	if fields["usage_source"] != model.UsageSourceEstimated || fields["reasoning_tokens"] != int64(0) ||
 		fields["estimation_method"] != "heuristic" || fields["prompt_tokens"] != int64(10) ||

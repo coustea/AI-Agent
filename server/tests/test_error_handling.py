@@ -13,7 +13,7 @@ from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededE
 from langchain_core.exceptions import ContextOverflowError
 
 from app.agent.execution.errors import classify_run_error
-from app.agent.model.runtime import ModelCapabilities, ModelGateError, ModelRuntime
+from app.agent.llm import ModelCapabilities, ModelGateError, ModelRuntime
 from app.core.config import settings
 from app.models import AgentRun, Message
 from app.services import chat as chat_service
@@ -80,28 +80,65 @@ def test_classify_run_error_maps_operational_and_internal_errors() -> None:
 async def test_model_service_request_sanitizes_gateway_errors() -> None:
     """ModelGate HTTP 与网络错误对调用方返回中文友好提示，不泄露内部地址与响应体。"""
     def fail_connect(request: httpx.Request) -> httpx.Response:
+        """模拟连接网关失败。"""
         raise httpx.ConnectError("Connection refused to http://127.0.0.1:9998", request=request)
 
     def fail_502(request: httpx.Request) -> httpx.Response:
+        """模拟网关返回 502 及敏感响应体。"""
         return httpx.Response(502, text="secret upstream trace", request=request)
 
-    real_async_client = httpx.AsyncClient
-    with patch(
-        "app.services.models.httpx.AsyncClient",
-        side_effect=lambda **kw: real_async_client(transport=httpx.MockTransport(fail_connect), **kw),
-    ):
-        with pytest.raises(ModelGateError) as exc_info:
-            await model_service._request("mg_test", "GET", "models")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail_connect)) as client:
+        with patch("app.services.models.gateway_http_client", return_value=client):
+            with pytest.raises(ModelGateError) as exc_info:
+                await model_service._request("mg_test", "GET", "models")
     assert "127.0.0.1" not in str(exc_info.value)
     assert "连接失败" in str(exc_info.value)
 
-    with patch(
-        "app.services.models.httpx.AsyncClient",
-        side_effect=lambda **kw: real_async_client(transport=httpx.MockTransport(fail_502), **kw),
-    ):
-        with pytest.raises(ModelGateError) as exc_info:
-            await model_service._request("mg_test", "GET", "models")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail_502)) as client:
+        with patch("app.services.models.gateway_http_client", return_value=client):
+            with pytest.raises(ModelGateError) as exc_info:
+                await model_service._request("mg_test", "GET", "models")
     assert "secret upstream trace" not in str(exc_info.value)
+    assert "暂时不可用" in str(exc_info.value)
+
+
+async def test_account_resolve_api_key_sanitizes_gateway_errors(
+    test_engine: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """默认 Key 接口的连接与 HTTP 错误均返回脱敏中文提示，不泄露内部地址或响应体。"""
+    import httpx
+    from app.core.database import session_scope
+    from app.models import User
+    from app.services import account as account_service
+
+    async with session_scope() as session:
+        user = User(
+            email="sanitize@example.com", username="Sanitize", password_hash="x", status=1,
+        )
+        session.add(user)
+        await session.flush()
+        user_id = user.id
+
+    def fail_connect(request: httpx.Request) -> httpx.Response:
+        """模拟默认 Key 接口连接异常。"""
+        raise httpx.ConnectError("Connection refused to http://127.0.0.1:9998", request=request)
+
+    def fail_500(request: httpx.Request) -> httpx.Response:
+        """模拟默认 Key 接口返回 500 及内部错误正文。"""
+        return httpx.Response(500, text="internal secret stack", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail_connect)) as client:
+        monkeypatch.setattr(account_service, "gateway_http_client", lambda: client)
+        with pytest.raises(ModelGateError) as exc_info:
+            await account_service.resolve_user_api_key(user_id)
+    assert "127.0.0.1" not in str(exc_info.value)
+    assert "连接失败" in str(exc_info.value)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail_500)) as client:
+        monkeypatch.setattr(account_service, "gateway_http_client", lambda: client)
+        with pytest.raises(ModelGateError) as exc_info:
+            await account_service.resolve_user_api_key(user_id)
+    assert "internal secret stack" not in str(exc_info.value)
     assert "暂时不可用" in str(exc_info.value)
 
 
@@ -144,8 +181,7 @@ async def test_failed_run_keeps_message_body_clean_and_exposes_run_error(
         api_key="mg_test",
         catalog={
             "deepseek/test": ModelCapabilities(
-                inputs=frozenset({"text"}),
-                supports_tools=True,
+                vision=True,
                 context_window=128000,
                 max_output_tokens=4096,
                 input_budget=100000,

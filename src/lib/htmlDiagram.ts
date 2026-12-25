@@ -16,6 +16,7 @@ export const MAX_DIAGRAM_HEIGHT = 860;
 export const DEFAULT_DIAGRAM_HEIGHT = 240;
 
 export const HTML_DIAGRAM_MSG_RESIZE = "mentorly-diagram-resize";
+export const HTML_DIAGRAM_MSG_MEASURE = "mentorly-diagram-measure";
 export const HTML_DIAGRAM_MSG_ERROR = "mentorly-diagram-error";
 export const HTML_DIAGRAM_MSG_THEME = "mentorly-diagram-theme";
 
@@ -433,6 +434,7 @@ html[data-theme="dark"] {
 function buildBridgeScript(id: string, measureHeight: boolean): string {
   const safeId = JSON.stringify(id);
   const resizeMsg = JSON.stringify(HTML_DIAGRAM_MSG_RESIZE);
+  const measureMsg = JSON.stringify(HTML_DIAGRAM_MSG_MEASURE);
   const errorMsg = JSON.stringify(HTML_DIAGRAM_MSG_ERROR);
   const themeMsg = JSON.stringify(HTML_DIAGRAM_MSG_THEME);
 
@@ -471,27 +473,38 @@ function buildBridgeScript(id: string, measureHeight: boolean): string {
   ${
     measureHeight
       ? `var lastH = 0, raf = 0;
-  function measure(){
-    raf = 0;
+  function measureNow(force){
     var b = document.body;
     if (!b) return;
     var rectH = b.getBoundingClientRect ? b.getBoundingClientRect().height : 0;
     var contentH = Math.max(rectH, b.offsetHeight);
     var overflowH = b.scrollHeight > contentH + 2 ? b.scrollHeight : contentH;
     var h = Math.ceil(overflowH) + 12;
-    if (h > 12 && h !== lastH) {
+    if (h > 12 && (force === true || h !== lastH)) {
       lastH = h;
       post({ type: ${resizeMsg}, id: ID, height: h });
     }
   }
-  function schedule(){ if (!raf) raf = requestAnimationFrame(measure); }
+  function schedule(){ if (!raf) raf = requestAnimationFrame(function(){ raf = 0; measureNow(); }); }
+  // 父级主动请求尺寸时必须强制回报，避免首条 resize 早于父级监听到达后因高度未变而不再重发。
+  window.addEventListener("message", function(ev){
+    var d = ev && ev.data;
+    if (!d || d.type !== ${measureMsg}) return;
+    if (d.id && d.id !== ID) return;
+    measureNow(true);
+  });
   if (typeof ResizeObserver !== "undefined" && document.body) {
     new ResizeObserver(schedule).observe(document.body);
   }
   if (typeof MutationObserver !== "undefined" && document.body) {
     new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true, attributes: true });
   }
-  window.addEventListener("load", schedule);
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", measureNow, { once: true });
+  } else {
+    measureNow();
+  }
+  window.addEventListener("load", measureNow);
   window.addEventListener("resize", schedule);
   if (document.fonts && document.fonts.ready) { document.fonts.ready.then(schedule); }
   schedule();`

@@ -18,8 +18,7 @@ from langchain_core.tools import ToolException
 from langgraph.errors import GraphRecursionError
 from pydantic import ValidationError
 
-from app.agent.model.client import ModelOutputTruncatedError, ModelProtocolError
-from app.agent.model.runtime import ModelGateError
+from app.agent.llm import ModelGateError, ModelOutputTruncatedError, ModelProtocolError
 from app.core.logger import error_reason, iter_exception_chain, log_exception
 
 # 子任务内部可恢复的模型异常：单个 Worker 失败不能作废其他并发任务的成果。

@@ -24,7 +24,7 @@ def _document_source(attachment_id: str) -> tuple[AttachmentMeta, Path]:
     if item is None:
         raise ToolException(f"当前会话已发送消息中不存在附件：{attachment_id}")
     if item.kind == "image":
-        raise ToolException(f"请用 read_file 或 review 查看图片：/{item.stored}")
+        raise ToolException(f"请用 review 查看图片：/{item.stored}")
     if not item.extracted_path:
         reason = item.extract_error or "没有可读取的提取正文"
         raise ToolException(f"文档《{item.filename}》{reason}。原件：/{item.stored}")
@@ -62,7 +62,7 @@ async def read_document(attachment_id: str, offset: int = 0) -> str:
     """按 8 KiB 分页顺序读取已发送文档的提取正文。
 
     首次只传附件 ID；续读时把上一页返回头部的 next_offset 原样传作 offset，直到为 null。
-    只核对具体内容时可直接用 grep 或 read_file 读取列表返回的 path；图片使用 read_file 或 review。
+    只核对具体内容时可直接用 grep 或 read_file 读取列表返回的 path；图片使用 review 查看。
 
     Returns:
         首行为 ``@@ next_offset=<int|null> | total_bytes=<int> @@`` 的纯文本，

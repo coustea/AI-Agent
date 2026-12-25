@@ -32,15 +32,19 @@ export function Toggle({
   className,
   variant,
   size,
+  pressed,
   ...props
 }: React.ComponentProps<typeof TogglePrimitive.Root> & VariantProps<typeof toggleVariants>) {
+  // TooltipTrigger asChild 会注入自身的 data-state；受控开关必须以 pressed 为准，否则 data-[state=on] 样式不生效。
+  const stateProps: { "data-state"?: "on" | "off" } =
+    pressed === undefined ? {} : { "data-state": pressed ? "on" : "off" };
   return (
     <TogglePrimitive.Root
       data-slot="toggle"
       className={cn(toggleVariants({ variant, size, className }))}
       {...props}
+      pressed={pressed}
+      {...stateProps}
     />
   );
 }
-
-export { toggleVariants };

@@ -1,9 +1,23 @@
-// json.go 提供 Token 估算与响应解析共用的 JSON 小工具。
+// estimate.go 提供 Token 估算共享的启发式常量、文本计数与 JSON 小工具。
+// 输入/输出估算、Usage 归一与 SSE 观察共用这些纯函数；
+// 本文件不承载调用状态、HTTP 写出或持久化逻辑。
 package metering
 
 import (
 	"bytes"
 	"encoding/json"
+	"math"
+	"unicode/utf8"
+)
+
+const (
+	// 网关唯一内置的估算器名称，写入估算响应 usage 对象的 estimation_method 字段（仅响应体，不落库）。
+	heuristicTokenizer = "heuristic"
+
+	// 每条消息的固定结构开销 Token。
+	messageOverheadTokens = 12
+	// 单个图片内容块的固定估算 Token。
+	imageEstimateTokens = 1024
 )
 
 // isJSONNull 判断原始 JSON 是否为字面量 null。
@@ -37,4 +51,24 @@ func compactJSON(raw json.RawMessage) (string, error) {
 	}
 	// 输出复用该缓冲；字符串内部空白与数字字面量保持原样，只删除结构空白。
 	return compacted.String(), nil
+}
+
+// countText 按 ASCII 约 4 字符 1 Token、非 ASCII 约 1.5 Token 估算文本。
+func countText(text string) int {
+	if text == "" {
+		// 空串无内容，直接返回 0 避免无意义计算。
+		return 0
+	}
+	// 按 Unicode 码点计数而非 UTF-8 字节，防止多字节文本被按字节高估。
+	total := utf8.RuneCountInString(text)
+	nonASCII := 0
+	for _, r := range text {
+		// 统计大于 127 的字符，供下面采用更高的非 ASCII 系数。
+		if r > 127 {
+			nonASCII++
+		}
+	}
+	// ASCII 按 4 字符 1 Token、非 ASCII 按 1.5 Token 估算，合计后只向上取整一次，
+	// 避免逐段取整累计偏差，同时保证极短非空文本至少计 1 Token。
+	return int(math.Ceil(float64(total-nonASCII)/4 + float64(nonASCII)*1.5))
 }

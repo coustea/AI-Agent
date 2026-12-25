@@ -1,6 +1,6 @@
 # ModelGate
 
-ModelGate 是独立的、按用户隔离的 OpenAI 兼容 LLM 网关。它对外只提供一套聊天参数与模型目录：调用方发送标准字段，网关按 `model.json` 中每个模型自身声明的参数编译为上游 OpenAI 请求，负责 Provider 凭据、Token 预算、Usage、Call ID 幂等、限流和 API Key 管理。
+ModelGate 是独立的、按用户隔离的 OpenAI 兼容 LLM 网关。它对外只提供一套聊天参数与模型目录：调用方发送标准字段，网关按模型所属厂商协议编译为上游请求，负责 Provider 凭据、Token 预算、Usage、Call ID 幂等、限流和 API Key 管理。
 
 模型目录只包含配置中登记的文本或多模态回答模型，不自动发现全部上游模型，也不包含嵌入、分类等非回答类型。用户当前模型由网关保存并用于未显式传入 `model` 的聊天请求。
 
@@ -24,12 +24,11 @@ internal/handler（端点处理器、请求解析、DTO）
     │
     ▼
 internal/service（Auth / APIKey / UsageService / ModelService）
-    ├── internal/service.ModelService → llm.Catalog
-    │   ├── internal/llm.CompileRequest
+    ├── internal/service.ModelService → provider.Compile（按模型 Provider 分派厂商请求编译）
     │   └── internal/metering.ContextBudget / EstimateInputBreakdown
     ├── internal/service.ModelService → internal/metering.UsageRecorder → internal/repository.UsageStore
     ├── internal/service.UsageService → internal/repository.UsageQueryStore
-    └── internal/proxy.NewHandlers → stdlib httputil.ReverseProxy → Upstream
+    └── internal/service.ModelService → internal/proxy.NewProxy（httputil.ReverseProxy）→ Upstream
     │
     ▼
 internal/repository（接口）
@@ -38,13 +37,13 @@ internal/repository（接口）
 ```
 
 - **Router（`internal/router`）**：组装 Gin 引擎、挂载全局中间件、注册 `/health`、`/api-keys/*` 与 `/v1/*` 路由；不解析请求体，端点处理委托给 handler。
-- **Handler（`internal/handler`）**：端点处理器、请求解析、业务转换与错误映射；只依赖 service、`internal/llm` 请求结构、`internal/model` 输出 DTO、`internal/middleware` 身份上下文、`internal/response` 响应写出与日志器，不直接访问 repository。
+- **Handler（`internal/handler`）**：端点处理器、请求解析、业务转换与错误映射；只依赖 service、`internal/provider` 请求结构、`internal/model` 输出 DTO、`internal/middleware` 身份上下文、`internal/response` 响应写出与日志器，不直接访问 repository。
 - **Middleware（`internal/middleware`）**：请求生命周期与异常恢复、访问日志、CORS、调用关联头、JWT/API Key 认证、用户维度限流，以及身份上下文读写。
 - **Response（`internal/response`）**：普通 JSON 接口的 `Success`/`Error`（`{code,message,data}` 信封）、聊天协议端点的 `OpenAIError` 与上游错误归一化的唯一写出实现；不依赖业务包，供 handler、middleware、proxy、metering 共用。
 - **Service（`internal/service`）**：JWT 验签、API Key 业务、Usage 查询与模型调用编排；不持有 GORM 或 Redis 客户端。
 - **Model（`internal/model`）**：`APIKey`、`UsageRecord`、`ReplayResponse`、`RunUsage` 等共享结构和 GORM schema 标签。
 - **Repository（`internal/repository`）**：MySQL 数据访问和 Redis 限流/模型选择实现，隐藏 SQL、唯一键判断、事务锁和 Lua 细节。当前模型选择保存在 Redis 键 `model:selection:<userID>`（无 TTL）；Redis 故障时读取当前模型返回 503，选择接口返回 `model selection unavailable`。
-- **领域支撑**：`internal/llm` 显式模型目录、模型路由与统一请求编译；`internal/metering` 上下文预算与 Token 测量、Usage 归一/估算和调用生命周期；`internal/proxy` 上游代理与非 2xx 错误归一化；`config`、`logger` 基础设施。
+- **领域支撑**：`internal/provider` 公开聊天请求结构、按厂商编译请求体并在启动时为每个厂商构建一个共享反向代理；`internal/metering` 上下文预算与 Token 测量、Usage 归一/估算和调用生命周期；`internal/proxy` 通用反向代理（出站头白名单、SSE、上游非 2xx 错误归一化）；`config`、`logger` 基础设施。
 
 ## 认证与 API Key
 
@@ -118,7 +117,7 @@ Schema 变更不提供迁移脚本；开发阶段删除并重建开发数据库�
 
 1. `RequestLifecycle` 生成请求 ID；`CallHeaders` 校验并回显 `X-Run-ID` / `X-Call-ID`（UTF-8、最多 64 字符，超限 400 且不触达上游）；`RateLimit` 按 `user_id` 限流，Redis 故障时返回 503。
 2. `ChatCompletions` 在同一请求体大小上限内把 JSON 解码到固定请求结构：`model`（可省略，使用当前模型）、`messages`、`stream`、`tools`、`tool_choice`、`max_output_tokens`、`temperature`、`top_p`、`reasoning`。`reasoning` 必填且只接受 `off`/`low`/`high`/`max`；缺失、旧伪档位或未知模式返回 400，未声明字段被忽略；非 `identity` 的 `Content-Encoding`、畸形 JSON、尾随 JSON（如 `{} {}`）统一返回 400。
-3. `ModelService.Chat` 解析注册模型，按该模型在 `model.json` 中直接声明的参数编译上游请求：输出上限字段、思考模式路径映射、采样范围限制和可选的流式用量字段；模型未声明请求模式时在出站前返回 400，不静默省略；非正的 `max_output_tokens` 返回 400；工具或图片未被模型声明支持时在出站前拒绝。
+3. `ModelService.Chat` 解析注册模型后按 Provider 分派编译：`max_tokens` 取模型 `output` 与请求 `max_output_tokens` 的较小者，`temperature`/`top_p` 按统一范围夹逼，转发 `tools`/`tool_choice`；`reasoning` 经 Provider 映射为上游思考参数，不接受思考参数的 NVIDIA 模型省略该字段。图片仅在 `vision: true` 的模型上转发；模型不支持显式 `tool_choice` 时在出站前返回 400；缺失/非法 `reasoning` 或非正 `max_output_tokens` 同样返回 400。
 4. 输入预算由模型配置的上下文与输出限制计算，超预算返回 `context_length_exceeded`；2xx 响应（包括 `X-Usage-Mode: off` 的直通响应）通过 `X-ModelGate-Context` 暴露上下文事实，非 2xx 不写该头。
 5. `UsageRecorder.BeginCall` 在调用上游前写 pending 并做 Call-ID 判定；上游响应由 `ResponseWriter` 归一/估算 Usage，非流式成功可保存有界重放快照，SSE 结束后写入终态。
 6. `ReverseProxy` 注入 Provider 凭据并移除客户端认证头；仅配置了 `session_header` 的渠道由网关自动生成会话标识（优先 `X-Run-ID`，否则随机值），不读取或转发客户端的 `X-Session-ID`，也不沿用客户端 `Content-Encoding`。
@@ -156,11 +155,11 @@ go run ./cmd/server
 
 ## Provider 与模型配置
 
-- `provider.json` 中每个 Provider 只有 `base_url`、`api_key`、`session_header` 三个连接字段。`api_key` 支持 `${ENV_NAME}` 或空值，空值不设置认证头；`session_header` 仅为 OpenCode Go 这类要求会话头的渠道配置，值由网关从 Run 或随机值生成，不从公开请求转发。当前仅保留 `nvidia` 与 `opencode-go` 两个 Provider。
-- `model.json` 的 `models` 是唯一回答模型白名单：第一项为未选择时的默认模型；每项直接写明公开 ID、Provider、上游 ID、输入类型、工具能力、上下文/输出上限，以及该模型适用的 `output_limit_field`、`temperature`/`top_p` 范围、`stream_usage` 与 `reasoning` 字段映射。不再维护共享/通用配置，也不从 `/models` 上游列表自动加入目录。
-- 每个模型自带的 `reasoning` 必须显式且非空地映射 `off`/`low`/`high`/`max` 四种规范思考模式，缺失 `off` 或含未知模式会在启动时失败；请求模式未映射时在出站前返回 400，不能依赖省略参数让默认开启思考的上游继续思考。模型 ID 重复、Provider 引用缺失、非法上下文限制或未知 JSON 字段同样阻断启动。
-- 当前目录每个厂商只保留两个模型：`opencode-go` 的 `deepseek-v4.1-flash`（默认）与 `deepseek-v4.1-flash-fast`，两者按 DeepSeek 协议映射 `off -> thinking.type=disabled`、`low`/`high`/`max -> thinking.type=enabled + reasoning_effort`；`nvidia` 的 `nvidia/nemotron-3.5-super-vl-120b-a12b` 与 `minimaxai/minimax-m3.1-flash`，各自按 `reasoning_effort` 映射（`off=none`、`max` 收敛到上游支持的 `high`）。各渠道实际参数支持仍需由对应上游验证。
-- 所有渠道共用一条 OpenAI Chat HTTP 路径。新增模型在 `model.json` 中直接写入该模型实际需要的参数，不新增通用配置或供应商分支。
+- `provider.json` 保存厂商名到 `{base_url, api_key}` 的映射（示例见 `provider.example.json`）。`base_url` 与 `api_key` 均支持 `${ENV_NAME}` 展开，空 `api_key` 允许用于本地无鉴权端点；启动时仅对 `model.json` 实际声明的活跃厂商校验 `base_url` 并展开密钥。
+- `model.json` 是极简模型目录（不含任何协议参数）：顶层 `default` 显式声明默认模型，`providers.<name>.<model_id>` 仅声明 `context`、`output` 与可选的 `vision: true`（默认 `false`）；公开模型 ID 直接作为发往上游的 `model` 字段，不设别名或 `upstream` 覆盖。工具调用视为所有已登记模型的默认能力。
+- `internal/provider/` 按**厂商名**一个文件实现协议差异（`opencode_go.go` 负责 `x-opencode-session` 会话头与 DeepSeek `thinking`+`reasoning_effort` 编译；`nvidia.go` 按模型 ID 查 NIM 协议档案，登记模型映射 `reasoning_effort`，不支持的模型省略或拒绝 `tool_choice`；`provider.go` 汇总厂商表并提供 `Build`）。**不提供隐式通用回落**：新增厂商需新增 `internal/provider/<vendor>.go` 并在 `provider.go` 的 `vendors` 表登记；新增 NVIDIA 模型未登记档案时启动失败，故障修改隔离在单个厂商文件内。每个厂商在启动时共享一个 `internal/proxy` 反向代理与全局 `http.Transport` 连接池。
+- 当前目录包含 `opencode-go` 的 `deepseek-v4.1-flash`（默认）与 `deepseek-v4.1-flash-fast`，以及 `nvidia` 的 `nvidia/nemotron-3.5-super-vl-120b-a12b`、`minimaxai/minimax-m3.1-flash` 与 `stepfun-ai/step-5-preview`。NVIDIA 托管 NIM 的 `nvidia/nemotron-3-ultra-550b-a55b` Chat Completions schema 未提供 `tools`/`tool_choice`，无法满足需要工具调用的 Agent 运行，因此不登记；`minimax`/`step` 不支持请求级 `reasoning_effort`，由模型默认推理行为决定。
+- NVIDIA 的 `api_key` 必须具备 Public API Endpoints 推理权限；仅有目录读取权限时 `GET /v1/models` 可返回 200，但 `POST /v1/chat/completions` 会返回 `403 Authorization failed`。
 
 ### 上下文估算
 
@@ -173,7 +172,7 @@ go run ./cmd/server
 | `GET /health` | 无 | 进程存活 |
 | `POST/GET /api-keys`、`GET/DELETE /api-keys/:id`、`PATCH /api-keys/:id/name`、`POST /api-keys/default` | JWT + 启用账号 | 当前用户的 Key 管理 |
 | `POST /v1/chat/completions` | API Key | 统一公开请求，支持 SSE；按用户限流 |
-| `GET /v1/models` | API Key | 注册模型的 `id/object/owned_by/inputs/supports_tools/context_window/max_output_tokens/input_budget` 与当前模型 |
+| `GET /v1/models` | API Key | 注册模型的 `id/object/owned_by/vision/context_window/max_output_tokens/input_budget` 与当前模型 |
 | `POST /v1/models/select` | API Key | 校验目标已注册并保存当前用户的后续运行模型 |
 | `POST /v1/context/estimate` | API Key | 无状态估算输入 Token、分桶构成与预算状态 |
 | `GET /v1/usage/runs/:run` | JWT | 单 Run 聚合 Usage |

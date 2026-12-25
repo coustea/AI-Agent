@@ -1,4 +1,4 @@
-// chatSession.ts 管理会话级草稿/消息状态、运行占用游标与后端事实消息转换。
+// chatSession.ts 管理会话级草稿/消息状态、运行占用状态与后端事实消息转换。
 import { extractCopyText, finalizeBlocks } from "@/lib/messageTimeline";
 import type {
   ChatMessageItem,
@@ -29,7 +29,6 @@ export function isActiveStatus(status: string): status is "queued" | "running" {
 export interface ActiveRunState {
   id: string | null;
   assistantClientId: string;
-  lastCursor: string;
   ended: boolean;
   cancelRequested: boolean;
   restoreOnError?: ChatMessageItem;

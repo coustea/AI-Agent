@@ -38,15 +38,37 @@ def test_model_gate_root_url_removes_v1_suffix() -> None:
 
 
 def test_deployment_config_matches_gateway_contract() -> None:
-    """本地部署的视觉模型必须属于网关显式登记的模型，模型默认值只由网关决定。"""
+    """本地部署配置必须与 Plan-A model.json 一致；可选视觉模型覆写若非空则必须已登记。"""
     assert settings.model_gate.base_url.rstrip("/").endswith("/v1")
     assert settings.model_gate.root_url == settings.model_gate.base_url.rstrip("/").removesuffix("/v1")
     model_config = Path(__file__).resolve().parents[2] / "model-gate" / "model.json"
     if not model_config.exists():
         pytest.skip("本地未提供 model-gate/model.json")
     catalog = json.loads(model_config.read_text(encoding="utf-8")) or {}
-    ids = {item["id"] for item in catalog.get("models") or []}
-    assert settings.agent.vision.model in ids
+    ids = {
+        model_id
+        for group in (catalog.get("providers") or {}).values()
+        for model_id in (group or {})
+    }
+    assert catalog.get("default") in ids
+    if settings.agent.vision.model:
+        assert settings.agent.vision.model in ids
+
+
+@pytest.mark.asyncio
+async def test_gateway_http_client_reuses_and_closes() -> None:
+    """同一事件循环内重复获取网关 HTTP 客户端会复用实例，关闭后重建新实例。"""
+    from app.agent.llm import close_gateway_http_clients, gateway_http_client
+
+    first = gateway_http_client()
+    second = gateway_http_client()
+    assert first is second
+    assert not first.is_closed
+    await close_gateway_http_clients()
+    assert first.is_closed
+    third = gateway_http_client()
+    assert third is not first
+    await close_gateway_http_clients()
 
 
 def test_agent_settings_keep_application_policies_only() -> None:

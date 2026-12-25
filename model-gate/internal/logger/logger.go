@@ -30,11 +30,11 @@ func Default(log *zap.Logger) *zap.Logger {
 
 // New 根据统一配置创建正式日志器，并接管标准库日志输出。
 // 日志同时写入控制台和轮转文件，配置解析或日志适配失败时返回错误。
-// cfg.Logger.Level 必须是合法的 Zap 级别名称，Path 指定轮转日志文件。
+// cfg.App.Log.Level 必须是合法的 Zap 级别名称，Path 指定轮转日志文件。
 // 返回前会把标准库默认 log 包的输出以 Error 级别重定向到该日志器（进程级副作用）；
 // 调用方负责在退出前调用 Sync 刷新缓冲。
 func New(cfg *config.Config) (*zap.Logger, error) {
-	logCfg := cfg.Logger
+	logCfg := cfg.App.Log
 	// 将配置中的级别名称转为 Zap 级别，非法名称直接返回启动错误。
 	level, err := zapcore.ParseLevel(logCfg.Level)
 	if err != nil {

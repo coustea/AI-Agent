@@ -8,6 +8,7 @@ import {
   getDiagramBuildStage,
   hasInlineDiagramHeading,
   HTML_DIAGRAM_MSG_RESIZE,
+  HTML_DIAGRAM_MSG_MEASURE,
   HTML_DIAGRAM_MSG_THEME,
   isStreamingVisualHtml,
   isVisualHtml,
@@ -91,6 +92,7 @@ describe("htmlDiagram sandbox document helpers", () => {
     expect(doc).not.toContain(".g-note");
     expect(doc).toContain('new CustomEvent("themechange"');
     expect(doc).toContain(HTML_DIAGRAM_MSG_RESIZE);
+    expect(doc).toContain(HTML_DIAGRAM_MSG_MEASURE);
     expect(doc).toContain(HTML_DIAGRAM_MSG_THEME);
     expect(doc).toContain('"diag-1"');
   });

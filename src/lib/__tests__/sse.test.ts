@@ -1,4 +1,4 @@
-// sse.test.ts 覆盖基于 eventsource-parser 的 SSE 传输、断点重连与进度时间线渲染。
+// sse.test.ts 覆盖基于 eventsource-parser 的 SSE 传输、整数序号续订与进度时间线渲染。
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -51,7 +51,7 @@ describe("SSE stream parsing and progress rendering", () => {
       result: "ok",
       elapsed_ms: 42,
     });
-    expect(onEnd).toHaveBeenCalledWith({ status: "completed", error: undefined, cursor: undefined });
+    expect(onEnd).toHaveBeenCalledWith({ status: "completed", error: undefined });
   });
 
   it("rejects damaged JSON instead of silently skipping a frame", async () => {
@@ -188,15 +188,13 @@ describe("persistent run transport", () => {
   it("dispatches streamed events and the single terminal end frame", async () => {
     const onMessage = vi.fn();
     const onEnd = vi.fn();
-    const onCursor = vi.fn();
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response([
-      'event: message\ndata: {"cursor":"1-0","text":"第一段","call_id":"m1"}\n\n',
-      'event: end\ndata: {"cursor":"1-0","status":"failed","error":"模型调用失败"}\n\n',
+      'id: 1\nevent: message\ndata: {"text":"第一段","call_id":"m1"}\n\n',
+      'id: 2\nevent: end\ndata: {"status":"failed","error":"模型调用失败"}\n\n',
     ].join(""))));
-    await streamRun("r1", { onMessage, onEnd }, undefined, { after: "0", onCursor });
+    await streamRun("r1", { onMessage, onEnd });
     expect(onMessage).toHaveBeenCalledWith(expect.objectContaining({ text: "第一段", call_id: "m1" }));
-    expect(onCursor).toHaveBeenCalledWith("1-0");
-    expect(onEnd).toHaveBeenCalledWith({ status: "failed", error: "模型调用失败", cursor: "1-0" });
+    expect(onEnd).toHaveBeenCalledWith({ status: "failed", error: "模型调用失败" });
   });
 
   it.each(["interrupted", "failed", "cancelled"] as const)(
@@ -204,36 +202,36 @@ describe("persistent run transport", () => {
     async (status) => {
       const onEnd = vi.fn();
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(
-        `event: end\ndata: {"cursor":"7-0","status":"${status}","error":"任务已停止"}\n\n`,
+        `id: 7\nevent: end\ndata: {"status":"${status}","error":"任务已停止"}\n\n`,
       )));
       await streamRun("r1", { onEnd });
-      expect(onEnd).toHaveBeenCalledWith({ status, error: "任务已停止", cursor: "7-0" });
+      expect(onEnd).toHaveBeenCalledWith({ status, error: "任务已停止" });
     },
   );
 
-  it("reconnects with the last cursor, ignores duplicate frames, and reports updated cursor", async () => {
+  it("reconnects from the last integer sequence and ignores duplicate or older ids", async () => {
     vi.useFakeTimers();
-    const frame = (event: string, data: object) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    const first = frame("message", { cursor: "1-0", text: "第一段", call_id: "m1" });
+    const frame = (id: number | null, event: string, data: object) =>
+      `event: ${event}\ndata: ${JSON.stringify(data)}\n${id === null ? "" : `id: ${id}\n`}\n`;
+    const first = frame(1, "message", { text: "第一段", call_id: "m1" });
     const second = [
-      frame("message", { cursor: "1-0", text: "第一段", call_id: "m1" }),
-      frame("message", { cursor: "2-0", text: "第二段", call_id: "m1" }),
-      frame("end", { cursor: "2-0", status: "completed", error: "" }),
+      frame(1, "message", { text: "重复", call_id: "m1" }),
+      frame(2, "message", { text: "第二段", call_id: "m1" }),
+      frame(2, "message", { text: "重复二", call_id: "m1" }),
+      frame(3, "end", { status: "completed", error: "" }),
     ].join("");
     const fetcher = vi.fn().mockResolvedValueOnce(new Response(first)).mockResolvedValueOnce(new Response(second));
     vi.stubGlobal("fetch", fetcher);
     const onMessage = vi.fn();
     const onEnd = vi.fn();
-    const onCursor = vi.fn();
-    const running = streamRun("r1", { onMessage, onEnd }, undefined, { after: "0", onCursor });
+    const running = streamRun("r1", { onMessage, onEnd });
     await vi.advanceTimersByTimeAsync(1500);
     await running;
     expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(fetcher.mock.calls[1][0]).toContain("after=1-0");
+    expect(fetcher.mock.calls[1][0]).toContain("after=1");
     expect(onMessage.mock.calls.map(([data]) => data.text)).toEqual(["第一段", "第二段"]);
-    expect(onCursor).toHaveBeenLastCalledWith("2-0");
     expect(onEnd).toHaveBeenCalledTimes(1);
-    expect(onEnd).toHaveBeenCalledWith({ status: "completed", error: undefined, cursor: "2-0" });
+    expect(onEnd).toHaveBeenCalledWith({ status: "completed", error: undefined });
   });
 
   it("dispatches user run snapshot and run_status updates", async () => {
@@ -250,66 +248,21 @@ describe("persistent run transport", () => {
     expect(onStatus).toHaveBeenCalledWith(expect.objectContaining({ conversation_id: "c1", status: "completed" }));
   });
 
-  it("compares Redis Stream cursor segments numerically across digit boundaries and large integers", async () => {
-    const frame = (event: string, data: object) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  it("advances sequence only for valid integer ids and keeps id-less frames event-compatible", async () => {
+    const frame = (id: number | null, event: string, data: object) =>
+      `event: ${event}\ndata: ${JSON.stringify(data)}\n${id === null ? "" : `id: ${id}\n`}\n`;
     const onMessage = vi.fn();
     const onEnd = vi.fn();
-    const onCursor = vi.fn();
     const body = [
-      frame("message", { cursor: "1-9", text: "九", call_id: "m1" }),
-      frame("message", { cursor: "1-10", text: "十", call_id: "m1" }),
-      frame("message", { cursor: "1-10", text: "重复", call_id: "m1" }),
-      frame("message", { cursor: "1-8", text: "旧帧", call_id: "m1" }),
-      frame("message", { cursor: "9007199254740993-9", text: "大整数九", call_id: "m1" }),
-      frame("message", { cursor: "9007199254740993-10", text: "大整数十", call_id: "m1" }),
-      frame("end", { cursor: "9007199254740993-10", status: "completed" }),
+      frame(2, "message", { text: "二", call_id: "m1" }),
+      frame(1, "message", { text: "旧帧", call_id: "m1" }),
+      frame(null, "message", { text: "无序号", call_id: "m1" }),
+      frame(3, "end", { status: "completed" }),
     ].join("");
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(body)));
-    await streamRun("r1", { onMessage, onEnd }, undefined, { after: "0", onCursor });
-    expect(onMessage.mock.calls.map(([data]) => data.text)).toEqual(["九", "十", "大整数九", "大整数十"]);
-    expect(onCursor.mock.calls.map(([cursor]) => cursor)).toEqual([
-      "1-9", "1-10", "9007199254740993-9", "9007199254740993-10",
-    ]);
-    expect(onEnd).toHaveBeenCalledWith({
-      status: "completed", error: undefined, cursor: "9007199254740993-10",
-    });
-  });
-
-  it("handles invalid or missing cursors without advancing the subscription position", async () => {
-    const frame = (event: string, data: object) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    const onMessage = vi.fn();
-    const onCursor = vi.fn();
-    const fetcher = vi.fn().mockResolvedValue(new Response([
-      frame("message", { cursor: "not-a-cursor", text: "坏游标", call_id: "m1" }),
-      frame("message", { text: "无游标", call_id: "m1" }),
-      frame("message", { cursor: "2-0", text: "有效帧", call_id: "m1" }),
-      frame("end", { cursor: "2-0", status: "completed" }),
-    ].join("")));
-    vi.stubGlobal("fetch", fetcher);
-    await streamRun("r1", { onMessage }, undefined, { after: "bad-cursor", onCursor });
-    expect(fetcher.mock.calls[0][0]).toContain("after=0");
-    expect(onMessage.mock.calls.map(([data]) => data.text)).toEqual(["坏游标", "无游标", "有效帧"]);
-    expect(onCursor).toHaveBeenCalledTimes(1);
-    expect(onCursor).toHaveBeenCalledWith("2-0");
-  });
-
-  it("reconnects from a numeric cursor and accepts the next sequence number", async () => {
-    vi.useFakeTimers();
-    const frame = (event: string, data: object) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    const first = frame("message", { cursor: "1-9", text: "第九帧", call_id: "m1" });
-    const second = [
-      frame("message", { cursor: "1-9", text: "重复帧", call_id: "m1" }),
-      frame("message", { cursor: "1-10", text: "第十帧", call_id: "m1" }),
-      frame("end", { cursor: "1-10", status: "completed" }),
-    ].join("");
-    const fetcher = vi.fn().mockResolvedValueOnce(new Response(first)).mockResolvedValueOnce(new Response(second));
-    vi.stubGlobal("fetch", fetcher);
-    const onMessage = vi.fn();
-    const running = streamRun("r1", { onMessage }, undefined, { after: "0" });
-    await vi.advanceTimersByTimeAsync(1500);
-    await running;
-    expect(fetcher.mock.calls[1][0]).toContain("after=1-9");
-    expect(onMessage.mock.calls.map(([data]) => data.text)).toEqual(["第九帧", "第十帧"]);
+    await streamRun("r1", { onMessage, onEnd });
+    expect(onMessage.mock.calls.map(([data]) => data.text)).toEqual(["二", "无序号"]);
+    expect(onEnd).toHaveBeenCalledWith({ status: "completed", error: undefined });
   });
 
   it("aborts only the event subscription without calling the cancel endpoint", async () => {

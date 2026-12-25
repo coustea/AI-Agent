@@ -14,13 +14,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/coustea/ModelGate/internal/model"
 	"github.com/coustea/ModelGate/internal/response"
 )
 
 const (
-	// 重放快照中单个响应头值的长度上限，防止异常上游用超长头撑大数据库 replay_json。
-	maxReplayHeaderJSON = 4 << 10
 	// 非流式 JSON 正常远小于该上限；超限时改为透传并标记 unknown，避免异常上游耗尽内存。
 	maxBufferedResponseBytes = 8 << 20
 )
@@ -548,24 +545,6 @@ func (w *ResponseWriter) writeTerminalError(message string, leaseUnavailable boo
 	response.OpenAIError(w.underlying, status, bodyMessage, "")
 }
 
-// CaptureReplay 只在调用满足持久化重放条件时构建响应快照；
-// 非重放路径跳过正文与响应头复制，避免每个成功响应都产生无用副本。
-// status/contentType 取最终准备写出的值，header 只读取白名单安全头，body 为最终正文副本；
-// 返回 nil 表示不持久化快照。调用前 Recorder 必须可用；本方法无副作用，不写库。
-func (s *CallSettlement) CaptureReplay(status int, contentType string, header http.Header, body []byte) *model.ReplayResponse {
-	if !s.Recorder.allowsReplay(s.Call, status, len(body)) {
-		// 是否重放由 UsageRecorder 统一判定（带 Call-ID、非流式、2xx、正文非空且不超上限）；不满足直接跳过复制。
-		return nil
-	}
-	// 只保存白名单安全头与字符串化正文；Content-Type 单独存字段，长度由 WriteReplay 按当前正文重建。
-	return &model.ReplayResponse{
-		Status:      status,
-		ContentType: contentType,
-		Headers:     captureReplayHeaders(header),
-		Body:        string(body),
-	}
-}
-
 // WriteReplay 用原始状态码与安全响应头写出已保存的非流式响应。
 // 请求关联头由中间件提前设置，上下文事实由调用方包装的 ContextFacts 写出器在 2xx 时写入，
 // 重放路径无需重复实现响应头规则。
@@ -590,24 +569,4 @@ func WriteReplay(writer http.ResponseWriter, replay *Replay) error {
 	_, err := writer.Write([]byte(replay.Body))
 	// 只返回正文写出错误；此时状态与头已提交，调用方只能记录日志，不能重试上游或再写错误页。
 	return err
-}
-
-// captureReplayHeaders 只为可重放的非流式响应保存安全且有意义的响应头；Content-Type
-// 由 ReplayResponse.ContentType 单独保存，请求 ID、CORS、日期和 hop-by-hop 头不落库。
-// 仅读取固定白名单、合并同名多值并跳过超过 4KiB 的值；不修改输入 header，始终返回新 map。
-func captureReplayHeaders(header http.Header) map[string]string {
-	// 新建 map 复制白名单头，切断与上游 Header 的引用，保证快照可安全持久化。
-	out := make(map[string]string)
-	// 固定白名单只保留四个可安全重放且对客户端有意义的头；Set-Cookie、Server、Date、CORS、
-	// 请求 ID 与 hop-by-hop 头绝不落库，避免泄露上游凭据/环境信息或被陈旧头污染。
-	for _, name := range []string{"Cache-Control", "Content-Disposition", "ETag", "Last-Modified"} {
-		if values := header.Values(name); len(values) > 0 {
-			value := strings.Join(values, ", ")
-			if len(value) <= maxReplayHeaderJSON {
-				// 同名多值合并为逗号分隔字符串，超长值整项跳过而非截断，避免损坏 ETag/缓存语义并限制体积。
-				out[name] = value
-			}
-		}
-	}
-	return out
 }

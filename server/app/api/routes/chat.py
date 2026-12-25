@@ -116,12 +116,6 @@ async def start_run(
     return ok(run, status_code=202)
 
 
-def _normalize_cursor(after: str) -> str:
-    """把空游标归一为 Redis Stream 起点。"""
-    value = after.strip()
-    return "0-0" if value in {"", "0"} else value
-
-
 @router.get("/runs/stream", response_class=EventSourceResponse)
 async def user_run_stream(
     identity: CurrentUser,
@@ -142,16 +136,15 @@ async def cancel_run(
     return ok(await runs.cancel_run(identity.user_id, run_id))
 
 
-async def _validated_run_cursor(
+async def _authorized_run_stream(
     run_id: str,
     identity: CurrentUser,
     runs: RunServiceDep,
-    after: str = "0",
-) -> str:
-    """在 SSE 响应建立前归一游标并校验运行归属，确保错误仍返回普通 HTTP JSON。"""
-    cursor = _normalize_cursor(after)
+    after: int = 0,
+) -> int:
+    """在 SSE 响应建立前校验运行归属，并返回整数续订序号。"""
     await runs.assert_run_access(identity.user_id, run_id)
-    return cursor
+    return after
 
 
 @router.get("/runs/{run_id}/events", response_class=EventSourceResponse)
@@ -159,11 +152,15 @@ async def run_events(
     run_id: str,
     identity: CurrentUser,
     runs: RunServiceDep,
-    cursor: Annotated[str, Depends(_validated_run_cursor)],
+    after: Annotated[int, Depends(_authorized_run_stream)],
 ) -> AsyncIterator[ServerSentEvent]:
-    """订阅实时事件；热流缺失时仍由服务补发明确结束帧。"""
-    async for event in runs.stream_events(identity.user_id, run_id, cursor):
-        yield ServerSentEvent(event=event.name, data={**event.data, "cursor": event.cursor})
+    """订阅实时事件；事件使用整数序号作为 SSE id，缺失活跃通道时由服务补发 end。"""
+    async for event in runs.stream_events(identity.user_id, run_id, after):
+        yield ServerSentEvent(
+            event=event.name,
+            data=event.data,
+            id=str(event.seq) if event.seq else None,
+        )
 
 
 @router.post("/attachments/lookup")

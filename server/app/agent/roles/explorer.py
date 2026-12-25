@@ -18,7 +18,7 @@ from langchain_core.tools import BaseTool
 from app.agent.mcp.middleware import MCPToolsMiddleware
 from app.agent.execution.middleware.tool_scope import ToolScopeMiddleware
 from app.agent.execution.middleware.observability import ObservabilityMiddleware
-from app.agent.prompts.loader import build_workspace_prompt, join_blocks, load_prompt
+from app.agent.prompts.loader import build_system_prompt, load_prompt
 from app.agent.sandbox import build_backend
 from app.agent.execution.contracts import AgentRunContext
 from app.agent.execution.errors import format_tool_error
@@ -37,18 +37,16 @@ def build_explorer_agent(
     """使用本轮共享上下文显式装配只读研究型子智能体。"""
     cfg = run_ctx.cfg
     execution = cfg.agent.execution
-    prompt = load_prompt("roles/explorer")
+    prompt = build_system_prompt(cfg, role="explorer")
 
     backend = build_backend(
         run_ctx.principal, skills_dir=cfg.skills_dir,
         shell_timeout=execution.shell_timeout, role="explorer",
         process_tracker=run_ctx.process_tracker,
     )
-    tools: list[BaseTool] = [search_knowledge, webfetch]
+    tools: list[BaseTool] = [search_knowledge, webfetch, review]
     if cfg.search.api_key:
         tools.append(web_search)
-    if cfg.agent.vision.enabled:
-        tools.append(review)
     if run_ctx.tools is not None:
         tools.extend([list_attachments, read_document])
 
@@ -84,10 +82,7 @@ def build_explorer_agent(
         "name": prompt.name,
         "description": prompt.description,
         "model": model,
-        "system_prompt": join_blocks(
-            prompt.body,
-            build_workspace_prompt(cfg, role="explorer"),
-        ),
+        "system_prompt": prompt.body,
         "tools": tools,
         "middleware": middleware,
     }

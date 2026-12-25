@@ -79,11 +79,13 @@ func New(auth *service.AuthService, keys *service.APIKeyService, usage *service.
 		handler.ChatCompletions(models),
 	)
 	// 目录查询、上下文估算与当前模型切换只做 API Key 鉴权，不参与聊天调用的限流与调用头回显。
-	v1.GET("/models", apiKeyAuth, handler.ListModels(models))
-	v1.POST("/models/select", apiKeyAuth, handler.UpdateCurrentModel(models))
-	v1.POST("/context/estimate", apiKeyAuth, handler.EstimateContext(models))
+	v1APIKey := v1.Group("", apiKeyAuth)
+	v1APIKey.GET("/models", handler.ListModels(models))
+	v1APIKey.POST("/models/select", handler.UpdateCurrentModel(models))
+	v1APIKey.POST("/context/estimate", handler.EstimateContext(models))
 	// Usage 查询改用 JWT 认证，按 JWT 用户的全部 Key 聚合；接口不接受外部 user_id 参数。
-	v1.GET("/usage/runs/:run", jwtAuth, handler.RunUsage(usage))
-	v1.POST("/usage/query", jwtAuth, handler.QueryRunUsage(usage))
+	v1Usage := v1.Group("/usage", jwtAuth)
+	v1Usage.GET("/runs/:run", handler.RunUsage(usage))
+	v1Usage.POST("/query", handler.QueryRunUsage(usage))
 	return engine
 }

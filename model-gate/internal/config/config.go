@@ -1,5 +1,5 @@
-// Package config 定义网关运行配置、Provider 连接配置与模型目录结构，并负责严格读取与展开环境变量引用。
-// config.yaml、provider.json 与 model.json 分别维护基础设施、渠道凭据与回答模型/模型参数配置。
+// Package config 定义网关运行配置、Provider 连接配置与模型目录结构，并负责严格读取与环境变量展开。
+// config.yaml、provider.json 与 model.json 分别维护基础设施、渠道凭据与回答模型配置。
 package config
 
 import (
@@ -12,28 +12,50 @@ import (
 	"github.com/spf13/viper"
 )
 
-// ServerConfig 保存 HTTP 服务监听的主机与端口。
+// Config 对应 config.yaml 的 app 与 database 两个顶层分组。
+type Config struct {
+	App      AppConfig      `mapstructure:"app"`
+	Database DatabaseConfig `mapstructure:"database"`
+}
+
+// AppConfig 对应 app 分组：服务监听、JWT、日志、限流、Token 预算与 Usage 写库配置。
+type AppConfig struct {
+	Server ServerConfig `mapstructure:"server"`
+	JWT    JWTConfig    `mapstructure:"jwt"`
+	Log    LoggerConfig `mapstructure:"log"`
+	APIKey APIKeyConfig `mapstructure:"api_key"`
+	Token  TokenConfig  `mapstructure:"token"`
+	Usage  UsageConfig  `mapstructure:"usage"`
+}
+
+// DatabaseConfig 对应 database 分组：MySQL 与 Redis 连接配置。
+type DatabaseConfig struct {
+	MySQL MySQLConfig `mapstructure:"mysql"`
+	Redis RedisConfig `mapstructure:"redis"`
+}
+
+// ServerConfig 对应 app.server：HTTP 服务监听的主机与端口。
 type ServerConfig struct {
 	Host string `mapstructure:"host"`
 	Port int    `mapstructure:"port"`
 }
 
-// APIKeyConfig 保存按用户维度生效的 API Key 请求限流配置。
+// APIKeyConfig 对应 app.api_key：按用户维度生效的 API Key 请求限流配置。
 type APIKeyConfig struct {
 	UserRequestsPerMinute int `mapstructure:"user_requests_per_minute"`
 }
 
-// JWTConfig 保存管理接口验签所需的外部身份系统 HS256 密钥。
+// JWTConfig 对应 app.jwt：管理接口验签所需的外部身份系统 HS256 密钥。
 type JWTConfig struct {
 	SecretKey string `mapstructure:"secret_key"`
 }
 
-// TokenConfig 保存 Token 预算计算所需的全局安全比例。
+// TokenConfig 对应 app.token：Token 预算计算所需的全局安全比例。
 type TokenConfig struct {
 	SafetyRatio float64 `mapstructure:"safety_ratio"`
 }
 
-// UsageConfig 保存 Usage/幂等写库的独立超时配置。
+// UsageConfig 对应 app.usage：Usage/幂等写库的独立超时配置。
 type UsageConfig struct {
 	WriteTimeoutSeconds float64 `mapstructure:"write_timeout_seconds"`
 }
@@ -45,7 +67,7 @@ func (c UsageConfig) WriteTimeout() time.Duration {
 	return time.Duration(c.WriteTimeoutSeconds * float64(time.Second))
 }
 
-// LoggerConfig 控制日志级别、输出文件路径与轮转保留策略。
+// LoggerConfig 对应 app.log：日志级别、输出文件路径与轮转保留策略。
 type LoggerConfig struct {
 	Level      string `mapstructure:"level"`
 	Path       string `mapstructure:"path"`
@@ -55,8 +77,8 @@ type LoggerConfig struct {
 	Compress   bool   `mapstructure:"compress"`
 }
 
-// MysqlConfig 保存 MySQL 连接字段、连接池参数以及支持 ${NAME} 引用的凭据。
-type MysqlConfig struct {
+// MySQLConfig 对应 database.mysql：连接字段、连接池参数以及支持 ${NAME} 引用的凭据。
+type MySQLConfig struct {
 	Username        string `mapstructure:"username"`
 	Password        string `mapstructure:"password"`
 	Host            string `mapstructure:"host"`
@@ -68,35 +90,12 @@ type MysqlConfig struct {
 	ConnMaxIdleTime int    `mapstructure:"conn_max_idle_time"`
 }
 
-// RedisConfig 保存 Redis 地址、库号与连接池大小。
+// RedisConfig 对应 database.redis：地址、库号与连接池大小。
 type RedisConfig struct {
 	Host     string `mapstructure:"host"`
 	Port     int    `mapstructure:"port"`
 	DB       int    `mapstructure:"db"`
 	PoolSize int    `mapstructure:"pool_size"`
-}
-
-// AppConfig 汇总 app 分组下的服务、日志、鉴权、限流、Token 与 Usage 配置。
-type AppConfig struct {
-	Server ServerConfig `mapstructure:"server"`
-	Logger LoggerConfig `mapstructure:"log"`
-	JWT    JWTConfig    `mapstructure:"jwt"`
-	APIKey APIKeyConfig `mapstructure:"api_key"`
-	Token  TokenConfig  `mapstructure:"token"`
-	Usage  UsageConfig  `mapstructure:"usage"`
-}
-
-// DatabaseConfig 汇总 database 分组下的 MySQL 与 Redis 连接配置。
-type DatabaseConfig struct {
-	Mysql MysqlConfig `mapstructure:"mysql"`
-	Redis RedisConfig `mapstructure:"redis"`
-}
-
-// Config 通过组合直接提供各模块配置，标签保留配置文件中的 app/database 分组。
-// 模型目录与模型参数配置由同目录的 model.json 独立加载，config.yaml 只保存运行基础设施配置。
-type Config struct {
-	AppConfig      `mapstructure:"app"`
-	DatabaseConfig `mapstructure:"database"`
 }
 
 // envReferencePattern 只识别 ${NAME} 形式的显式环境变量引用，避免误改密钥中的普通 "$" 字符。
@@ -128,51 +127,132 @@ func expandEnvReferences(value string) (string, error) {
 	return expanded, nil
 }
 
-// resolveMySQL 展开连接凭据中的环境变量并检查必需连接字段。
-// Host 与 Database 只去首尾空白，Username 展开后去空白并要求非空；
-// Password 展开后仅拒绝全空白值，保留原始空白字符。只校验字段完整性，不检查网络可达性。
-func resolveMySQL(cfg *MysqlConfig) error {
-	// 主机与库名去掉首尾空白，避免拼 DSN 时带入不可见字符。
-	cfg.Host = strings.TrimSpace(cfg.Host)
-	cfg.Database = strings.TrimSpace(cfg.Database)
-	// host 是连接必需项，缺失时直接报错，不等待建立连接才失败。
-	if cfg.Host == "" {
-		return fmt.Errorf("mysql host is required")
-	}
-	// 用户名支持 ${NAME} 引用，展开后再次去空白并拒绝空用户名。
-	expandedUser, err := expandEnvReferences(cfg.Username)
+// resolveEnv 展开单个配置字段的 ${NAME} 引用，错误附带字段路径但不回显原值。
+// 调用方仍可对展开结果做修剪、非空或格式校验，以保留该字段的语义约束。
+func resolveEnv(field, value string) (string, error) {
+	expanded, err := expandEnvReferences(value)
 	if err != nil {
-		return fmt.Errorf("mysql username: %w", err)
+		return "", fmt.Errorf("%s: %w", field, err)
 	}
-	cfg.Username = strings.TrimSpace(expandedUser)
-	if cfg.Username == "" {
-		return fmt.Errorf("mysql username is required")
+	return expanded, nil
+}
+
+// trimmedRequired 去除首尾空白并拒绝空值，错误只包含字段标签，用于统一必填字符串校验。
+func trimmedRequired(field, value string) (string, error) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return "", fmt.Errorf("%s is required", field)
 	}
-	// 密码支持环境变量引用；错误只带变量名，不回显密码内容。
-	expanded, err := expandEnvReferences(cfg.Password)
+	return trimmed, nil
+}
+
+// normalize 去除服务监听地址首尾空白并拒绝空主机，保证后续地址拼接语义明确。
+func (c *ServerConfig) normalize() error {
+	host, err := trimmedRequired("server host", c.Host)
 	if err != nil {
-		return fmt.Errorf("mysql password: %w", err)
+		return err
 	}
-	// 保留展开后的原始空白，仅用 TrimSpace 判定是否为全空白密码。
-	cfg.Password = expanded
-	if strings.TrimSpace(cfg.Password) == "" {
-		return fmt.Errorf("mysql password is required")
+	c.Host = host
+	return nil
+}
+
+// normalize 展开 JWT 密钥的环境变量引用并去空白；空密钥直接阻止启动，错误不回显密钥内容。
+func (c *JWTConfig) normalize() error {
+	expanded, err := resolveEnv("jwt secret_key", c.SecretKey)
+	if err != nil {
+		return err
 	}
-	// 数据库名为空时拒绝启动，避免连接到默认库导致迁移位置不符预期。
-	if cfg.Database == "" {
-		return fmt.Errorf("mysql database is required")
+	secret, err := trimmedRequired("jwt secret_key", expanded)
+	if err != nil {
+		return err
+	}
+	c.SecretKey = secret
+	return nil
+}
+
+// validate 检查必填的日志级别与输出路径；轮转参数缺省时沿用 lumberjack 默认值。
+func (c *LoggerConfig) validate() error {
+	// 日志级别为空会让 zap 解析失败，输出路径为空会让 lumberjack 写入意外位置，两者都必须显式配置。
+	if c.Level == "" {
+		return fmt.Errorf("logger level is required")
+	}
+	if c.Path == "" {
+		return fmt.Errorf("logger path is required")
 	}
 	return nil
 }
 
-// Load 从指定文件读取运行配置并展开环境变量引用。
+// normalize 展开 MySQL 凭据的环境变量引用并检查必需连接字段。
+// Host 与 Database 只去首尾空白；Username 展开后去空白并要求非空；
+// Password 展开后仅拒绝全空白值，保留原始空白字符。只校验字段完整性，不检查网络可达性。
+func (c *MySQLConfig) normalize() error {
+	host, err := trimmedRequired("mysql host", c.Host)
+	if err != nil {
+		return err
+	}
+	c.Host = host
+	// 用户名支持 ${NAME} 引用，展开后再次去空白并拒绝空用户名。
+	expandedUser, err := resolveEnv("mysql username", c.Username)
+	if err != nil {
+		return err
+	}
+	if c.Username, err = trimmedRequired("mysql username", expandedUser); err != nil {
+		return err
+	}
+	// 密码支持环境变量引用；错误只带变量名，不回显密码内容。
+	expandedPassword, err := resolveEnv("mysql password", c.Password)
+	if err != nil {
+		return err
+	}
+	c.Password = expandedPassword
+	// 保留展开后的原始空白，仅用 TrimSpace 判定是否为全空白密码。
+	if strings.TrimSpace(c.Password) == "" {
+		return fmt.Errorf("mysql password is required")
+	}
+	// 数据库名为空时拒绝启动，避免连接到默认库导致迁移位置不符预期。
+	database, err := trimmedRequired("mysql database", c.Database)
+	if err != nil {
+		return err
+	}
+	c.Database = database
+	return nil
+}
+
+// normalize 去除 Redis 主机首尾空白并拒绝空值，连通性由 Redis 客户端初始化时验证。
+func (c *RedisConfig) normalize() error {
+	host, err := trimmedRequired("redis host", c.Host)
+	if err != nil {
+		return err
+	}
+	c.Host = host
+	return nil
+}
+
+// normalize 按 config.yaml 分组规范化并校验各配置组；不检查外部服务网络连通性。
+func (c *Config) normalize() error {
+	if err := c.App.Server.normalize(); err != nil {
+		return err
+	}
+	if err := c.App.JWT.normalize(); err != nil {
+		return err
+	}
+	if err := c.App.Log.validate(); err != nil {
+		return err
+	}
+	if err := c.Database.MySQL.normalize(); err != nil {
+		return err
+	}
+	return c.Database.Redis.normalize()
+}
+
+// Load 从指定文件通过 Viper 读取 config.yaml 并展开环境变量引用。
 // 只校验必需运行配置字段；配置键集合由 UnmarshalExact 严格校验，
 // 值类型按 viper 弱类型规则转换；不检查数据库、Redis 的外部连通性，也不读取 provider.json 或 model.json。
 // path 由调用方指定，生产入口传入工作目录下的 config.yaml。
 func Load(path string) (*Config, error) {
 	// 每次加载使用独立实例，避免其他配置加载过程污染当前配置状态。
 	v := viper.New()
-	// 路径由调用方传入；默认值只覆盖可选调优项，必需字段仍由后续校验强制。
+	// 路径由调用方传入；默认值只覆盖可选调优项，必需字段仍由后续 normalize 强制。
 	v.SetConfigFile(path)
 	v.SetDefault("app.api_key.user_requests_per_minute", 60)
 	v.SetDefault("app.token.safety_ratio", 0.05)
@@ -189,43 +269,9 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("decode config: %w", err)
 	}
 
-	// 规范化供地址拼接使用的服务器字段。
-	server := &cfg.Server
-	server.Host = strings.TrimSpace(server.Host)
-	// 监听主机为空会让后续地址拼接与绑定语义不明确，必须在启动阶段拒绝。
-	if server.Host == "" {
-		return nil, fmt.Errorf("server host is required")
-	}
-
-	// JWT 密钥支持 ${NAME} 引用；展开后去空白并拒绝空密钥，错误不会回显密钥内容。
-	expandedJWT, err := expandEnvReferences(cfg.JWT.SecretKey)
-	if err != nil {
-		return nil, fmt.Errorf("jwt secret_key: %w", err)
-	}
-	cfg.JWT.SecretKey = strings.TrimSpace(expandedJWT)
-	if cfg.JWT.SecretKey == "" {
-		return nil, fmt.Errorf("jwt secret_key is required")
-	}
-	// 日志级别与输出路径是必需项，其余轮转参数缺省时沿用 lumberjack 默认值。
-	logCfg := &cfg.Logger
-	if logCfg.Level == "" {
-		return nil, fmt.Errorf("logger level is required")
-	}
-	if logCfg.Path == "" {
-		return nil, fmt.Errorf("logger path is required")
-	}
-
-	// MySQL 凭据在这里展开并校验完整性，网络连通性留给后续初始化阶段检查。
-	if err := resolveMySQL(&cfg.Mysql); err != nil {
+	// 规范化与必填校验按配置组拆分，保持错误文案与字段路径一致，错误不回显密钥值。
+	if err := cfg.normalize(); err != nil {
 		return nil, err
 	}
-
-	// Redis 主机去空白后不可为空，连通性由 Redis 客户端初始化时验证。
-	redisCfg := &cfg.Redis
-	redisCfg.Host = strings.TrimSpace(redisCfg.Host)
-	if redisCfg.Host == "" {
-		return nil, fmt.Errorf("redis host is required")
-	}
-
 	return &cfg, nil
 }

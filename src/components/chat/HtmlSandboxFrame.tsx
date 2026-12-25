@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Maximize2, RotateCw } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -8,6 +8,7 @@ import {
   clampDiagramHeight,
   DEFAULT_DIAGRAM_HEIGHT,
   HTML_DIAGRAM_MSG_ERROR,
+  HTML_DIAGRAM_MSG_MEASURE,
   HTML_DIAGRAM_MSG_RESIZE,
   HTML_DIAGRAM_MSG_THEME,
   MAX_DIAGRAM_HEIGHT,
@@ -22,8 +23,6 @@ interface HtmlSandboxFrameProps {
   autoHeight?: boolean;
   canvasTheme?: HtmlCanvasTheme;
   reloadKey?: number;
-  hideLoader?: boolean;
-  onReady?: () => void;
   onSwitchToCode?: () => void;
   onReload?: () => void;
   onExpand?: () => void;
@@ -33,7 +32,7 @@ interface HtmlSandboxFrameProps {
  * 全局共享的隔离 HTML 沙箱帧组件：
  * - 严格 sandbox="allow-scripts"（无 allow-same-origin，完全隔离 JWT/DOM）
  * - 支持亮/暗主题无刷新同步（含 themechange 事件）与独立画布主题覆盖
- * - 首帧高度就绪后平滑淡入，消除内联渲染跳动（Zero-CLS）
+ * - 绘制完成即挂载可见 iframe，通过父级主动握手获取真实内容高度，避免离屏节流或首帧消息丢失导致图解被隐藏
  */
 export function HtmlSandboxFrame({
   code,
@@ -42,8 +41,6 @@ export function HtmlSandboxFrame({
   autoHeight = true,
   canvasTheme = "auto",
   reloadKey = 0,
-  hideLoader = false,
-  onReady,
   onSwitchToCode,
   onReload,
   onExpand,
@@ -54,11 +51,8 @@ export function HtmlSandboxFrame({
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const latestDarkRef = useRef(effectiveDark);
   latestDarkRef.current = effectiveDark;
-  const onReadyRef = useRef(onReady);
-  onReadyRef.current = onReady;
 
   const [height, setHeight] = useState(DEFAULT_DIAGRAM_HEIGHT);
-  const [measured, setMeasured] = useState(!autoHeight);
   const [heightClamped, setHeightClamped] = useState(false);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
 
@@ -73,17 +67,19 @@ export function HtmlSandboxFrame({
     [code, instanceId, strictCsp, autoHeight],
   );
 
+  const requestMeasure = useCallback(() => {
+    if (!autoHeight) return;
+    iframeRef.current?.contentWindow?.postMessage(
+      { type: HTML_DIAGRAM_MSG_MEASURE, id: instanceId },
+      "*",
+    );
+  }, [autoHeight, instanceId]);
+
   useEffect(() => {
     setRuntimeError(null);
     setHeightClamped(false);
-    if (!autoHeight) {
-      setMeasured(true);
-      return;
-    }
+    if (!autoHeight) return;
     setHeight(DEFAULT_DIAGRAM_HEIGHT);
-    setMeasured(false);
-    const fallbackTimer = window.setTimeout(() => setMeasured(true), 260);
-    return () => window.clearTimeout(fallbackTimer);
   }, [srcDoc, autoHeight, reloadKey]);
 
   const syncThemeToFrame = (dark: boolean) => {
@@ -98,34 +94,30 @@ export function HtmlSandboxFrame({
   }, [effectiveDark]);
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || !autoHeight) return;
     const handleMessage = (event: MessageEvent) => {
       const frameWindow = iframeRef.current?.contentWindow;
       if (!frameWindow || event.source !== frameWindow) return;
       const data = event.data as Record<string, unknown> | null;
       if (!data || data.id !== instanceId) return;
 
-      if (data.type === HTML_DIAGRAM_MSG_RESIZE && autoHeight) {
+      if (data.type === HTML_DIAGRAM_MSG_RESIZE) {
         const raw = typeof data.height === "number" ? data.height : 0;
         const next = clampDiagramHeight(raw);
         if (next !== null) {
           setHeight(next);
           setHeightClamped(raw > MAX_DIAGRAM_HEIGHT);
-          setMeasured(true);
         }
       } else if (data.type === HTML_DIAGRAM_MSG_ERROR && typeof data.message === "string") {
         setRuntimeError(data.message);
-        setMeasured(true);
       }
     };
 
     window.addEventListener("message", handleMessage);
+    // 监听建立后立即向已加载帧要一次高度，覆盖 iframe 先加载、首条 resize 早于监听到达的竞态。
+    requestMeasure();
     return () => window.removeEventListener("message", handleMessage);
-  }, [instanceId, autoHeight]);
-
-  useEffect(() => {
-    if (measured) onReadyRef.current?.();
-  }, [measured]);
+  }, [instanceId, autoHeight, requestMeasure]);
 
   return (
     <div
@@ -139,13 +131,6 @@ export function HtmlSandboxFrame({
         !autoHeight && "h-full min-h-0",
       )}
     >
-      {autoHeight && !measured && !hideLoader && (
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0 z-10 bg-card/75 transition-opacity duration-200 ease-[cubic-bezier(0.23,1,0.32,1)]"
-        />
-      )}
-
       <iframe
         key={reloadKey}
         ref={iframeRef}
@@ -153,12 +138,15 @@ export function HtmlSandboxFrame({
         title={title}
         sandbox="allow-scripts"
         referrerPolicy="no-referrer"
-        onLoad={() => syncThemeToFrame(latestDarkRef.current)}
+        onLoad={() => {
+          syncThemeToFrame(latestDarkRef.current);
+          // load 事件发生时桥接脚本必定已执行，主动回报高度可避开离屏 iframe 的 rAF 节流。
+          requestMeasure();
+        }}
         style={autoHeight ? { height: `${height}px` } : undefined}
         className={cn(
-          "block w-full border-0 bg-transparent transition-[height,opacity,transform] duration-[220ms] ease-[cubic-bezier(0.23,1,0.32,1)]",
+          "block w-full border-0 bg-transparent transition-[height] duration-[220ms] ease-[cubic-bezier(0.23,1,0.32,1)]",
           autoHeight ? "min-h-[120px]" : "h-full min-h-0 flex-1",
-          autoHeight && !measured ? "scale-[0.988] opacity-0" : "scale-100 opacity-100",
         )}
       />
 

@@ -1,95 +1,93 @@
-// catalog_test.go 验证模型目录的供应商关联、上游模型解析与错误边界。
+// catalog_test.go 验证厂商装配：按 model.json 活跃厂商各建一个反向代理，并拒绝未注册厂商与缺失的厂商配置。
 package model_test
 
 import (
-	"errors"
+	"strings"
 	"testing"
 
 	"github.com/coustea/ModelGate/internal/config"
-	"github.com/coustea/ModelGate/internal/llm"
+	"github.com/coustea/ModelGate/internal/provider"
+	"go.uber.org/zap"
 )
 
-// TestCatalogResolve 验证公开模型名解析到对应供应商、上游模型并携带模型自身参数。
-func TestCatalogResolve(t *testing.T) {
-	// 构造公开别名 alias，指向 nvidia 供应商的真实上游模型 vendor/upstream。
-	spec := config.ModelSpec{
-		ID: "alias", Provider: "nvidia", UpstreamModel: "vendor/upstream",
-		OutputLimitField: "max_tokens",
-	}
-	// 注册单条模型及对应供应商配置，目录构建应能建立完整引用关系。
-	catalog, err := llm.NewCatalog(map[string]config.ModelSpec{
-		"alias": spec,
-	}, map[string]config.Provider{"nvidia": {BaseURL: "https://upstream.test/v1", APIKey: "secret"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// 解析输入故意带首尾空白，验证公开模型名查询会先规范化再查找。
-	target, err := catalog.Resolve(" alias ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// 返回目标需包含规范化 ID、正确供应商、上游模型与完整模型参数。
-	if target.ID != "alias" || target.UpstreamModel != "vendor/upstream" || target.Provider != "nvidia" ||
-		target.OutputLimitField != "max_tokens" {
-		t.Fatalf("unexpected target: %+v", target)
-	}
-	// 未登记模型必须返回 ErrModelNotFound，供上层稳定映射为 404 而不回退其他模型。
-	if _, err := catalog.Resolve("missing"); !errors.Is(err, llm.ErrModelNotFound) {
-		t.Fatalf("missing model error = %v", err)
+// validSpec 构造测试模型规格；Provider 字段决定由哪个厂商编译与代理转发。
+func validSpec(id, providerName string, vision bool) config.ModelSpec {
+	return config.ModelSpec{
+		ID:              id,
+		Provider:        providerName,
+		Vision:          vision,
+		ContextWindow:   8192,
+		MaxOutputTokens: 1024,
 	}
 }
 
-// TestCatalogNormalizesWhitespace 验证模型 ID、Provider 与上游模型的首尾空白在构建目录时清理，
-// 避免配置中带空白时目录键与解析输入不一致。
-func TestCatalogNormalizesWhitespace(t *testing.T) {
-	// 路由键、Provider 与上游模型都故意附带空白，验证构建阶段统一清理并保留合法引用。
-	catalog, err := llm.NewCatalog(map[string]config.ModelSpec{
-		"  alias  ": {Provider: " nvidia ", UpstreamModel: " vendor/upstream "},
-	}, map[string]config.Provider{"nvidia": {}})
+// TestBuildCreatesSharedProxyPerProvider 验证两个活跃厂商各得到一个代理，且模型规格不重复建代理。
+func TestBuildCreatesSharedProxyPerProvider(t *testing.T) {
+	registry := &config.ModelRegistry{
+		Default: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+		Models: []config.ModelSpec{
+			validSpec("nvidia/nemotron-3.5-super-vl-120b-a12b", provider.NVIDIA, true),
+			validSpec("minimaxai/minimax-m3.1-flash", provider.NVIDIA, false),
+			validSpec("o1", provider.OpenCodeGo, true),
+		},
+	}
+	handlers, closeFn, err := provider.Build(registry, map[string]config.ProviderConfig{
+		provider.NVIDIA:     {BaseURL: "https://a.test/v1", APIKey: "k1"},
+		provider.OpenCodeGo: {BaseURL: "https://b.test/v1", APIKey: "k2"},
+	}, zap.NewNop())
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 用带空白的公开名解析，验证查询键与规范化后的目录键一致。
-	target, err := catalog.Resolve(" alias ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// 路由内的 ID、Provider 与上游模型三项字符串都必须去掉首尾空白。
-	if target.ID != "alias" || target.Provider != "nvidia" || target.UpstreamModel != "vendor/upstream" {
-		t.Fatalf("route fields were not normalized: %+v", target)
-	}
-	// 对外暴露的模型映射键同样应为规范化后的 alias，且不残留原始空白键。
-	models := catalog.Models()
-	if _, ok := models["alias"]; !ok || len(models) != 1 {
-		t.Fatalf("unexpected normalized model map: %+v", models)
+	t.Cleanup(closeFn)
+	if len(handlers) != 2 || handlers[provider.NVIDIA] == nil || handlers[provider.OpenCodeGo] == nil {
+		t.Fatalf("unexpected handlers: %#v", handlers)
 	}
 }
 
-// TestCatalogRejectsInvalidRoutes 验证重复键、未知供应商与空上游模型不会被静默接受。
-func TestCatalogRejectsInvalidRoutes(t *testing.T) {
-	// 引用 providers 中未声明的供应商，构建必须失败以免运行时找不到对应代理。
-	if _, err := llm.NewCatalog(map[string]config.ModelSpec{
-		"alias": {Provider: "missing", UpstreamModel: "upstream"},
-	}, nil); err == nil {
-		t.Fatal("unknown provider accepted")
+// TestBuildRejectsUnregisteredProvider 验证 model.json 出现未注册厂商时启动失败。
+func TestBuildRejectsUnregisteredProvider(t *testing.T) {
+	registry := &config.ModelRegistry{
+		Default: "m1",
+		Models:  []config.ModelSpec{validSpec("m1", "unknown-vendor", false)},
 	}
-	// 上游模型仅含空白，清理后为空，无法指向真实模型，必须被拒绝。
-	if _, err := llm.NewCatalog(map[string]config.ModelSpec{
-		"alias": {Provider: "nvidia", UpstreamModel: " "},
-	}, map[string]config.Provider{"nvidia": {}}); err == nil {
-		t.Fatal("empty upstream model accepted")
+	_, _, err := provider.Build(registry, map[string]config.ProviderConfig{
+		"unknown-vendor": {BaseURL: "https://a.test/v1", APIKey: "k1"},
+	}, zap.NewNop())
+	if err == nil || !strings.Contains(err.Error(), "no provider implementation registered") {
+		t.Fatalf("expected unregistered provider error, got %v", err)
 	}
-	// 两个原始键清理后都等于 alias，构成重复模型 ID，不能按 map 遍历顺序随机覆盖。
-	if _, err := llm.NewCatalog(map[string]config.ModelSpec{
-		"alias":  {Provider: "nvidia", UpstreamModel: "a"},
-		" alias": {Provider: "nvidia", UpstreamModel: "b"},
-	}, map[string]config.Provider{"nvidia": {}}); err == nil {
-		t.Fatal("normalized duplicated model id accepted")
+}
+
+// TestBuildRejectsMissingProviderConfig 验证活跃厂商在 provider.json 缺条目时启动失败。
+func TestBuildRejectsMissingProviderConfig(t *testing.T) {
+	registry := &config.ModelRegistry{
+		Default: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+		Models:  []config.ModelSpec{validSpec("nvidia/nemotron-3.5-super-vl-120b-a12b", provider.NVIDIA, false)},
 	}
-	// 模型 ID 仅含空白，清理后为空字符串，无法作为可解析的公开模型名。
-	if _, err := llm.NewCatalog(map[string]config.ModelSpec{
-		"  ": {Provider: "nvidia", UpstreamModel: "a"},
-	}, map[string]config.Provider{"nvidia": {}}); err == nil {
-		t.Fatal("blank model id accepted")
+	_, _, err := provider.Build(registry, map[string]config.ProviderConfig{}, zap.NewNop())
+	if err == nil || !strings.Contains(err.Error(), "missing in provider.json") {
+		t.Fatalf("expected missing provider error, got %v", err)
+	}
+}
+
+// TestBuildRejectsUnregisteredNVIDIAModel 验证 NVIDIA 模型缺少显式请求档案时启动失败，而非运行期回落。
+func TestBuildRejectsUnregisteredNVIDIAModel(t *testing.T) {
+	registry := &config.ModelRegistry{
+		Default: "unknown-nvidia-model",
+		Models:  []config.ModelSpec{validSpec("unknown-nvidia-model", provider.NVIDIA, false)},
+	}
+	_, _, err := provider.Build(registry, map[string]config.ProviderConfig{
+		provider.NVIDIA: {BaseURL: "https://a.test/v1", APIKey: "k1"},
+	}, zap.NewNop())
+	if err == nil || !strings.Contains(err.Error(), "no NVIDIA request profile") {
+		t.Fatalf("expected missing NVIDIA profile error, got %v", err)
+	}
+}
+
+// TestCompileRejectsUnknownProvider 验证非内置厂商无法通过编译分派。
+func TestCompileRejectsUnknownProvider(t *testing.T) {
+	_, err := provider.Compile(validSpec("m1", "unknown-vendor", false), &provider.ChatRequest{Reasoning: "off"})
+	if err == nil || !strings.Contains(err.Error(), "unsupported provider") {
+		t.Fatalf("expected unsupported provider error, got %v", err)
 	}
 }

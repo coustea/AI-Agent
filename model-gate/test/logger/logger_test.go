@@ -31,8 +31,8 @@ func TestNewLogger(t *testing.T) {
 	// 使用测试独占的临时日志文件，避免读取或覆盖实际运行日志。
 	path := filepath.Join(t.TempDir(), "app.log")
 	// 只提供 New 依赖的 level、path 与轮转大小；info 级别同时覆盖 info 放行和 debug 过滤。
-	cfg := config.Config{AppConfig: config.AppConfig{
-		Logger: config.LoggerConfig{Level: "info", Path: path, MaxSize: 1},
+	cfg := config.Config{App: config.AppConfig{
+		Log: config.LoggerConfig{Level: "info", Path: path, MaxSize: 1},
 	}}
 	log, err := applogger.New(&cfg)
 	// New 会构建核心并接管标准库 ERROR 输出；初始化失败意味着实际进程无法启动。

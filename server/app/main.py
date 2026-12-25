@@ -24,12 +24,11 @@ try:
     setup_logger(settings.logs_dir, settings.logging)
     from app.agent.roles.tutor import TutorAgent
     from app.agent.mcp.runtime import MCPRuntime
-    from app.agent.model.runtime import ModelGateError
+    from app.agent.llm import ModelGateError, close_gateway_http_clients
     from app.api.middleware.jwt import JWTAuthMiddleware, RequestLogMiddleware
     from app.api.response import fail
     from app.api.router import api_router
     from app.core.database import close_db, init_db
-    from app.core.redis import close_redis, init_redis
     from app.core.security import AuthError, validate_jwt_secret
     from app.repositories import chat as chat_repo
     from app.services.account import (
@@ -159,10 +158,9 @@ def create_app() -> FastAPI:
                 stack.push_async_callback(close_db)
                 _check_runtime_dirs(cfg)
                 await init_db()
-                stack.push_async_callback(close_redis)
-                await init_redis(cfg.redis.url)
                 if mcp_runtime is not None:
                     stack.push_async_callback(mcp_runtime.aclose)
+                stack.push_async_callback(close_gateway_http_clients)
                 stack.push_async_callback(run_service.close)
                 await run_service.start()
                 logger.info("服务启动 app={}", cfg.app_name)

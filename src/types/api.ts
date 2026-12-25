@@ -76,8 +76,7 @@ export interface Conversation {
 export interface ModelOption {
   id: string;
   owned_by: string;
-  inputs: string[];
-  supports_tools: boolean;
+  vision: boolean;
   context_window: number;
   max_output_tokens: number;
   input_budget: number;
@@ -294,7 +293,6 @@ export interface RunEndEventData {
   status?: RunStatus | "interrupted";
   error?: string;
   error_code?: string;
-  cursor?: string;
 }
 
 export interface ToolStep {

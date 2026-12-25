@@ -21,7 +21,7 @@ func NewRedisClient(cfg *config.Config, baseLog *zap.Logger) (*goredis.Client, e
 	// logger.Default 将 nil 父日志替换为 no-op 日志器，避免启动测试传 nil 时调用日志方法 panic。
 	log := logger.Default(baseLog)
 	// 读取已校验的 Redis 配置；地址、DB 与池大小直接映射到客户端选项。
-	redisCfg := cfg.Redis
+	redisCfg := cfg.Database.Redis
 	// JoinHostPort 正确拼接 IPv6 主机的方括号与端口，端口由 int 转为十进制字符串。
 	addr := net.JoinHostPort(redisCfg.Host, strconv.Itoa(redisCfg.Port))
 	// 创建可复用的 Redis 客户端和连接池，实际连通性由后面的 PING 验证。

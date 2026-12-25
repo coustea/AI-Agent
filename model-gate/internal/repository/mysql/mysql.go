@@ -16,10 +16,10 @@ import (
 )
 
 // NewMysql 按配置建立 MySQL 连接池。
-// config 必须已加载且 DatabaseConfig.Mysql 完整；logger 必须非空，用于输出非敏感连接诊断。
+// config 必须已加载且 Database.MySQL 完整；logger 必须非空，用于输出非敏感连接诊断。
 // 失败返回 nil 与错误；成功时调用方需通过 db.DB() 获取底层 *sql.DB 并负责关闭。
 func NewMysql(config *config.Config, logger *zap.Logger) (*gorm.DB, error) {
-	cfg := config.DatabaseConfig.Mysql
+	cfg := config.Database.MySQL
 
 	// 使用驱动配置对象并通过 FormatDSN 生成连接串，避免手工拼接遗漏或写错连接参数。
 	driverConfig := drivermysql.NewConfig()

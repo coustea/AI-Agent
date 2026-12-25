@@ -3,7 +3,7 @@
 # 职责边界：按服务依赖顺序启动并等待健康检查，按逆序停止，重启前统一校验前提；
 # 以端口监听进程和仓库归属识别服务，不信任陈旧或失配的 pidfile，绝不终止仓库外进程。
 # 副作用：构建 .dev-services/modelgate、写 logs/pids 目录并启动/停止本仓库服务进程；
-# 启动网关需 MySQL/Redis、Go 与网关环境变量，启动后端需 MySQL/Redis 与 server/myvenv，
+# 启动网关需 MySQL/Redis、Go 与网关环境变量，启动后端只需 MySQL 与 server/myvenv，
 # 启动前端只需 Vite 与已就绪后端；已运行服务在幂等 start 时不重复校验启动前提。
 set -euo pipefail
 
@@ -149,10 +149,14 @@ service_healthy() {
     curl -fs --max-time 2 -o /dev/null "$(service_health_url "$1")"
 }
 
-# 确认 MySQL 与 Redis 已监听本地端口；仅网关与后端启动路径调用。
+# 确认所需本地数据服务端口已监听；参数为 1 时同时要求 ModelGate 使用的 Redis。
 require_data_services() {
-    local pair port name
-    for pair in "3306:MySQL" "6379:Redis"; do
+    local need_redis="${1:-0}" pair port name
+    local pairs=("3306:MySQL")
+    if [ "$need_redis" = "1" ]; then
+        pairs+=("6379:Redis")
+    fi
+    for pair in "${pairs[@]}"; do
         port="${pair%%:*}"
         name="${pair##*:}"
         nc -z 127.0.0.1 "$port" >/dev/null 2>&1 \
@@ -174,6 +178,38 @@ require_env_references() {
         | sort -u || true)
 }
 
+# 仅校验 model.json 实际声明的活跃厂商在 provider.json 中引用的 ${NAME} 环境变量；只报告变量名，不输出任何配置值。
+require_active_provider_envs() {
+    local model_file="$1" provider_file="$2" name
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        if [ -z "$(printenv "$name" 2>/dev/null || true)" ]; then
+            die "活跃厂商配置引用环境变量 \${${name}}，请先导出 ${name}"
+        fi
+    done < <(python3 - "$model_file" "$provider_file" <<'PY'
+import json, re, sys
+
+with open(sys.argv[1], encoding="utf-8") as mf:
+    models = json.load(mf)
+with open(sys.argv[2], encoding="utf-8") as pf:
+    providers = json.load(pf)
+
+active = {str(k).strip() for k in (models.get("providers") or {})}
+env_names = set()
+pattern = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+for raw_name, cfg in providers.items():
+    if str(raw_name).strip() not in active or not isinstance(cfg, dict):
+        continue
+    for field in ("base_url", "api_key"):
+        value = cfg.get(field)
+        if isinstance(value, str):
+            env_names.update(pattern.findall(value))
+for env_name in sorted(env_names):
+    print(env_name)
+PY
+)
+}
+
 # 校验默认 Key 加密密钥已注入且不少于 32 字节；错误信息不回显密钥内容。
 require_encryption_key() {
     local key="${MODELGATE_KEY_ENCRYPTION_KEY:-}" bytes
@@ -189,18 +225,18 @@ check_service_prerequisites() {
     local name="$1"
     case "$name" in
         gateway)
-            require_data_services
+            require_data_services 1
             command -v go >/dev/null 2>&1 || die "缺少 go 命令"
             [ -f "$ROOT/model-gate/config.yaml" ] || die "缺少 model-gate/config.yaml"
             [ -f "$ROOT/model-gate/provider.json" ] || die "缺少 model-gate/provider.json，请先准备供应商配置"
             grep -q "port: $GATEWAY_PORT" "$ROOT/model-gate/config.yaml" \
                 || die "model-gate/config.yaml 未将端口设为 $GATEWAY_PORT"
             require_env_references "$ROOT/model-gate/config.yaml" "model-gate/config.yaml"
-            require_env_references "$ROOT/model-gate/provider.json" "model-gate/provider.json"
+            require_active_provider_envs "$ROOT/model-gate/model.json" "$ROOT/model-gate/provider.json"
             require_encryption_key
             ;;
         backend)
-            require_data_services
+            require_data_services 0
             [ -x "$ROOT/server/myvenv/bin/python" ] || die "缺少 server/myvenv/bin/python，请先执行 UV_PROJECT_ENVIRONMENT=myvenv uv sync"
             [ -f "$ROOT/server/config.yaml" ] || die "缺少 server/config.yaml"
             grep -q "base_url:.*127.0.0.1:$GATEWAY_PORT" "$ROOT/server/config.yaml" \

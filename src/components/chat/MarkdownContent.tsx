@@ -1,3 +1,4 @@
+// MarkdownContent.tsx 使用 Streamdown 渲染会话 Markdown、代码、表格、图片与 HTML 图解，流式期间复用稳定插件配置。
 import {
   Children,
   cloneElement,
@@ -52,7 +53,6 @@ const plugins = {
 };
 
 const CODE_BLOCK_RAW_LANGUAGES = ["text", "txt", "ascii", "plaintext", "tree"];
-const STREAMING_ANIMATION = { animation: "fadeIn", duration: 140, sep: "word" } as const;
 
 const STREAMDOWN_TRANSLATIONS: Partial<StreamdownTranslations> = {
   close: "关闭",
@@ -216,7 +216,6 @@ export const MarkdownContent = memo(function MarkdownContent({
         icons={STREAMDOWN_ICONS}
         controls={STREAMDOWN_CONTROLS}
         codeBlockRawLanguages={CODE_BLOCK_RAW_LANGUAGES}
-        animated={streaming ? STREAMING_ANIMATION : false}
         isAnimating={streaming}
         mode={streaming ? "streaming" : "static"}
       >

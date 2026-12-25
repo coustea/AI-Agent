@@ -9,6 +9,7 @@ from typing import Any
 from langchain_core.tools import ToolException, tool
 from langchain_tavily import TavilySearch
 
+from app.agent.execution.contracts import search_slot
 from app.core.config import settings
 
 # 单条检索结果保留的正文字符数：摘要足够支撑判断，避免把整页内容塞进上下文。
@@ -38,6 +39,8 @@ _STATUS_CODE_RE = re.compile(r"\b(401|402|403|429|432)\b")
 async def web_search(query: str) -> str:
     """联网搜索最新资料。用于确认不确定的事实、版本号、API 变更或需要外部资料佐证的问题。
 
+    多个独立查询可在同一次响应中并行调用；与 search_knowledge、webfetch 合计每轮最多同时 5 个在途请求，不限制总调用次数。
+
     Args:
         query: 检索关键词或一句具体的问题描述。
 
@@ -47,7 +50,10 @@ async def web_search(query: str) -> str:
     Raises:
         ToolException: 搜索未配置或供应商返回调用错误。
     """
-    payload: dict[str, Any] = await get_search_client().ainvoke({"query": query})
+    client = get_search_client()
+    # 只将真实供应商请求放入共享并发闸门，避免配置检查占额度；排队调用不会被丢弃。
+    async with search_slot():
+        payload: dict[str, Any] = await client.ainvoke({"query": query})
     if "error" in payload:
         # Tavily 把错误放在返回载荷中而非抛异常；透传关键状态码避免 Agent 反复无效重试。
         cause = payload["error"]

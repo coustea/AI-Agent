@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/coustea/ModelGate/internal/config"
+	"github.com/coustea/ModelGate/internal/provider"
 	"go.uber.org/zap"
 )
 
@@ -77,7 +79,7 @@ func TestChatCompilesReasoningModes(t *testing.T) {
 			if rec.Code != http.StatusOK {
 				t.Fatalf("chat failed: %d %s", rec.Code, rec.Body.String())
 			}
-			if string(forwarded["model"]) != `"upstream-thinking"` {
+			if string(forwarded["model"]) != `"thinking-model"` {
 				t.Fatalf("upstream model = %s", forwarded["model"])
 			}
 			var thinking map[string]string
@@ -147,25 +149,22 @@ func TestChatRejectsInvalidReasoningModes(t *testing.T) {
 	}
 }
 
-// TestChatRejectsMissingCapability 验证模型未声明的工具在调用上游前拒绝。
+// TestChatRejectsMissingCapability 验证纯文本模型携带图片内容块时在调用上游前返回 400。
 func TestChatRejectsMissingCapability(t *testing.T) {
-	// 标记上游是否被触达，请求被能力校验拒绝时应保持 false。
+	// 标记上游是否被触达，请求被视觉能力校验拒绝时应保持 false。
 	upstreamCalled := false
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		// 上游只需置位并返回 200，测试关注请求是否抵达而非响应内容。
 		upstreamCalled = true
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer upstream.Close()
-	// 创建测试环境与 API Key；small-model 未声明 supports_tools，携带工具应在转发前被拒。
+	// 创建测试环境与 API Key；small-model 为纯文本模型（Vision=false），携带图片应在转发前被拒。
 	env := newProxyEnv(t, upstream.URL, 60, zap.NewNop())
 	apiKey, _ := env.createKey(userAlice, "capabilities", 0)
-	// 请求声明 function 工具，用于触发模型能力缺失校验。
-	body := `{"model":"small-model","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}]}`
+	body := `{"model":"small-model","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]}`
 	rec := env.request("POST", "/v1/chat/completions", "Bearer "+apiKey, body, nil)
-	// 必须返回 400 且上游未被调用，说明拒绝发生在代理之前。
 	if rec.Code != http.StatusBadRequest || upstreamCalled {
-		t.Fatalf("unsupported tool request was not rejected: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("unsupported image request was not rejected: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -293,5 +292,45 @@ func TestChatContextHeaderBudgetErrorCodeAndSSE(t *testing.T) {
 	// 错误码固定为 context_length_exceeded，不得随输入或响应分支变化。
 	if apiErr.Error.Code != "context_length_exceeded" {
 		t.Fatalf("unexpected budget error code: %s", overRec.Body.String())
+	}
+}
+
+// TestChatCompilesEffortReasoningModes 验证 nvidia Super VL 模型的四档 effort 思考映射结果。
+func TestChatCompilesEffortReasoningModes(t *testing.T) {
+	spec := config.ModelSpec{
+		ID:              "nvidia/nemotron-3.5-super-vl-120b-a12b",
+		Provider:        provider.NVIDIA,
+		Vision:          false,
+		ContextWindow:   16384,
+		MaxOutputTokens: 2048,
+	}
+	for _, tc := range []struct{ mode, want string }{
+		{"off", "none"},
+		{"low", "low"},
+		{"high", "high"},
+		{"max", "high"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			encoded, err := provider.Compile(spec, &provider.ChatRequest{
+				Messages:  []json.RawMessage{json.RawMessage(`{"role":"user","content":"hi"}`)},
+				Reasoning: tc.mode,
+			})
+			if err != nil {
+				t.Fatalf("compile failed: %v", err)
+			}
+			var body map[string]any
+			if err := json.Unmarshal(encoded, &body); err != nil {
+				t.Fatal(err)
+			}
+			if body["reasoning_effort"] != tc.want {
+				t.Fatalf("reasoning_effort = %v, want %q", body["reasoning_effort"], tc.want)
+			}
+			if _, hasThinking := body["thinking"]; hasThinking {
+				t.Fatalf("effort style must not emit thinking field: %s", encoded)
+			}
+			if body["max_tokens"] != float64(2048) {
+				t.Fatalf("max_tokens = %v, want 2048", body["max_tokens"])
+			}
+		})
 	}
 }

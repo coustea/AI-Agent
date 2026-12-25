@@ -1,12 +1,10 @@
 {
   "nvidia": {
     "base_url": "https://integrate.api.nvidia.com/v1",
-    "api_key": "${NVIDIA_API_KEY}",
-    "session_header": ""
+    "api_key": "${NVIDIA_API_KEY}"
   },
   "opencode-go": {
     "base_url": "https://opencode.ai/inference/go/openai/v1",
-    "api_key": "${OPENCODE_API_KEY}",
-    "session_header": "x-opencode-session"
+    "api_key": "${OPENCODE_API_KEY}"
   }
 }

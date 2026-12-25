@@ -14,7 +14,7 @@ from httpx import ASGITransport, AsyncClient
 from starlette.types import Receive, Scope, Send
 import pytest
 
-from app.agent.model.runtime import ModelGateError
+from app.agent.llm import ModelGateError
 from app.core.config import settings
 from app.core.database import session_scope
 from app.core.security import (
@@ -257,11 +257,12 @@ async def test_resolve_user_api_key_rejects_inactive_user_without_gateway(
         await session.flush()
         user_id = user.id
 
-    async def fail_post(*args: Any, **kwargs: Any) -> Any:
-        """若被调用说明停用用户仍访问了网关。"""
-        raise AssertionError("停用用户不应请求网关默认 Key")
+    class _FailClient:
+        async def post(self, *args: Any, **kwargs: Any) -> Any:
+            """若被调用说明停用用户仍访问了网关。"""
+            raise AssertionError("停用用户不应请求网关默认 Key")
 
-    monkeypatch.setattr(account_service.AsyncClient, "post", fail_post)
+    monkeypatch.setattr(account_service, "gateway_http_client", lambda: _FailClient())
     with pytest.raises(ModelGateError, match="不存在或已停用"):
         await account_service.resolve_user_api_key(user_id)
 

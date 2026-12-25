@@ -29,7 +29,7 @@ from app.agent.execution.middleware.context import MainContextMiddleware
 from app.agent.execution.middleware.observability import ObservabilityMiddleware
 from app.agent.execution.middleware.tool_scope import ToolScopeMiddleware
 from app.agent.mcp.middleware import MCPToolsMiddleware
-from app.agent.prompts.loader import build_workspace_prompt, join_blocks, load_prompt
+from app.agent.prompts.loader import build_system_prompt, load_prompt
 from app.agent.roles.explorer import build_explorer_agent
 from app.agent.roles.worker import build_worker_agent
 from app.agent.sandbox import ProcessTracker, build_backend
@@ -41,14 +41,15 @@ from app.agent.execution.contracts import (
 )
 from app.agent.execution.errors import format_tool_error
 from app.agent.mcp.runtime import MCPRuntime, mcp_policy_for
-from app.agent.model.client import (
+from app.agent.llm import (
+    ModelGateError,
+    ModelRuntime,
     ReasoningChatOpenAI,
     build_model,
     close_model_client,
     estimate_context,
     serialize_context_payload,
 )
-from app.agent.model.runtime import ModelRuntime, require_runtime
 from app.agent.execution.stream import stream_graph
 from app.agent.tools.attachments import list_attachments, read_document
 from app.agent.tools.knowledge_search import search_knowledge
@@ -63,21 +64,15 @@ def build_tutor_prompt_and_tools(
 ) -> tuple[str, list[BaseTool], str]:
     """统一装配 Tutor 系统提示词、业务工具列表与角色名，供建图与静息估算共用。"""
     cfg = run_ctx.cfg
-    prompt = load_prompt("roles/tutor")
-    # 知识库检索与网页抓取始终可用；联网搜索与视觉审核分别依赖各自配置密钥/模型是否启用。
-    tools: list[BaseTool] = [search_knowledge, webfetch]
+    prompt = build_system_prompt(cfg, role="tutor")
+    # 知识库检索、网页抓取与图片分析直接挂载；联网搜索依赖配置密钥是否启用。
+    tools: list[BaseTool] = [search_knowledge, webfetch, review]
     if cfg.search.api_key:
         tools.append(web_search)
-    if cfg.agent.vision.enabled:
-        tools.append(review)
     if run_ctx.tools is not None:
         tools.extend([list_attachments, read_document])
     tools.extend(run_ctx.extra_tools)
-    system_prompt = join_blocks(
-        prompt.body,
-        load_prompt("middleware/memory").body,
-        build_workspace_prompt(cfg, role="tutor"),
-    )
+    system_prompt = prompt.body
     return system_prompt, tools, prompt.name
 
 
@@ -110,7 +105,8 @@ def build_tutor_agent(
 
     middleware: list[AgentMiddleware] = [
         TodoListMiddleware(
-            system_prompt=todo_prompt.body,
+            # 进度规则统一放在 system.md 的 Tutor 段，中间件只提供 write_todos 工具及描述。
+            system_prompt="",
             tool_description=todo_prompt.tool_description,
         ),
         SkillsMiddleware(
@@ -225,7 +221,10 @@ class TutorAgent:
         tools: AgentToolBridge | None = None,
     ) -> AsyncIterator[AgentOutput]:
         """创建当前会话的独立 Graph，并流式产出实时事件、完成消息与终态。"""
-        active_runtime = require_runtime(runtime)
+        # 服务层必须显式提供本轮用户模型运行时，缺失时直接失败而不回退到静态配置。
+        if runtime is None:
+            raise ModelGateError("模型运行时必须由服务层显式解析")
+        active_runtime = runtime
         selected_model = build_model(
             active_runtime, streaming=True, reasoning=reasoning,
         )

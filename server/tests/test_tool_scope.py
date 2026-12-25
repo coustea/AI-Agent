@@ -24,6 +24,7 @@ from app.agent.tools.attachments import list_attachments
 from app.agent.tools.knowledge_search import search_knowledge
 from app.agent.tools.vision import review
 from app.core.config import settings
+from tests.token_support import make_runtime
 from app.rag import store
 
 
@@ -118,7 +119,8 @@ async def test_review_local_path_respects_role_mounts(tmp_path: Path, monkeypatc
         Mock(return_value=SimpleNamespace(ainvoke=invoke)),
     )
     run_ctx = _run_ctx(tmp_path, user_id="alice")
-    run_ctx = replace(run_ctx, runtime=object())
+    runtime = make_runtime(model="test/model")
+    run_ctx = replace(run_ctx, runtime=runtime)
 
     with tool_scope("tutor", run_ctx):
         assert await review.ainvoke({"url": "/memory/picture.png", "prompt": "看图"}) == "图片内容"

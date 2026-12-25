@@ -39,12 +39,12 @@ from app.agent.execution.contracts import (
     RunResult,
     current_role,
 )
-from app.agent.model.client import (
+from app.agent.llm import (
+    ModelRuntime,
     ReasoningChatOpenAI,
     build_model,
     close_model_client,
 )
-from app.agent.model.runtime import ModelRuntime
 from app.agent.execution.stream import stream_graph
 from app.core.config import ContextSettings, settings
 from tests.conftest import workspace_backend
@@ -212,50 +212,57 @@ async def test_framework_patch_tool_calls_repairs_dangling_call_in_memory() -> N
 
 
 @pytest.mark.asyncio
-async def test_build_model_profile_and_tools_follow_catalog_capabilities() -> None:
-    """模型 profile、工具开关与视觉覆盖均从同一目录能力快照生成。"""
-    text_only = make_runtime(
-        model="text-only",
+async def test_build_model_profile_follows_catalog_capabilities() -> None:
+    """Mentorly 按网关目录的视觉能力生成 profile，并透传窗口上限。"""
+    runtime = make_runtime(
+        model="model-a",
         capabilities=make_capabilities(
-            inputs=("text",),
-            supports_tools=False,
             context_window=8192,
             max_output_tokens=1024,
         ),
     )
-    model = build_model(text_only, streaming=False, reasoning="off")
+    model = build_model(runtime, streaming=False, reasoning="off")
     try:
-        assert model.profile["image_inputs"] is False
+        assert model.profile["image_inputs"] is True
+        assert model.profile["image_tool_message"] is True
         assert model.profile["max_input_tokens"] == 8192
         assert model.profile["max_output_tokens"] == 1024
-        assert model.supports_tools is False
     finally:
         await close_model_client(model)
 
-    vision_caps = make_capabilities(
-        inputs=("text", "image"),
-        supports_tools=True,
+    text_runtime = make_runtime(
+        model="text-only",
+        capabilities=make_capabilities(vision=False, context_window=4096, max_output_tokens=512),
+    )
+    text_model = build_model(text_runtime, streaming=False, reasoning="off")
+    try:
+        assert text_model.profile["image_inputs"] is False
+        assert text_model.profile["image_tool_message"] is False
+    finally:
+        await close_model_client(text_model)
+
+    override_caps = make_capabilities(
         context_window=65536,
         max_output_tokens=4096,
     )
     catalog_runtime = ModelRuntime(
-        model="text-only",
+        model="model-a",
         api_key="test-only",
         catalog={
-            "text-only": make_capabilities(inputs=("text",)),
-            "vision-model": vision_caps,
+            "model-a": make_capabilities(),
+            "model-b": override_caps,
         },
     )
-    vision_model = build_model(
-        catalog_runtime, model="vision-model", streaming=False, reasoning="off",
+    override_model = build_model(
+        catalog_runtime, model="model-b", streaming=False, reasoning="off",
     )
     try:
-        assert vision_model.profile["image_inputs"] is True
-        assert vision_model.profile["max_input_tokens"] == 65536
-        assert vision_model.profile["max_output_tokens"] == 4096
-        assert vision_model.supports_tools is True
+        assert override_model.profile["image_inputs"] is True
+        assert override_model.profile["image_tool_message"] is True
+        assert override_model.profile["max_input_tokens"] == 65536
+        assert override_model.profile["max_output_tokens"] == 4096
     finally:
-        await close_model_client(vision_model)
+        await close_model_client(override_model)
 
 
 def _tiny_png_b64() -> str:
@@ -697,7 +704,7 @@ async def test_persisted_thinking_does_not_leak_into_llm_history(tmp_path: Path)
         attachments={},
         latest_user_message_id=1,
     )
-    history = await load_llm_history(execution, workspace_dir=tmp_path, text_budget=10000)
+    history = await load_llm_history(execution, workspace_dir=tmp_path, text_budget=10000, vision=True)
     assert len(history) == 2
     assert "先分析再作答" not in str(history[1].content)
     assert history[1].additional_kwargs == {}

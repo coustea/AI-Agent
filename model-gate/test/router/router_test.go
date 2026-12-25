@@ -19,12 +19,13 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/coustea/ModelGate/internal/config"
-	"github.com/coustea/ModelGate/internal/llm"
 	"github.com/coustea/ModelGate/internal/metering"
 	"github.com/coustea/ModelGate/internal/model"
+	"github.com/coustea/ModelGate/internal/provider"
 	"github.com/coustea/ModelGate/internal/proxy"
 	"github.com/coustea/ModelGate/internal/repository/mysql"
 	redisrepo "github.com/coustea/ModelGate/internal/repository/redis"
+	"github.com/coustea/ModelGate/internal/response"
 	"github.com/coustea/ModelGate/internal/router"
 	"github.com/coustea/ModelGate/internal/service"
 	"github.com/gin-gonic/gin"
@@ -40,6 +41,8 @@ const (
 	userAlice     = "11111111-1111-1111-1111-111111111111"
 	userBob       = "22222222-2222-2222-2222-222222222222"
 	testJWTSecret = "router-test-jwt-secret-0123456789abcdef"
+	// testNVIDIAModel 是 NVIDIA 协议档案中登记的真实模型 ID，测试路由用它覆盖 NVIDIA 代理分支。
+	testNVIDIAModel = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 )
 
 // testEnv 聚合一次路由测试所需的真实服务栈、内存数据库、miniredis 与 Gin 引擎。
@@ -51,49 +54,53 @@ type testEnv struct {
 	engine       *gin.Engine
 	auth         *service.AuthService
 	keys         *service.APIKeyService
-	catalog      *llm.Catalog
+	registry     *config.ModelRegistry
+	proxies      map[string]http.Handler
 	gateway      *service.ModelService
 	usage        *metering.UsageRecorder
 	usageService *service.UsageService
 }
 
-// testModelRoutes 构造路由测试共用的模型目录：覆盖双 Provider、多模态、工具支持及不同上下文/输出上限，
-// 每个模型直接携带自己的输出字段、采样范围与完整规范思考模式映射。
+// testModelRoutes 构造路由测试共用的模型规格表：覆盖双 Provider、多模态与不同上下文/输出上限。
 func testModelRoutes() map[string]config.ModelSpec {
-	// route 以同一组测试参数构造单个模型规格，避免每个模型重复书写 JSON 配置。
-	route := func(provider, upstream string, contextWindow, maxOutput int, tools bool, inputs ...string) config.ModelSpec {
+	route := func(id, providerName string, contextWindow, maxOutput int, vision bool) config.ModelSpec {
 		return config.ModelSpec{
-			ID: upstream, Provider: provider, UpstreamModel: upstream,
-			Inputs: inputs, SupportsTools: tools, ContextWindow: contextWindow, MaxOutputTokens: maxOutput,
-			OutputLimitField: "max_tokens",
-			Temperature:      &config.SamplingRange{Min: 0, Max: 2}, TopP: &config.SamplingRange{Min: 0, Max: 1},
-			Reasoning: map[string]map[string]any{
-				"off":  {"thinking.type": "disabled"},
-				"low":  {"thinking.type": "enabled", "reasoning_effort": "low"},
-				"high": {"thinking.type": "enabled", "reasoning_effort": "high"},
-				"max":  {"thinking.type": "enabled", "reasoning_effort": "max"},
-			},
+			ID:              id,
+			Provider:        providerName,
+			Vision:          vision,
+			ContextWindow:   contextWindow,
+			MaxOutputTokens: maxOutput,
 		}
 	}
-	// 各模型覆盖图像输入、其他 Provider、小上下文预算和上游模型别名改写等路由特征。
 	return map[string]config.ModelSpec{
-		"test-model":     route("test", "test-model", 100000, 4096, true, "text", "image"),
-		"a-model":        route("a", "a-model", 100000, 4096, true, "text"),
-		"small-model":    route("test", "small-model", 1000, 100, false, "text"),
-		"thinking-model": route("test", "upstream-thinking", 8192, 2048, true, "text"),
+		"test-model":     route("test-model", provider.OpenCodeGo, 100000, 4096, true),
+		testNVIDIAModel:  route(testNVIDIAModel, provider.NVIDIA, 100000, 4096, false),
+		"small-model":    route("small-model", provider.OpenCodeGo, 1000, 100, false),
+		"thinking-model": route("thinking-model", provider.OpenCodeGo, 8192, 2048, false),
 	}
 }
 
 // newTestEnv 组装使用 SQLite 内存库、miniredis 与可选代理的真实路由栈；limit 为每分钟限流额度，proxies 为按 Provider 索引的上游处理器，log 为测试日志器。
 func newTestEnv(t *testing.T, limit int, proxies map[string]http.Handler, log *zap.Logger) *testEnv {
 	t.Helper()
-	// 先用目录校验模型引用的 Provider，确保测试装配与生产启动约束一致。
-	catalog, err := llm.NewCatalog(testModelRoutes(), map[string]config.Provider{
-		"test": {},
-		"a":    {},
+	routes := testModelRoutes()
+	specs := make([]config.ModelSpec, 0, len(routes))
+	for _, spec := range routes {
+		specs = append(specs, spec)
+	}
+	registry := &config.ModelRegistry{Default: "test-model", Models: specs}
+	// 复制代理映射：未显式注入代理的用例使用统一的 502 处理器，保证 Chat 路径不触达真实上游。
+	proxyMap := make(map[string]http.Handler, len(proxies))
+	for name, handler := range proxies {
+		proxyMap[name] = handler
+	}
+	unconfigured := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		response.OpenAIError(w, http.StatusBadGateway, "upstream handler is not configured", "")
 	})
-	if err != nil {
-		t.Fatal(err)
+	for _, name := range registry.ProviderNames() {
+		if proxyMap[name] == nil {
+			proxyMap[name] = unconfigured
+		}
 	}
 	// 用测试名派生独立共享内存库，避免并行用例共享表数据；非法文件名字符替换为下划线。
 	dsn := "file:" + strings.NewReplacer("/", "_", " ", "_", "-", "_").Replace(t.Name()) + "?mode=memory&cache=shared"
@@ -147,7 +154,7 @@ func newTestEnv(t *testing.T, limit int, proxies map[string]http.Handler, log *z
 		t.Fatal(err)
 	}
 	// 网关装配默认模型 test-model 与 5% 上下文安全余量。
-	gateway, err := service.NewModelService(catalog, usage, proxies, selection, "test-model", 0.05, log)
+	gateway, err := service.NewModelService(registry, proxyMap, usage, selection, 0.05, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +165,7 @@ func newTestEnv(t *testing.T, limit int, proxies map[string]http.Handler, log *z
 	}
 	// router.New 挂载与生产一致的全部中间件和路由，测试直接通过该引擎发送请求。
 	engine := router.New(auth, keys, usageService, gateway, rateLimitStore, log)
-	return &testEnv{t: t, db: db, redis: server, rdb: rdb, engine: engine, auth: auth, keys: keys, catalog: catalog, gateway: gateway, usage: usage, usageService: usageService}
+	return &testEnv{t: t, db: db, redis: server, rdb: rdb, engine: engine, auth: auth, keys: keys, registry: registry, proxies: proxyMap, gateway: gateway, usage: usage, usageService: usageService}
 }
 
 // signRouterJWT 生成供管理接口测试使用的 HS256 用户 JWT。
@@ -999,18 +1006,17 @@ func TestCORSActualRequests(t *testing.T) {
 // newProxyEnv 基于指定上游 BaseURL 构造 test Provider 的真实反向代理，并清理空闲连接、注入现有测试环境；limit 为每分钟限流额度。
 func newProxyEnv(t *testing.T, baseURL string, limit int, log *zap.Logger) *testEnv {
 	t.Helper()
-	// 上游密钥固定在测试配置中，代理应忽略客户端自带认证头并改用它。
-	proxies, closeProxies, err := proxy.NewHandlers(map[string]config.Provider{
-		"test": {BaseURL: baseURL, APIKey: "upstream-secret"},
-	}, log)
+	transport := proxy.SharedTransport()
+	t.Cleanup(transport.CloseIdleConnections)
+	handler, err := proxy.NewProxy(proxy.Config{
+		Provider: provider.OpenCodeGo,
+		BaseURL:  baseURL,
+		APIKey:   "upstream-secret",
+	}, transport, log)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 注册关闭回调释放代理共享传输层的空闲连接，避免测试间连接泄漏。
-	t.Cleanup(closeProxies)
-	// 代理表注入 newTestEnv，使网关路由与计量写出器走真实代理处理器。
-	env := newTestEnv(t, limit, proxies, log)
-	return env
+	return newTestEnv(t, limit, map[string]http.Handler{provider.OpenCodeGo: handler}, log)
 }
 
 // TestForwarding 覆盖模型转发全链路：路径与查询串保留、模型参数编译与敏感头隔离、上游认证替换、响应状态/头/错误归一化、CORS 防泄漏、计量响应与访问日志关联。
@@ -1136,7 +1142,7 @@ func TestForwarding(t *testing.T) {
 			}
 			// 访问日志绑定实际供应商、未中断标记与实际认证用户/API Key ID。
 			fields := entries[0].ContextMap()
-			if fields["provider"] != "test" || fields["response_interrupted"] != false || fields["user_id"] != userAlice || fields["api_key_id"] != keyID {
+			if fields["provider"] != provider.OpenCodeGo || fields["response_interrupted"] != false || fields["user_id"] != userAlice || fields["api_key_id"] != keyID {
 				t.Fatalf("unexpected access fields: %v", fields)
 			}
 			// 响应头中的 X-Request-ID 必须与访问日志的 request_id 一致，便于端到端追踪。
@@ -1174,7 +1180,7 @@ func TestUpstreamConnectionFailure(t *testing.T) {
 	}
 	// 代理错误处理器记录一条 Error 级别 upstream request failed 日志，并附实际供应商。
 	entries := logs.FilterMessage("upstream request failed").All()
-	if len(entries) != 1 || entries[0].Level != zap.ErrorLevel || entries[0].ContextMap()["provider"] != "test" {
+	if len(entries) != 1 || entries[0].Level != zap.ErrorLevel || entries[0].ContextMap()["provider"] != provider.OpenCodeGo {
 		t.Fatalf("missing upstream error log: %v", entries)
 	}
 	// 响应头请求 ID 与错误日志 request_id 相同，保证客户端可凭 ID 排查上游故障。
