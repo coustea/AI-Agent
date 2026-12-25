@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import asyncio
 
-from httpx import AsyncClient, HTTPError
+from httpx import HTTPError
 from loguru import logger
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.agent.model.runtime import ModelGateError
+from app.agent.llm import ModelGateError, gateway_http_client
 from app.core.config import settings
 from app.core.database import readonly_session
 from app.core.logger import error_reason, redact_log
@@ -51,12 +51,19 @@ async def resolve_user_api_key(user_id: str) -> str:
     url = f"{settings.model_gate.root_url}/api-keys/default"
     timeout = min(10.0, settings.model_gate.timeout_seconds)
     try:
-        async with AsyncClient(timeout=timeout) as client:
-            response = await client.post(url, headers={"Authorization": f"Bearer {token}"})
+        response = await gateway_http_client().post(
+            url, headers={"Authorization": f"Bearer {token}"}, timeout=timeout,
+        )
     except HTTPError as exc:
-        raise ModelGateError(f"无法连接 ModelGate 默认 Key 接口：{redact_log(str(exc))}") from exc
+        logger.warning("ModelGate 默认 Key 接口连接失败；原因：{}", error_reason(exc))
+        raise ModelGateError("模型服务连接失败，请稍后重试") from exc
     if response.status_code != 200:
-        raise ModelGateError(f"ModelGate 申请默认 Key 失败（HTTP {response.status_code}）")
+        detail = response.text.strip().replace("\n", " ")[:200]
+        logger.warning(
+            "ModelGate 默认 Key 接口返回非 200 status_code={} detail={}",
+            response.status_code, redact_log(detail),
+        )
+        raise ModelGateError("模型服务暂时不可用，请稍后重试")
     try:
         payload = response.json()
     except ValueError:

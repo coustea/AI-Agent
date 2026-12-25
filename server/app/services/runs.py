@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import weakref
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime
@@ -30,18 +29,16 @@ from app.agent.execution.contracts import (
     RunResult,
 )
 from app.agent.execution.errors import classify_run_error
-from app.agent.model.client import extract_reasoning_text
-from app.agent.model.runtime import (
+from app.agent.llm import (
     ACTIVE_RUN_ID,
     ModelGateError,
     ModelRuntime,
+    extract_reasoning_text,
 )
 from app.agent.execution.stream import apply_message_event, join_message_segments
 from app.core.cancellation import await_uninterruptible
-from app.core.config import AppSettings, settings
 from app.core.database import readonly_session, session_scope, utcnow
 from app.core.logger import error_reason, log_exception
-from app.core.redis import STREAM_READ_BLOCK_MS, get_redis
 from app.repositories import chat as repo
 from app.repositories.chat import (
     ROLE_ASSISTANT,
@@ -82,7 +79,7 @@ class RunService:
         self.cfg = agent.cfg
         self._runtime_for = runtime_for or model_service.runtime_for_user
         self._profile_updater = profile_updater
-        self._hub = RedisRunHub(self.cfg)
+        self._hub = RunStreamHub()
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._user_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
             weakref.WeakValueDictionary()
@@ -115,7 +112,7 @@ class RunService:
             )
         if self._profile_updater is not None:
             await self._profile_updater.close()
-        await self._hub.close_all()
+        self._hub.close()
 
     def _user_lock(self, user_id: str) -> asyncio.Lock:
         """取得同一用户运行提交的串行锁，空闲后随弱引用回收。"""
@@ -164,9 +161,9 @@ class RunService:
                     text=text,
                     attachment_refs=refs,
                 )
-            await self._hub.broadcast_status(
-                user_id, run_status_payload(run),
-            )
+            # 先登记运行通道再广播状态和启动任务，保证任何拿到 run_id 的订阅都能重放实时事件。
+            self._hub.open_run(run.id)
+            self._hub.broadcast_status(user_id, run_status_payload(run))
             # 任务继承提交请求的日志上下文，跨 to_thread 与子任务保留会话和运行身份。
             with logger.contextualize(
                 user_id=user_id, conversation_id=conversation_id, run_id=run.id,
@@ -207,7 +204,7 @@ class RunService:
                 claimed = await repo.claim_run(session, run_id)
             if claimed is None:
                 return
-            await self._hub.broadcast_status(claimed.user_id, run_status_event(
+            self._hub.broadcast_status(claimed.user_id, run_status_event(
                 conversation_id=claimed.conversation_id,
                 run_id=claimed.run_id,
                 status="running",
@@ -230,6 +227,7 @@ class RunService:
                 claimed,
                 workspace_dir=workspace_dir,
                 text_budget=self.cfg.chat.max_extract_chars,
+                vision=runtime.capabilities.vision,
             )
             bridge = RunToolBridge(claimed)
             async with aclosing(self._agent.stream_run(
@@ -243,7 +241,7 @@ class RunService:
                     if isinstance(output, LiveEvent):
                         if output.name == "message":
                             apply_message_event(segments, output.data)
-                        await self._hub.publish_event(run_id, output.name, output.data)
+                        self._hub.publish_event(run_id, output.name, output.data)
                     elif isinstance(output, PersistMessage):
                         fields = persisted_message_fields(output.message)
 
@@ -343,18 +341,22 @@ class RunService:
         fallback_text: str | None,
     ) -> bool:
         """提交唯一终态；仅本次真正完成状态转移时广播并返回是否成功完成。"""
-        async with session_scope() as session:
-            run, changed = await repo.finalize_run(
-                session, run_id,
-                status=status, error=error, error_code=error_code, fallback_text=fallback_text,
+        try:
+            async with session_scope() as session:
+                run, changed = await repo.finalize_run(
+                    session, run_id,
+                    status=status, error=error, error_code=error_code, fallback_text=fallback_text,
+                )
+            if run is None or not changed:
+                return False
+            self._hub.publish_event(
+                run_id, "end", {"status": run.status, "error": run.error, "error_code": run.error_code},
             )
-        if run is None or not changed:
-            return False
-        await self._hub.publish_event(
-            run_id, "end", {"status": run.status, "error": run.error, "error_code": run.error_code},
-        )
-        await self._hub.broadcast_status(run.user_id, run_status_payload(run))
-        return run.status == STATUS_COMPLETED
+            self._hub.broadcast_status(run.user_id, run_status_payload(run))
+            return run.status == STATUS_COMPLETED
+        finally:
+            # 终态落库后关闭并移除通道；已有订阅者排空事件后退出，晚到订阅者由数据库终态补齐。
+            self._hub.close_run(run_id)
 
     async def assert_run_access(self, user_id: str, run_id: str) -> None:
         """在建立 SSE 响应前校验运行归属，越权返回普通 404。"""
@@ -424,6 +426,7 @@ class RunService:
             snapshot,
             workspace_dir=workspace_dir,
             text_budget=self.cfg.chat.max_extract_chars,
+            vision=runtime.capabilities.vision,
         )
         facts = await self._agent.estimate_conversation_context(
             history,
@@ -469,25 +472,23 @@ class RunService:
         return RunResp.model_validate(finished, from_attributes=True)
 
     async def stream_events(
-        self, user_id: str, run_id: str, after: str,
+        self, user_id: str, run_id: str, after: int,
     ) -> AsyncGenerator[RunStreamEvent, None]:
-        """订阅实时流；若热层过期或执行者未写结束帧，按数据库终态补齐 end。"""
-        async def is_active() -> bool:
-            """由服务查询数据库，实时传输层不依赖仓储。"""
-            async with readonly_session() as session:
-                return await repo.is_run_active(session, run_id)
-
-        cursor = after
-        async for event in self._hub.subscribe_run(run_id, after, is_active=is_active):
-            cursor = event.cursor
-            yield event
-            if event.name == "end":
+        """订阅活跃运行事件并支持按整数序号重放；通道已结束时从数据库补齐 end。"""
+        channel = self._hub.channel(run_id)
+        if channel is not None:
+            ended = False
+            async for event in channel.subscribe(after):
+                if event.name == "end":
+                    ended = True
+                yield event
+            if ended:
                 return
-        # 只有真实持久状态可以补结束帧；数据库读失败直接结束流，不能伪造执行失败。
+        # 通道已结束、被清理或服务重启后，只能由数据库终态补发唯一结束帧。
         async with readonly_session() as session:
             run = await repo.get_owned_run(session, user_id, run_id)
         yield RunStreamEvent(
-            cursor=cursor,
+            seq=0,
             name="end",
             data={"status": run.status, "error": run.error, "error_code": run.error_code},
         )
@@ -504,7 +505,6 @@ class RunService:
 
         async for event in self._hub.subscribe_user(
             user_id,
-            is_closing=lambda: self._closing,
             load_snapshot=load_snapshot,
         ):
             yield event
@@ -574,9 +574,16 @@ async def load_llm_history(
     *,
     workspace_dir: Path,
     text_budget: int,
+    vision: bool,
 ) -> list[BaseMessage]:
-    """从消息事实重建 LLM 上下文；只展开最新用户轮的附件正文。"""
+    """从消息事实重建 LLM 上下文，并按本轮模型能力选择多模态或纯文本消息构建器。"""
     history: list[BaseMessage] = []
+    # 多模态模型直读图片，文本模型由独立构建器生成 review 调用指引。
+    builder = (
+        chat_service.build_multimodal_user_message
+        if vision
+        else chat_service.build_text_user_message
+    )
     for stored in execution.messages:
         if stored.role == ROLE_USER:
             blocks = _ordered_user_blocks(stored)
@@ -592,7 +599,7 @@ async def load_llm_history(
                 block for block in blocks
                 if block.get("type") == "text" or block.get("attachment_id") in selected
             ]
-            history.append(await chat_service.build_user_message(
+            history.append(await builder(
                 blocks,
                 attachments=selected,
                 workspace_dir=workspace_dir,
@@ -645,18 +652,6 @@ class RunToolBridge:
                 max_user_message_id=self._max_user_message_id,
             )
 
-FALLBACK_EVENT_TTL_SECONDS = 3600
-
-
-def run_events_key(run_id: str) -> str:
-    """返回单次运行的 Redis Stream 键名。"""
-    return f"run:events:{run_id}"
-
-
-def user_runs_channel(user_id: str) -> str:
-    """返回用户级运行状态通知的 Pub/Sub 频道名。"""
-    return f"user:runs:{user_id}"
-
 
 def run_status_event(
     *,
@@ -668,7 +663,7 @@ def run_status_event(
     error: str = "",
     error_code: str = "",
 ) -> dict[str, Any]:
-    """构造跨进程运行状态事件。"""
+    """构造用户级运行状态事件。"""
     return {
         "type": "run_status",
         "conversation_id": conversation_id,
@@ -682,7 +677,7 @@ def run_status_event(
 
 
 def run_status_payload(run: Any) -> dict[str, Any]:
-    """从运行记录构造跨进程状态事件。"""
+    """从运行记录构造用户级状态事件。"""
     return run_status_event(
         conversation_id=run.conversation_id,
         run_id=run.id,
@@ -696,149 +691,122 @@ def run_status_payload(run: Any) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class RunStreamEvent:
-    """一条带不透明游标的运行实时事件。"""
+    """一条带单调整数序号的进程内运行实时事件。"""
 
-    cursor: str
+    seq: int
     name: str
     data: dict[str, Any]
 
 
-class RedisRunHub:
-    """基于 Redis Stream 与 Pub/Sub 的跨进程实时传输实现。"""
+class _RunChannel:
+    """单次活跃运行的内存事件缓冲；仅在当前进程存活期间保存事件用于重放。"""
 
-    def __init__(self, cfg: AppSettings = settings) -> None:
-        """保存事件结束后保留时长，不持有数据库或业务服务引用。"""
-        self._event_ttl = cfg.redis.event_ttl_seconds
-        self._channel_counts: dict[str, int] = {}
+    def __init__(self) -> None:
+        self._events: list[RunStreamEvent] = []
+        self._closed = False
+        self._changed = asyncio.Event()
 
-    async def publish_event(self, run_id: str, name: str, data: dict[str, Any]) -> str:
-        """原子追加事件并设置兜底 TTL，结束帧到达后再收紧为配置的保留时长。"""
-        key = run_events_key(run_id)
-        ttl = self._event_ttl if name == "end" else FALLBACK_EVENT_TTL_SECONDS
-        payload = {"name": name, "data": json.dumps(data, ensure_ascii=False)}
-        try:
-            async with get_redis().pipeline(transaction=True) as pipe:
-                pipe.xadd(key, payload, id="*")
-                pipe.expire(key, ttl)
-                results = await pipe.execute()
-            return str(results[0])
-        except Exception as exc:
-            # 实时展示故障不得中断模型执行或已提交终态；订阅端可由服务补齐结束帧。
-            logger.warning(
-                "发布运行事件失败 run_id={} event={}；原因：{}",
-                run_id, name, error_reason(exc),
-            )
-            return ""
+    def publish(self, name: str, data: dict[str, Any]) -> None:
+        """追加一条事件并唤醒所有等待中的订阅者。"""
+        self._events.append(
+            RunStreamEvent(seq=len(self._events) + 1, name=name, data=data)
+        )
+        self._wake()
 
-    @staticmethod
-    def _parse_entry(entry_id: str, fields: dict[str, str]) -> RunStreamEvent:
-        """将 Redis Stream 条目转换为传输事件，不解释业务载荷。"""
-        raw = fields.get("data", "{}")
-        data = json.loads(raw) if raw else {}
-        return RunStreamEvent(cursor=entry_id, name=fields.get("name", ""), data=data)
+    def close(self) -> None:
+        """标记运行结束，订阅者排空已有事件后退出。"""
+        if self._closed:
+            return
+        self._closed = True
+        self._wake()
 
-    async def subscribe_run(
-        self,
-        run_id: str,
-        after: str,
-        *,
-        is_active: Callable[[], Awaitable[bool]],
-    ) -> AsyncIterator[RunStreamEvent]:
-        """按游标续读事件；确认运行结束后排空尾帧并立即返回。"""
-        redis = get_redis()
-        key = run_events_key(run_id)
-        cursor = after
-        active = await is_active()
+    def _wake(self) -> None:
+        """替换等待事件并唤醒旧等待者，避免发布与等待之间丢失唤醒。"""
+        waiter = self._changed
+        self._changed = asyncio.Event()
+        waiter.set()
+
+    async def subscribe(self, after: int) -> AsyncGenerator[RunStreamEvent, None]:
+        """按序号顺序输出 seq > after 的事件；通道关闭且缓冲耗尽后结束。"""
+        index = 0
+        while index < len(self._events) and self._events[index].seq <= after:
+            index += 1
         while True:
-            batches = await redis.xread(
-                {key: cursor},
-                count=100,
-                block=STREAM_READ_BLOCK_MS if active else None,
-            )
-            ended = False
-            for _, entries in batches:
-                for entry_id, fields in entries:
-                    event = self._parse_entry(entry_id, fields)
-                    cursor = event.cursor
-                    yield event
-                    ended = ended or event.name == "end"
-            if ended:
+            while index < len(self._events):
+                event = self._events[index]
+                index += 1
+                yield event
+                if event.name == "end":
+                    return
+            if self._closed:
                 return
-            if batches:
-                continue
-            if active:
-                active = await is_active()
-                continue
-            # 非阻塞排空后仍没有 end，说明流已过期或执行者异常退出；由服务补发终态。
-            return
+            waiter = self._changed
+            await waiter.wait()
 
-    async def broadcast_status(self, user_id: str, payload: dict[str, Any]) -> None:
-        """向用户频道发布运行状态，Redis 短暂故障不中断已提交的业务终态。"""
-        try:
-            await get_redis().publish(
-                user_runs_channel(user_id),
-                json.dumps(payload, ensure_ascii=False),
-            )
-        except Exception as exc:
-            logger.warning("广播用户运行态事件失败 user_id={}；原因：{}", user_id, error_reason(exc))
 
-    async def close_all(self) -> None:
-        """向所有活跃订阅频道发送内部关闭帧，促使生成器立即退出。"""
-        if not self._channel_counts:
-            return
-        close_message = json.dumps({"type": "_close"})
-        redis = get_redis()
-        for channel in list(self._channel_counts):
-            with contextlib.suppress(Exception):
-                await redis.publish(channel, close_message)
+class RunStreamHub:
+    """单进程运行实时传输：按 run_id 保存活跃事件，按 user_id 分发运行状态。"""
+
+    def __init__(self) -> None:
+        self._runs: dict[str, _RunChannel] = {}
+        self._user_queues: dict[str, set[asyncio.Queue[dict[str, Any] | None]]] = {}
+        self._closed = False
+
+    def open_run(self, run_id: str) -> None:
+        """在任务启动前登记运行通道，保证首批事件可被订阅和重放。"""
+        self._runs[run_id] = _RunChannel()
+
+    def channel(self, run_id: str) -> _RunChannel | None:
+        """返回活跃运行通道；运行已清理时由调用方读取数据库终态兜底。"""
+        return self._runs.get(run_id)
+
+    def publish_event(self, run_id: str, name: str, data: dict[str, Any]) -> None:
+        """向活跃运行通道追加事件；运行已清理时忽略，不阻塞执行路径。"""
+        channel = self._runs.get(run_id)
+        if channel is not None:
+            channel.publish(name, data)
+
+    def close_run(self, run_id: str) -> None:
+        """关闭并移除运行通道；已持有通道的订阅者仍可排空已有事件。"""
+        channel = self._runs.pop(run_id, None)
+        if channel is not None:
+            channel.close()
+
+    def broadcast_status(self, user_id: str, payload: dict[str, Any]) -> None:
+        """将运行状态非阻塞分发给该用户的所有状态订阅队列。"""
+        for queue in tuple(self._user_queues.get(user_id, ())):
+            queue.put_nowait(payload)
 
     async def subscribe_user(
         self,
         user_id: str,
         *,
-        is_closing: Callable[[], bool],
         load_snapshot: Callable[[], Awaitable[dict[str, Any]]],
-    ) -> AsyncIterator[dict[str, Any]]:
-        """订阅运行状态通知；先订阅再读取快照以避免连接建立窗口内漏事件。"""
-        if is_closing():
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """先注册队列再读取活动快照，随后持续输出状态变更直到服务关闭。"""
+        if self._closed:
             return
-        channel = user_runs_channel(user_id)
-        pubsub = get_redis().pubsub()
-        self._channel_counts[channel] = self._channel_counts.get(channel, 0) + 1
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        queues = self._user_queues.setdefault(user_id, set())
+        queues.add(queue)
         try:
-            await pubsub.subscribe(channel)
             yield await load_snapshot()
-            while not is_closing():
-                message = await pubsub.get_message(
-                    ignore_subscribe_messages=True, timeout=STREAM_READ_BLOCK_MS / 1000,
-                )
-                if message is None:
-                    continue
-                raw = message.get("data")
-                if not isinstance(raw, str):
-                    continue
-                try:
-                    event = json.loads(raw)
-                except ValueError:
-                    logger.warning("忽略无法解析的用户运行态事件 user_id={}", user_id)
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                if event.get("type") == "_close":
+            while True:
+                event = await queue.get()
+                if event is None:
                     return
                 yield event
         finally:
-            remaining = self._channel_counts.get(channel, 0) - 1
-            if remaining > 0:
-                self._channel_counts[channel] = remaining
-            else:
-                self._channel_counts.pop(channel, None)
+            queues.discard(queue)
+            if not queues:
+                self._user_queues.pop(user_id, None)
 
-            async def _close_pubsub() -> None:
-                """关闭当前连接并清理注册，避免取消后遗留 Redis 订阅。"""
-                with contextlib.suppress(Exception):
-                    await pubsub.unsubscribe(channel)
-                with contextlib.suppress(Exception):
-                    await pubsub.aclose()
-
-            await await_uninterruptible(_close_pubsub())
+    def close(self) -> None:
+        """停止接收订阅、关闭全部运行通道并唤醒用户状态等待者。"""
+        self._closed = True
+        for channel in list(self._runs.values()):
+            channel.close()
+        self._runs.clear()
+        for queues in tuple(self._user_queues.values()):
+            for queue in queues:
+                queue.put_nowait(None)

@@ -14,7 +14,7 @@ import app.core.config as config_mod
 from tests.token_support import get_default_model_runtime
 from app.agent.roles.tutor import TutorAgent
 from deepagents.middleware.filesystem import EXECUTE_TOOL_DESCRIPTION
-from app.agent.prompts.loader import build_xml_block, join_blocks, load_prompt
+from app.agent.prompts.loader import build_system_prompt, build_xml_block, join_blocks, load_prompt
 from app.agent.execution.contracts import ChatPrincipal
 from app.agent.sandbox import build_backend
 
@@ -49,44 +49,44 @@ def test_xml_block_and_compose_blocks() -> None:
 
 
 def test_static_prompt_loading_and_tutor_environment() -> None:
-    """校验角色元数据、精简指令与明确报错，不接受旧路径或旧 XML 模板。"""
-    for name in ("roles/tutor", "roles/explorer", "roles/worker", "workspace", "local_shell",
-                 "middleware/todo", "middleware/skills", "middleware/memory"):
+    """校验统一系统提示的角色装配、共享规则唯一性与外部模板边界。"""
+    for name in ("middleware/todo", "middleware/skills", "middleware/subagent", "profile/extract"):
         prompt = load_prompt(name)
-        assert prompt.name == Path(name).name and prompt.description and prompt.body
+        assert prompt.name == Path(name).name and prompt.description
         assert "<identity>" not in prompt.body
-    with pytest.raises(FileNotFoundError):
-        load_prompt("tutor")
-    tutor = load_prompt("roles/tutor").body
+    for name in ("roles/tutor", "roles/explorer", "roles/worker", "workspace", "local_shell", "middleware/memory"):
+        with pytest.raises(FileNotFoundError):
+            load_prompt(name)
+    tutor_prompt = build_system_prompt(config_mod.settings, role="tutor")
+    worker = build_system_prompt(config_mod.settings, role="worker")
+    explorer = build_system_prompt(config_mod.settings, role="explorer")
+    tutor = tutor_prompt.body
+    assert tutor_prompt.name == "tutor" and tutor_prompt.description
     assert "同一次模型响应" in tutor and "并行委派" in tutor
-    assert "禁止调用任何工具" not in tutor and "<action_policy>" not in tutor
+    assert "禁止调用任何工具" not in tutor and "<identity>" not in tutor
     assert "`write_todos`" in tutor and "`task`" in tutor
     assert "验收条件" in tutor and "子智能体只收到委派内容" in tutor
-    worker = load_prompt("roles/worker")
     assert "工作包" in worker.description and "验收证据" in worker.description
     assert "局部模块" not in worker.description
-    workspace = load_prompt("workspace").body
-    assert "`write_file` 写入完整内容" in workspace and "1000" not in workspace
-    assert "当前会话工作目录内完整的任务执行权限" in workspace and "不可覆盖的安全规则" in workspace
-    assert "不要为文档技能新建虚拟环境" in workspace and "/skills/<skill>/" in workspace
-    assert "使用对应官方 Skill 的检查方法与现有工具验证交付物" in workspace
-    assert "不因可选配色、审美建议无限重渲染打磨" in workspace
-    assert "academic-document-style" in load_prompt("middleware/skills").body
-    assert "不得通过脚本、程序、符号链接、路径穿越、子进程、MCP、Skills、外部服务或其他 Agent 间接突破权限边界" in workspace
-    shell = load_prompt("local_shell").body
-    assert "不要在任务开始前" in shell and "错误区分" in shell
-    assert "PATH` 首位是后端项目 Python 环境的 `bin`" in shell
-    assert "不要先创建 `.venv` 或重复 `pip install`" in shell
-    assert "Permission denied" in shell and "Command not found" in shell
-    skills_body = load_prompt("middleware/skills").body
-    assert "1000" not in skills_body
-    assert "主技能单选" in skills_body and "禁止同时加载路由重叠的技能" in skills_body
-    assert "不要预先用" in skills_body
-    assert "只读研究角色" in load_prompt("roles/explorer").body
+    assert "`write_file` 写入完整内容" in tutor and "1000" not in tutor
+    assert "当前会话工作目录内完整的任务执行权限" in tutor and "不可覆盖的安全规则" in tutor
+    assert "不要为文档技能新建虚拟环境" in tutor and "/skills/<skill>/" in tutor
+    assert "使用对应官方 Skill 的检查方法与现有工具验证交付物" in tutor
+    assert "不因可选配色、审美建议无限重渲染打磨" in tutor
+    assert "academic-document-style" in tutor
+    assert "不得通过脚本、程序、符号链接、路径穿越、子进程、MCP、Skills、外部服务或其他 Agent 间接突破权限边界" in tutor
+    assert "不要在任务开始前" in tutor and "错误区分" in tutor
+    assert "PATH` 首位是后端项目 Python 环境的 `bin`" in tutor
+    assert "不要先创建 `.venv` 或重复 `pip install`" in tutor
+    assert "Permission denied" in tutor and "Command not found" in tutor
+    assert "1000" not in tutor
+    assert "主技能单选" in tutor and "禁止同时加载路由重叠的技能" in tutor
+    assert "不要在任务开始前预检" in tutor
+    assert "只读研究角色" in explorer.body
     assert "续" in tutor and "已有产物" in tutor
     assert "无需用户说明路径" in tutor and "/output/" in tutor
-    assert "无需用户或主智能体额外声明路径" in worker.body and "/output/" in worker.body
-    assert "无需用户声明路径" in workspace and "/output/<语义目录>/" in workspace
+    assert "无需用户说明路径" in worker.body and "/output/" in worker.body
+    assert "无需用户说明路径" in explorer.body and "/output/<语义目录>/" in explorer.body
     diagram_dir = config_mod.settings.skills_dir / "modern-diagram"
     diagram_skill = (diagram_dir / "SKILL.md").read_text(encoding="utf-8")
     assert "svg_diagrams.md" in diagram_skill and "html_diagrams.md" not in diagram_skill
@@ -105,9 +105,9 @@ def test_static_prompt_loading_and_tutor_environment() -> None:
     assert "禁止使用 Edge TTS" in media
     assert "/skills/hyperframes/SKILL.md" in media and "/skills/kokoro-tts/SKILL.md" in media
     assert "video-finalize.mjs" in media and "hyperframes preview" in media
-    todo = load_prompt("middleware/todo").body
-    assert "pending" in todo and "in_progress" in todo and "completed" in todo
-    assert "`task`" not in todo
+    todo = load_prompt("middleware/todo")
+    assert todo.body == "" and todo.tool_description
+    assert "pending" in tutor and "in_progress" in tutor and "completed" in tutor
 
 
 def test_summary_prompt_supports_framework_format() -> None:
@@ -188,7 +188,7 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(
     assert "<memory_guidelines>" not in sys_text
     assert "When in doubt, check if a skill exists" not in sys_text
     assert "Important To-Do List Usage Notes" not in sys_text
-    assert "{agent_memory}" not in load_prompt("middleware/memory").body
+    assert "{agent_memory}" not in build_system_prompt(cfg, role="tutor").body
     assert "{skills_list}" in load_prompt("middleware/skills").body
     assert load_prompt("middleware/todo").tool_description
 
@@ -199,7 +199,7 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(
     assert execute.description == EXECUTE_TOOL_DESCRIPTION
     assert "# 本地 Shell" in sys_text
     assert "# 视频制作固定技术栈" not in sys_text
-    assert load_prompt("roles/tutor").body in sys_text
+    assert build_system_prompt(cfg, role="tutor").body in sys_text
     assert any(t.name == "task" for t in captured["tools"])
     # 附件工具只保留列出与分页阅读两个，避免提示词再次指向已删除的检索工具。
     attachment_tools = {t.name for t in captured["tools"]} & {

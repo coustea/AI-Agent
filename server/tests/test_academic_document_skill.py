@@ -180,16 +180,34 @@ def _write_skill(skills: Path, name: str, description: str) -> Path:
 
 
 def test_academic_skill_structure_and_reference_links() -> None:
-    """Skill 只包含规定 Markdown 文件，frontmatter 与引用链接完整且无脚本或生成器。"""
+    """Skill 包含规范文档与编写/校验脚本，frontmatter 与引用链接完整且脚本文件非空。"""
     skill_dir = settings.skills_dir / SKILL_NAME
-    expected_files = {"SKILL.md", *(f"references/{name}.md" for name in REFERENCE_NAMES)}
+    expected_files = {
+        "SKILL.md",
+        *(f"references/{name}.md" for name in REFERENCE_NAMES),
+        "scripts/check_layout.py",
+        "scripts/docx_kit.cjs",
+        "scripts/image_dimensions.cjs",
+        "scripts/pdf_kit.py",
+        "scripts/pptx_kit.cjs",
+        "scripts/xlsx_kit.py",
+    }
     actual_files = {
         path.relative_to(skill_dir).as_posix()
         for path in skill_dir.rglob("*")
         if path.is_file()
     }
     assert actual_files == expected_files
-    assert all(path.suffix == ".md" for path in skill_dir.rglob("*") if path.is_file())
+    assert all(
+        path.suffix in {".md", ".py", ".cjs"}
+        for path in skill_dir.rglob("*")
+        if path.is_file()
+    )
+    assert all(
+        path.read_text(encoding="utf-8").strip()
+        for path in skill_dir.rglob("*")
+        if path.is_file()
+    )
 
     bodies = {
         path.relative_to(skill_dir).as_posix(): path.read_text(encoding="utf-8")
@@ -243,13 +261,14 @@ async def test_real_skill_middleware_discovers_custom_skill_for_each_role(
     ) is None
 
 
-def test_document_skill_guidance_only_in_shared_skills_prompt() -> None:
-    """文档 Skill 指导只在唯一公共入口出现，角色提示词不复制专业排版规范。"""
+def test_document_skill_guidance_only_in_unified_system_prompt() -> None:
+    """文档 Skill 指导只在唯一共享系统提示出现，动态技能模板不复制规则。"""
     counts = {
         path.relative_to(PROMPTS_ROOT).as_posix(): path.read_text(encoding="utf-8").count(GUIDANCE)
         for path in sorted(PROMPTS_ROOT.rglob("*.md"))
     }
-    assert counts["middleware/skills.md"] == 1
+    assert counts["system.md"] == 1
+    assert counts["middleware/skills.md"] == 0
     assert sum(counts.values()) == 1
 
 

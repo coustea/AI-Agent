@@ -39,7 +39,6 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
     merged = copy.deepcopy(raw)
     mapping = {
         "MENTORLY_DB_URL": "database.url",
-        "MENTORLY_REDIS_URL": "redis.url",
         "MENTORLY_JWT_SECRET": "jwt.secret_key",
         "MENTORLY_SEARCH_API_KEY": "search.api_key",
     }
@@ -62,7 +61,7 @@ class ModelGatewaySettings:
     base_url: str = ""
     # 调网关的 HTTP 分阶段超时（秒）。
     timeout_seconds: float = 300.0
-    # 客户端模型重试次数（额外重试，总尝试数 = 1 + max_retries）。
+    # OpenAI SDK 模型请求重试次数（额外重试，总尝试数 = 1 + max_retries）。
     max_retries: int = 8
 
     @property
@@ -78,15 +77,10 @@ class ModelGatewaySettings:
 
 @dataclass(frozen=True)
 class VisionSettings:
-    """应用层视觉审核角色配置：模型选择，连接与默认参数由网关提供。"""
+    """应用层图片分析模型配置：可选指定模型覆盖，连接与参数由网关提供。"""
 
-    # 视觉审核模型 ID；由调用方的用户默认凭据与网关全局配置提供连接。
+    # review 图片分析模型覆盖；留空时当前模型具备视觉能力则复用，否则回退目录首个视觉模型。
     model: str = ""
-
-    @property
-    def enabled(self) -> bool:
-        """判断视觉审核模型是否已配置。"""
-        return bool(self.model)
 
 
 @dataclass(frozen=True)
@@ -158,7 +152,7 @@ class MCPSettings:
 
 @dataclass(frozen=True)
 class AgentSettings:
-    """Agent 引擎的执行、上下文、视觉工具与扩展配置；模型能力由 ModelGate 目录提供。"""
+    """Agent 引擎的执行、上下文、图片分析工具与扩展配置；模型能力由 ModelGate 目录提供。"""
 
     mcp: MCPSettings = field(default_factory=MCPSettings)
     vision: VisionSettings = field(default_factory=VisionSettings)
@@ -200,16 +194,6 @@ class SecuritySettings:
 
     # 允许跨域访问的浏览器源白名单；留空时自动回退到本地开发源。
     cors_origins: tuple[str, ...] = _DEFAULT_CORS_ORIGINS
-
-
-@dataclass(frozen=True)
-class RedisSettings:
-    """运行实时事件流配置；模型选择由 ModelGate 独占保存，不在 Mentorly Redis 中维护。"""
-
-    # Redis 连接 URL；生产环境可通过 MENTORLY_REDIS_URL 覆写。
-    url: str = "redis://127.0.0.1:6379/0"
-    # 收到结束帧后事件流在 Redis 中的保留秒数（默认 24 小时）。
-    event_ttl_seconds: int = 86400
 
 
 @dataclass(frozen=True)
@@ -257,7 +241,6 @@ class RootConfigSettings:
 
     app: AppSectionSettings = field(default_factory=AppSectionSettings)
     database: DatabaseSettings = field(default_factory=DatabaseSettings)
-    redis: RedisSettings = field(default_factory=RedisSettings)
     jwt: JwtSettings = field(default_factory=JwtSettings)
     security: SecuritySettings = field(default_factory=SecuritySettings)
     agent: AgentSettings = field(default_factory=AgentSettings)
@@ -298,7 +281,6 @@ class AppSettings:
     chat: ChatSettings
     rag: RagSettings = field(default_factory=RagSettings)
     security: SecuritySettings = field(default_factory=SecuritySettings)
-    redis: RedisSettings = field(default_factory=RedisSettings)
 
 
 def _validate_root(raw: Any) -> RootConfigSettings:
@@ -358,7 +340,6 @@ def load_settings(raw: dict[str, Any] | None = None) -> AppSettings:
         search=root.search,
         chat=root.attachments,
         security=root.security,
-        redis=root.redis,
     )
 
 

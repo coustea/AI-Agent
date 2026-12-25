@@ -18,7 +18,8 @@ import { ThinkingBlock } from "@/components/chat/ThinkingBlock";
 import { ThinkingControl } from "@/components/chat/ThinkingControl";
 import { ToolExecutionLedger } from "@/components/chat/ToolExecutionLedger";
 import { VisualBlockFrame } from "@/components/chat/VisualBlockFrame";
-import { TooltipProvider } from "@/components/ui/tooltip";
+import { Toggle } from "@/components/ui/toggle";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useWorkspaceStore } from "@/stores/workspaceStore";
 import {
   applySessionUpdate,
@@ -67,6 +68,26 @@ describe("display components SSR rendering", () => {
     expect(html).toContain('aria-label="选择模型"');
     expect(html).not.toContain('type="submit"');
     expect(html.match(/<textarea[^>]*>/)?.[0]).not.toContain("disabled");
+  });
+
+  it("keeps the canvas toggle visibly selected under TooltipTrigger data-state injection", () => {
+    const html = renderWithProviders(createElement(
+      Tooltip,
+      null,
+      createElement(
+        TooltipTrigger,
+        { asChild: true },
+        createElement(Toggle, {
+          pressed: true,
+          onPressedChange: vi.fn(),
+          "aria-label": "关闭画布模式",
+        }),
+      ),
+      createElement(TooltipContent, null, "画布模式"),
+    ));
+    expect(html).toContain('aria-label="关闭画布模式"');
+    expect(html).toContain('aria-pressed="true"');
+    expect(html).toContain('data-state="on"');
   });
 
   it("renders ContextUsageBadge for blank 0% state and dynamic threshold tones", () => {
@@ -575,6 +596,72 @@ describe("display components SSR rendering", () => {
       }),
     );
     expect(streamingListHtml).not.toContain("--streamdown-caret");
+  });
+
+  it("keeps historical HTML diagrams mounted after the message list grows past one turn", () => {
+    // 构造超过旧折叠阈值（10 条）的消息列表，并把 HTML 图解放在最旧的助手消息中。
+    const diagram = "```html\n<style>.box{display:grid}</style><div class='box'>A</div>\n```";
+    const messages: ChatMessageItem[] = Array.from({ length: 12 }, (_, index) => {
+      const role = index % 2 === 0 ? ("user" as const) : ("assistant" as const);
+      const content = index === 1 ? diagram : `消息 ${index + 1}`;
+      return {
+        id: index + 1,
+        clientId: `msg-${index + 1}`,
+        role,
+        content,
+        status: "completed",
+        created_at: "",
+      };
+    });
+
+    const html = renderToStaticMarkup(createElement(MessageList, {
+      messages,
+      loading: false,
+      streaming: false,
+      onRetry: vi.fn(),
+      onPreviewAttachment: vi.fn(),
+    }));
+
+    // 新回合开始后旧图解仍须挂载 iframe 与完整消息内容，不能再被延迟渲染类跳过。
+    expect(html).toContain("消息 12");
+    expect(html).toContain('aria-label="HTML 图解"');
+    expect(html).toContain('sandbox="allow-scripts"');
+    expect(html).not.toContain("message-deferred");
+  });
+
+  it("keeps existing historical HTML diagrams mounted during a background history refresh", () => {
+    // 下一轮完成后的历史刷新不能切回骨架屏并卸载旧 iframe。
+    const diagram = "```html\n<style>.box{display:grid}</style><div class='box'>A</div>\n```";
+    const messages: ChatMessageItem[] = [
+      {
+        id: 1,
+        clientId: "msg-1",
+        role: "user",
+        content: "画出过程",
+        status: "completed",
+        created_at: "",
+      },
+      {
+        id: 2,
+        clientId: "msg-2",
+        role: "assistant",
+        content: diagram,
+        status: "completed",
+        created_at: "",
+      },
+    ];
+
+    const html = renderToStaticMarkup(createElement(MessageList, {
+      messages,
+      loading: true,
+      streaming: false,
+      onRetry: vi.fn(),
+      onPreviewAttachment: vi.fn(),
+    }));
+
+    expect(html).toContain("画出过程");
+    expect(html).toContain('aria-label="HTML 图解"');
+    expect(html).toContain('sandbox="allow-scripts"');
   });
 
   it("keeps first draft input for new account, after deleting last conversation, across isolated sessions, and between images", () => {

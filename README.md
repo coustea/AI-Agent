@@ -40,11 +40,11 @@ docker compose ps
 
 在 `server/` 下编辑 [config.yaml](server/config.yaml)。配置文件受 Git 跟踪，请用自己的服务地址和凭据，提交前检查差异。不要使用仓库里已有的密钥。
 
-1. 对照 [docker-compose.yml](server/docker-compose.yml) 核对 `database.url` 的账号、数据库名和端口。MySQL 连接串格式为 `mysql+aiomysql://用户:密码@127.0.0.1:3306/库名`，本地 Redis 可使用 `redis://127.0.0.1:6379/0`。
+1. 对照 [docker-compose.yml](server/docker-compose.yml) 核对 `database.url` 的账号、数据库名和端口。MySQL 连接串格式为 `mysql+aiomysql://用户:密码@127.0.0.1:3306/库名`。本地 Redis 仅供 ModelGate 做限流与模型选择，Mentorly 后端运行事件使用进程内内存通道，不再读取 Redis 配置。
 2. 先启动同仓库的 [ModelGate](model-gate/README.md)：按其说明准备 `config.yaml`、`model.json` 与 `provider.json` 后执行 `cd model-gate && go run ./cmd/server`。ModelGate 是独立的用户级 LLM 网关，负责显式模型目录、当前模型、按模型自身的请求参数编译、上游 Provider 凭据、Token/Usage 记录与按用户限流；`api_keys` 表与其迁移由 ModelGate 负责，Mentorly 通过用户 JWT 调用网关默认 Key 接口获取当前用户自己的明文，不读取或解密 api_keys 密文。
 3. `server/config.yaml` 的 `model_gate.base_url` 填 ModelGate **SDK 基地址**（例如 `http://127.0.0.1:9998/v1`，以 `/v1` 结尾；SDK 自行追加 `/chat/completions`，管理接口从根地址拼接），且 `database.url` 与 ModelGate 的 `database.mysql.database` 指向同一个 MySQL schema。模型目录和当前选择由 ModelGate `model.json` 中显式登记的模型清单提供；每轮运行只发送统一字段，思考模式显式上传，每个模型只使用其自身配置的参数映射。注册提交后由 ModelGate 签发默认 Key，Mentorly 在创建 LLM 客户端时通过用户 JWT 调用 `POST /api-keys/default` 按 `user_id` 获取默认 Key 明文并仅保存在内存，模型调用只使用该 API Key，不使用 JWT。
 4. 启动 ModelGate 前在网关终端设置与签发方共享的 `MODELGATE_JWT_SECRET`（供 `/api-keys` 管理接口验签，示例配置要求该变量非空），并设置 `MODELGATE_KEY_ENCRYPTION_KEY`（至少 32 字节随机值）用于网关加密和复用 `api_keys.encrypted_api_key` 中的默认 API Key；Mentorly 不持有该加密密钥。不再需要 `projects.json` 或 `MENTORLY_MODEL_GATE_PROJECT_TOKEN`。
-5. 暂时不用独立视觉模型时，将 `agent.vision.model` 留空。不用联网搜索时将顶层 `search` 改为 `search: {}`。环境变量传入的非空密钥仍会生效。
+5. `agent.vision.model` 是 `review` 图片分析工具的模型覆盖；留空时当前模型支持视觉则复用，否则回退网关目录中首个支持视觉的模型；不用联网搜索时将顶层 `search` 改为 `search: {}`。环境变量传入的非空密钥仍会生效。
 
 ```yaml
 model_gate:
@@ -77,7 +77,7 @@ curl -fsS http://127.0.0.1:9999/readyz
 npm run dev
 ```
 
-两次请求的 `data.status` 应分别为 `ok` 和 `ready`。第二个探针检查 MySQL 和 Redis 的连接，模型调用需要在首次对话中验证。
+两次请求的 `data.status` 应分别为 `ok` 和 `ready`。第二个探针检查 MySQL 的连接，模型调用需要在首次对话中验证；Redis 仅由 ModelGate 用于限流与模型选择。
 
 打开 [学习工作台](http://localhost:5173)，注册账号并登录。后端的 [交互式接口文档](http://127.0.0.1:9999/docs) 和 [OpenAPI 描述](http://127.0.0.1:9999/openapi.json) 可用于单独调试接口。
 
@@ -109,7 +109,7 @@ npm run dev
 
 ## 系统架构
 
-![系统架构。React 通过 HTTP 和 SSE 连接 FastAPI，业务服务协调 MySQL、Redis、本地存储和智能体引擎](assets/readme/architecture.png)
+![系统架构。React 通过 HTTP 和 SSE 连接 FastAPI，业务服务协调 MySQL、本地存储和智能体引擎](assets/readme/architecture.png)
 
 图中各层表示代码职责。FastAPI、业务服务和智能体引擎运行在同一个 Python 进程内。模型请求由后端发出，浏览器通过 HTTP 提交操作，通过服务器发送事件（SSE）接收进度和回复。
 
@@ -118,9 +118,9 @@ npm run dev
 | Web 工作台 | React 19、TypeScript、Vite 7、Tailwind CSS 4。[界面入口](src/App.tsx)负责页面切换，[会话状态](src/stores/chatStore.ts)维护运行状态，[SSE 客户端](src/lib/sse.ts)解析增量事件 |
 | HTTP 接口 | [应用入口](server/app/main.py)管理生命周期、跨域和异常映射。[JWT 中间件](server/app/api/middleware/jwt.py)解析身份，[路由](server/app/api/router.py)处理请求、事件流和文件传输 |
 | 业务服务 | [会话服务](server/app/services/chat.py)管理历史与产物，[运行服务](server/app/services/runs.py)单向编排事务、并发、取消、终态与模型上下文重建，[账号服务](server/app/services/account.py)负责账号认证与默认 Key 获取 |
-| 智能体引擎 | [角色装配](server/app/agent/roles/)、[执行层](server/app/agent/execution/)、[模型访问](server/app/agent/model/)、[MCP](server/app/agent/mcp/) 和[Agent 沙箱后端](server/app/agent/sandbox.py)基于 LangChain、Deep Agents 与 LangGraph。服务层提供初始消息和只读工具桥，Agent 只单向产出实时事件、完成消息与终态，无需访问 ORM 或 Redis |
+| 智能体引擎 | [角色装配](server/app/agent/roles/)、[执行层](server/app/agent/execution/)、[模型访问](server/app/agent/llm.py)、[MCP](server/app/agent/mcp/) 和[Agent 沙箱后端](server/app/agent/sandbox.py)基于 LangChain、Deep Agents 与 LangGraph。服务层提供初始消息和只读工具桥，Agent 只单向产出实时事件、完成消息与终态，无需访问 ORM 或数据库 |
 | 模型网关 | [ModelGate](model-gate/README.md) 是 Go 服务，负责显式模型目录与每个模型自身的请求参数、由网关计算的输入预算、模型路由与 Usage 持久化/聚合，并通过 HTTP 与 Mentorly 解耦；Mentorly 只调用并展示，不本地累计或持久化 Usage |
-| 持久化 | [SQLModel 模型](server/app/models.py)定义用户、画像、会话、消息、运行、附件与知识库元数据。[Redis 运行事件](server/app/services/runs.py)只做跨连接实时转发与状态广播，MySQL 消息表是历史与续跑的唯一事实来源。[本地存储](server/app/storage/)保存原件、产物和索引 |
+| 持久化 | [SQLModel 模型](server/app/models.py)定义用户、画像、会话、消息、运行、附件与知识库元数据。[RunStreamHub](server/app/services/runs.py)只在单进程内存中做实时转发与状态广播，MySQL 消息表是历史与续跑的唯一事实来源。[本地存储](server/app/storage/)保存原件、产物和索引 |
 
 ### 模型网关职责与 Usage 口径
 
@@ -132,7 +132,7 @@ npm run dev
 | 模型参数与 Provider 连接 | `model.json` 中每个模型的自身参数配置、`provider.json` 与上游凭据 | 只发送统一字段，不接触 Provider 连接或厂商参数 |
 | Usage 归一化、持久化与聚合 | `usage_records` 唯一数据源 | 当前不调用 `/v1/usage/*`，不在本地聚合或持久化 Usage；`RunResp` / `MessageResp` 不承载用量字段 |
 
-- **模型调用**：每个物理 `/v1/chat/completions` 请求携带真实 HTTP Header `X-Run-ID`、唯一 `X-Call-ID`（重试生成新 `X-Call-ID`，响应回显并校验）；视觉工具调用携带 `X-Usage-Mode: off`。需要会话头的渠道由 ModelGate 根据 Run ID 自动生成内部值，客户端不管理渠道私有头。请求体只携带统一字段与前端显式选择的 `reasoning`；ModelGate 对模型自身参数缺失或未知模式 fail-closed，不静默省略关闭字段。
+- **模型调用**：每个物理 `/v1/chat/completions` 请求携带真实 HTTP Header `X-Run-ID`、唯一 `X-Call-ID`（重试生成新 `X-Call-ID`，响应回显并校验）；图片分析工具调用携带 `X-Usage-Mode: off`。需要会话头的渠道由 ModelGate 根据 Run ID 自动生成内部值，客户端不管理渠道私有头。请求体只携带统一字段与前端显式选择的 `reasoning`；ModelGate 对模型自身参数缺失或未知模式 fail-closed，不静默省略关闭字段。
 - **上下文压缩**：ModelGate 返回的 `model_gate_context` 是唯一水位来源；`MainContextMiddleware` 在预算占用达到配置的清理比例时替换旧工具结果，达到摘要比例或超预算时保留配置数量的最近消息并在安全边界前生成摘要；阈值、保留条数与 `0`（禁用）均由 `server/config.yaml` 的 `agent.context` 配置。摘要只影响本次运行图状态，不写数据库快照或派生文件。
 - **Usage**：当前 Mentorly 不解析、不汇总、不持久化模型用量；Usage 记录与查询由 ModelGate 负责。
 - **Gateway 端点**：Mentorly 使用 `GET /v1/models`、`POST /v1/models/select`、`POST /v1/context/estimate`、`POST /v1/chat/completions`（均使用用户 API Key）与 `POST /api-keys/default`（用户 JWT）。
@@ -150,7 +150,7 @@ npm run dev
 | [Explorer](server/app/agent/roles/explorer.py) | 查讲义原文、检索知识库、联网查证 | 只读访问工作区与只读技能，仅提供 `ls/read_file/glob/grep` 及检索与联网工具，不可写入或执行 Shell；MCP 工具按角色授权按需加载 |
 | [Worker](server/app/agent/roles/worker.py) | 编写代码、制作课件、生成图表、验证文件 | 与 Tutor 同权；MCP 工具按角色授权按需加载；没有长期记忆挂载 |
 
-权限模型：**当前会话工作区内完全授权，工作区外禁止越权**，所有平台使用同一套应用层工作区约束（不使用 Docker 或宿主机原生沙箱），公共权限规则统一写入 `workspace.md` 并由三个角色共同加载。Agent 的 Shell 仅获得最小基础进程环境（项目 Python 环境 `bin` 置于 `PATH` 首位并注入 Node 全局模块目录、`HOME`/`TMPDIR` 隔离到工作区，不注入关键密钥）；技能文档列明预装工具链，Agent 直接执行，仅在真实失败后针对性定位，不预检版本、字体或模块路径；`/skills/` 为只读资源。这是应用层行为约束与常见误操作防护，不能防御任意恶意程序，不适合作为不可信多租户的强安全隔离边界。
+权限模型：**当前会话工作区内完全授权，工作区外禁止越权**，所有平台使用同一套应用层工作区约束（不使用 Docker 或宿主机原生沙箱），公共权限规则统一写入 `server/app/agent/prompts/system.md` 的共享段，由 loader 按角色装配给三个角色。Agent 的 Shell 仅获得最小基础进程环境（项目 Python 环境 `bin` 置于 `PATH` 首位并注入 Node 全局模块目录、`HOME`/`TMPDIR` 隔离到工作区，不注入关键密钥）；技能文档列明预装工具链，Agent 直接执行，仅在真实失败后针对性定位，不预检版本、字体或模块路径；`/skills/` 为只读资源。这是应用层行为约束与常见误操作防护，不能防御任意恶意程序，不适合作为不可信多租户的强安全隔离边界。
 
 [角色沙箱后端](server/app/agent/sandbox.py)把附件和技能分别挂载到 `/attachments/`、`/skills/`，会话内用 `.temp/` 保存中间文件，用 `output/` 交付成品。专业技能统一位于 `server/.agents/skills/`，包含官方文档技能和自定义 `academic-document-style`，通过同一个只读 `/skills/` 挂载由现有 `SkillsMiddleware` 渐进发现；普通对话只加载技能元数据，专业文档任务再按需读取 `SKILL.md` 与对应格式参考，字体与排版规范不在运行时或配置文件中维护。[画像服务](server/app/services/learner_profile.py)在成功对话结束后根据真实聊天异步增量生成结构化学习画像与知识点图谱，并渲染只读 `/memory/AGENTS.md` 供 Tutor 参考；注册和首次读取不进行默认初始化，前端只读展示不提供手填。
 
@@ -158,10 +158,10 @@ npm run dev
 
 一次运行包含两个独立请求。提交成功后，后端在进程内启动后台任务，浏览器拿到运行 ID 后再订阅事件。下面展示正常完成的一轮对话，事件可能在浏览器订阅之前就已经产生。
 
-![对话时序图。保存提问、返回运行 ID、按游标订阅 Redis 事件，回复和时间线写入 MySQL 后推送结束事件](assets/readme/run-sequence.svg)
+![对话时序图。保存提问、返回运行 ID、按序订阅进程内事件，回复和时间线写入 MySQL 后推送结束事件](assets/readme/run-sequence.svg)
 
 - **并发控制**。运行服务锁定会话记录，并使用 `AgentRun.active_key` 的唯一约束防止同一会话同时运行多个任务。重复提交可能返回 HTTP 409。
-- **断线重连**。浏览器保留最近的 `cursor`，通过 `after` 续读。关闭页面不会主动取消任务。游标是 Redis Stream ID；热流过期后订阅立即收到数据库终态补发的结束帧，不再重建历史时间线。
+- **断线重连**。浏览器保留最后收到的整数 SSE 事件序号，通过 `after` 续读内存通道。关闭页面不会主动取消任务。通道随运行结束关闭；晚到订阅者由数据库终态补发结束帧，不再重建历史时间线。
 - **长对话**。`messages` 表中的 `user/assistant/tool` 行同时承载历史展示和下一轮模型输入；仅最新用户轮展开附件正文，历史轮保留路径引用。上下文裁剪与摘要在单次运行内存中生效，不写回数据库。
 
 | 操作 | 后端行为 |
@@ -185,21 +185,21 @@ Tutor 和 Explorer 使用 `search_knowledge` 检索公共语料和当前用户�
 
 | 设置 | 可覆盖的环境变量 | 说明 |
 | --- | --- | --- |
-| `database.url`、`redis.url` | `MENTORLY_DB_URL`、`MENTORLY_REDIS_URL` | 业务数据库与运行事件存储 |
+| `database.url` | `MENTORLY_DB_URL` | 业务数据库 |
 | `jwt.secret_key` | `MENTORLY_JWT_SECRET` | 至少 32 字节的随机密钥，长期运行时请稳定保存 |
-| `agent.vision.model` | - | 可选的独立视觉审核模型，经 ModelGate 路由；能力从本轮目录快照查询，主模型图片能力由目录中的 `inputs` 决定并由框架过滤 |
+| `agent.vision.model` | - | 可选的 `review` 图片分析模型覆盖；留空时当前模型支持视觉则复用当前模型，否则回退网关目录中首个支持视觉的模型。`review` 不设总调用次数，每轮所有角色合计最多同时 5 个并发 |
 | `rag.base_url`、`rag.model` | `OPENCODE_API_KEY` | 知识库向量模型配置和访问凭据 |
 | `search.api_key` | `MENTORLY_SEARCH_API_KEY` | Tavily 联网搜索 |
 | `security.cors_origins` | `MENTORLY_CORS_ORIGINS` | 逗号分隔的浏览器来源白名单 |
 
-- `model_gate.base_url` 填 ModelGate SDK 基地址（如 `http://127.0.0.1:9998/v1`，必须以 `/v1` 结尾）；模型目录、当前选择和每个模型的请求参数由 ModelGate 拥有，模型只登记在 `model-gate/model.json` 的 `models` 中，Provider 连接位于 `provider.json` 且只描述地址、密钥与可选 `session_header`（当前仅 NVIDIA 与 opencode-go）。Mentorly 直接消费网关目录，在运行提交时固定当前模型，并只发送统一字段与前端必填规范 `reasoning`（`off`/`low`/`high`/`max`）；`database.url` 与 ModelGate 指向同一个 MySQL schema。
-- 当前 YAML 中，运行事件流写入即带 1 小时兜底过期，收到结束帧后收紧为 `redis.event_ttl_seconds`（默认 24 小时）。
+- `model_gate.base_url` 填 ModelGate SDK 基地址（如 `http://127.0.0.1:9998/v1`，必须以 `/v1` 结尾）；模型目录、当前选择和每个模型的请求参数由 ModelGate 拥有，模型通过 `model-gate/model.json` 的 `default` 与 `providers` 清单登记（`vision/context/output` 由网关声明），Provider 连接位于 `provider.json`。Mentorly 在运行提交时读取完整目录快照，按 `vision` 分别使用多模态或纯文本消息构建函数，并只发送统一字段与前端必填规范 `reasoning`（`off`/`low`/`high`/`max`）；`database.url` 与 ModelGate 指向同一个 MySQL schema。
+- 运行实时事件由 Mentorly 单进程内 `RunStreamHub` 保存，按运行结束关闭通道；运行结束后或服务重启后的订阅者由数据库终态补发结束帧。
 - `paths.workspace`、`paths.skills`、`paths.logs` 和 `paths.knowledge_base` 的相对路径以 `server/` 为基准。迁移环境时需同时保留数据库和本地文件。
 - [Vite](vite.config.ts) 将 `/api`、`/healthz` 和 `/readyz` 代理到 `http://127.0.0.1:9999`。后端换端口后，可从根目录运行 `VITE_API_TARGET=http://127.0.0.1:8888 npm run dev`。
 
 ### 可选的文件生成工具
 
-[技能目录](server/.agents/skills/)包含官方文档、表格、课件、图表、语音和视频等任务的说明与脚本，以及只包含 Markdown 规范的自定义 `academic-document-style` Skill。具体任务可能用到 LibreOffice、Poppler、FFmpeg、Chromium、Kokoro 模型或 HyperFrames。
+[技能目录](server/.agents/skills/)包含官方文档、表格、课件、图表、语音和视频等任务的说明与脚本，以及自定义 `academic-document-style` Skill（规范、DOCX/PPTX/XLSX/PDF 编写构造器和确定性版式检查 `check_layout.py`）。具体任务可能用到 LibreOffice、Poppler、FFmpeg、Chromium、Kokoro 模型或 HyperFrames。
 
 macOS 和 Ubuntu 22.04+ 可先查看[依赖安装脚本](script/install_system_deps.sh)，确认系统软件和模型下载范围后，在仓库根目录运行以下命令。脚本会使用系统包管理器，并补充前后端依赖。日常启动使用 `uv run --no-sync` 可保留额外安装的 Python 包。
 
@@ -248,7 +248,7 @@ run_id=$(curl -fsS "$api/conversations/$conversation_id/runs" -H "$auth" \
 curl -fsSN "$api/runs/$run_id/events?after=0" -H "$auth"
 ```
 
-订阅时可见 `progress`、`context`、`thinking`、`message` 等事件，正常结束时会收到 `end` 终态帧。断线后将 `after=0` 中的数字换成最后收到的 `data` JSON 里的 `cursor`。请求结构见[聊天协议](server/app/schemas/chat.py)，传输实现见[聊天路由](server/app/api/routes/chat.py)。
+订阅时可见 `progress`、`context`、`thinking`、`message` 等事件，正常结束时会收到 `end` 终态帧。事件 SSE `id` 是单调整数序号，断线后将 `after=0` 中的数字换成最后收到的事件 `id`。请求结构见[聊天协议](server/app/schemas/chat.py)，传输实现见[聊天路由](server/app/api/routes/chat.py)。
 
 ## 开发与测试
 
@@ -260,7 +260,7 @@ npm test
 npm run build
 ```
 
-**后端测试会清空本机 Redis 的 15 号库。** [测试夹具](server/tests/conftest.py)使用固定地址 `redis://127.0.0.1:6379/15`，执行前确认该库专供测试使用。以下命令在 `server/` 下运行。
+以下命令在 `server/` 下运行。
 
 ```bash
 uv run --no-sync pytest -q
@@ -280,7 +280,7 @@ go test -race ./...
 
 | 现象 | 排查方法 |
 | --- | --- |
-| 后端在启动阶段退出 | 按首条异常检查 JWT 密钥、数据库与 Redis 连接；若配置了 MCP，再检查工具发现 |
+| 后端在启动阶段退出 | 按首条异常检查 JWT 密钥与数据库连接；若配置了 MCP，再检查工具发现 |
 | 前端请求报 500 或连接被拒绝 | 先直连后端 `/readyz`，再访问前端同路径。仅前端失败时检查 `VITE_API_TARGET` 和实际端口 |
 | 就绪探针正常，但对话失败 | 检查模型 ID、基础地址、密钥与工具调用支持，核对后端日志。主模型未启用时创建运行会返回 503 |
 | 事件在最后一次性出现 | 用上面的 `curl -N` 示例直连后端，对比代理路径是否缓冲 SSE |

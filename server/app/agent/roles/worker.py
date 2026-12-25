@@ -18,7 +18,7 @@ from langchain_core.tools import BaseTool
 from app.agent.mcp.middleware import MCPToolsMiddleware
 from app.agent.execution.middleware.tool_scope import ToolScopeMiddleware
 from app.agent.execution.middleware.observability import ObservabilityMiddleware
-from app.agent.prompts.loader import build_workspace_prompt, join_blocks, load_prompt
+from app.agent.prompts.loader import build_system_prompt, load_prompt
 from app.agent.sandbox import build_backend
 from app.agent.execution.contracts import AgentRunContext
 from app.agent.execution.errors import format_tool_error
@@ -34,7 +34,7 @@ def build_worker_agent(
     """使用本轮共享上下文显式装配工作包执行智能体。"""
     cfg = run_ctx.cfg
     execution = cfg.agent.execution
-    prompt = load_prompt("roles/worker")
+    prompt = build_system_prompt(cfg, role="worker")
 
     worker_backend = build_backend(
         run_ctx.principal, skills_dir=cfg.skills_dir,
@@ -42,9 +42,7 @@ def build_worker_agent(
         process_tracker=run_ctx.process_tracker,
     )
 
-    tools: list[BaseTool] = []
-    if cfg.agent.vision.enabled:
-        tools.append(review)
+    tools: list[BaseTool] = [review]
     if run_ctx.tools is not None:
         tools.extend([list_attachments, read_document])
     tools.extend(run_ctx.extra_tools)
@@ -81,10 +79,7 @@ def build_worker_agent(
         "name": prompt.name,
         "description": prompt.description,
         "model": model,
-        "system_prompt": join_blocks(
-            prompt.body,
-            build_workspace_prompt(cfg, role="worker"),
-        ),
+        "system_prompt": prompt.body,
         "tools": tools,
         "middleware": middleware,
     }

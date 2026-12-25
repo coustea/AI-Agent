@@ -22,7 +22,7 @@ export function safeLocalStorage(): StateStorage {
   return NOOP_STORAGE;
 }
 
-export interface CanvasArtifact {
+interface CanvasArtifact {
   title: string;
   code: string;
   initialTheme?: HtmlCanvasTheme;

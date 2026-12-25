@@ -60,6 +60,9 @@ type StreamChunk =
   | { kind: "thinking"; data: ThinkingEventData }
   | { kind: "message"; data: MessageEventData };
 
+// 流式文本按短窗口合并提交，避免每个 token 都触发完整 Markdown 解析和布局。
+const STREAM_FLUSH_INTERVAL_MS = 50;
+
 // 运行期句柄保持在模块级，不进入 React 渲染状态。
 let loadAbort: AbortController | null = null;
 let outputsAbort: AbortController | null = null;
@@ -200,7 +203,11 @@ export const useChatStore = create<ChatStoreState>()(
         loadAbort?.abort();
         const ctrl = new AbortController();
         loadAbort = ctrl;
-        updateSession(conversationId, (s) => ({ ...s, loadingMessages: true }));
+        // 已加载会话只在后台刷新事实行：保留现有消息与挂载中的 HTML iframe，仅首次加载才展示骨架屏。
+        updateSession(conversationId, (s) => ({
+          ...s,
+          loadingMessages: !s.loaded,
+        }));
         try {
           const rows = (await api.listMessages(conversationId, ctrl.signal)) ?? [];
           if (ctrl.signal.aborted) return;
@@ -218,7 +225,8 @@ export const useChatStore = create<ChatStoreState>()(
         } catch (err) {
           if ((err as Error).name === "AbortError") return;
           toast.error(formatUserError(err, "加载消息失败"));
-          updateSession(conversationId, (s) => ({ ...s, messages: [], loadingMessages: false }));
+          // 刷新失败不能清空已展示的历史图解；保留最后一次成功加载的消息内容。
+          updateSession(conversationId, (s) => ({ ...s, loadingMessages: false }));
         } finally {
           if (loadAbort === ctrl) {
             loadAbort = null;
@@ -249,29 +257,39 @@ export const useChatStore = create<ChatStoreState>()(
         const assistantClientId = currentRun.assistantClientId;
         let receivedEnd = false;
 
-        const updateAssistant = (
-          updater: (msg: ChatMessageItem) => ChatMessageItem,
-          allowAfterAbort = false,
-        ) => {
-          if (ctrl.signal.aborted && !allowAfterAbort) return;
+        const updateAssistant = (updater: (msg: ChatMessageItem) => ChatMessageItem) => {
+          if (ctrl.signal.aborted) return;
           updateSession(convId, (s) => ({
             ...s,
             messages: s.messages.map((m) => (m.clientId === assistantClientId ? updater(m) : m)),
           }));
         };
 
-        let pendingChunks: StreamChunk[] = [];
-        let rafId: number | null = null;
+        // 重放前清空本运行助手消息：通道保留活跃运行的全部事件，从 0 重放可还原一致时间线。
+        updateAssistant((m) => ({
+          ...m,
+          status: "streaming",
+          blocks: [],
+          progress: undefined,
+          content: "",
+          errorMessage: undefined,
+          errorCode: undefined,
+        }));
 
-        const cancelPendingRaf = () => {
-          if (rafId !== null && typeof cancelAnimationFrame === "function") {
-            cancelAnimationFrame(rafId);
+        let pendingChunks: StreamChunk[] = [];
+        let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+        /** 取消待提交定时器，防止切换会话或终止后延迟写入旧消息。 */
+        const clearFlushTimer = () => {
+          if (flushTimer !== null) {
+            clearTimeout(flushTimer);
+            flushTimer = null;
           }
-          rafId = null;
         };
 
-        const flushChunks = (allowAfterAbort = false) => {
-          cancelPendingRaf();
+        /** 一次提交缓冲内全部分片，减少 Markdown 重解析与工作台重渲染次数。 */
+        const flushChunks = () => {
+          clearFlushTimer();
           if (pendingChunks.length === 0) return;
           const batch = pendingChunks;
           pendingChunks = [];
@@ -286,17 +304,42 @@ export const useChatStore = create<ChatStoreState>()(
                   : appendText(blocks, chunk.data);
             }
             return { ...m, blocks, progress };
-          }, allowAfterAbort);
+          });
         };
 
+        /** 先合并相邻同流分片，再按约 50ms 窗口提交一次；空定时器保证每个批次只调度一次。 */
         const scheduleChunk = (chunk: StreamChunk) => {
-          pendingChunks.push(chunk);
-          if (typeof requestAnimationFrame !== "function") {
-            flushChunks();
-            return;
+          if (chunk.kind === "thinking") {
+            const last = pendingChunks[pendingChunks.length - 1];
+            if (last?.kind === "thinking" && last.data.call_id === chunk.data.call_id) {
+              pendingChunks[pendingChunks.length - 1] = {
+                kind: "thinking",
+                data: {
+                  ...last.data,
+                  text: `${last.data.text ?? ""}${chunk.data.text ?? ""}`,
+                },
+              };
+              return;
+            }
+          } else {
+            const last = pendingChunks[pendingChunks.length - 1];
+            if (last?.kind === "message" && last.data.call_id === chunk.data.call_id) {
+              pendingChunks[pendingChunks.length - 1] = {
+                kind: "message",
+                data: {
+                  ...last.data,
+                  text: `${last.data.text ?? ""}${chunk.data.text ?? ""}`,
+                },
+              };
+              return;
+            }
           }
-          if (rafId === null) {
-            rafId = requestAnimationFrame(() => flushChunks());
+          pendingChunks.push(chunk);
+          if (flushTimer === null) {
+            flushTimer = setTimeout(() => {
+              flushTimer = null;
+              flushChunks();
+            }, STREAM_FLUSH_INTERVAL_MS);
           }
         };
 
@@ -365,12 +408,6 @@ export const useChatStore = create<ChatStoreState>()(
               },
             },
             ctrl.signal,
-            {
-              after: currentRun.lastCursor,
-              onCursor(cursor) {
-                patchActiveRun(convId, runId, { lastCursor: cursor });
-              },
-            },
           );
 
           if (ctrl.signal.aborted) return;
@@ -387,7 +424,7 @@ export const useChatStore = create<ChatStoreState>()(
           }
         } catch (err) {
           if (ctrl.signal.aborted) return;
-          cancelPendingRaf();
+          clearFlushTimer();
           pendingChunks = [];
           const errMsg = formatUserError(err, "连接中断，未能确认回答保存状态");
           const restore = get().sessions[convId]?.activeRun?.restoreOnError;
@@ -415,7 +452,8 @@ export const useChatStore = create<ChatStoreState>()(
             void get().refreshOutputs(convId, true);
           }
         } finally {
-          flushChunks(ctrl.signal.aborted);
+          clearFlushTimer();
+          pendingChunks = [];
           if (!ctrl.signal.aborted) {
             updateAssistant((m) => ({ ...m, progress: undefined }));
           }
@@ -446,7 +484,6 @@ export const useChatStore = create<ChatStoreState>()(
               activeRun: {
                 id: brief.id,
                 assistantClientId: last.clientId,
-                lastCursor: "0",
                 ended: false,
                 cancelRequested: false,
                 restoreOnError: last,
@@ -471,7 +508,6 @@ export const useChatStore = create<ChatStoreState>()(
             activeRun: {
               id: brief.id,
               assistantClientId: clientId,
-              lastCursor: "0",
               ended: false,
               cancelRequested: false,
             },
@@ -886,7 +922,6 @@ export const useChatStore = create<ChatStoreState>()(
             activeRun: {
               id: null,
               assistantClientId,
-              lastCursor: "0",
               ended: false,
               cancelRequested: false,
             },
@@ -955,7 +990,6 @@ export const useChatStore = create<ChatStoreState>()(
             activeRun: {
               id: null,
               assistantClientId,
-              lastCursor: "0",
               ended: false,
               cancelRequested: false,
               restoreOnError: targetMsg,

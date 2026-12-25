@@ -1,4 +1,4 @@
-// sse.ts 基于 eventsource-parser 消费服务端 SSE 事件流，并提供指数退避断点重连。
+// sse.ts 基于 eventsource-parser 消费单进程运行 SSE 事件流，并按标准整数事件序号做最小断线续订。
 import { EventSourceParserStream, type EventSourceMessage } from "eventsource-parser/stream";
 
 import { ApiError, authHeaders, notifyUnauthorized, parseErrorResponse } from "@/lib/api";
@@ -21,38 +21,9 @@ export interface StreamHandlers {
   onEnd?: (data: RunEndEventData) => void;
 }
 
-const MAX_RECONNECT_DELAY_MS = 15_000;
+const RECONNECT_DELAY_MS = 1000;
 
-/** 将 Redis Stream ID 解析为数值时间与序号，避免按字符串比较时 1-9 > 1-10。 */
-function parseStreamCursor(raw: string): readonly [bigint, bigint] | null {
-  const value = raw.trim();
-  if (!value) return null;
-  const dash = value.indexOf("-");
-  const timeText = dash < 0 ? value : value.slice(0, dash);
-  const sequenceText = dash < 0 ? "0" : value.slice(dash + 1);
-  // 只接受标准无符号整数段，拒绝额外分隔符或服务端损坏游标污染续订位置。
-  if (!/^\d+$/.test(timeText) || !/^\d+$/.test(sequenceText)) return null;
-  if (dash >= 0 && value.indexOf("-", dash + 1) >= 0) return null;
-  return [BigInt(timeText), BigInt(sequenceText)] as const;
-}
-
-/** 规范化客户端游标；空值或非法值回退到流起点，避免把损坏游标发给服务端。 */
-function normalizeStreamCursor(raw: string | undefined): string | null {
-  if (raw === undefined) return null;
-  const value = raw.trim();
-  return parseStreamCursor(value) ? value : null;
-}
-
-/** 按数值比较两个有效游标：负数表示 left 更旧，0 表示重复，正数表示 left 更新。 */
-function compareStreamCursor(left: string, right: string): number | null {
-  const parsedLeft = parseStreamCursor(left);
-  const parsedRight = parseStreamCursor(right);
-  if (!parsedLeft || !parsedRight) return null;
-  if (parsedLeft[0] !== parsedRight[0]) return parsedLeft[0] < parsedRight[0] ? -1 : 1;
-  if (parsedLeft[1] !== parsedRight[1]) return parsedLeft[1] < parsedRight[1] ? -1 : 1;
-  return 0;
-}
-
+/** 解析单帧 SSE JSON；损坏载荷属于协议错误，不能当成空事件静默吞掉。 */
 function parseSseJson(raw: string): unknown {
   try {
     return JSON.parse(raw);
@@ -61,15 +32,14 @@ function parseSseJson(raw: string): unknown {
   }
 }
 
+/** 仅网络断连与网关临时错误可重连，业务错误直接向上抛出。 */
 function isTransientSseError(error: unknown): boolean {
   if (error instanceof TypeError) return true;
   return error instanceof ApiError && (error.status === 502 || error.status === 503 || error.status === 504);
 }
 
-/** 指数退避（1s -> 2s -> 4s -> 8s -> 上限 15s）叠加随机抖动，支持 AbortSignal 立即中断。 */
-async function waitReconnectDelay(attempt: number, signal?: AbortSignal): Promise<void> {
-  const baseMs = Math.min(MAX_RECONNECT_DELAY_MS, 1000 * 2 ** Math.min(attempt, 4));
-  const jitterMs = Math.floor(Math.random() * 250);
+/** 使用固定短延迟等待重连，支持 AbortSignal 立即中断。 */
+async function waitReconnectDelay(signal?: AbortSignal): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const abort = () => {
       clearTimeout(timer);
@@ -78,7 +48,7 @@ async function waitReconnectDelay(attempt: number, signal?: AbortSignal): Promis
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", abort);
       resolve();
-    }, baseMs + jitterMs);
+    }, RECONNECT_DELAY_MS);
     signal?.addEventListener("abort", abort, { once: true });
   });
 }
@@ -126,6 +96,7 @@ async function consumeSseResponse(
   }
 }
 
+/** 将运行事件名映射到对应处理器，未识别事件直接忽略。 */
 function dispatchRunEvent(event: string, data: Record<string, unknown>, handlers: StreamHandlers): void {
   switch (event) {
     case "progress":
@@ -143,61 +114,53 @@ function dispatchRunEvent(event: string, data: Record<string, unknown>, handlers
   }
 }
 
-interface StreamRunOptions {
-  after?: string;
-  onCursor?: (cursor: string) => void;
-}
-
-/** 消费一条 SSE 流并按统一退避策略重连，直到 isFinished 为真或被取消。 */
+/** 消费一条 SSE 流直到终态或取消；意外断开时从当前序号重新订阅活动通道。 */
 async function streamWithReconnect(
-  url: string | (() => string),
+  url: () => string,
   onFrame: (frame: EventSourceMessage) => void,
   isFinished: () => boolean,
   signal: AbortSignal | undefined,
   disconnectedMessage: string,
 ): Promise<void> {
-  let reconnectAttempt = 0;
   while (!isFinished()) {
     signal?.throwIfAborted();
     try {
-      await consumeSseResponse(
-        typeof url === "function" ? url() : url,
-        (frame) => {
-          reconnectAttempt = 0;
-          onFrame(frame);
-        },
-        signal,
-      );
+      await consumeSseResponse(url(), onFrame, signal);
       if (!isFinished()) throw new TypeError(disconnectedMessage);
     } catch (error) {
       if (signal?.aborted || !isTransientSseError(error)) throw error;
-      await waitReconnectDelay(reconnectAttempt, signal);
-      reconnectAttempt += 1;
+      await waitReconnectDelay(signal);
     }
   }
 }
 
-/** 订阅单次运行详情流；断连时仅按游标续订观察流，绝不重新提交运行。 */
+/** 订阅单次运行事件；序号来自 SSE id，续订时从最后已接收序号之后读取，不重新提交运行。 */
 export async function streamRun(
   runId: string,
   handlers: StreamHandlers,
   signal?: AbortSignal,
-  options?: StreamRunOptions,
 ): Promise<void> {
-  let cursor = normalizeStreamCursor(options?.after) ?? "0";
+  let lastSeq = 0;
   let ended = false;
   handlers.onOpen?.(runId);
 
   await streamWithReconnect(
-    () => `/api/v1/runs/${encodeURIComponent(runId)}/events?after=${encodeURIComponent(cursor)}`,
+    () => `/api/v1/runs/${encodeURIComponent(runId)}/events?after=${lastSeq}`,
     (frame) => {
       const eventName = frame.event || "message";
+      let seq = lastSeq;
+      if (frame.id !== undefined && frame.id !== "") {
+        const parsed = Number(frame.id);
+        if (Number.isInteger(parsed) && parsed >= 0) {
+          // 断线重连时服务端按 after 过滤；这里只保留最小边界保护，防止边界帧重复追加文本。
+          if (parsed <= lastSeq) return;
+          seq = parsed;
+        }
+      }
       const data = parseSseJson(frame.data) as Record<string, unknown>;
-      const rawCursor = typeof data.cursor === "string" ? data.cursor : undefined;
-      const nextCursor = normalizeStreamCursor(rawCursor);
-
       if (eventName === "end") {
         ended = true;
+        lastSeq = seq;
         handlers.onEnd?.({
           status: data.status as RunEndEventData["status"],
           error: typeof data.error === "string" && data.error ? data.error : undefined,
@@ -205,20 +168,11 @@ export async function streamRun(
             typeof data.error_code === "string" && data.error_code
               ? data.error_code
               : undefined,
-          cursor: rawCursor,
         });
         return;
       }
-      // 服务端重复帧或旧帧按数值游标丢弃；缺失或损坏游标的事件仍转发但不推进续订位置。
-      if (nextCursor !== null) {
-        const order = compareStreamCursor(nextCursor, cursor);
-        if (order !== null && order <= 0) return;
-      }
       dispatchRunEvent(eventName, data, handlers);
-      if (nextCursor !== null) {
-        cursor = nextCursor;
-        options?.onCursor?.(cursor);
-      }
+      lastSeq = seq;
     },
     () => ended,
     signal,
@@ -231,13 +185,13 @@ interface UserRunStreamHandlers {
   onStatus?: (data: UserRunStatusEvent) => void;
 }
 
-/** 订阅当前用户的全局运行状态 SSE，支持短暂网络故障自动退避重连。 */
+/** 订阅当前用户的全局运行状态 SSE，短暂网络故障时重新建立连接并接收新的活动快照。 */
 export async function streamUserRunEvents(
   handlers: UserRunStreamHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
   await streamWithReconnect(
-    "/api/v1/runs/stream",
+    () => "/api/v1/runs/stream",
     (frame) => {
       const parsed = parseSseJson(frame.data);
       if (frame.event === "snapshot") {

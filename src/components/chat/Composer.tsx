@@ -622,8 +622,8 @@ export const Composer = memo(function Composer({
           })}
         </div>
 
-        {/* 底部统一创作控制条：左置输入与交互模式（附件/深度思考/画布），右置模型选择与发送 */}
-        <div className="flex items-center justify-between gap-2 px-3 pt-1 pb-2.5">
+        {/* 底部统一创作控制条：左置输入与交互模式（附件/深度思考/画布），右置模型选择与发送；窄屏允许换行避免控件互相遮挡 */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-1 pb-2.5">
           <div className="flex min-w-0 items-center gap-1">
             <Tooltip>
               <TooltipTrigger asChild>
@@ -681,7 +681,7 @@ export const Composer = memo(function Composer({
             </Tooltip>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
             {totalChars > 200 && (
               <span className="hidden font-mono text-[11px] tabular-nums text-muted-foreground @[460px]:inline">
                 {totalChars} / {MAX_TEXT_CHARS}

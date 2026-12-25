@@ -1,4 +1,4 @@
-"""多轮历史附件重建：最新轮展开标准图片块/文档正文，历史轮只保留引用。"""
+"""多轮历史附件重建：多模态模型直读图片块，文本模型输出 review 指引。"""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 from langchain_core.messages import HumanMessage
 
 from app.repositories.chat import RunExecution, StoredMessage
-from app.services.chat import build_user_message
+from app.services.chat import build_multimodal_user_message, build_text_user_message
 from app.services.runs import load_llm_history
 from app.storage.files import AttachmentMeta
 
@@ -26,7 +26,7 @@ async def test_current_image_uses_standard_block_and_history_reference(tmp_path:
         text_length=0, extract_error="",
     )
     content = [{"type": "text", "text": "看图"}, {"type": "file", "attachment_id": "a"}]
-    latest = await build_user_message(
+    latest = await build_multimodal_user_message(
         content,
         attachments={"a": meta},
         workspace_dir=workspace,
@@ -39,7 +39,7 @@ async def test_current_image_uses_standard_block_and_history_reference(tmp_path:
     assert image_blocks[0]["base64"] == base64.b64encode(raw).decode("ascii")
     assert "a.png" in str(latest.text)
 
-    historical = await build_user_message(
+    historical = await build_multimodal_user_message(
         content,
         attachments={"a": meta},
         workspace_dir=workspace,
@@ -82,9 +82,68 @@ async def test_only_latest_turn_inlines_attachment_text(tmp_path: Path) -> None:
         created_at=None, messages=messages,
         attachments={"a": attachment}, latest_user_message_id=3,
     )
-    history = await load_llm_history(execution, workspace_dir=workspace, text_budget=2000)
+    history = await load_llm_history(execution, workspace_dir=workspace, text_budget=2000, vision=True)
     humans = [message for message in history if isinstance(message, HumanMessage)]
     assert len(humans) == 2
     assert "UNIQUE_ATTACHMENT_BODY" not in str(humans[0].text)
     assert "UNIQUE_ATTACHMENT_BODY" in str(humans[1].text)
     assert "/attachments/a.txt" in str(humans[0].text)
+
+
+async def test_text_builder_outputs_review_guidance_without_image_blocks(tmp_path: Path) -> None:
+    """文本模型构建纯文本消息：图片只输出路径与 review 指引，绝不携带图片块。"""
+    workspace = tmp_path / "ws"
+    stored = workspace / "attachments/a.png"
+    stored.parent.mkdir(parents=True)
+    stored.write_bytes(b"\x89PNG\r\n\x1a\nimage-bytes")
+    meta = AttachmentMeta(
+        attachment_id="a", filename="a.png", kind="image", mime="image/png",
+        stored="attachments/a.png", extracted_path=None, text_length=0, extract_error="",
+    )
+    content = [{"type": "text", "text": "看图"}, {"type": "file", "attachment_id": "a"}]
+    message = await build_text_user_message(
+        content, attachments={"a": meta}, workspace_dir=workspace,
+        text_budget=2000, expand_attachments=True,
+    )
+    assert all(block["type"] != "image" for block in message.content_blocks)
+    text = str(message.text)
+    assert "文本模型" not in text
+    assert 'review(url="/attachments/a.png"' in text
+    assert "/attachments/a.png" in text
+
+    historical = await build_text_user_message(
+        content, attachments={"a": meta}, workspace_dir=workspace,
+        text_budget=2000, expand_attachments=False,
+    )
+    assert all(block["type"] != "image" for block in historical.content_blocks)
+    assert "历史附件" in str(historical.text)
+    assert "review(url=" in str(historical.text)
+
+
+async def test_history_builder_selects_text_builder_for_text_model(tmp_path: Path) -> None:
+    """load_llm_history 依据 vision=False 选用文本构建器，历史与最新轮均不含图片块。"""
+    workspace = tmp_path / "ws"
+    stored = workspace / "attachments/a.png"
+    stored.parent.mkdir(parents=True)
+    stored.write_bytes(b"\x89PNG\r\n\x1a\nimage-bytes")
+    meta = AttachmentMeta(
+        attachment_id="a", filename="a.png", kind="image", mime="image/png",
+        stored="attachments/a.png",
+    )
+    ref = ({"block_index": 1, "text_offset": 0, "attachment_id": "a"},)
+    messages = (
+        StoredMessage(
+            id=1, role="user", content="看图", attachments=ref, tool_calls=(),
+            tool_call_id="", tool_name="", status="completed",
+        ),
+    )
+    execution = RunExecution(
+        run_id="r-text", user_id="u", conversation_id="c", action="send",
+        created_at=None, messages=messages,
+        attachments={"a": meta}, latest_user_message_id=1,
+    )
+    history = await load_llm_history(execution, workspace_dir=workspace, text_budget=2000, vision=False)
+    human = history[0]
+    assert all(block["type"] != "image" for block in human.content_blocks)
+    assert "文本模型" not in str(human.text)
+    assert 'review(url="/attachments/a.png"' in str(human.text)

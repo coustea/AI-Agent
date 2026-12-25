@@ -10,9 +10,6 @@ import sys
 from typing import Any
 from unittest.mock import patch
 
-# 在首次导入 app.core.config 前锁定测试专用 Redis DB /15，杜绝污染开发库 /0。
-TEST_REDIS_URL = "redis://127.0.0.1:6379/15"
-os.environ["MENTORLY_REDIS_URL"] = TEST_REDIS_URL
 # 测试只访问本机临时 HTTP 服务；隔离系统代理，避免回环请求被送到用户代理。
 for _proxy_env in ("NO_PROXY", "no_proxy"):
     _hosts = [item.strip() for item in os.environ.get(_proxy_env, "").split(",") if item.strip()]
@@ -34,7 +31,6 @@ if str(SERVER_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVER_ROOT))
 
 from app.core import database as db_mod  # noqa: E402
-from app.core.redis import close_redis, init_redis  # noqa: E402
 from app import models as _models  # noqa: E402, F401
 from app.agent.sandbox import build_backend
 from app.agent.execution.contracts import ChatPrincipal
@@ -56,7 +52,7 @@ def workspace_backend(root: Path) -> CompositeBackend:
 
 @pytest.fixture(autouse=True)
 def default_model_runtime() -> Iterator[Any]:
-    """为 API 测试夹具安装模型运行时替身；生产 require_runtime 始终要求显式入参。"""
+    """为 API 测试夹具安装模型运行时替身；生产路径始终要求服务层显式传入运行时。"""
     from tests.token_support import make_runtime
 
     runtime = make_runtime(model="test/model")
@@ -86,7 +82,7 @@ def disable_default_mcp_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
 async def test_engine(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncGenerator[AsyncEngine, None]:
-    """创建独立 SQLite 文件并隔离 Redis 测试库 /15，允许后台任务并发访问并模拟连接取消。"""
+    """创建独立 SQLite 文件，允许后台任务并发访问并模拟连接取消。"""
     eng = create_async_engine(
         f"sqlite+aiosqlite:///{tmp_path / 'test.sqlite'}",
         echo=False,
@@ -95,13 +91,9 @@ async def test_engine(
     async with eng.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
     monkeypatch.setattr(db_mod, "engine", eng)
-    redis_client = await init_redis(TEST_REDIS_URL)
-    await redis_client.flushdb()
     try:
         yield eng
     finally:
-        await redis_client.flushdb()
-        await close_redis()
         await eng.dispose()
 
 

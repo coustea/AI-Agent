@@ -18,8 +18,9 @@ from app.core.config import settings
 from app.core.database import readonly_session, session_scope
 from app.models import Message, User
 from app.repositories import chat as repo
-from app.services.runs import RunService, RedisRunHub
+from app.services.runs import RunService
 from app.schemas.chat import SendRunReq, RegenerateRunReq, ResumeRunReq
+from tests.token_support import make_runtime
 from sqlmodel import select
 
 
@@ -71,8 +72,8 @@ async def new_conversation(user_id: str = "u1") -> str:
         return conv.id
 
 async def fake_runtime(_user_id: str) -> Any:
-    """脚本 Agent 不调用模型，运行时只需满足服务传递。"""
-    return None
+    """脚本 Agent 不调用模型，运行时只需满足服务传递与消息构建分流。"""
+    return make_runtime(model="test/model")
 
 
 @pytest.mark.asyncio
@@ -128,20 +129,49 @@ async def test_latest_attachment_inline_history_reference(temp_roots: Any) -> No
 
 
 @pytest.mark.asyncio
-async def test_redis_hub_ttl_and_cursor_validation(test_engine: Any, temp_roots: Any) -> None:
-    from app.core.redis import get_redis
-    from app.services.runs import run_events_key
+async def test_memory_hub_replays_after_sequence_and_closes(test_engine: Any) -> None:
+    """进程内通道按整数序号重放事件，收到结束帧后退出。"""
+    from app.services.runs import RunStreamHub
 
-    hub = RedisRunHub(cfg_for(temp_roots))
-    cursor = await hub.publish_event("r1", "message", {"text": "x"})
-    assert cursor and "-" in cursor
-    key = run_events_key("r1")
-    ttl = await get_redis().ttl(key)
-    assert 0 < ttl <= 3600
-    end_cursor = await hub.publish_event("r1", "end", {"status": "completed"})
-    assert end_cursor != cursor
-    ttl2 = await get_redis().ttl(key)
-    assert 0 < ttl2 <= settings.redis.event_ttl_seconds
+    hub = RunStreamHub()
+    hub.open_run("r1")
+    hub.publish_event("r1", "message", {"n": 1})
+    hub.publish_event("r1", "message", {"n": 2})
+
+    async def collect() -> list[Any]:
+        channel = hub.channel("r1")
+        assert channel is not None
+        return [event async for event in channel.subscribe(1)]
+
+    task = asyncio.create_task(collect())
+    await asyncio.sleep(0)
+    hub.publish_event("r1", "end", {"status": "completed"})
+    hub.close_run("r1")
+    events = await asyncio.wait_for(task, timeout=1)
+    assert [(event.seq, event.name) for event in events] == [
+        (2, "message"), (3, "end"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_memory_hub_user_status_stream_snapshot_and_close() -> None:
+    """用户状态流先发数据库快照，再接收实时状态，服务关闭时退出。"""
+    from app.services.runs import RunStreamHub
+
+    async def load_snapshot() -> dict[str, Any]:
+        return {"type": "snapshot", "runs": []}
+
+    hub = RunStreamHub()
+    stream = hub.subscribe_user("u1", load_snapshot=load_snapshot)
+    try:
+        assert await anext(stream) == {"type": "snapshot", "runs": []}
+        hub.broadcast_status("u1", {"type": "run_status", "run_id": "r1"})
+        assert await anext(stream) == {"type": "run_status", "run_id": "r1"}
+        hub.close()
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+    finally:
+        await stream.aclose()
 
 
 @pytest.mark.asyncio
@@ -260,21 +290,23 @@ async def test_close_marks_interrupted_and_start_clears_orphans(
 
 
 @pytest.mark.asyncio
-async def test_subscribe_after_cursor_does_not_lose_frames(test_engine: Any, temp_roots: Any) -> None:
-    from app.services.runs import RunStreamEvent
+async def test_subscribe_after_sequence_does_not_lose_frames(test_engine: Any) -> None:
+    """运行结束后通道虽被移除，已持有引用的订阅者仍能按序号排空尾帧。"""
+    from app.services.runs import RunStreamHub
 
-    hub = RedisRunHub(cfg_for(temp_roots))
-    first = await hub.publish_event("r-cursor", "message", {"n": 1})
-    second = await hub.publish_event("r-cursor", "message", {"n": 2})
-    end = await hub.publish_event("r-cursor", "end", {"status": "completed"})
+    hub = RunStreamHub()
+    hub.open_run("r-seq")
+    hub.publish_event("r-seq", "message", {"n": 1})
+    channel = hub.channel("r-seq")
+    assert channel is not None
+    hub.publish_event("r-seq", "message", {"n": 2})
+    hub.publish_event("r-seq", "end", {"status": "completed"})
+    hub.close_run("r-seq")
 
-    async def inactive() -> bool:
-        return False
-
-    events = [event async for event in hub.subscribe_run("r-cursor", first, is_active=inactive)]
-    assert [event.name for event in events] == ["message", "end"]
-    assert [event.cursor for event in events] == [second, end]
-    assert isinstance(events[0], RunStreamEvent)
+    events = [event async for event in channel.subscribe(1)]
+    assert [(event.seq, event.name) for event in events] == [
+        (2, "message"), (3, "end"),
+    ]
 
 
 @pytest.mark.asyncio

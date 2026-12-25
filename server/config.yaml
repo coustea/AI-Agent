@@ -1,6 +1,6 @@
 # =============================================================================
 # Mentorly 服务配置
-# 前端每轮只能提交 enable_thinking，不能修改模型连接或生成参数。
+# 模型目录、能力、上下文预算与生成参数由 ModelGate 统一拥有；Mentorly 只保存应用层策略。
 # =============================================================================
 
 # ------------------------------ 应用服务 -------------------------------------
@@ -17,12 +17,6 @@ database:
   max_overflow: 30               # 连接池允许临时超出的连接数。
   pool_recycle: 1800             # 连接回收周期（秒），避免长期连接失效。
 
-# ------------------------------ Redis ----------------------------------------
-redis:
-  url: "redis://127.0.0.1:6379/0" # Redis 连接 URL（流式事件、运行态与工作记忆断点）。
-  event_ttl_seconds: 86400        # 运行结束后 Stream / State 保留时长（秒，默认 24h）。
-  checkpoint_ttl_seconds: 604800  # 运行中断点工作记忆保留时长（秒，默认 7d）。
-
 # ------------------------------ JWT ------------------------------------------
 jwt:
   secret_key: "mentorly-local-dev-secret-9f4e2a8c7b1d6034a5e8f2c1b7d49012"  # 生产环境请通过 MENTORLY_JWT_SECRET 覆写。
@@ -35,45 +29,44 @@ security:
     - "http://localhost:5173"
     - "http://127.0.0.1:5173"
 
+# ------------------------------ ModelGate 连接 ------------------------------
+model_gate:
+  base_url: "http://127.0.0.1:9998/v1"  # SDK 基地址（以 /v1 结尾）；SDK 自动追加 /chat/completions
+  timeout_seconds: 300.0             # 调网关 HTTP 分阶段超时（秒）
+  max_retries: 3                     # 客户端额外重试次数（总尝试数 = 1 + max_retries）
+
+# 知识库嵌入直连 OpenCode Go，凭据从 OPENCODE_API_KEY 环境变量读取。
+rag:
+  directory: "chroma-qwen3-embedding-8b"  # 相对于 paths.workspace 的持久化目录；按嵌入模型区分
+  base_url: "https://opencode.ai/inference/go/openai/v1"
+  model: "qwen3-embedding-8b"
+  chunk_chars: 800
+  batch_size: 64
+  top_k: 4
+
 # ------------------------------ Agent Harness -------------------------------
 agent:
-  # 主对话模型。上游供应商与协议方言由 ModelGate 的 provider.json 按模型路由。
-  # 除 enable_thinking 外，前端不能覆盖以下任何模型参数。
-  llm:
-    base_url: "http://127.0.0.1:9998/v1"  # ModelGate API 基础地址，上游供应商由 ModelGate 按模型路由
-    api_key: "replace-with-modelgate-api-key"  # ModelGate API Key，仅保存在后端；可用 MENTORLY_MODEL_GATE_API_KEY 覆盖
-    model: "nvidia/nemotron-3.5-super-vl-120b-a12b"
-    temperature: 1.0
-    top_p: 0.95
-    # 思考强度（minimal / low / medium / high / xhigh / max）；由协议适配层按厂商映射生效。
-    reasoning_effort: "high"
-    timeout: 300.0              # HTTP 各阶段及相邻流式分片等待上限（秒），不是整次生成总时限。
-    max_retries: 8              # 模型层统一重试次数（总尝试数 = 1 + max_retries，0 表示关闭）；主对话、摘要与视觉共用。
-
-  # 所有 Agent 共用的上下文与历史压缩配置。
+  # 主 Agent 上下文压缩策略（仅作用于 Tutor，子 Agent 不追踪/不压缩）。
   context:
-    summary_trigger_ratio: 0.70     # 输入预算达到该比例时触发上下文压缩（先清理旧工具结果，仍超限则滚动摘要）。
+    clear_tools_ratio: 0.72         # 输入占 input_budget 达到该比例时清理早先工具结果；0 表示关闭。
+    summarize_ratio: 0.85           # 输入占 input_budget 达到该比例时触发历史摘要压缩；0 表示关闭。
     tool_results_keep: 5            # 清理旧工具历史时，最近保留的工具结果条数。
-    image_history_keep: 2           # 跨轮快照额外保留的最近历史用户图片张数；当前用户提问图片优先保留。
+    summarize_keep_messages: 8      # 触发历史摘要时，尾部保留的最近完整消息条数。
 
-  # Agent 执行与资源限制。Tutor、Explorer、Worker 使用相同的执行策略。
+  # 执行与资源限制。max_model_calls 仅限制 Tutor；子 Agent、摘要与图片分析调用不设独立次数预算。
   execution:
-    max_model_calls: 200           # 每个 Agent 单轮运行允许发起的模型调用次数上限。
-    max_concurrency: 3             # 单轮图执行中允许同时运行的工具/子任务上限。
-    shell_timeout: 7200            # 单次 Shell 命令默认超时，也是 execute 工具可指定的上限（秒）。
+    max_model_calls: 200           # Tutor 主 Agent 单次运行正常模型调用次数上限。
+    max_concurrency: 6             # 单轮图执行中允许同时运行的工具/子任务上限。
+    shell_timeout: 300             # 单次 Shell 命令默认超时，也是 execute 工具可指定的上限（秒）。
 
-  # 独立视觉审核模型；与主模型共享跨厂商协议适配，默认关闭思考。
+  # review 图片分析模型覆盖；留空时当前模型支持视觉则复用，否则回退网关目录首个支持视觉的模型。
   vision:
-    model: "minimaxai/minimax-m3.1-flash"                # 视觉审核模型 ID。
-    enable_thinking: false                               # 视觉审核默认关闭思考，避免耗尽输出上限。
-    temperature: 1.0                                     # 图片描述与审核共用的生成温度。
-    top_p: 0.95                                          # 核采样概率上限。
-    timeout: 300.0                                       # 单次视觉请求超时（秒）。
-    max_concurrency: 3                                   # 进程内同时执行的视觉请求上限。
+    model: ""
 
 # ------------------------------ 联网搜索 -------------------------------------
 search:
-  api_key: "tvly-3B3VSR-WBItQSfs8UKfgix33bHtSGflq4c8rQUAy5kuVmQLt8"  # Tavily API Key；留空时不注册联网搜索工具。
+  #api_key: "tvly-3B3VSR-WBItQSfs8UKfgix33bHtSGflq4c8rQUAy5kuVmQLt8"  # Tavily API Key；留空时不注册联网搜索工具。
+  api_key: "tvly-1d0xy2-DRg4mUivWplm3gR5mat0i7GOoYVGlj16zTH3jjxpB3"
   max_results: 5                          # 单次搜索最多保留的结果条数。
 
 # ------------------------------ 路径 -----------------------------------------
@@ -91,11 +84,5 @@ logging:
 
 # ------------------------------ 附件 ----------------------------------------
 attachments:
-  max_bytes: 10485760              # 单个附件最大字节数（10 MiB）。
+  max_attachment_bytes: 10485760   # 单个附件最大字节数（10 MiB）。
   max_extract_chars: 24000         # 文档预提取文本最大字符数。
-  max_per_message: 5               # 单条消息最多关联的附件数量。
-
-# ------------------------------ 运维清理 -------------------------------------
-maintenance:
-  deleted_conversation_retention_days: 30
-  cleanup_interval_hours: 6

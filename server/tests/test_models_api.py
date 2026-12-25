@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from app.agent.model.runtime import ModelGateError
+from app.agent.llm import ModelGateError
 from app.services import models as model_service
 
 
@@ -23,19 +23,11 @@ async def test_gateway_request_unwraps_success_envelope(monkeypatch: pytest.Monk
             return {"code": 0, "message": "ok", "data": data}
 
     class _Client:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            pass
-
-        async def __aenter__(self) -> "_Client":
-            return self
-
-        async def __aexit__(self, *args: Any) -> bool:
-            return False
-
         async def request(self, *args: Any, **kwargs: Any) -> _Response:
+            """模拟返回成功信封的共享客户端。"""
             return _Response()
 
-    monkeypatch.setattr(model_service.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(model_service, "gateway_http_client", lambda: _Client())
     assert await model_service._request("mg_key", "GET", "models") == data
 
 
@@ -62,19 +54,11 @@ async def test_gateway_request_rejects_invalid_envelope(
             return body
 
     class _Client:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            pass
-
-        async def __aenter__(self) -> "_Client":
-            return self
-
-        async def __aexit__(self, *args: Any) -> bool:
-            return False
-
         async def request(self, *args: Any, **kwargs: Any) -> _Response:
+            """模拟返回异常信封的共享客户端。"""
             return _Response()
 
-    monkeypatch.setattr(model_service.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(model_service, "gateway_http_client", lambda: _Client())
     with pytest.raises(ModelGateError):
         await model_service._request("mg_key", "GET", "models")
 
@@ -123,19 +107,28 @@ async def test_select_model_delegates_validation_and_storage_to_gateway(monkeypa
 
 @pytest.mark.asyncio
 async def test_runtime_pins_gateway_current_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """解析网关当前模型与目录能力快照，保留每个模型的 vision 标志。"""
     async def resolve_key(user_id: str) -> str:
         return "mg_key"
 
     async def fake_request(api_key: str, method: str, path: str, payload: Any = None) -> Any:
         return {
-            "data": [{
-                "id": "Qwen/Qwen3.8-Flash-Next",
-                "inputs": ["text", "image"],
-                "supports_tools": True,
-                "context_window": 131072,
-                "max_output_tokens": 16384,
-                "input_budget": 108134,
-            }],
+            "data": [
+                {
+                    "id": "Qwen/Qwen3.8-Flash-Next",
+                    "vision": True,
+                    "context_window": 131072,
+                    "max_output_tokens": 16384,
+                    "input_budget": 108134,
+                },
+                {
+                    "id": "text-only",
+                    "vision": False,
+                    "context_window": 1000,
+                    "max_output_tokens": 100,
+                    "input_budget": 850,
+                },
+            ],
             "current": "Qwen/Qwen3.8-Flash-Next",
         }
 
@@ -144,11 +137,11 @@ async def test_runtime_pins_gateway_current_model(monkeypatch: pytest.MonkeyPatc
     runtime = await model_service.runtime_for_user("u1")
     assert runtime.model == "Qwen/Qwen3.8-Flash-Next"
     assert runtime.api_key == "mg_key"
-    assert runtime.capabilities.inputs == frozenset({"text", "image"})
-    assert runtime.capabilities.supports_tools is True
+    assert runtime.capabilities.vision is True
     assert runtime.capabilities.context_window == 131072
     assert runtime.capabilities.max_output_tokens == 16384
     assert runtime.capabilities.input_budget == 108134
+    assert runtime.capabilities_for("text-only").vision is False
     assert not hasattr(runtime, "session_id")
 
 
@@ -157,9 +150,11 @@ async def test_runtime_pins_gateway_current_model(monkeypatch: pytest.MonkeyPatc
     "catalog",
     [
         {"data": [], "current": "missing"},
-        {"data": [{"id": "text-only", "inputs": ["text"], "supports_tools": True}], "current": "text-only"},
-        {"data": [{"id": "text-only", "inputs": ["text"], "supports_tools": True, "context_window": 1000, "max_output_tokens": 100, "input_budget": 850}], "current": 1},
-        {"data": [{"id": "text-only", "inputs": ["text"], "supports_tools": True, "context_window": 1000, "max_output_tokens": 100}], "current": "text-only"},
+        {"data": [{"id": "text-only"}], "current": "text-only"},
+        {"data": [{"id": "text-only", "vision": True, "context_window": 1000, "max_output_tokens": 100, "input_budget": 850}], "current": 1},
+        {"data": [{"id": "text-only", "vision": True, "context_window": 1000, "max_output_tokens": 100}], "current": "text-only"},
+        {"data": [{"id": "text-only", "context_window": 1000, "max_output_tokens": 100, "input_budget": 850}], "current": "text-only"},
+        {"data": [{"id": "text-only", "vision": "yes", "context_window": 1000, "max_output_tokens": 100, "input_budget": 850}], "current": "text-only"},
     ],
 )
 async def test_runtime_rejects_invalid_catalog(
@@ -177,3 +172,27 @@ async def test_runtime_rejects_invalid_catalog(
     monkeypatch.setattr(model_service, "_request", fake_request)
     with pytest.raises(ModelGateError):
         await model_service.runtime_for_user("u1")
+
+
+def test_resolve_review_model_prefers_override_then_current_then_first_vision() -> None:
+    """review 模型解析不读取本地开关，按目录快照选择可用的视觉模型。"""
+    from app.agent.llm import ModelCapabilities, ModelRuntime
+
+    def caps(vision: bool) -> ModelCapabilities:
+        return ModelCapabilities(vision=vision, context_window=1000, max_output_tokens=100, input_budget=850)
+
+    catalog = {
+        "a-text": caps(False),
+        "b-vision": caps(True),
+        "c-vision": caps(True),
+    }
+    text_runtime = ModelRuntime(model="a-text", api_key="k", catalog=catalog)
+    assert text_runtime.resolve_review_model("") == "b-vision"
+    assert text_runtime.resolve_review_model("c-vision") == "c-vision"
+    with pytest.raises(ModelGateError, match="未开启图像输入能力"):
+        text_runtime.resolve_review_model("a-text")
+
+    vision_runtime = ModelRuntime(model="b-vision", api_key="k", catalog=catalog)
+    assert vision_runtime.resolve_review_model("") == "b-vision"
+    with pytest.raises(ModelGateError, match="没有开启图像输入能力的模型"):
+        ModelRuntime(model="a-text", api_key="k", catalog={"a-text": caps(False)}).resolve_review_model("")

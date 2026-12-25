@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.agent.model.runtime import ModelCapabilities, ModelRuntime
+from app.agent.llm import ModelCapabilities, ModelRuntime
 
 _default_runtime: ModelRuntime | None = None
 
@@ -28,21 +28,19 @@ def clear_default_model_runtime() -> None:
 
 def make_capabilities(
     *,
-    inputs: tuple[str, ...] = ("text", "image"),
-    supports_tools: bool = True,
+    vision: bool = True,
     context_window: int = 204800,
     max_output_tokens: int = 32768,
     input_budget: int | None = None,
 ) -> ModelCapabilities:
-    """构造默认或指定能力，供模型 profile 与能力分支测试使用。"""
+    """构造默认或指定视觉能力、窗口与预算上限，供运行时与上下文测试使用。"""
     resolved_budget = (
         input_budget
         if input_budget is not None
         else max(1, int(context_window * 0.95) - max_output_tokens)
     )
     return ModelCapabilities(
-        inputs=frozenset(inputs),
-        supports_tools=supports_tools,
+        vision=vision,
         context_window=context_window,
         max_output_tokens=max_output_tokens,
         input_budget=resolved_budget,
@@ -55,6 +53,6 @@ def make_runtime(
     api_key: str = "test-only",
     capabilities: ModelCapabilities | None = None,
 ) -> ModelRuntime:
-    """构造单模型测试运行时；目录能力默认包含文本、图片与工具，可按用例覆盖。"""
+    """构造单模型测试运行时；目录能力默认包含视觉输入，可按用例覆盖。"""
     resolved = capabilities or make_capabilities()
     return ModelRuntime(model, api_key=api_key, catalog={model: resolved})

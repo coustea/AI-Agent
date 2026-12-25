@@ -21,7 +21,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.agent.execution.contracts import AgentRunContext, ChatPrincipal, tool_scope
 from app.agent.tools.attachments import list_attachments, read_document
 from app.repositories import chat as repo
-from app.services.chat import build_user_message
+from app.services.chat import build_multimodal_user_message
 from app.services.runs import RunToolBridge
 from app.storage import files as storage_mod
 from app.storage.documents import READ_PAGE_BYTES
@@ -149,7 +149,7 @@ async def test_dedup_reuses_existing_attachment_and_parse_cache(
     )
     assert hit.filename == "原件.MD" and hit.text_length == len("已解析缓存")
     assert original.read_bytes() == DATA
-    message = await build_user_message(
+    message = await build_multimodal_user_message(
         [{"type": "text", "text": "读取"}, {"type": "file", "attachment_id": att.id}],
         workspace_dir=ws / "u" / conv_id, attachments={att.id: attachment_meta(att)},
         text_budget=4000,
@@ -275,7 +275,7 @@ async def test_doc_converter_timeout_preserves_original_and_warning(
     workspace = temp_roots[0] / "u" / conv.id
     assert response.extract_error and safe_join(workspace, attachment.stored).read_bytes() == data
     assert response.text_length == 0
-    message = await build_user_message(
+    message = await build_multimodal_user_message(
         [{"type": "file", "attachment_id": attachment.id}],
         attachments={attachment.id: attachment_meta(attachment)},
         workspace_dir=workspace, text_budget=4000,
@@ -651,7 +651,7 @@ async def test_read_document_error_branches(
     assert execution is not None
     ctx = _tool_context(execution, workspace_dir=ws / "u" / conv.id, memory_dir=memory / "u")
     with tool_scope("tutor", ctx):
-        with pytest.raises(ToolException, match="read_file 或 review"):
+        with pytest.raises(ToolException, match="请用 review 查看图片"):
             await read_document.ainvoke({"attachment_id": image.id})
         with pytest.raises(ToolException, match="文档提取失败"):
             await read_document.ainvoke({"attachment_id": failed.id})
@@ -683,7 +683,7 @@ async def test_verified_reads_reject_links_and_image_fallback(tmp_path: Path) ->
         attachment_id="a", filename="a.png", kind="image", mime="image/png",
         stored="attachments/a.png",
     )
-    message = await build_user_message(
+    message = await build_multimodal_user_message(
         [{"type": "file", "attachment_id": "a"}],
         attachments={"a": meta}, workspace_dir=workspace, text_budget=2000,
     )
@@ -704,14 +704,14 @@ async def test_over_budget_document_hint_uses_two_tools(tmp_path: Path) -> None:
         text_length=len(body),
     )
     content = [{"type": "file", "attachment_id": "a"}]
-    message = await build_user_message(
+    message = await build_multimodal_user_message(
         content, attachments={"a": meta}, workspace_dir=workspace, text_budget=20,
     )
     text = str(message.text)
     assert "search_document" not in text
     assert "先调用 read_document(attachment_id)" in text
     assert "next_offset" in text and "grep" in text
-    historical = await build_user_message(
+    historical = await build_multimodal_user_message(
         content, attachments={"a": meta}, workspace_dir=workspace,
         text_budget=20, expand_attachments=False,
     )

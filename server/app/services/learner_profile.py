@@ -13,8 +13,7 @@ from pydantic import ValidationError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.agent.prompts.loader import load_prompt
-from app.agent.model.client import build_model, close_model_client
-from app.agent.model.runtime import ModelRuntime
+from app.agent.llm import ModelRuntime, build_model, close_model_client
 from app.core.config import AppSettings, settings
 from app.core.database import readonly_session, session_scope, utcnow
 from app.core.logger import error_reason

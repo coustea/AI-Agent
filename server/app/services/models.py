@@ -12,7 +12,12 @@ from typing import Any
 import httpx
 from loguru import logger
 
-from app.agent.model.runtime import ModelCapabilities, ModelGateError, ModelRuntime
+from app.agent.llm import (
+    ModelCapabilities,
+    ModelGateError,
+    ModelRuntime,
+    gateway_http_client,
+)
 from app.core.config import settings
 from app.core.logger import error_reason, redact_log
 from app.services import account as account_service
@@ -27,13 +32,13 @@ async def _request(api_key: str, method: str, path: str, payload: dict[str, Any]
     """携带用户 API Key 请求网关模型资源；连接、状态和 JSON 错误统一转为 ModelGateError。"""
     timeout = min(10.0, settings.model_gate.timeout_seconds)
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.request(
-                method,
-                _gateway_url(path),
-                headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
-                json=payload,
-            )
+        response = await gateway_http_client().request(
+            method,
+            _gateway_url(path),
+            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+            json=payload,
+            timeout=timeout,
+        )
     except httpx.HTTPError as exc:
         logger.warning(
             "ModelGate 连接失败 method={} path={}；原因：{}",
@@ -84,21 +89,18 @@ async def select_model(user_id: str, model: str) -> dict[str, Any]:
 
 
 def _parse_capability(entry: Any) -> tuple[str, ModelCapabilities]:
-    """解析外部模型目录项，拒绝缺少能力字段的网关协议响应。"""
+    """解析外部模型目录项的视觉能力、窗口与预算上限，拒绝结构不合法的网关响应。"""
     if not isinstance(entry, dict):
         raise ModelGateError("ModelGate 模型目录项结构不合法")
     model = entry.get("id")
-    inputs = entry.get("inputs")
-    supports_tools = entry.get("supports_tools")
+    vision = entry.get("vision")
     context_window = entry.get("context_window")
     max_output_tokens = entry.get("max_output_tokens")
     input_budget = entry.get("input_budget")
     if (
         not isinstance(model, str)
         or not model.strip()
-        or not isinstance(inputs, list)
-        or not all(isinstance(item, str) for item in inputs)
-        or not isinstance(supports_tools, bool)
+        or not isinstance(vision, bool)
         or not isinstance(context_window, int)
         or isinstance(context_window, bool)
         or not isinstance(max_output_tokens, int)
@@ -111,8 +113,7 @@ def _parse_capability(entry: Any) -> tuple[str, ModelCapabilities]:
     return (
         model.strip(),
         ModelCapabilities(
-            inputs=frozenset(inputs),
-            supports_tools=supports_tools,
+            vision=vision,
             context_window=context_window,
             max_output_tokens=max_output_tokens,
             input_budget=input_budget,
@@ -121,7 +122,7 @@ def _parse_capability(entry: Any) -> tuple[str, ModelCapabilities]:
 
 
 async def runtime_for_api_key(api_key: str) -> ModelRuntime:
-    """用显式用户 API Key 读取一次模型目录快照，固定当前模型与全部模型能力。"""
+    """用显式用户 API Key 读取一次模型目录快照，固定当前模型与全部模型能力供调用前分流。"""
     catalog = await _request(api_key, "GET", "models")
     current = catalog.get("current")
     entries = catalog.get("data")
@@ -129,6 +130,7 @@ async def runtime_for_api_key(api_key: str) -> ModelRuntime:
         raise ModelGateError("ModelGate 返回结构不合法")
     capabilities = dict(_parse_capability(entry) for entry in entries)
     selected = current.strip()
+    # 当前模型必须存在于同一份目录快照，否则建模阶段立即暴露外部协议不一致。
     if selected not in capabilities:
         raise ModelGateError(f"ModelGate 模型目录中不存在当前模型：{selected}")
     return ModelRuntime(model=selected, api_key=api_key, catalog=capabilities)

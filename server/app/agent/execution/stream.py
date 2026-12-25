@@ -22,7 +22,7 @@ from app.agent.execution.contracts import (
     PersistMessage,
     RunResult,
 )
-from app.agent.model.client import extract_reasoning_text
+from app.agent.llm import extract_reasoning_text
 from app.core.config import AppSettings
 
 

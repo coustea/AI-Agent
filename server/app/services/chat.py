@@ -450,7 +450,24 @@ async def _document_text(
     return intro + "\n文档没有可提取的正文。"
 
 
-async def build_user_message(
+def _document_budget(attachments: Mapping[str, AttachmentMeta], text_budget: int) -> int:
+    """按文档数量平分本轮共享字符预算，图片不占文档份额。"""
+    documents = sum(meta.kind != KIND_IMAGE for meta in attachments.values())
+    return text_budget // max(1, documents)
+
+
+def _image_review_message(meta: AttachmentMeta, *, index: int | None = None, historical: bool = False) -> str:
+    """生成纯文本消息中的图片说明，引导模型通过 review 获取图片内容。"""
+    reference = _attachment_reference(meta, index=index, historical=historical)
+    path = f"/{meta.stored.lstrip('/')}"
+    return (
+        f"{reference}。请调用 review(url=\"{path}\", "
+        "prompt=\"请描述图片内容，并准确转录其中的文字、表格与数值\") "
+        "查看图片后再继续回答，不要凭空描述图片。"
+    )
+
+
+async def build_multimodal_user_message(
     content: list[dict[str, Any]],
     *,
     attachments: Mapping[str, AttachmentMeta],
@@ -458,24 +475,9 @@ async def build_user_message(
     text_budget: int,
     expand_attachments: bool = True,
 ) -> HumanMessage:
-    """按提交顺序构建用户消息，只展开最新用户轮的图片与文档正文。
-
-    Args:
-        content: 用户提交的文本块和附件块，附件块含 `attachment_id`。
-        attachments: 当前消息选中的附件元数据，按附件 ID 索引。
-        workspace_dir: 当前用户工作区根目录，用于读取原件与文档提取缓存。
-        text_budget: 本次用户消息文档正文共享的总字符预算。
-        expand_attachments: 最新轮为 True 时读取图片字节和文档正文；历史轮为 False
-            时仅输出标准文本引用，避免重复展开历史附件。
-
-    Returns:
-        携带标准 LangChain 文本块或图片块的 `HumanMessage`；图片块是否会发送给模型
-        由框架根据真实模型能力过滤。
-    """
+    """为多模态模型构建用户消息：最新轮图片直接以标准图片块附带，文档按预算展开。"""
     question = "\n".join(block["text"] for block in content if block["type"] == "text")
-    documents = sum(meta.kind != KIND_IMAGE for meta in attachments.values())
-    # 每份文档按数量平分字符预算，单文档消息仍获得完整预算。
-    budget = text_budget // max(1, documents)
+    budget = _document_budget(attachments, text_budget)
     blocks: list[ContentBlock] = []
     image_seq = 0
     inlined_doc_ids: set[str] = set()
@@ -490,7 +492,7 @@ async def build_user_message(
                 blocks.append(create_text_block(
                     text=(
                         f"{_attachment_reference(meta, historical=True)}。"
-                        "需要查看时请按原件路径调用图片工具。"
+                        "需要查看时请按原件路径调用 review 或 read_file 查看图片。"
                     ),
                 ))
             else:
@@ -505,13 +507,13 @@ async def build_user_message(
         if meta.kind == KIND_IMAGE:
             image_seq += 1
             blocks.append(create_text_block(
-                text=f"{_attachment_reference(meta, index=image_seq)}。",
+                text=f"{_attachment_reference(meta, index=image_seq)}。图片内容见下方图像块。",
             ))
             try:
                 path = safe_join(workspace_dir, meta.stored)
                 data = await asyncio.to_thread(read_verified_bytes, path)
             except (OSError, ValueError) as exc:
-                # 图片读取失败或边界校验失败时保留文字引用，让模型仍能通过路径工具或视觉工具处理。
+                # 图片读取失败或边界校验失败时保留文字引用，让模型仍能通过路径工具或图片分析工具处理。
                 logger.bind(phase="media").warning(
                     "图片原件读取失败 attachment_id={} 原因：{}", meta.attachment_id, exc,
                 )
@@ -525,13 +527,59 @@ async def build_user_message(
             ))
             continue
 
-        text = await _document_text(
+        blocks.append(create_text_block(text=await _document_text(
             meta,
             workspace_dir=workspace_dir,
             question=question,
             budget=budget,
             inlined_doc_ids=inlined_doc_ids,
-        )
-        blocks.append(create_text_block(text=text))
+        )))
+
+    return HumanMessage(id=str(uuid4()), content_blocks=blocks)
+
+
+async def build_text_user_message(
+    content: list[dict[str, Any]],
+    *,
+    attachments: Mapping[str, AttachmentMeta],
+    workspace_dir: Path,
+    text_budget: int,
+    expand_attachments: bool = True,
+) -> HumanMessage:
+    """为文本模型构建纯文本用户消息：图片只输出路径与 review 调用指引，禁止输出图片块。"""
+    question = "\n".join(block["text"] for block in content if block["type"] == "text")
+    budget = _document_budget(attachments, text_budget)
+    blocks: list[ContentBlock] = []
+    image_seq = 0
+    inlined_doc_ids: set[str] = set()
+
+    for block in content:
+        if block["type"] == "text":
+            blocks.append(create_text_block(text=block["text"]))
+            continue
+        meta = attachments[block["attachment_id"]]
+        if meta.kind == KIND_IMAGE:
+            if expand_attachments:
+                image_seq += 1
+                text = _image_review_message(meta, index=image_seq)
+            else:
+                text = _image_review_message(meta, historical=True)
+            blocks.append(create_text_block(text=text))
+            continue
+        if not expand_attachments:
+            blocks.append(create_text_block(
+                text=(
+                    f"{_attachment_reference(meta, historical=True)}。"
+                    "需要内容时调用 read_document 按页读取，或按 list_attachments 返回的 path 用 read_file / grep 查看。"
+                ),
+            ))
+            continue
+        blocks.append(create_text_block(text=await _document_text(
+            meta,
+            workspace_dir=workspace_dir,
+            question=question,
+            budget=budget,
+            inlined_doc_ids=inlined_doc_ids,
+        )))
 
     return HumanMessage(id=str(uuid4()), content_blocks=blocks)
