@@ -73,6 +73,7 @@ describe("SSE stream parsing and progress rendering", () => {
       messages: [
         {
           id: 0,
+          turn_id: 1,
           clientId: "a1",
           role: "assistant" as const,
           content: "先处理文件",
@@ -118,6 +119,7 @@ describe("SSE stream parsing and progress rendering", () => {
         messages: [
           {
             id: 0,
+            turn_id: 1,
             clientId: "a1",
             role: "assistant" as const,
             content: "",

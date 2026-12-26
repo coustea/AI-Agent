@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -162,37 +163,26 @@ async def test_failed_run_keeps_message_body_clean_and_exposes_run_error(
         await session.commit()
 
     class FailingAgent:
-        """模拟触发 429 限流的 Agent。"""
+        """模拟 Agent 执行层分类后的 429 限流终态。"""
 
         cfg = settings
         enabled = True
 
-        async def stream_run(self, *args: object, **kwargs: object):
-            request = httpx.Request("POST", "http://127.0.0.1:9998/v1/chat/completions")
-            raise openai.RateLimitError(
-                "Too many requests.",
-                response=httpx.Response(429, request=request, headers={"x-request-id": "req-run-429"}),
-                body=None,
-            )
-            yield  # pragma: no cover
+        @asynccontextmanager
+        async def create_run(self, *args: object, **kwargs: object):
+            """创建仅产出分类失败终态的本轮 Agent。"""
+            from app.agent.execution.contracts import RunResult
 
-    runtime = ModelRuntime(
-        model="deepseek/test",
-        api_key="mg_test",
-        catalog={
-            "deepseek/test": ModelCapabilities(
-                vision=True,
-                context_window=128000,
-                max_output_tokens=4096,
-                input_budget=100000,
-            ),
-        },
-    )
+            class _Run:
+                """失败运行句柄。"""
 
-    async def fake_runtime(user_id: str) -> ModelRuntime:
-        return runtime
+                async def stream(self):
+                    """产出限流失败终态。"""
+                    yield RunResult("failed", "模型当前请求过多，正在限流，请稍等片刻后继续或切换其他模型", "rate_limit")
 
-    service = RunService(agent=FailingAgent(), runtime_for=fake_runtime)  # type: ignore[arg-type]
+            yield _Run()
+
+    service = RunService(agent=FailingAgent())  # type: ignore[arg-type]
     run_resp = await service.start_run(
         user_id="u-err",
         conversation_id="c-err",
@@ -223,8 +213,8 @@ async def test_failed_run_keeps_message_body_clean_and_exposes_run_error(
         _forbidden_absent(assistant.run_error)
 
 
-async def test_stream_graph_propagates_exceptions_to_run_service(tmp_path: Path) -> None:
-    """stream_graph 不吞掉图内普通异常，让 RunService 统一分类、落盘 error_code 并记录日志。"""
+async def test_stream_graph_classifies_exceptions_into_failed_result(tmp_path: Path) -> None:
+    """stream_graph 在图内异常时通过 classify_run_error 产出结构化失败终态。"""
     from app.agent.execution.contracts import ChatPrincipal
     from app.agent.execution.stream import stream_graph
 
@@ -245,6 +235,10 @@ async def test_stream_graph_propagates_exceptions_to_run_service(tmp_path: Path)
             yield  # pragma: no cover
 
     principal = ChatPrincipal("u", "c", tmp_path, tmp_path)
-    with pytest.raises(openai.RateLimitError):
-        async for _ in stream_graph(BrokenGraph(), [], principal=principal, cfg=settings):  # type: ignore[arg-type]
-            pass
+    outputs = [
+        item async for item in stream_graph(BrokenGraph(), [], principal=principal, cfg=settings)  # type: ignore[arg-type]
+    ]
+    assert len(outputs) == 1
+    assert outputs[0].status == "failed"
+    assert outputs[0].error_code == "rate_limit"
+    assert "限流" in outputs[0].error

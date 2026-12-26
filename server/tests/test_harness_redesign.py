@@ -180,11 +180,9 @@ async def test_framework_patch_does_not_persist_synthetic_tool_message(tmp_path:
     repaired = [message for message in model.captured[-1] if isinstance(message, ToolMessage)]
     assert repaired and repaired[-1].tool_call_id == "call-1"
     assert repaired[-1].status == "error"
-    persisted = [
-        output.message for output in outputs if isinstance(output, PersistMessage)
-    ]
-    assert all(not isinstance(message, ToolMessage) for message in persisted)
-    assert persisted and isinstance(persisted[-1], AIMessage)
+    persisted = [output for output in outputs if isinstance(output, PersistMessage)]
+    assert all(output.role != "tool" for output in persisted)
+    assert persisted and persisted[-1].role == "assistant"
     assert persisted[-1].content == "修复完成"
     assert any(isinstance(output, RunResult) and output.status == "completed" for output in outputs)
 
@@ -563,7 +561,7 @@ async def test_stream_and_persistence_work_without_observability_middleware(tmp_
     ):
         outputs.append(output)
     assert any(isinstance(item, LiveEvent) and item.name == "message" for item in outputs)
-    persisted = [item.message for item in outputs if isinstance(item, PersistMessage)]
+    persisted = [item for item in outputs if isinstance(item, PersistMessage)]
     assert persisted and persisted[-1].content == "无观测回答"
     assert any(isinstance(item, RunResult) and item.status == "completed" for item in outputs)
 
@@ -678,33 +676,28 @@ def test_message_text_columns_use_mysql_longtext() -> None:
 @pytest.mark.asyncio
 async def test_persisted_thinking_does_not_leak_into_llm_history(tmp_path: Path) -> None:
     """助手 thinking 单独提取用于落库展示，但绝不回填进 load_llm_history 上下文。"""
-    from datetime import datetime, timezone
-
-    from app.repositories.chat import RunExecution, StoredMessage
-    from app.services.runs import load_llm_history, persisted_message_fields
+    from app.agent.execution.contracts import ConversationMessage, ConversationSnapshot
+    from app.agent.execution.history import load_llm_history
+    from app.agent.execution.stream import _StreamAccumulator
 
     msg_with_reasoning = AIMessage(
         content="最终正文",
         additional_kwargs={"reasoning_content": "先分析再作答"},
     )
-    fields = persisted_message_fields(msg_with_reasoning)
-    assert fields["content"] == "最终正文"
-    assert fields["thinking"] == "先分析再作答"
+    acc = _StreamAccumulator(initial_messages=[])
+    outputs = acc.handle_updates((), {"model": {"messages": [msg_with_reasoning]}})
+    assert outputs[0].content == "最终正文"
+    assert outputs[0].thinking == "先分析再作答"
 
-    execution = RunExecution(
-        run_id="r1",
-        user_id="u1",
-        conversation_id="c1",
-        action="send",
-        created_at=datetime.now(timezone.utc),
+    snapshot = ConversationSnapshot(
         messages=(
-            StoredMessage(1, "user", "问题", (), (), "", "", "completed"),
-            StoredMessage(2, "assistant", "最终正文", (), (), "", "", "completed"),
+            ConversationMessage(id=1, turn_id=1, role="user", content="问题"),
+            ConversationMessage(id=2, turn_id=1, role="assistant", content="最终正文"),
         ),
         attachments={},
-        latest_user_message_id=1,
+        current_turn_id=1,
     )
-    history = await load_llm_history(execution, workspace_dir=tmp_path, text_budget=10000, vision=True)
+    history = await load_llm_history(snapshot, workspace_dir=tmp_path, text_budget=10000, vision=True)
     assert len(history) == 2
     assert "先分析再作答" not in str(history[1].content)
     assert history[1].additional_kwargs == {}

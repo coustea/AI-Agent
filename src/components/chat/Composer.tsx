@@ -212,6 +212,8 @@ interface ComposerProps {
     attachment: Attachment,
     target?: DraftCursorTarget | null,
   ) => string;
+  draftTurnId?: number | null;
+  onDraftTurnIdChange?: (conversationId: string, turnId: number | null) => void;
   streaming: boolean;
   centered?: boolean;
   enableThinking: boolean;
@@ -229,6 +231,8 @@ export const Composer = memo(function Composer({
   blocks,
   onChangeBlocks,
   onInsertAttachment,
+  draftTurnId = null,
+  onDraftTurnIdChange,
   streaming,
   centered = false,
   enableThinking,
@@ -351,6 +355,7 @@ export const Composer = memo(function Composer({
         if (!convId) return;
 
         let currentTarget = prevConvIdRef.current === convId ? activeCursorRef.current : null;
+        let uploadTurnId: number | undefined = draftTurnId ?? undefined;
         const knownUniqueIds = new Set(
           prevConvIdRef.current === convId ? draftUniqueAttachmentIds(blocksRef.current) : [],
         );
@@ -378,7 +383,9 @@ export const Composer = memo(function Composer({
                 toast.warning(`单条消息最多附带 ${MAX_ATTACHMENTS_PER_MESSAGE} 个不同附件`);
                 continue;
               }
-              attachment = await api.uploadAttachment(convId, file);
+              attachment = await api.uploadAttachment(convId, file, uploadTurnId);
+              uploadTurnId = attachment.turn_id;
+              onDraftTurnIdChange?.(convId, attachment.turn_id);
             }
             knownUniqueIds.add(attachment.id);
             const nextFocusId = onInsertAttachment(convId, attachment, currentTarget);
@@ -412,7 +419,7 @@ export const Composer = memo(function Composer({
         uploadBatchRef.current = false;
       }
     },
-    [ensureConversationId, onInsertAttachment],
+    [draftTurnId, ensureConversationId, onDraftTurnIdChange, onInsertAttachment],
   );
 
   const acceptMap = useMemo(

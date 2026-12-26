@@ -108,33 +108,37 @@ async def test_select_model_delegates_validation_and_storage_to_gateway(monkeypa
 @pytest.mark.asyncio
 async def test_runtime_pins_gateway_current_model(monkeypatch: pytest.MonkeyPatch) -> None:
     """解析网关当前模型与目录能力快照，保留每个模型的 vision 标志。"""
-    async def resolve_key(user_id: str) -> str:
-        return "mg_key"
+    from app.agent import llm as llm_module
 
-    async def fake_request(api_key: str, method: str, path: str, payload: Any = None) -> Any:
-        return {
-            "data": [
-                {
-                    "id": "Qwen/Qwen3.8-Flash-Next",
-                    "vision": True,
-                    "context_window": 131072,
-                    "max_output_tokens": 16384,
-                    "input_budget": 108134,
-                },
-                {
-                    "id": "text-only",
-                    "vision": False,
-                    "context_window": 1000,
-                    "max_output_tokens": 100,
-                    "input_budget": 850,
-                },
-            ],
-            "current": "Qwen/Qwen3.8-Flash-Next",
-        }
+    body = {
+        "data": [
+            {
+                "id": "Qwen/Qwen3.8-Flash-Next",
+                "vision": True,
+                "context_window": 131072,
+                "max_output_tokens": 16384,
+                "input_budget": 108134,
+            },
+            {
+                "id": "text-only",
+                "vision": False,
+                "context_window": 1000,
+                "max_output_tokens": 100,
+                "input_budget": 850,
+            },
+        ],
+        "current": "Qwen/Qwen3.8-Flash-Next",
+    }
 
-    monkeypatch.setattr(model_service.account_service, "resolve_user_api_key", resolve_key)
-    monkeypatch.setattr(model_service, "_request", fake_request)
-    runtime = await model_service.runtime_for_user("u1")
+    class _GatewayClient:
+        """返回固定目录响应的网关客户端替身。"""
+
+        async def get(self, *args: Any, **kwargs: Any) -> Any:
+            """返回 ModelGate 信封响应。"""
+            return type("R", (), {"status_code": 200, "text": "", "json": lambda self: {"code": 0, "data": body}})()
+
+    monkeypatch.setattr(llm_module, "gateway_http_client", lambda: _GatewayClient())
+    runtime = await llm_module.load_model_runtime("mg_key")
     assert runtime.model == "Qwen/Qwen3.8-Flash-Next"
     assert runtime.api_key == "mg_key"
     assert runtime.capabilities.vision is True
@@ -162,16 +166,18 @@ async def test_runtime_rejects_invalid_catalog(
     catalog: dict[str, Any],
 ) -> None:
     """当前模型缺失或目录能力字段不完整时按外部协议错误失败。"""
-    async def resolve_key(user_id: str) -> str:
-        return "mg_key"
+    from app.agent import llm as llm_module
 
-    async def fake_request(api_key: str, method: str, path: str, payload: Any = None) -> Any:
-        return catalog
+    class _GatewayClient:
+        """返回非法目录响应的网关客户端替身。"""
 
-    monkeypatch.setattr(model_service.account_service, "resolve_user_api_key", resolve_key)
-    monkeypatch.setattr(model_service, "_request", fake_request)
+        async def get(self, *args: Any, **kwargs: Any) -> Any:
+            """返回指定非法目录载荷。"""
+            return type("R", (), {"status_code": 200, "text": "", "json": lambda self: {"code": 0, "data": catalog}})()
+
+    monkeypatch.setattr(llm_module, "gateway_http_client", lambda: _GatewayClient())
     with pytest.raises(ModelGateError):
-        await model_service.runtime_for_user("u1")
+        await llm_module.load_model_runtime("mg_key")
 
 
 def test_resolve_review_model_prefers_override_then_current_then_first_vision() -> None:

@@ -46,6 +46,7 @@ export interface ConversationSession {
   newOutputPaths: Set<string>;
   outputError: string | null;
   draftBlocks: ComposerDraftBlock[];
+  draftTurnId: number | null;
   contextUsage: ContextUsageSnapshot | null;
 }
 
@@ -71,6 +72,7 @@ export function createEmptySession(): ConversationSession {
     newOutputPaths: new Set(),
     outputError: null,
     draftBlocks: INITIAL_EMPTY_DRAFT_BLOCKS,
+    draftTurnId: null,
     contextUsage: null,
   };
 }
@@ -184,14 +186,24 @@ export function toClientMessages(
     }
   }
 
-  const items: ChatMessageItem[] = [];
-  let userRow: Message | undefined;
-  let turnRows: Message[] = [];
+  type TurnGroup = { turnId: number; user?: Message; rows: Message[] };
+  const groups = new Map<number, TurnGroup>();
+  for (const row of rows) {
+    const group = groups.get(row.turn_id) ?? { turnId: row.turn_id, rows: [] };
+    if (row.role === "user") group.user = row;
+    else group.rows.push(row);
+    groups.set(row.turn_id, group);
+  }
 
-  const flushTurn = () => {
+  const items: ChatMessageItem[] = [];
+  const ordered = [...groups.values()].sort((a, b) => a.turnId - b.turnId);
+  for (const group of ordered) {
+    const userRow = group.user;
+    const turnRows = group.rows;
     if (userRow) {
       items.push({
         id: userRow.id,
+        turn_id: userRow.turn_id,
         clientId: `msg-${userRow.id}`,
         role: "user",
         content: userRow.content,
@@ -218,6 +230,7 @@ export function toClientMessages(
       const content = extractCopyText(mergedBlocks, lastAssistant?.content ?? "");
       items.push({
         id: lastAssistant?.id ?? 0,
+        turn_id: group.turnId,
         clientId: `msg-${lastAssistant?.id ?? `turn-${userRow?.id ?? "last"}`}`,
         role: "assistant",
         content,
@@ -232,19 +245,7 @@ export function toClientMessages(
         localOnly: false,
       });
     }
-    userRow = undefined;
-    turnRows = [];
-  };
-
-  for (const row of rows) {
-    if (row.role === "user") {
-      flushTurn();
-      userRow = row;
-      continue;
-    }
-    turnRows.push(row);
   }
-  flushTurn();
   return items;
 }
 

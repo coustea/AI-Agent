@@ -106,23 +106,57 @@ class Conversation(SQLModel, table=True):
     )
 
 
-class Message(SQLModel, table=True):
-    """对话事实记录：保存用户输入、助手正文、仅用于展示的思考过程与完整工具调用/结果。"""
+class ConversationTurn(SQLModel, table=True):
+    """会话轮次；首次上传附件时可先创建草稿轮次，发送时写入消息和运行。"""
 
-    __tablename__ = "messages"
+    __tablename__ = "conversation_turns"
     __table_args__ = (
-        Index("idx_messages_conversation", "conversation_id", "id"),
-        Index("idx_messages_run", "run_id", "id"),
+        Index("idx_turns_user_conversation", "user_id", "conversation_id", "id"),
     )
 
     id: int | None = Field(
         default=None,
         sa_column=Column(_PK_BIGINT, primary_key=True, autoincrement=True),
     )
+    user_id: str = Field(sa_column=Column(String(36), nullable=False, index=True))
     conversation_id: str = Field(
         sa_column=Column(
             String(36),
             ForeignKey("conversations.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+    )
+    created_at: datetime = Field(
+        default_factory=utcnow,
+        sa_column=Column(UtcDateTime(), nullable=False),
+    )
+
+
+class Message(SQLModel, table=True):
+    """对话事实记录：按轮次归属保存用户输入、助手正文、思考过程与工具结果。"""
+
+    __tablename__ = "messages"
+    __table_args__ = (
+        Index("idx_messages_conversation_turn", "user_id", "conversation_id", "turn_id", "created_at", "id"),
+        Index("idx_messages_run", "user_id", "run_id", "id"),
+    )
+
+    id: int | None = Field(
+        default=None,
+        sa_column=Column(_PK_BIGINT, primary_key=True, autoincrement=True),
+    )
+    user_id: str = Field(sa_column=Column(String(36), nullable=False, index=True))
+    conversation_id: str = Field(
+        sa_column=Column(
+            String(36),
+            ForeignKey("conversations.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+    )
+    turn_id: int = Field(
+        sa_column=Column(
+            _PK_BIGINT,
+            ForeignKey("conversation_turns.id", ondelete="CASCADE"),
             nullable=False,
         ),
     )
@@ -131,10 +165,6 @@ class Message(SQLModel, table=True):
     content: str = Field(default="", sa_column=Column(_LONG_TEXT, nullable=False))
     # 仅用于前端回看展示的助手思考过程，严禁回传至 LLM 历史上下文；长推理可能超过 64 KB。
     thinking: str = Field(default="", sa_column=Column(_LONG_TEXT, nullable=False, default=""))
-    # 用户输入中的附件位置与身份；助手与工具消息不填写。
-    attachments: list[dict[str, Any]] = Field(
-        default_factory=list, sa_column=Column(JSON, nullable=False),
-    )
     # 助手发起的工具调用参数，及工具结果对应的调用标识与名称。
     tool_calls: list[dict[str, Any]] = Field(
         default_factory=list, sa_column=Column(JSON, nullable=False),
@@ -151,9 +181,12 @@ class Message(SQLModel, table=True):
 
 
 class AgentRun(SQLModel, table=True):
-    """独立于连接的 Agent 轮次；活动锁是会话占用的唯一数据库约束。"""
+    """独立于连接的 Agent 执行尝试，绑定到所属轮次。"""
 
     __tablename__ = "agent_runs"
+    __table_args__ = (
+        Index("idx_agent_runs_user_turn", "user_id", "turn_id", "status"),
+    )
 
     id: str = Field(
         default_factory=lambda: str(uuid.uuid4()),
@@ -168,8 +201,12 @@ class AgentRun(SQLModel, table=True):
             index=True,
         )
     )
-    active_key: str | None = Field(
-        default=None, sa_column=Column(String(36), nullable=True, unique=True),
+    turn_id: int = Field(
+        sa_column=Column(
+            _PK_BIGINT,
+            ForeignKey("conversation_turns.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
     )
     status: str = Field(
         default="queued", sa_column=Column(String(16), nullable=False, index=True, default="queued"),
@@ -184,80 +221,45 @@ class AgentRun(SQLModel, table=True):
 
 
 class Attachment(SQLModel, table=True):
-    """附件元数据；原件和提取全文均只保存会话内相对路径。"""
+    """轮次附件记录：同一行保存文件事实、所属用户/会话/轮次与发送位置。"""
 
     __tablename__ = "attachments"
     __table_args__ = (
-        Index("idx_attachments_conversation", "conversation_id"),
-        UniqueConstraint("conversation_id", "sha256", name="uq_attachments_content"),
+        UniqueConstraint(
+            "user_id", "conversation_id", "turn_id", "block_index",
+            name="uq_attachments_turn_block",
+        ),
+        Index("idx_attachments_user_hash", "user_id", "conversation_id", "sha256"),
+        Index("idx_attachments_user_turn", "user_id", "conversation_id", "turn_id", "block_index"),
     )
 
     id: str = Field(
         default_factory=lambda: str(uuid.uuid4()),
         sa_column=Column(String(36), primary_key=True),
     )
+    user_id: str = Field(sa_column=Column(String(36), nullable=False, index=True))
     conversation_id: str = Field(sa_column=Column(
         String(36), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False,
     ))
+    turn_id: int = Field(
+        sa_column=Column(
+            _PK_BIGINT,
+            ForeignKey("conversation_turns.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+    )
     filename: str = Field(sa_column=Column(String(255), nullable=False))
     ext: str = Field(sa_column=Column(String(16), nullable=False))
     kind: str = Field(sa_column=Column(String(16), nullable=False))
     mime: str = Field(sa_column=Column(String(128), nullable=False))
     size: int = Field(default=0, sa_column=Column(BigInteger, nullable=False, default=0))
     sha256: str = Field(sa_column=Column(String(64), nullable=False))
-    stored: str = Field(sa_column=Column(String(255), nullable=False))
+    stored_path: str = Field(sa_column=Column(String(255), nullable=False))
     extracted_path: str = Field(default="", sa_column=Column(String(255), nullable=False))
     text_length: int = Field(default=0, sa_column=Column(Integer, nullable=False))
     extract_error: str = Field(default="", sa_column=Column(Text, nullable=False))
-    created_at: datetime = Field(
-        default_factory=utcnow,
-        sa_column=Column(UtcDateTime(), nullable=False),
-    )
-
-
-class MessageAttachment(SQLModel, table=True):
-    """用户消息中附件发送位置的不可变索引投影，与 messages.content 在同一事务写入。"""
-
-    __tablename__ = "message_attachments"
-    __table_args__ = (
-        UniqueConstraint("message_id", "block_index", name="uq_message_attachments_block"),
-        Index("idx_msg_att_conv_msg", "conversation_id", "message_id", "block_index"),
-        Index("idx_msg_att_conv_att", "conversation_id", "attachment_id", "message_id"),
-        Index("idx_msg_att_conv_send", "conversation_id", "send_seq"),
-        Index("idx_msg_att_conv_kind", "conversation_id", "attachment_kind", "kind_seq"),
-    )
-
-    id: int | None = Field(
-        default=None,
-        sa_column=Column(_PK_BIGINT, primary_key=True, autoincrement=True),
-    )
-    conversation_id: str = Field(
-        sa_column=Column(
-            String(36),
-            ForeignKey("conversations.id", ondelete="CASCADE"),
-            nullable=False,
-        ),
-    )
-    message_id: int = Field(
-        sa_column=Column(
-            _PK_BIGINT,
-            ForeignKey("messages.id", ondelete="CASCADE"),
-            nullable=False,
-        ),
-    )
-    message_index: int = Field(sa_column=Column(Integer, nullable=False))
-    block_index: int = Field(sa_column=Column(Integer, nullable=False))
-    send_seq: int = Field(sa_column=Column(Integer, nullable=False))
-    kind_seq: int = Field(sa_column=Column(Integer, nullable=False))
-    attachment_id: str = Field(
-        sa_column=Column(
-            String(36),
-            ForeignKey("attachments.id", ondelete="CASCADE"),
-            nullable=False,
-        ),
-    )
-    attachment_kind: str = Field(sa_column=Column(String(16), nullable=False))
-    message_excerpt: str = Field(default="", sa_column=Column(String(200), nullable=False, default=""))
+    block_index: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
+    text_offset: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
     created_at: datetime = Field(
         default_factory=utcnow,
         sa_column=Column(UtcDateTime(), nullable=False),

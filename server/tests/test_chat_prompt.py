@@ -11,7 +11,7 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 import app.core.config as config_mod
-from tests.token_support import get_default_model_runtime
+from tests.token_support import stream_tutor, get_default_model_runtime
 from app.agent.roles.tutor import TutorAgent
 from deepagents.middleware.filesystem import EXECUTE_TOOL_DESCRIPTION
 from app.agent.prompts.loader import build_system_prompt, build_xml_block, join_blocks, load_prompt
@@ -157,7 +157,7 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(
     principal = ChatPrincipal("u1", "c1", ws, mem)
     build_backend(principal, skills_dir=agent.cfg.skills_dir, shell_timeout=2, role="tutor")
     bridge = SimpleNamespace(attachments={})
-    async for _ in agent.stream_run(
+    async for _ in stream_tutor(agent,
         [HumanMessage(content="解释一下 goroutine")],
         principal=principal,
         runtime=get_default_model_runtime(),

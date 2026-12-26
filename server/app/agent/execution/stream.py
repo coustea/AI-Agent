@@ -22,42 +22,17 @@ from app.agent.execution.contracts import (
     PersistMessage,
     RunResult,
 )
+from app.agent.execution.errors import classify_run_error
 from app.agent.llm import extract_reasoning_text
 from app.core.config import AppSettings
-
-
-def apply_message_event(
-    segments: list[tuple[str | None, str]],
-    data: dict[str, Any],
-) -> None:
-    """按 call_id 归并正文分片，供未完成运行保存半成品。"""
-    raw_call_id = data.get("call_id")
-    key = raw_call_id if isinstance(raw_call_id, str) else None
-    text = str(data.get("text") or "")
-    if not text:
-        return
-    if segments and segments[-1][0] == key:
-        segments[-1] = (key, segments[-1][1] + text)
-    else:
-        segments.append((key, text))
-
-
-def join_message_segments(segments: list[tuple[str | None, str]]) -> str:
-    """把有效流式正文分片拼成可保存的半成品助手文本。"""
-    return "\n\n".join(text for _, text in segments if text.strip())
+from app.core.logger import error_reason, log_exception
 
 
 _PERSISTED_UPDATE_NODES = frozenset({"model", "tools"})
 
 
 class _StreamAccumulator:
-    """独立解析根图节点更新，不依赖观测中间件或自定义持久化事件。
-
-    create_agent 将模型调用与工具执行固定在根图 `model`、`tools` 节点。中间件钩子节点
-    （如 PatchToolCallsMiddleware.before_agent 或摘要钩子）同样会更新图状态，但那些是
-    单次调用的内存上下文变换，不应作为本轮新消息落库。因此这里只消费根图执行节点更新，
-    并用消息 ID 排除对既有历史消息的改写回传。
-    """
+    """独立解析根图节点更新，一次性产出事件、归一化消息、草稿正文与终态事实。"""
 
     def __init__(
         self,
@@ -69,7 +44,48 @@ class _StreamAccumulator:
             for message in initial_messages
             if (message_id := getattr(message, "id", None))
         }
+        self._draft: list[tuple[str | None, str]] = []
         self.final_message: AIMessage | None = None
+
+    def draft_text(self) -> str:
+        """拼接尚未完成落库的流式正文草稿。"""
+        return "\n\n".join(text for _, text in self._draft if text.strip())
+
+    def _append_draft(self, call_id: str | None, text: str) -> None:
+        """按 call_id 归并连续正文分片，供取消或失败时保留半成品。"""
+        if self._draft and self._draft[-1][0] == call_id:
+            self._draft[-1] = (call_id, self._draft[-1][1] + text)
+        else:
+            self._draft.append((call_id, text))
+
+    def _persist(self, message: AIMessage | ToolMessage) -> PersistMessage:
+        """把图内完成消息归一化为可落库字段，不暴露 LangChain 类型给服务层。"""
+        if isinstance(message, AIMessage):
+            self._draft.clear()
+            return PersistMessage(
+                role="assistant",
+                content=str(message.text).strip(),
+                thinking=extract_reasoning_text(message).strip(),
+                tool_calls=tuple(
+                    {
+                        "id": str(call.get("id") or ""),
+                        "name": str(call.get("name") or ""),
+                        "args": call.get("args") if isinstance(call.get("args"), dict) else {},
+                        "type": "tool_call",
+                    }
+                    for call in message.tool_calls
+                ),
+                tool_call_id="",
+                tool_name="",
+            )
+        return PersistMessage(
+            role="tool",
+            content=str(message.text).strip(),
+            thinking="",
+            tool_calls=(),
+            tool_call_id=message.tool_call_id,
+            tool_name=message.name or "",
+        )
 
     def handle_updates(
         self,
@@ -100,7 +116,7 @@ class _StreamAccumulator:
                         if key in self._known_ids:
                             continue
                         self._known_ids.add(key)
-                    outputs.append(PersistMessage(message))
+                    outputs.append(self._persist(message))
                     if isinstance(message, AIMessage) and not message.tool_calls:
                         self.final_message = message
         return outputs
@@ -110,7 +126,7 @@ class _StreamAccumulator:
         namespace: tuple[Any, ...],
         payload: tuple[Any, dict[str, Any]],
     ) -> list[AgentOutput]:
-        """直接按消息 ID 转发根模型的思考与正文分片，不依赖 progress 事件。"""
+        """直接按消息 ID 转发根模型的思考与正文分片，并累积当前正文草稿。"""
         chunk, metadata = payload
         if (
             namespace
@@ -130,6 +146,7 @@ class _StreamAccumulator:
             out.append(LiveEvent("thinking", {"text": reasoning, "call_id": call_key}))
         text = str(chunk.text)
         if text:
+            self._append_draft(call_key, text)
             out.append(LiveEvent("message", {"text": text, "call_id": call_key}))
         return out
 
@@ -138,11 +155,11 @@ class _StreamAccumulator:
         namespace: tuple[Any, ...],
         payload: Any,
     ) -> list[AgentOutput]:
-        """转发观测层的进度事件与主 Agent 上下文水位事件。"""
+        """原样转发中间件产出的运行轨迹事件，不解释或改写 payload。"""
         if not isinstance(payload, dict):
             return []
         event_type = payload.get("type")
-        if event_type not in {"progress", "context"}:
+        if not event_type:
             return []
         return [LiveEvent(str(event_type), dict(payload))]
 
@@ -184,10 +201,30 @@ async def stream_graph(
 
         if acc.final_message is None or not str(acc.final_message.text).strip():
             logger.bind(phase="model").warning("Agent 运行结束但未返回有效正文")
-            yield RunResult(STATUS_FAILED, "本轮未能生成有效回答，请重新生成", "empty_response")
+            yield RunResult(
+                STATUS_FAILED, "本轮未能生成有效回答，请重新生成", "empty_response",
+                draft_text=acc.draft_text(),
+            )
             return
         yield RunResult(STATUS_COMPLETED)
     except GraphBubbleUp:
         raise
     except asyncio.CancelledError:
-        yield RunResult(STATUS_CANCELLED, "任务已停止", "cancelled")
+        yield RunResult(
+            STATUS_CANCELLED, "任务已停止", "cancelled",
+            draft_text=acc.draft_text(),
+        )
+    except Exception as exc:
+        category, user_error, is_operational = classify_run_error(exc)
+        log_exception(
+            exc,
+            "Agent 执行终止 category={}；原因：{}",
+            category,
+            error_reason(exc),
+            include_traceback=not is_operational,
+            category=category,
+        )
+        yield RunResult(
+            STATUS_FAILED, user_error, category,
+            draft_text=acc.draft_text(),
+        )

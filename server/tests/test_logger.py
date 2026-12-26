@@ -218,20 +218,20 @@ async def test_background_run_inherits_log_identity(
     """实际后台任务的附件与线程日志继承启动请求、会话和运行标识。"""
     import asyncio
 
-    from app.services import chat as chat_module
+    from app.agent.execution import history as history_module
 
     from tests.conftest import make_test_client
     from tests.test_chat_api_sse import ScriptAgent, login
 
     path = setup_logger(tmp_path / "logs", settings.logging, enqueue=False)
-    original = chat_module.build_multimodal_user_message
+    original = history_module.build_text_user_message
 
     async def prepare(*args: Any, **kwargs: Any) -> Any:
         """在真实上下文准备调用中发出跨线程日志。"""
         await asyncio.to_thread(logger.info, "附件阶段线程探针")
         return await original(*args, **kwargs)
 
-    monkeypatch.setattr(chat_module, "build_multimodal_user_message", prepare)
+    monkeypatch.setattr(history_module, "build_text_user_message", prepare)
     async with make_test_client(agent=ScriptAgent(), workspace_root=tmp_path / "work", memory_root=tmp_path / "memory") as client:
         headers = await login(client)
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]

@@ -7,9 +7,12 @@ from pathlib import Path
 
 from langchain_core.messages import HumanMessage
 
-from app.repositories.chat import RunExecution, StoredMessage
-from app.services.chat import build_multimodal_user_message, build_text_user_message
-from app.services.runs import load_llm_history
+from app.agent.execution.contracts import ConversationMessage, ConversationSnapshot
+from app.agent.execution.history import (
+    build_multimodal_user_message,
+    build_text_user_message,
+    load_llm_history,
+)
 from app.storage.files import AttachmentMeta
 
 
@@ -64,25 +67,24 @@ async def test_only_latest_turn_inlines_attachment_text(tmp_path: Path) -> None:
     )
     ref = ({"block_index": 1, "text_offset": 0, "attachment_id": "a"},)
     messages = (
-        StoredMessage(
-            id=1, role="user", content="第一轮", attachments=ref, tool_calls=(),
+        ConversationMessage(
+            id=1, turn_id=1, role="user", content="第一轮", attachments=ref, tool_calls=(),
             tool_call_id="", tool_name="", status="completed",
         ),
-        StoredMessage(
-            id=2, role="assistant", content="旧回答", attachments=(), tool_calls=(),
+        ConversationMessage(
+            id=2, turn_id=1, role="assistant", content="旧回答", attachments=(), tool_calls=(),
             tool_call_id="", tool_name="", status="completed",
         ),
-        StoredMessage(
-            id=3, role="user", content="最新一轮", attachments=ref, tool_calls=(),
+        ConversationMessage(
+            id=3, turn_id=2, role="user", content="最新一轮", attachments=ref, tool_calls=(),
             tool_call_id="", tool_name="", status="completed",
         ),
     )
-    execution = RunExecution(
-        run_id="r2", user_id="u", conversation_id="c", action="send",
-        created_at=None, messages=messages,
-        attachments={"a": attachment}, latest_user_message_id=3,
+    snapshot = ConversationSnapshot(
+        messages=messages,
+        attachments={"a": attachment}, current_turn_id=2,
     )
-    history = await load_llm_history(execution, workspace_dir=workspace, text_budget=2000, vision=True)
+    history = await load_llm_history(snapshot, workspace_dir=workspace, text_budget=2000, vision=True)
     humans = [message for message in history if isinstance(message, HumanMessage)]
     assert len(humans) == 2
     assert "UNIQUE_ATTACHMENT_BODY" not in str(humans[0].text)
@@ -132,17 +134,16 @@ async def test_history_builder_selects_text_builder_for_text_model(tmp_path: Pat
     )
     ref = ({"block_index": 1, "text_offset": 0, "attachment_id": "a"},)
     messages = (
-        StoredMessage(
-            id=1, role="user", content="看图", attachments=ref, tool_calls=(),
+        ConversationMessage(
+            id=1, turn_id=1, role="user", content="看图", attachments=ref, tool_calls=(),
             tool_call_id="", tool_name="", status="completed",
         ),
     )
-    execution = RunExecution(
-        run_id="r-text", user_id="u", conversation_id="c", action="send",
-        created_at=None, messages=messages,
-        attachments={"a": meta}, latest_user_message_id=1,
+    snapshot = ConversationSnapshot(
+        messages=messages,
+        attachments={"a": meta}, current_turn_id=1,
     )
-    history = await load_llm_history(execution, workspace_dir=workspace, text_budget=2000, vision=False)
+    history = await load_llm_history(snapshot, workspace_dir=workspace, text_budget=2000, vision=False)
     human = history[0]
     assert all(block["type"] != "image" for block in human.content_blocks)
     assert "文本模型" not in str(human.text)

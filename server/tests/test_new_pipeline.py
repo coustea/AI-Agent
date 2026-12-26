@@ -1,27 +1,46 @@
-"""新运行主干：Agent 输出落盘、取消续跑、并发约束与事件补偿。"""
+"""新运行主干：Agent 输出落盘、取消续跑、单进程事件重放与启动清理。"""
 
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 
-from app.agent.execution.contracts import (
-    LiveEvent,
-    PersistMessage,
-    RunResult,
-)
+from app.agent.execution.contracts import LiveEvent, PersistMessage, RunResult
+from app.agent.execution.history import load_llm_history
 from app.core.config import settings
 from app.core.database import readonly_session, session_scope
 from app.models import Message, User
 from app.repositories import chat as repo
 from app.services.runs import RunService
 from app.schemas.chat import SendRunReq, RegenerateRunReq, ResumeRunReq
-from tests.token_support import make_runtime
 from sqlmodel import select
+
+
+class ScriptedRun:
+    """测试脚本驱动的本轮 Agent，模拟流式事件与取消草稿语义。"""
+
+    def __init__(self, agent: "ScriptedAgent", messages: list[Any], kwargs: dict[str, Any]) -> None:
+        self._agent = agent
+        self._messages = messages
+        self._kwargs = kwargs
+
+    async def stream(self):
+        """按脚本产出输出，并在取消时把未落盘正文作为 draft_text 带回。"""
+        draft: list[str] = []
+        try:
+            async for item in self._agent._script(self._messages, self._kwargs):
+                if isinstance(item, PersistMessage) and item.role == "assistant":
+                    draft.clear()
+                elif isinstance(item, LiveEvent) and item.name == "message":
+                    draft.append(str(item.data.get("text") or ""))
+                yield item
+        except asyncio.CancelledError:
+            yield RunResult("cancelled", "任务已停止", "cancelled", draft_text="".join(draft))
 
 
 class ScriptedAgent:
@@ -31,13 +50,18 @@ class ScriptedAgent:
         self.cfg = cfg
         self.enabled = True
         self._script = script
-        self.seen_messages: list[Any] = []
+        self.seen_messages: list[list[Any]] = []
 
-    async def stream_run(self, messages: list[Any], **kwargs: Any):
+    @asynccontextmanager
+    async def create_run(self, snapshot: Any, *, principal: Any, text_budget: int, **kwargs: Any):
+        """按真实历史构建路径还原消息，再交给脚本产出输出。"""
+        messages = await load_llm_history(
+            snapshot, workspace_dir=principal.workspace_dir,
+            text_budget=text_budget, vision=False,
+        )
         self.seen_messages.append(messages)
         self.seen_kwargs = kwargs
-        async for item in self._script(messages, kwargs):
-            yield item
+        yield ScriptedRun(self, messages, kwargs)
 
 
 def cfg_for(roots: tuple[Any, Any]):
@@ -54,7 +78,7 @@ async def wait_terminal(run_id: str, timeout: float = 5.0) -> str:
     while True:
         async with readonly_session() as session:
             run = await session.get(repo.AgentRun, run_id)
-            if run is not None and run.active_key is None:
+            if run is not None and run.status not in repo.ACTIVE_RUN_STATUSES:
                 return run.status
         if asyncio.get_running_loop().time() > deadline:
             raise AssertionError("run did not finish")
@@ -71,23 +95,16 @@ async def new_conversation(user_id: str = "u1") -> str:
         await session.flush()
         return conv.id
 
-async def fake_runtime(_user_id: str) -> Any:
-    """脚本 Agent 不调用模型，运行时只需满足服务传递与消息构建分流。"""
-    return make_runtime(model="test/model")
-
-
 @pytest.mark.asyncio
 async def test_thinking_live_but_not_persisted(test_engine: Any, temp_roots: Any) -> None:
     async def script(messages: list[Any], kwargs: Any):
         yield LiveEvent("thinking", {"text": "internal reasoning", "call_id": "m1"})
         yield LiveEvent("message", {"text": "answer", "call_id": "m1"})
-        yield PersistMessage(AIMessage(
-            content=[{"type": "thinking", "thinking": "secret"}, {"type": "text", "text": "answer"}],
-        ))
+        yield PersistMessage(role="assistant", content="answer", thinking="secret")
         yield RunResult("completed")
 
     agent = ScriptedAgent(cfg_for(temp_roots), script)
-    service = RunService(agent=agent, runtime_for=fake_runtime)
+    service = RunService(agent=agent)
     conv_id = await new_conversation()
     run = await service.start_run(
         user_id="u1", conversation_id=conv_id,
@@ -111,19 +128,14 @@ async def test_thinking_live_but_not_persisted(test_engine: Any, temp_roots: Any
 
 @pytest.mark.asyncio
 async def test_latest_attachment_inline_history_reference(temp_roots: Any) -> None:
-    from app.services.runs import _ordered_user_blocks, extract_clean_text
+    from app.agent.execution.contracts import ConversationMessage
+    from app.agent.execution.history import ordered_user_blocks
 
-    assert extract_clean_text("  纯文本正文  ") == "纯文本正文"
-    assert extract_clean_text(str(AIMessage(content=[
-        {"type": "thinking", "thinking": "x"}, {"type": "text", "text": "ok"},
-    ]).text)) == "ok"
-    from app.repositories.chat import StoredMessage
-
-    stored = StoredMessage(
-        id=1, role="user", content="hello", attachments=({"block_index": 2, "text_offset": 5, "attachment_id": "a"},),
-        tool_calls=(), tool_call_id="", tool_name="", status="completed",
+    message = ConversationMessage(
+        id=1, turn_id=1, role="user", content="hello",
+        attachments=({"block_index": 2, "text_offset": 5, "attachment_id": "a"},),
     )
-    assert _ordered_user_blocks(stored) == [
+    assert ordered_user_blocks(message) == [
         {"type": "text", "text": "hello"}, {"type": "file", "attachment_id": "a"},
     ]
 
@@ -131,12 +143,12 @@ async def test_latest_attachment_inline_history_reference(temp_roots: Any) -> No
 @pytest.mark.asyncio
 async def test_memory_hub_replays_after_sequence_and_closes(test_engine: Any) -> None:
     """进程内通道按整数序号重放事件，收到结束帧后退出。"""
-    from app.services.runs import RunStreamHub
+    from app.services.run_events import RunEventBus
 
-    hub = RunStreamHub()
+    hub = RunEventBus()
     hub.open_run("r1")
-    hub.publish_event("r1", "message", {"n": 1})
-    hub.publish_event("r1", "message", {"n": 2})
+    hub.publish("r1", "message", {"n": 1})
+    hub.publish("r1", "message", {"n": 2})
 
     async def collect() -> list[Any]:
         channel = hub.channel("r1")
@@ -145,7 +157,7 @@ async def test_memory_hub_replays_after_sequence_and_closes(test_engine: Any) ->
 
     task = asyncio.create_task(collect())
     await asyncio.sleep(0)
-    hub.publish_event("r1", "end", {"status": "completed"})
+    hub.publish("r1", "end", {"status": "completed"})
     hub.close_run("r1")
     events = await asyncio.wait_for(task, timeout=1)
     assert [(event.seq, event.name) for event in events] == [
@@ -156,12 +168,12 @@ async def test_memory_hub_replays_after_sequence_and_closes(test_engine: Any) ->
 @pytest.mark.asyncio
 async def test_memory_hub_user_status_stream_snapshot_and_close() -> None:
     """用户状态流先发数据库快照，再接收实时状态，服务关闭时退出。"""
-    from app.services.runs import RunStreamHub
+    from app.services.run_events import RunEventBus
 
     async def load_snapshot() -> dict[str, Any]:
         return {"type": "snapshot", "runs": []}
 
-    hub = RunStreamHub()
+    hub = RunEventBus()
     stream = hub.subscribe_user("u1", load_snapshot=load_snapshot)
     try:
         assert await anext(stream) == {"type": "snapshot", "runs": []}
@@ -179,15 +191,17 @@ async def test_cancel_waits_and_preserves_completed_tool_chain(test_engine: Any,
     gate = asyncio.Event()
 
     async def script(messages: list[Any], kwargs: Any):
-        ai = AIMessage(content="", tool_calls=[{"id": "c1", "name": "read_file", "args": {}, "type": "tool_call"}])
-        yield PersistMessage(ai)
-        yield PersistMessage(ToolMessage(content="result", tool_call_id="c1", name="read_file"))
+        yield PersistMessage(
+            role="assistant", content="",
+            tool_calls=({"id": "c1", "name": "read_file", "args": {}, "type": "tool_call"},),
+        )
+        yield PersistMessage(role="tool", content="result", tool_call_id="c1", tool_name="read_file")
         yield LiveEvent("message", {"text": "partial ", "call_id": "m2"})
         await gate.wait()
         yield RunResult("cancelled")
 
     agent = ScriptedAgent(cfg_for(temp_roots), script)
-    service = RunService(agent=agent, runtime_for=fake_runtime)
+    service = RunService(agent=agent)
     conv_id = await new_conversation()
     run = await service.start_run(
         user_id="u1", conversation_id=conv_id,
@@ -214,9 +228,9 @@ async def test_resume_repairs_tool_pairing_only_in_memory(test_engine: Any, temp
 
     async def script(messages: list[Any], kwargs: Any):
         if phase["value"] == 1:
-            yield PersistMessage(AIMessage(content="", tool_calls=[{
-                "id": "c1", "name": "read_file", "args": {}, "type": "tool_call",
-            }]))
+            yield PersistMessage(role="assistant", content="", tool_calls=(
+                {"id": "c1", "name": "read_file", "args": {}, "type": "tool_call"},
+            ))
             await asyncio.Event().wait()
         # 服务层只还原数据库事实；真实图中由框架中间件在模型请求前补齐未完成调用。
         patched = PatchToolCallsMiddleware().before_agent({"messages": messages}, None)
@@ -225,11 +239,11 @@ async def test_resume_repairs_tool_pairing_only_in_memory(test_engine: Any, temp
         assert isinstance(repaired[-1], ToolMessage)
         assert repaired[-1].tool_call_id == "c1"
         assert "did not complete" in str(repaired[-1].text)
-        yield PersistMessage(AIMessage(content="继续完成"))
+        yield PersistMessage(role="assistant", content="继续完成")
         yield RunResult("completed")
 
     agent = ScriptedAgent(cfg_for(temp_roots), script)
-    service = RunService(agent=agent, runtime_for=fake_runtime)
+    service = RunService(agent=agent)
     conv_id = await new_conversation()
     run = await service.start_run(
         user_id="u1", conversation_id=conv_id,
@@ -244,7 +258,7 @@ async def test_resume_repairs_tool_pairing_only_in_memory(test_engine: Any, temp
     phase["value"] = 2
     resumed = await service.start_run(
         user_id="u1", conversation_id=conv_id,
-        payload=ResumeRunReq(action="resume", reasoning="off"),
+        payload=ResumeRunReq(action="resume", reasoning="off", turn_id=run.turn_id),
     )
     assert await wait_terminal(resumed.id) == "completed"
     async with readonly_session() as session:
@@ -264,7 +278,7 @@ async def test_close_marks_interrupted_and_start_clears_orphans(
         yield RunResult("completed")
 
     agent = ScriptedAgent(cfg_for(temp_roots), script)
-    service = RunService(agent=agent, runtime_for=fake_runtime)
+    service = RunService(agent=agent)
     conv_id = await new_conversation()
     run = await service.start_run(
         user_id="u1", conversation_id=conv_id,
@@ -274,17 +288,17 @@ async def test_close_marks_interrupted_and_start_clears_orphans(
     await service.close()
     async with readonly_session() as session:
         row = await session.get(repo.AgentRun, run.id)
-        assert row.status == "interrupted" and row.active_key is None
+        assert row.status == "interrupted" and row.finished_at is not None
     async with session_scope() as session:
-        orphan = repo.AgentRun(user_id="u1", conversation_id=conv_id, active_key=conv_id, status="running")
+        orphan = repo.AgentRun(user_id="u1", conversation_id=conv_id, turn_id=run.turn_id, status="running")
         session.add(orphan)
         await session.flush()
         orphan_id = orphan.id
-    fresh = RunService(agent=agent, runtime_for=fake_runtime)
+    fresh = RunService(agent=agent)
     await fresh.start()
     async with readonly_session() as session:
         row = await session.get(repo.AgentRun, orphan_id)
-        assert row.status == "interrupted" and row.active_key is None
+        assert row.status == "interrupted" and row.finished_at is not None
 
 
 
@@ -292,15 +306,15 @@ async def test_close_marks_interrupted_and_start_clears_orphans(
 @pytest.mark.asyncio
 async def test_subscribe_after_sequence_does_not_lose_frames(test_engine: Any) -> None:
     """运行结束后通道虽被移除，已持有引用的订阅者仍能按序号排空尾帧。"""
-    from app.services.runs import RunStreamHub
+    from app.services.run_events import RunEventBus
 
-    hub = RunStreamHub()
+    hub = RunEventBus()
     hub.open_run("r-seq")
-    hub.publish_event("r-seq", "message", {"n": 1})
+    hub.publish("r-seq", "message", {"n": 1})
     channel = hub.channel("r-seq")
     assert channel is not None
-    hub.publish_event("r-seq", "message", {"n": 2})
-    hub.publish_event("r-seq", "end", {"status": "completed"})
+    hub.publish("r-seq", "message", {"n": 2})
+    hub.publish("r-seq", "end", {"status": "completed"})
     hub.close_run("r-seq")
 
     events = [event async for event in channel.subscribe(1)]
@@ -317,11 +331,11 @@ async def test_regenerate_removes_old_answer_before_running(test_engine: Any, te
         round_no["value"] += 1
         if round_no["value"] > 1:
             assert all(not isinstance(message, AIMessage) for message in messages)
-        yield PersistMessage(AIMessage(content=f"回答{round_no['value']}"))
+        yield PersistMessage(role="assistant", content=f"回答{round_no['value']}")
         yield RunResult("completed")
 
     agent = ScriptedAgent(cfg_for(temp_roots), script)
-    service = RunService(agent=agent, runtime_for=fake_runtime)
+    service = RunService(agent=agent)
     conv_id = await new_conversation("regen")
     first = await service.start_run(
         user_id="regen", conversation_id=conv_id,
@@ -330,7 +344,7 @@ async def test_regenerate_removes_old_answer_before_running(test_engine: Any, te
     assert await wait_terminal(first.id) == "completed"
     second = await service.start_run(
         user_id="regen", conversation_id=conv_id,
-        payload=RegenerateRunReq(action="regenerate", reasoning="off"),
+        payload=RegenerateRunReq(action="regenerate", reasoning="off", turn_id=first.turn_id),
     )
     assert await wait_terminal(second.id) == "completed"
     async with readonly_session() as session:

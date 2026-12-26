@@ -59,6 +59,7 @@ export type RunAction = "send" | "regenerate" | "resume";
 
 export interface ActiveRunBrief {
   id: string;
+  turn_id: number;
   status: "queued" | "running";
   action: RunAction;
   created_at: string;
@@ -112,6 +113,7 @@ export interface ModelCatalog {
 
 export interface AttachmentBrief {
   id: string;
+  turn_id: number;
   filename: string;
   kind: string;
   mime: string;
@@ -130,6 +132,7 @@ type AnyRunStatus = RunStatus | "queued" | "interrupted";
 export interface AgentRun {
   id: string;
   conversation_id: string;
+  turn_id: number;
   status: AnyRunStatus;
   action: RunAction;
   error: string;
@@ -141,6 +144,7 @@ export interface AgentRun {
 export interface UserRunStatusEvent {
   conversation_id: string;
   run_id: string;
+  turn_id: number;
   status: AnyRunStatus;
   action: RunAction;
   created_at: string;
@@ -168,9 +172,9 @@ export type ReasoningEffort = "low" | "high" | "max";
 export type ReasoningMode = "off" | ReasoningEffort;
 
 export type StartRunPayload =
-  | { action: "send"; content: InputContentBlock[]; reasoning: ReasoningMode }
-  | { action: "regenerate"; reasoning: ReasoningMode }
-  | { action: "resume"; reasoning: ReasoningMode };
+  | { action: "send"; content: InputContentBlock[]; reasoning: ReasoningMode; turn_id?: number }
+  | { action: "regenerate"; reasoning: ReasoningMode; turn_id: number }
+  | { action: "resume"; reasoning: ReasoningMode; turn_id: number };
 
 export interface MessageAttachmentRef {
   block_index: number;
@@ -188,6 +192,7 @@ export interface ToolCallRecord {
 /** 后端 MessageResp 的原始事实行；tool 行只用于历史工具账本重建。 */
 export interface Message {
   id: number;
+  turn_id: number;
   role: "user" | "assistant" | "tool";
   content: string;
   /** 仅用于前端回看展示的思考文本，后端不会回传给 LLM。 */
@@ -323,6 +328,7 @@ export type MessageBlock =
 
 export interface ChatMessageItem {
   id: number;
+  turn_id: number;
   role: "user" | "assistant";
   content: string;
   contentBlocks?: MessageContentBlock[];

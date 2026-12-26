@@ -82,26 +82,26 @@ API Key：ModelGate 独占签发、加密保存与解密获取；Mentorly 通过
            ModelGate 负责 API Key 管理接口（JWT）与推理/目录接口（API Key）；Mentorly 不提供 Key 管理路由/面板
 模型目录：routes/models.py → RunService.list_models/select_model → ModelGate GET /v1/models（API Key，ModelGate 侧使用 Redis 缓存选择）
 运行提交：routes/chat.py:start_run → RunService.start_run → repositories/chat.py 单事务建单
-后台执行：RunService._execute → runs.load_llm_history → TutorAgent.stream_run → stream_graph
-          → LiveEvent / PersistMessage / RunResult；实时事件 → RunStreamHub 内存通道，完成消息 → repositories/chat.py
+后台执行：RunService._execute → TutorAgent.create_run（内部解析凭据与目录快照、创建 LLM 并由 agent/execution/history.py 构建历史）→ TutorRun.stream → stream_graph
+          → LiveEvent / PersistMessage / RunResult；实时事件 → RunEventBus 内存通道，完成消息 → repositories/chat.py
           收尾 → RunService._finalize → repositories/chat.py 单一终态事务
-事件订阅：/runs/stream → RunService.user_run_events → RunStreamHub 用户队列（数据库活动快照）
-          /runs/{id}/events → RunService.stream_events → RunStreamHub 整数序号通道；通道缺失时按数据库终态补发 end
+事件订阅：/runs/stream → RunService.user_run_events → RunEventBus 用户队列（数据库活动快照）
+          /runs/{id}/events → RunService.stream_events → RunEventBus 整数序号通道；通道缺失时按数据库终态补发 end
 附件：    routes/chat.py → services/chat.py → repositories/chat.py + storage/{files,workspace}.py
           Agent 历史附件 → RunToolBridge → services/chat.py.list_conversation_attachments
 知识库：  routes/knowledge.py → rag/service.py → models.py + rag/store.py + storage/{documents,files,workspace}.py
 Agent 检索：agent/tools/knowledge_search.py → rag/store.py
 ```
 
-`api/` 只负责 HTTP/SSE 传输、共享依赖注入与错误信封；`services/` 负责业务规则、授权、事务边界与外部协作编排；复杂会话查询收口在 `repositories/chat.py`，简单模型查询仍由 Service 直接使用 SQLModel，避免无意义的透传仓储层。知识库领域统一收口在 `rag/`，Agent 仅通过 `rag.store.search` 访问只读检索，不导入 `rag.service` 或数据库层。`services/runs.py` 是运行唯一编排者，消息通过 `repositories/chat.py` 落库后立即成为历史与续跑事实；其中的 `RunStreamHub` 只做当前进程内存事件转发与用户状态分发，不读写数据库。Agent 接收初始消息与只读工具桥，通过 `stream_graph` 只产出 `LiveEvent`、`PersistMessage` 和 `RunResult`，不导入业务服务、数据库模型或仓储层。
+`api/` 只负责 HTTP/SSE 传输、共享依赖注入与错误信封；`services/` 负责业务规则、授权、事务边界与外部协作编排；复杂会话查询收口在 `repositories/chat.py`，简单模型查询仍由 Service 直接使用 SQLModel，避免无意义的透传仓储层。知识库领域统一收口在 `rag/`，Agent 仅通过 `rag.store.search` 访问只读检索，不导入 `rag.service` 或数据库层。`services/runs.py` 是运行唯一编排者，直接调用 `repositories/chat.py` 落库；`services/run_events.py::RunEventBus` 作为注入钩子只做当前进程内存事件转发与用户状态分发，不读写数据库。`TutorAgent.create_run` 在内部解析用户 API Key 与 ModelGate 目录快照、创建本轮 LLM，并按模型能力在 `agent/execution/history.py` 构建历史消息；Agent 接收能力无关的会话快照与只读工具桥，通过 `stream_graph` 只产出 `LiveEvent`、`PersistMessage` 和 `RunResult`，不导入业务服务、数据库模型或仓储层。
 
-数据库只存消息（`user/assistant/tool`）、附件元数据与发送位置索引（`message_attachments`）；不保存上下文快照、运行时间线、附件分析、断点或思考正文。各 Agent 仍在各自文件显式装配中间件与工具。被替代的旧平铺模块路径已彻底删除，不保留旧路径转发文件。
+数据库只存消息（`user/assistant/tool`）、附件元数据与消息内联的发送位置引用；不保存上下文快照、运行时间线、附件分析、断点或思考正文。各 Agent 仍在各自文件显式装配中间件与工具。被替代的旧平铺模块路径已彻底删除，不保留旧路径转发文件。
 
 ### ModelGate 边界、模型、上下文与 Usage 口径
 
 | 能力/数据 | ModelGate | Mentorly |
 |---|---|---|
-| 模型目录、当前模型与能力 | `GET /v1/models` 返回显式登记模型、当前模型与每模型能力（`vision`、`context_window`、`max_output_tokens`、`input_budget`），`POST /v1/models/select` 保存选择 | 接口透传目录 JSON；`runtime_for_user` / `runtime_for_api_key` 在构建历史前读取一次目录快照，`vision` 决定多模态/纯文本消息构建与 profile，`review` 也按同快照解析视觉模型 |
+| 模型目录、当前模型与能力 | `GET /v1/models` 返回显式登记模型、当前模型与每模型能力（`vision`、`context_window`、`max_output_tokens`、`input_budget`），`POST /v1/models/select` 保存选择 | 接口透传目录 JSON；`TutorAgent` 创建本轮 LLM 时通过 `load_model_runtime` 读取一次目录快照，`vision` 决定多模态/纯文本消息构建与 profile，`review` 也按同快照解析视觉模型 |
 | 模型请求参数 | 每轮必须发送统一字段与规范 `reasoning`（`off`/`low`/`high`/`max`），模型差异由网关按 `model.json` 中每个模型自身参数显式映射 | 后端拒绝旧 `llm_options`、未知字段、缺失或旧伪档位；不拼接厂商字段或本地输出上限 |
 | 模型调用 | `POST /v1/chat/completions` 鉴权、转发与用量记录 | `ReasoningChatOpenAI` 直接调用 SDK；物理请求携带 `X-Run-ID` 与唯一 `X-Call-ID`，视觉调用携带 `X-Usage-Mode: off` |
 | 上下文水位 | 成功响应头 `X-ModelGate-Context` 返回 `input_tokens` / `input_budget` / `context_window`，Token 计数与预算由 ModelGate 唯一持有；`POST /v1/context/estimate` 提供无状态估算 | `MainContextMiddleware` 读取 `model_gate_context` 预算占用比例，执行工具结果清理与历史摘要并推送上下文事件；Mentorly 不做本地 Token 估算 |
@@ -110,9 +110,9 @@ Agent 检索：agent/tools/knowledge_search.py → rag/store.py
 统一数据流：
 
 1. **模型选择与准备**：`GET /api/v1/models` 与 `POST /api/v1/models/select` 读取 ModelGate 目录并维护用户选择；每轮 Run 用用户 API Key 读取一次 `GET /v1/models`，把 `current` 与全部模型能力保存为不可变 `ModelRuntime` 快照。
-2. **模型调用**：`RunService` 先用能力快照按 `vision` 选择 `build_multimodal_user_message` 或 `build_text_user_message` 构建历史消息，再把消息、Agent 工具桥传入 `TutorAgent.stream_run`；`build_model` 从同一快照生成 `model.profile`（多模态模型允许用户图片与 `read_file` 图片工具结果，文本模型由框架过滤图片块）。请求只发送统一字段与必填规范 `reasoning`（`off`/`low`/`high`/`max`），不发送本地 `max_output_tokens` 覆盖；关闭思考时由 ModelGate 显式写入 `thinking.type=disabled`，不能省略字段让上游使用默认策略。每个物理请求通过 `X-Run-ID` 与唯一 `X-Call-ID` 关联 Run，重试生成新的 `X-Call-ID`；成功响应校验回显头并解析上下文水位。工具内视觉调用不关联 Run Usage。
+2. **模型调用**：`TutorAgent.create_run` 解析凭据与目录快照并创建本轮 LLM，随后在 `agent/execution/history.py` 按 `vision` 选择 `build_multimodal_user_message` 或 `build_text_user_message` 构建历史消息并流式执行；`build_model` 从同一快照生成 `model.profile`（多模态模型允许用户图片与 `read_file` 图片工具结果，文本模型由框架过滤图片块）。请求只发送统一字段与必填规范 `reasoning`（`off`/`low`/`high`/`max`），不发送本地 `max_output_tokens` 覆盖；关闭思考时由 ModelGate 显式写入 `thinking.type=disabled`，不能省略字段让上游使用默认策略。每个物理请求通过 `X-Run-ID` 与唯一 `X-Call-ID` 关联 Run，重试生成新的 `X-Call-ID`；成功响应校验回显头并解析上下文水位。工具内视觉调用不关联 Run Usage。
 3. **上下文压缩**：ModelGate 返回的 `model_gate_context`（`input_tokens` / `input_budget`）是唯一水位来源；`MainContextMiddleware` 按 `agent.context` 配置的清理与摘要比例处理旧工具结果与历史消息，摘要复用当前运行模型，只影响本次运行图状态，不写入数据库上下文快照。
-4. **持久化与收尾**：Agent 流只产出实时事件、已完成消息与终态；完成的助手/工具消息立即写入 `messages`，终态写入 `agent_runs` 并释放活动锁。Usage 的查询与汇总属于 ModelGate 侧职责，不在 Mentorly 本地持久化。
+4. **持久化与收尾**：Agent 流只产出实时事件、已完成消息与终态；完成的助手/工具消息立即写入 `messages`，终态写入 `agent_runs`。Usage 的查询与汇总属于 ModelGate 侧职责，不在 Mentorly 本地持久化。
 
 Mentorly 当前使用的 ModelGate 端点：
 
@@ -127,7 +127,7 @@ Mentorly 当前使用的 ModelGate 端点：
 - 注册先提交用户，再通过用户 JWT 请求 `POST /api-keys/default`。网关锁定用户行并原子保存摘要和密文，返回该用户默认 Key 明文；注册成功时可返回一次默认 Key，网关暂不可用时保留注册结果，首次创建模型客户端再次申请。加密密钥只由 ModelGate 持有。
 - 默认凭据由 `services/account.py::resolve_user_api_key` 通过用户 JWT 调用网关 `POST /api-keys/default` 获取，并只在内存返回；`RunService` 在创建 LLM 客户端时按 Run 用户解析该 `mg_` API Key，并读取一次模型目录快照，把当前模型与目录能力一起固定到本轮运行；聊天模型客户端只携带这个 API Key，不携带 JWT。`GET /api/v1/models` 与 `POST /api/v1/models/select` 在模型入口读取目录并维护选择；目录中不存在当前模型时明确报错，不静默切换。
 - Key 创建、查询、重命名和撤销由 ModelGate 管理。Mentorly 仅在注册成功后一次性展示默认 Key。
-- 模型调用使用用户自己的 API Key；ModelGate 只按 `user_id` 限流（`ratelimit:user:<user_id>`）并聚合 Usage，不同用户相互隔离；`usage_records` 保留 `api_key_id` 用于 `(api_key_id, call_id)` 幂等与审计，无 `project_id`。`AgentRun` 只持久化状态、动作、错误与时间字段，不保存 Usage 或模型窗口快照。
+- 模型调用使用用户自己的 API Key；ModelGate 只按 `user_id` 限流（`ratelimit:user:<user_id>`）并聚合 Usage，不同用户相互隔离；`usage_records` 保留 `api_key_id` 用于调用关联与审计，无 `project_id`。`AgentRun` 只持久化状态、动作、错误与时间字段，不保存 Usage 或模型窗口快照。
 - 会话列表、消息历史与运行事件读路径不要求调用 ModelGate Usage 接口；当前后端不本地汇总 Usage，ModelGate 不可用时不会伪造 Token 数据。
 
 知识库从环境变量 `OPENCODE_API_KEY` 读取凭据，直接调用 `rag.base_url` 下的嵌入接口，默认使用 `qwen3-embedding-8b`（4096 维）。公共语料导入方式见[知识库说明](knowledge_base/README.md)。
@@ -381,13 +381,13 @@ Shell 使用宿主机真实路径，以 `workspace/chat/<user_id>/<conversation_
 ```text
 POST /conversations/{id}/runs
   api.routes.chat.start_run：解析 action 和有序 content 内容块
-  RunService.start_run：校验归属/占用，单事务写用户消息与活动运行，启动后台任务
+  RunService.start_run：校验归属，单事务写用户消息与待执行运行，启动后台任务
   RunService._execute(run_id)：领取运行并读取消息与附件快照，用用户 Key 读取一次模型目录能力快照
-    runs.load_llm_history：仅最新用户轮展开附件正文，历史轮保留引用；工具配对由框架中间件在请求前修复
-  TutorAgent.stream_run：接收初始消息与只读 RunToolBridge
+    agent/execution/history.load_llm_history：仅最新用户轮展开附件正文，历史轮保留引用；工具配对由框架中间件在请求前修复
+  TutorAgent.create_run：内部解析凭据/目录并创建 LLM，接收能力无关会话快照与只读 RunToolBridge
     agent.runtime.stream.stream_graph：产出 LiveEvent、PersistMessage、RunResult
-  RunService：完成消息立即追加到 messages；唯一 _finalize 原子释放 active_key 并写终态
-  RunStreamHub：实时事件只转发；通道缺失时不回写数据库，由服务按数据库终态补发 end
+  RunService：完成消息立即追加到 messages；_finalize 原子写入运行终态
+  RunEventBus：实时事件只转发；通道缺失时不回写数据库，由服务按数据库终态补发 end
 ```
 
 发送示例（允许纯文字、纯图片、纯文件和混合输入，内容按数组顺序处理）：
@@ -409,12 +409,12 @@ POST /conversations/{id}/runs
 | 数据 | 保存位置 | 用途 |
 |---|---|---|
 | 对话事实消息 | `Message` (`user/assistant/tool`) | 同时承载历史展示、模型上下文和续跑；正文不保存思考，工具调用和结果成对保留 |
-| 附件与发送位置 | `Attachment` + `MessageAttachment` | 原件/提取路径与发送顺序索引；历史恢复只保留引用 |
-| 运行状态 | `AgentRun` | 只有动作、状态、错误、起止时间与唯一 `active_key` 占用锁；不存时间线、耗时指标或 Usage |
+| 轮次与附件 | `ConversationTurn` + `Attachment` | 消息按 `user_id/conversation_id/turn_id/created_at/id` 排序；附件单表保存用户、会话、轮次、hash、路径与发送位置 |
+| 运行状态 | `AgentRun` | 只有动作、状态、错误与起止时间；不存时间线、耗时指标或 Usage |
 | 实时事件 | 单进程内存通道 | 活跃运行按整数序号续读；结束关闭通道；晚到或重启后由数据库终态补发 end；不承担事实存储 |
 | 用户长期画像 | `LearnerProfile` 与 `/memory/AGENTS.md` | 成功对话后由系统异步增量生成结构化画像（含知识图谱），并把只读投影供 Tutor 按需读取；新用户不预置默认画像，不写入当前会话附件目录或分析结论 |
 
-无文字层 PDF 保留原件，模型可按需将页面转为图片。历史图片与文档保留文件入口与发送位置引用，有图片分析工具的角色可调用 `review`。服务不会将文件路径当作已识别的图片描述；消息接口返回纯文本正文与按 `block_index`/`text_offset` 排序的附件引用，前端按同一顺序还原图文内容。
+无文字层 PDF 保留原件，模型可按需将页面转为图片。历史图片与文档保留文件入口与发送位置引用，有图片分析工具的角色可调用 `review`。服务不会将文件路径当作已识别的图片描述；消息接口返回 `turn_id`、纯文本正文与按 `block_index`/`text_offset` 排序的附件引用，前端按轮次分组后还原图文内容。
 
 ### 开发库结构重建
 
@@ -434,7 +434,7 @@ POST /conversations/{id}/runs
 2. 水位达到 `summarize_ratio` 或标记超出预算时，在不拆散 AI/工具调用配对的安全切分点前，使用当前模型生成摘要，并保留最近 `summarize_keep_messages` 条消息。
 3. 阈值、保留条数与 `0` 禁用语义均来自 `agent.context` 配置；压缩仅影响本次运行的内存请求副本，过程通过 SSE `context` 事件反馈，不写入数据库快照，也不归档派生文件。
 
-`stream_graph` 将 LangGraph 流转为实时 `LiveEvent`、待落盘 `PersistMessage` 与唯一 `RunResult` 终态：模型分片按消息 ID 对齐思考/正文，根图 `model`/`tools` 节点新增的 AI/工具消息立即由 `RunService` 落库，中间件钩子节点对图状态的内存改写（如补齐中断工具回执、摘要）不写入数据库；运行结束后在单一事务中释放活动锁并写入终态，子代理进度事件通过父调用标识关联展示，但子代理状态不写入 Tutor 的对话历史。
+`stream_graph` 将 LangGraph 流转为实时 `LiveEvent`、待落盘 `PersistMessage` 与唯一 `RunResult` 终态：模型分片按消息 ID 对齐思考/正文，根图 `model`/`tools` 节点新增的 AI/工具消息立即由 `RunService` 落库，中间件钩子节点对图状态的内存改写（如补齐中断工具回执、摘要）不写入数据库；运行结束后在单一事务中写入终态，子代理进度事件通过父调用标识关联展示，但子代理状态不写入 Tutor 的对话历史。
 
 ### `agent.context` 参数
 
@@ -447,7 +447,7 @@ POST /conversations/{id}/runs
 
 上下文压缩水位由 `MainContextMiddleware` 按 ModelGate 响应中的输入预算占用比例控制：先按 `clear_tools_ratio` 清理旧工具结果，再按 `summarize_ratio` 生成摘要，压缩不会超过模型上下文预算。
 
-模型能力不再由 Mentorly `agent` 顶层静态配置决定：每轮在构建消息前通过 `runtime_for_user` / `runtime_for_api_key` 读取 ModelGate 目录快照中的 `vision`、`context_window`、`max_output_tokens`、`input_budget`；`vision` 决定使用 `build_multimodal_user_message`（图片块直读）还是 `build_text_user_message`（纯文本 + `review` 指引），`build_model` 据同一快照生成 `model.profile`。模型输出上限与各模型请求参数由 ModelGate 按 `model.json` 中该模型自身的配置编译，Mentorly 不在请求中注入本地输出上限。旧 `agent.context_window`、`agent.max_output_tokens`、`agent.supports_vision`、`agent.supports_tools` 与 `llm_options` 已删除。用户默认 API Key 由 ModelGate 签发、加密保存并按用户返回，Mentorly 仅在创建模型客户端时通过用户 JWT 获取明文，聊天调用只使用该 API Key，不使用全局 Key 或 JWT。
+模型能力不再由 Mentorly `agent` 顶层静态配置决定：每轮在 `TutorAgent` 创建 LLM 时通过 `load_model_runtime` 读取 ModelGate 目录快照中的 `vision`、`context_window`、`max_output_tokens`、`input_budget`；`vision` 决定使用 `build_multimodal_user_message`（图片块直读）还是 `build_text_user_message`（纯文本 + `review` 指引），`build_model` 据同一快照生成 `model.profile`。模型输出上限与各模型请求参数由 ModelGate 按 `model.json` 中该模型自身的配置编译，Mentorly 不在请求中注入本地输出上限。旧 `agent.context_window`、`agent.max_output_tokens`、`agent.supports_vision`、`agent.supports_tools` 与 `llm_options` 已删除。用户默认 API Key 由 ModelGate 签发、加密保存并按用户返回，Mentorly 仅在创建模型客户端时通过用户 JWT 获取明文，聊天调用只使用该 API Key，不使用全局 Key 或 JWT。
 
 固定提示词和工具定义本身超过预算时，摘要无法解决，直接报错；不会删除用户当前问题来伪装成功。
 
@@ -463,8 +463,8 @@ workspace/chat/{user_id}/{conversation_id}/
 
 - 数据库只保存会话内相对路径、文件名、MIME、大小、SHA-256、提取字数和错误。前端上传前用 SHA-256 查重；后端重新计算摘要并按 `(conversation_id, sha256)` 唯一约束复用同会话附件。图片原件与文档全文不存数据库，也不保存 Base64 正文。
 - 上传时按大小上限原子保存原件，文档同时提取全文到 `.extracted.md`；DOC 外部转换的临时文件也在当前会话 `.temp/`。提取失败保留原件，并在上传响应中返回 extract_error。
-- 提问时不再提取或写文件：最新用户轮的小文档直接加入消息，大文档使用现有 BM25 选择有界片段；历史轮只保留附件引用。`chat.max_extract_chars` 是本轮文档共享的预览字符预算，图片不占文档份额。
-- `services/chat.py` 提供两个独立消息构建函数：`build_multimodal_user_message`（多模态模型）按提交顺序用 `create_text_block`、`create_image_block` 构造标准内容块，最新轮图片读取原件字节，历史轮只输出引用；`build_text_user_message`（文本模型）只输出文本块，绝不输出图片块，图片附件附带原件路径与 `review(url=..., prompt=...)` 调用指引。`runs.load_llm_history` 按快照 `vision` 选择其一，文档正文预算与提取策略由两者共用。
+- 提问时不再提取或写文件：当前轮的小文档直接加入消息，大文档使用现有 BM25 选择有界片段；历史轮只保留附件引用。`chat.max_extract_chars` 是本轮文档共享的预览字符预算，图片不占文档份额。
+- `agent/execution/history.py` 提供两个独立消息构建函数：`build_multimodal_user_message`（多模态模型）按提交顺序用 `create_text_block`、`create_image_block` 构造标准内容块，最新轮图片读取原件字节，历史轮只输出引用；`build_text_user_message`（文本模型）只输出文本块，绝不输出图片块，图片附件附带原件路径与 `review(url=..., prompt=...)` 调用指引。`history.load_llm_history` 按本轮 LLM 能力选择其一，文档正文预算与提取策略由两者共用。
 - 框架 `FilesystemMiddleware(offload_binary_content=True)` 在模型请求边界把内联图片卸载为 `/blobs/<sha256>` 内容寻址文件并在恢复时校验摘要，多模态模型仍收到标准多模态输入；MySQL 与内存事件通道不保存 Base64 正文。`build_model` 把目录 `vision` 真实写入 `model.profile` 的 `image_inputs` 与 `image_tool_message`：多模态模型直读用户图片与 `read_file` 图片工具结果，文本模型由 `UnsupportedContentMiddleware` 过滤残留图片块。
 - MCP 工具经 `langchain.mcp.as_langchain_tool` 直接产出标准内容块与 artifact，不再经过自定义媒体归一或再次落盘。触发框架摘要时保留最近 8 条消息，并保护 AI 工具调用与返回配对；中断遗留的工具调用由 `PatchToolCallsMiddleware` 在请求前修补，超大工具输出由框架卸载。
 - 多模态模型收到图片块时直接理解，工作区图片也可通过 `read_file` 返回多模态内容；文本模型的图片消息只包含路径与 `review` 指引，Agent 必须调用 `review` 获取图片内容。`review` 是通用图片分析工具，对多模态与文本模型均可用，可分析附件、工作区或历史图片、远程图片中的文字、表格、数值、画面内容与可见问题，不设总调用次数；每轮所有角色与子 Agent 共享 `review` 并发闸门（最多同时 5 个），超出排队等待。

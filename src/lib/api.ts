@@ -234,9 +234,10 @@ export const api = {
   },
 
   /** 上传附件字节；调用方须已完成复用查询与限额准入，避免产生超限孤儿文件。 */
-  uploadAttachment(conversationId: string, file: File): Promise<Attachment> {
+  uploadAttachment(conversationId: string, file: File, turnId?: number): Promise<Attachment> {
     const form = new FormData();
     form.append("conversation_id", conversationId);
+    if (turnId !== undefined) form.append("turn_id", String(turnId));
     form.append("file", file);
     return requestJson<Attachment>("/api/v1/attachments", {
       method: "POST",

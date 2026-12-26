@@ -1,8 +1,7 @@
-"""模型目录、选择与运行模型解析：按 ModelGate 普通接口信封读取 data 并原样提供给调用方。
+"""模型目录与当前模型选择：按 ModelGate 普通接口信封读取 data 并原样提供给调用方。
 
-目录结构、默认模型、模型能力和用户选择都由 ModelGate 拥有；本模块携带用户自己的
-API Key 发起请求，解开统一响应信封，并把一次目录响应的 data/current 构建为本次运行
-不可变的能力快照，不保存第二份选择，也不提供本地默认模型。
+目录结构、默认模型、模型能力和用户选择都由 ModelGate 拥有；本模块只携带用户 API Key
+转发目录与选择请求，运行模型解析与 LLM 创建由 TutorAgent 完成。
 """
 
 from __future__ import annotations
@@ -12,12 +11,7 @@ from typing import Any
 import httpx
 from loguru import logger
 
-from app.agent.llm import (
-    ModelCapabilities,
-    ModelGateError,
-    ModelRuntime,
-    gateway_http_client,
-)
+from app.agent.llm import ModelGateError, gateway_http_client
 from app.core.config import settings
 from app.core.logger import error_reason, redact_log
 from app.services import account as account_service
@@ -86,57 +80,3 @@ async def select_model(user_id: str, model: str) -> dict[str, Any]:
     """把用户选择交给 ModelGate 校验并保存，返回信封中的当前模型结果。"""
     api_key = await account_service.resolve_user_api_key(user_id)
     return await _request(api_key, "POST", "models/select", {"model": model})
-
-
-def _parse_capability(entry: Any) -> tuple[str, ModelCapabilities]:
-    """解析外部模型目录项的视觉能力、窗口与预算上限，拒绝结构不合法的网关响应。"""
-    if not isinstance(entry, dict):
-        raise ModelGateError("ModelGate 模型目录项结构不合法")
-    model = entry.get("id")
-    vision = entry.get("vision")
-    context_window = entry.get("context_window")
-    max_output_tokens = entry.get("max_output_tokens")
-    input_budget = entry.get("input_budget")
-    if (
-        not isinstance(model, str)
-        or not model.strip()
-        or not isinstance(vision, bool)
-        or not isinstance(context_window, int)
-        or isinstance(context_window, bool)
-        or not isinstance(max_output_tokens, int)
-        or isinstance(max_output_tokens, bool)
-        or not isinstance(input_budget, int)
-        or isinstance(input_budget, bool)
-        or input_budget <= 0
-    ):
-        raise ModelGateError("ModelGate 模型目录项结构不合法")
-    return (
-        model.strip(),
-        ModelCapabilities(
-            vision=vision,
-            context_window=context_window,
-            max_output_tokens=max_output_tokens,
-            input_budget=input_budget,
-        ),
-    )
-
-
-async def runtime_for_api_key(api_key: str) -> ModelRuntime:
-    """用显式用户 API Key 读取一次模型目录快照，固定当前模型与全部模型能力供调用前分流。"""
-    catalog = await _request(api_key, "GET", "models")
-    current = catalog.get("current")
-    entries = catalog.get("data")
-    if not isinstance(current, str) or not current.strip() or not isinstance(entries, list):
-        raise ModelGateError("ModelGate 返回结构不合法")
-    capabilities = dict(_parse_capability(entry) for entry in entries)
-    selected = current.strip()
-    # 当前模型必须存在于同一份目录快照，否则建模阶段立即暴露外部协议不一致。
-    if selected not in capabilities:
-        raise ModelGateError(f"ModelGate 模型目录中不存在当前模型：{selected}")
-    return ModelRuntime(model=selected, api_key=api_key, catalog=capabilities)
-
-
-async def runtime_for_user(user_id: str) -> ModelRuntime:
-    """取得用户 API Key 与一次模型目录快照，组装一轮运行不可变的模型运行时。"""
-    api_key = await account_service.resolve_user_api_key(user_id)
-    return await runtime_for_api_key(api_key)

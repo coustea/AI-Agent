@@ -72,16 +72,21 @@ async def _seed_messages(session: AsyncSession, user_id: str) -> tuple[str, int]
     user = User(id=user_id, email=f"{user_id}@example.com", username="Learner", password_hash="x")
     session.add(user)
     conversation = await repo.create_conversation(session, user_id)
+    turn = await repo.create_turn(session, user_id=user_id, conversation_id=conversation.id)
     user_message_id = await repo.append_message(
         session,
+        user_id=user_id,
         conversation_id=conversation.id,
+        turn_id=turn.id,
         run_id="run-1",
         role=ROLE_USER,
         content="我在学操作系统，多级页表和 TLB 总是混。",
     )
     assistant_message_id = await repo.append_message(
         session,
+        user_id=user_id,
         conversation_id=conversation.id,
+        turn_id=turn.id,
         run_id="run-1",
         role=ROLE_ASSISTANT,
         content="我们先从地址转换过程讲起。",
@@ -176,9 +181,14 @@ async def test_profile_updates_incrementally_from_chat_and_renders_memory(
     assert len(calls) == 1
 
     # 只有助手消息、没有新的用户文字消息时也不调用模型。
+    assistant_turn = await repo.create_turn(
+        db_session, user_id=user_id, conversation_id=conversation_id,
+    )
     await repo.append_message(
         db_session,
+        user_id=user_id,
         conversation_id=conversation_id,
+        turn_id=assistant_turn.id,
         run_id="run-1",
         role=ROLE_ASSISTANT,
         content="补充：页表项包含权限位。",
@@ -194,16 +204,23 @@ async def test_profile_updates_incrementally_from_chat_and_renders_memory(
     assert len(calls) == 1
 
     # 追加新一轮消息后，仅把新消息和已有画像交给抽取器。
+    new_turn = await repo.create_turn(
+        db_session, user_id=user_id, conversation_id=conversation_id,
+    )
     new_user_id = await repo.append_message(
         db_session,
+        user_id=user_id,
         conversation_id=conversation_id,
+        turn_id=new_turn.id,
         run_id="run-2",
         role=ROLE_USER,
         content="我希望更多代码示例。",
     )
     new_assistant_id = await repo.append_message(
         db_session,
+        user_id=user_id,
         conversation_id=conversation_id,
+        turn_id=new_turn.id,
         run_id="run-2",
         role=ROLE_ASSISTANT,
         content="好的，下面给出最小示例。",
@@ -250,9 +267,14 @@ async def test_profile_failure_keeps_previous_profile_and_cursor(
         raise ValueError("invalid profile json")
 
     monkeypatch.setattr(profile_service, "_extract_profile", fail_extract)
+    fail_turn = await repo.create_turn(
+        db_session, user_id=user_id, conversation_id=conversation_id,
+    )
     await repo.append_message(
         db_session,
+        user_id=user_id,
         conversation_id=conversation_id,
+        turn_id=fail_turn.id,
         run_id="run-fail",
         role=ROLE_USER,
         content="这次不更新画像。",
@@ -362,13 +384,19 @@ async def test_profile_updater_serializes_and_merges_per_user(
         return True
 
     monkeypatch.setattr(profile_service, "update_profile_for_user", fake_update)
+    runtime = make_runtime()
+
+    async def runtime_for(_user_id: str) -> Any:
+        """返回测试模型运行时。"""
+        return runtime
+
     updater = profile_service.LearnerProfileUpdater(
         replace(settings, memory_dir=temp_roots[1]),
+        runtime_for=runtime_for,
     )
-    runtime = make_runtime()
-    updater.schedule(user_id="u1", run_id="r1", runtime=runtime, reasoning="low")
+    updater.schedule(user_id="u1", run_id="r1", reasoning="low")
     await asyncio.wait_for(started.wait(), timeout=1)
-    updater.schedule(user_id="u1", run_id="r2", runtime=runtime, reasoning="high")
+    updater.schedule(user_id="u1", run_id="r2", reasoning="high")
     release.set()
     for _ in range(100):
         if len(calls) == 2:

@@ -1,22 +1,37 @@
-"""HTTP/SSE 契约：发送、历史事实、序号续读、终态补帧与并发占用。"""
+"""HTTP/SSE 契约：发送、历史事实、序号续读、终态补帧与前端串行提交约定。"""
 
 from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 import re
 from pathlib import Path
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.agent.execution.contracts import LiveEvent, PersistMessage, RunResult
+from app.agent.execution.history import load_llm_history
 from app.core.config import settings
-from app.models import AgentRun, Attachment, Conversation, Message, MessageAttachment
+from app.models import AgentRun, Attachment, Conversation, Message
 from tests.conftest import make_test_client, run_to_end
+
+
+
+
+class _FakeRun:
+    """假 Agent 的本轮流：把旧脚本生成器包装成 stream() 接口。"""
+
+    def __init__(self, stream_factory: Any) -> None:
+        self._stream_factory = stream_factory
+
+    async def stream(self):
+        """逐条产出脚本生成器的事件。"""
+        async for item in self._stream_factory():
+            yield item
 
 
 class HttpScriptAgent:
@@ -29,18 +44,23 @@ class HttpScriptAgent:
         self.gate: asyncio.Event | None = None
         self.started = asyncio.Event()
 
-    async def stream_run(self, messages: list[Any], **kwargs: Any):
-        self.started.set()
-        if self.gate is not None:
-            try:
-                await self.gate.wait()
-            except asyncio.CancelledError:
-                yield RunResult("cancelled", "任务已停止")
-                return
-        yield LiveEvent("thinking", {"text": "思考", "call_id": "m1"})
-        yield LiveEvent("message", {"text": "回答", "call_id": "m1"})
-        yield PersistMessage(AIMessage(content="回答"))
-        yield RunResult("completed")
+    @asynccontextmanager
+    async def create_run(self, snapshot: Any, *, principal: Any, text_budget: int, **kwargs: Any):
+        """创建假本轮 Agent，脚本不依赖真实模型与历史消息。"""
+        async def stream():
+            self.started.set()
+            if self.gate is not None:
+                try:
+                    await self.gate.wait()
+                except asyncio.CancelledError:
+                    yield RunResult("cancelled", "任务已停止")
+                    return
+            yield LiveEvent("thinking", {"text": "思考", "call_id": "m1"})
+            yield LiveEvent("message", {"text": "回答", "call_id": "m1"})
+            yield PersistMessage(role="assistant", content="回答")
+            yield RunResult("completed")
+
+        yield _FakeRun(stream)
 
 
 class ScriptAgent:
@@ -56,41 +76,49 @@ class ScriptAgent:
         self.started = asyncio.Event()
         self.release: asyncio.Event | None = None
 
-    async def stream_run(self, messages: list[Any], **kwargs: Any):
-        from app.agent.sandbox import build_backend
-
-        principal = kwargs["principal"]
-        self.inputs.append(messages)
-        self.principals.append(principal)
-        self.started.set()
-        backend = build_backend(
-            principal, skills_dir=self.cfg.skills_dir,
-            shell_timeout=self.cfg.agent.execution.shell_timeout, role="tutor",
+    @asynccontextmanager
+    async def create_run(self, snapshot: Any, *, principal: Any, text_budget: int, **kwargs: Any):
+        """记录主上下文并创建可控的假本轮 Agent。"""
+        messages = await load_llm_history(
+            snapshot, workspace_dir=principal.workspace_dir,
+            text_budget=text_budget, vision=False,
         )
-        await backend.awrite("/output/demo.md", "# Demo\nHello Mentorly")
-        if self.release is not None:
-            try:
-                await self.release.wait()
-            except asyncio.CancelledError:
-                yield RunResult("cancelled", "任务已停止")
+
+        async def stream():
+            from app.agent.sandbox import build_backend
+
+            self.inputs.append(messages)
+            self.principals.append(principal)
+            self.started.set()
+            backend = build_backend(
+                principal, skills_dir=self.cfg.skills_dir,
+                shell_timeout=self.cfg.agent.execution.shell_timeout, role="tutor",
+            )
+            await backend.awrite("/output/demo.md", "# Demo\nHello Mentorly")
+            if self.release is not None:
+                try:
+                    await self.release.wait()
+                except asyncio.CancelledError:
+                    yield RunResult("cancelled", "任务已停止")
+                    return
+            yield LiveEvent("progress", {
+                "type": "progress", "agent": "tutor", "phase": "tool", "name": "write_file",
+                "call_id": "c1", "state": "running", "elapsed_ms": 0,
+                "args": {"file_path": "/output/demo.md", "content": "代码" * 150 + "…"},
+            })
+            yield LiveEvent("progress", {
+                "type": "progress", "agent": "tutor", "phase": "tool", "name": "write_file",
+                "call_id": "c1", "state": "completed", "elapsed_ms": 1, "result": "已保存",
+            })
+            if self.fail:
+                yield LiveEvent("message", {"text": "未完成的正文", "call_id": "m1"})
+                yield RunResult("failed", "模拟运行失败", draft_text="未完成的正文")
                 return
-        yield LiveEvent("progress", {
-            "type": "progress", "agent": "tutor", "phase": "tool", "name": "write_file",
-            "call_id": "c1", "state": "running", "elapsed_ms": 0,
-            "args": {"file_path": "/output/demo.md", "content": "代码" * 150 + "…"},
-        })
-        yield LiveEvent("progress", {
-            "type": "progress", "agent": "tutor", "phase": "tool", "name": "write_file",
-            "call_id": "c1", "state": "completed", "elapsed_ms": 1, "result": "已保存",
-        })
-        if self.fail:
-            yield LiveEvent("message", {"text": "未完成的正文", "call_id": "m1"})
-            yield RunResult("failed", "模拟运行失败")
-            return
-        final = AIMessage(content="完整回答", id="native-final", response_metadata={"native": True})
-        yield LiveEvent("message", {"text": "完整回答", "call_id": "m1"})
-        yield PersistMessage(final)
-        yield RunResult("completed")
+            yield LiveEvent("message", {"text": "完整回答", "call_id": "m1"})
+            yield PersistMessage(role="assistant", content="完整回答")
+            yield RunResult("completed")
+
+        yield _FakeRun(stream)
 
 
 def parse_sse(raw: str) -> list[tuple[str, dict[str, Any]]]:
@@ -216,9 +244,10 @@ async def test_expired_stream_still_yields_end(test_engine: Any, temp_roots: tup
 
 
 @pytest.mark.asyncio
-async def test_parallel_start_and_delete_active_conflict(
+async def test_parallel_start_does_not_use_backend_lock(
     test_engine: Any, temp_roots: tuple[Path, Path],
 ) -> None:
+    """运行提交不设后端并发锁；前端负责串行操作，取消接口逐一清理活动任务。"""
     agent = HttpScriptAgent()
     agent.gate = asyncio.Event()
     async with make_test_client(
@@ -231,17 +260,11 @@ async def test_parallel_start_and_delete_active_conflict(
             client.post(f"/api/v1/conversations/{conv}/runs", headers=headers, json=body),
             client.post(f"/api/v1/conversations/{conv}/runs", headers=headers, json=body),
         )
-        assert sorted([first.status_code, second.status_code]) == [202, 409]
-        deleted = await client.delete(f"/api/v1/conversations/{conv}", headers=headers)
-        assert deleted.status_code == 409
-        listed = (await client.get("/api/v1/conversations", headers=headers)).json()["data"]
-        assert conv in [item["id"] for item in listed]
-        winner = first if first.status_code == 202 else second
-        run_id = winner.json()["data"]["id"]
-        await asyncio.wait_for(agent.started.wait(), timeout=2)
-        cancelled = await client.post(f"/api/v1/runs/{run_id}/cancel", headers=headers)
-        assert cancelled.json()["data"]["status"] == "cancelled"
-        assert agent.started.is_set()
+        assert [first.status_code, second.status_code] == [202, 202]
+        run_ids = [first.json()["data"]["id"], second.json()["data"]["id"]]
+        for run_id in run_ids:
+            cancelled = await client.post(f"/api/v1/runs/{run_id}/cancel", headers=headers)
+            assert cancelled.json()["data"]["status"] == "cancelled"
 
 
 @pytest.mark.asyncio
@@ -297,7 +320,7 @@ async def test_delete_conversation_purges_rows_and_workspace(
         assert deleted.status_code == 200
         async with AsyncSession(test_engine, expire_on_commit=False) as session:
             assert await session.get(Conversation, conv) is None
-            for model in (Message, Attachment, MessageAttachment, AgentRun):
+            for model in (Message, Attachment, AgentRun):
                 rows = (await session.exec(
                     select(model).where(model.conversation_id == conv)
                 )).all()

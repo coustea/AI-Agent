@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -285,20 +286,24 @@ class _RefreshRequest:
         self,
         *,
         run_id: str,
-        runtime: ModelRuntime,
         reasoning: str,
     ) -> None:
         self.run_id = run_id
-        self.runtime = runtime
         self.reasoning = reasoning
 
 
 class LearnerProfileUpdater:
     """后台画像更新器：按用户串行、合并待刷新请求，复用触发运行的模型上下文。"""
 
-    def __init__(self, cfg: AppSettings = settings) -> None:
-        """保存应用配置，不持有数据库会话或模型连接。"""
+    def __init__(
+        self,
+        cfg: AppSettings = settings,
+        *,
+        runtime_for: Callable[[str], Awaitable[ModelRuntime]],
+    ) -> None:
+        """保存应用配置与用户运行时解析入口，不持有数据库会话或模型连接。"""
         self._cfg = cfg
+        self._runtime_for = runtime_for
         self._pending: dict[str, _RefreshRequest] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._closing = False
@@ -308,7 +313,6 @@ class LearnerProfileUpdater:
         *,
         user_id: str,
         run_id: str,
-        runtime: ModelRuntime,
         reasoning: str,
     ) -> None:
         """登记画像刷新；同一用户已有任务时由当前任务合并处理最新请求。"""
@@ -316,7 +320,6 @@ class LearnerProfileUpdater:
             return
         self._pending[user_id] = _RefreshRequest(
             run_id=run_id,
-            runtime=runtime,
             reasoning=reasoning,
         )
         task = self._tasks.get(user_id)
@@ -331,9 +334,10 @@ class LearnerProfileUpdater:
         try:
             while request := self._pending.pop(user_id, None):
                 try:
+                    runtime = await self._runtime_for(user_id)
                     await update_profile_for_user(
                         user_id,
-                        runtime=request.runtime,
+                        runtime=runtime,
                         reasoning=request.reasoning,
                         memory_root=self._cfg.memory_dir,
                     )

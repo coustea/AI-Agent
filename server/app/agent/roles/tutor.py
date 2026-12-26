@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, aclosing
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from typing import Any
 
 from deepagents.middleware._state import private_state_field_names
@@ -38,6 +38,7 @@ from app.agent.execution.contracts import (
     AgentRunContext,
     AgentToolBridge,
     ChatPrincipal,
+    ConversationSnapshot,
 )
 from app.agent.execution.errors import format_tool_error
 from app.agent.mcp.runtime import MCPRuntime, mcp_policy_for
@@ -48,8 +49,10 @@ from app.agent.llm import (
     build_model,
     close_model_client,
     estimate_context,
+    load_model_runtime,
     serialize_context_payload,
 )
+from app.agent.execution.history import load_llm_history
 from app.agent.execution.stream import stream_graph
 from app.agent.tools.attachments import list_attachments, read_document
 from app.agent.tools.knowledge_search import search_knowledge
@@ -166,8 +169,37 @@ def build_tutor_agent(
     )
 
 
+class TutorRun:
+    """单轮已装配好的 Tutor Agent：持有本轮 LLM、上下文消息与图，仅暴露流式输出。"""
+
+    def __init__(
+        self,
+        *,
+        graph: CompiledStateGraph[Any, Any],
+        messages: list[BaseMessage],
+        principal: ChatPrincipal,
+        cfg: AppSettings,
+    ) -> None:
+        """保存本轮已构建的图、历史消息与运行身份。"""
+        self._graph = graph
+        self._messages = messages
+        self._principal = principal
+        self._cfg = cfg
+
+    async def stream(self) -> AsyncIterator[AgentOutput]:
+        """流式产出本轮实时事件、完成消息与唯一终态。"""
+        async with aclosing(stream_graph(
+            self._graph,
+            self._messages,
+            principal=self._principal,
+            cfg=self._cfg,
+        )) as outputs:
+            async for output in outputs:
+                yield output
+
+
 class TutorAgent:
-    """装配每轮 Agent 图与进程级 MCP 运行时；模型运行时由服务层显式传入。"""
+    """装配每轮 Agent 图与进程级 MCP 运行时；模型运行时在创建本轮 LLM 时解析。"""
 
     def __init__(
         self,
@@ -175,58 +207,41 @@ class TutorAgent:
         cfg: AppSettings | None = None,
         mcp: MCPRuntime | None = None,
         extra_tools: tuple[BaseTool, ...] = (),
+        api_key_for: Callable[[str], Awaitable[str]] | None = None,
     ) -> None:
-        """保存配置与显式注入的 MCP 运行时、额外工具，不持有任何模型凭据。"""
+        """保存配置、显式注入的 MCP 运行时、额外工具与用户凭据解析入口。"""
         self.cfg = cfg or settings
         self.mcp = mcp
         self.extra_tools = tuple(extra_tools)
+        self._api_key_for = api_key_for
 
     @property
     def enabled(self) -> bool:
         """判断当前配置是否具备调用用户模型运行时的网关入口。"""
         return self.cfg.model_gate.enabled
 
-    async def estimate_conversation_context(
-        self,
-        messages: list[BaseMessage],
-        *,
-        principal: ChatPrincipal,
-        runtime: ModelRuntime,
-        tools: AgentToolBridge | None = None,
-    ) -> dict[str, Any] | None:
-        """按主 Agent（Tutor）提示词与工具口径向 ModelGate 请求会话上下文估算。"""
-        run_ctx = AgentRunContext(
-            principal=principal,
-            cfg=self.cfg,
-            extra_tools=self.extra_tools,
-            tools=tools,
-            runtime=runtime,
-        )
-        system_prompt, tutor_tools, _ = build_tutor_prompt_and_tools(run_ctx)
-        payload = serialize_context_payload(
-            messages,
-            system_prompt=system_prompt,
-            tools=tutor_tools,
-            model=runtime.model,
-        )
-        return await estimate_context(runtime, payload)
+    async def resolve_runtime(self, user_id: str) -> ModelRuntime:
+        """取得用户凭据并读取一次模型目录快照，供本轮创建 LLM 与上下文使用。"""
+        if self._api_key_for is None:
+            raise ModelGateError("未配置用户模型凭据解析入口")
+        api_key = await self._api_key_for(user_id)
+        return await load_model_runtime(api_key)
 
-    async def stream_run(
+    @asynccontextmanager
+    async def create_run(
         self,
-        messages: list[BaseMessage],
+        snapshot: ConversationSnapshot,
         *,
         principal: ChatPrincipal,
-        runtime: ModelRuntime | None = None,
+        text_budget: int,
         reasoning: str,
         tools: AgentToolBridge | None = None,
-    ) -> AsyncIterator[AgentOutput]:
-        """创建当前会话的独立 Graph，并流式产出实时事件、完成消息与终态。"""
-        # 服务层必须显式提供本轮用户模型运行时，缺失时直接失败而不回退到静态配置。
-        if runtime is None:
-            raise ModelGateError("模型运行时必须由服务层显式解析")
-        active_runtime = runtime
+        run_id: str,
+    ) -> AsyncIterator[TutorRun]:
+        """解析本轮模型、创建 LLM 与上下文消息并装配图，退出时释放本轮资源。"""
+        runtime = await self.resolve_runtime(principal.user_id)
         selected_model = build_model(
-            active_runtime, streaming=True, reasoning=reasoning,
+            runtime, streaming=True, reasoning=reasoning, run_id=run_id,
         )
         process_tracker = ProcessTracker()
         try:
@@ -244,19 +259,68 @@ class TutorAgent:
                     extra_tools=self.extra_tools,
                     tools=tools,
                     process_tracker=process_tracker,
-                    runtime=active_runtime,
+                    runtime=runtime,
+                )
+                history = await load_llm_history(
+                    snapshot,
+                    workspace_dir=principal.workspace_dir,
+                    text_budget=text_budget,
+                    vision=runtime.capabilities.vision,
                 )
                 graph = build_tutor_agent(selected_model, run_ctx)
-                async with aclosing(stream_graph(
-                    graph,
-                    messages,
+                yield TutorRun(
+                    graph=graph,
+                    messages=history,
                     principal=principal,
                     cfg=self.cfg,
-                )) as outputs:
-                    async for output in outputs:
-                        yield output
+                )
         finally:
             try:
                 await process_tracker.terminate_all()
             finally:
                 await close_model_client(selected_model)
+
+    async def estimate_conversation_context(
+        self,
+        snapshot: ConversationSnapshot,
+        *,
+        principal: ChatPrincipal,
+        text_budget: int,
+        tools: AgentToolBridge | None = None,
+    ) -> dict[str, Any]:
+        """按本轮模型能力构建上下文并请求 ModelGate 估算主 Agent 消息占用。"""
+        runtime = await self.resolve_runtime(principal.user_id)
+        zero = {
+            "model": runtime.model,
+            "input_tokens": 0,
+            "input_budget": runtime.capabilities.input_budget,
+            "context_window": runtime.capabilities.context_window,
+            "exceeds": False,
+            "breakdown": None,
+        }
+        if not snapshot.messages:
+            return zero
+        history = await load_llm_history(
+            snapshot,
+            workspace_dir=principal.workspace_dir,
+            text_budget=text_budget,
+            vision=runtime.capabilities.vision,
+        )
+        run_ctx = AgentRunContext(
+            principal=principal,
+            cfg=self.cfg,
+            extra_tools=self.extra_tools,
+            tools=tools,
+            runtime=runtime,
+        )
+        system_prompt, tutor_tools, _ = build_tutor_prompt_and_tools(run_ctx)
+        payload = serialize_context_payload(
+            history,
+            system_prompt=system_prompt,
+            tools=tutor_tools,
+            model=runtime.model,
+        )
+        facts = await estimate_context(runtime, payload)
+        if facts is None:
+            return zero
+        return facts

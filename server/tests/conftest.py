@@ -141,8 +141,19 @@ def make_test_client(
         personal_kb_dir=workspace_root.parent / "knowledge",
         chroma_dir=workspace_root.parent / "chroma",
     )
-    async def resolve_runtime(_user_id: str) -> Any:
+    async def test_api_key(_user_id: str) -> str:
+        """返回默认测试运行时携带的用户 API Key。"""
+        return get_default_model_runtime().api_key
+
+    async def test_load_runtime(_api_key: str) -> Any:
+        """返回测试预置的默认模型运行时。"""
         return get_default_model_runtime()
+
+    if hasattr(agent, "_api_key_for"):
+        agent._api_key_for = test_api_key
+        from app.agent.roles import tutor as tutor_module
+
+        tutor_module.load_model_runtime = test_load_runtime
 
     with (
         patch("app.main.settings", agent.cfg),
@@ -153,7 +164,6 @@ def make_test_client(
         ),
     ):
         application = create_app()
-        application.state.run_service._runtime_for = resolve_runtime
     transport = ASGITransport(app=application)
     return AsyncClient(transport=transport, base_url="http://testserver")
 

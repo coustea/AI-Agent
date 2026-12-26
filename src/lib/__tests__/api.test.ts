@@ -11,15 +11,15 @@ describe("chat run content contract", () => {
   it.each<StartRunPayload>([
     { action: "send", content: [{ type: "image", attachment_id: "image-1" }], reasoning: "off" },
     { action: "send", content: [{ type: "text", text: "对比附件" }, { type: "file", attachment_id: "file-1" }, { type: "image", attachment_id: "image-1" }], reasoning: "high" },
-    { action: "regenerate", reasoning: "off" },
+    { action: "regenerate", reasoning: "off", turn_id: 1 },
   ])("submits the explicit action and ordered content: $action", async (payload) => {
     const run = { id: "r1", conversation_id: "c1", status: "queued" };
-    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: 0, data: run })));
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ code: 0, data: run })));
     vi.stubGlobal("fetch", fetcher);
     try {
       expect(await api.startRun("c1", payload)).toEqual(run);
       expect(fetcher.mock.calls[0][0]).toBe("/api/v1/conversations/c1/runs");
-      expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual(payload);
+      expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body))).toEqual(payload);
     } finally {
       vi.unstubAllGlobals();
     }
@@ -101,7 +101,7 @@ describe("failure correlation", () => {
   it("shows a copyable run identifier alongside the failed answer", () => {
     const html = renderToStaticMarkup(createElement(MessageList, {
       messages: [{
-        id: 1, clientId: "failed", role: "assistant", content: "", status: "failed",
+        id: 1, turn_id: 1, clientId: "failed", role: "assistant", content: "", status: "failed",
         created_at: "", run_id: "run-test", errorMessage: "模型调用失败",
       }],
       loading: false, streaming: false, onRetry: () => undefined, onPreviewAttachment: () => undefined,

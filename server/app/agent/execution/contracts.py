@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool
 
 from app.agent.llm import ModelRuntime
@@ -67,19 +66,49 @@ class LiveEvent:
 
 
 @dataclass(frozen=True)
-class PersistMessage:
-    """一次已完成模型响应或完整工具结果，由服务剥离思考后立即落盘。"""
+class ConversationMessage:
+    """一条历史事实消息的能力无关快照，供 Agent 按本轮模型能力构建上下文。"""
 
-    message: AIMessage | ToolMessage
+    id: int
+    turn_id: int
+    role: str
+    content: str
+    attachments: tuple[dict[str, Any], ...] = ()
+    tool_calls: tuple[dict[str, Any], ...] = ()
+    tool_call_id: str = ""
+    tool_name: str = ""
+    status: str = "completed"
+
+
+@dataclass(frozen=True)
+class ConversationSnapshot:
+    """服务层提供的完整历史与附件快照，不携带模型能力或 LangChain 消息。"""
+
+    messages: tuple[ConversationMessage, ...]
+    attachments: dict[str, AttachmentMeta]
+    current_turn_id: int
+
+
+@dataclass(frozen=True)
+class PersistMessage:
+    """一条已完成模型响应或完整工具结果，字段已归一化，由服务直接落库。"""
+
+    role: str
+    content: str
+    thinking: str = ""
+    tool_calls: tuple[dict[str, Any], ...] = ()
+    tool_call_id: str = ""
+    tool_name: str = ""
 
 
 @dataclass(frozen=True)
 class RunResult:
-    """Agent 流的唯一终态；不携带快照、用量或持久化数据。"""
+    """Agent 流的唯一终态；draft_text 为未完成时已流出的正文草稿。"""
 
     status: RunStatus
     error: str = ""
     error_code: str = ""
+    draft_text: str = ""
 
 
 AgentOutput = LiveEvent | PersistMessage | RunResult

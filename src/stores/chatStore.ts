@@ -80,7 +80,7 @@ function isWatchingRun(convId: string, runId: string): boolean {
 }
 
 function makePendingRunBrief(action: RunAction, createdAt: string): ActiveRunBrief {
-  return { id: "", status: "queued", action, created_at: createdAt };
+  return { id: "", turn_id: 0, status: "queued", action, created_at: createdAt };
 }
 
 function cancelRunWithToast(runId: string): void {
@@ -116,6 +116,7 @@ interface ChatStoreState {
     next: ComposerDraftBlock[] | ((prev: ComposerDraftBlock[]) => ComposerDraftBlock[]),
   ) => void;
   setDraftText: (text: string) => void;
+  setDraftTurnId: (conversationId: string, turnId: number | null) => void;
   insertAttachment: (
     conversationId: string,
     attachment: Attachment,
@@ -143,6 +144,7 @@ export const useChatStore = create<ChatStoreState>()(
             if (c.id !== convId) return c;
             if (
               c.active_run?.id === activeRun?.id &&
+              c.active_run?.turn_id === activeRun?.turn_id &&
               c.active_run?.status === activeRun?.status &&
               c.active_run?.action === activeRun?.action
             ) {
@@ -474,12 +476,19 @@ export const useChatStore = create<ChatStoreState>()(
         }
 
         updateSession(convId, (s) => {
-          const last = s.messages[s.messages.length - 1];
-          if ((brief.action === "regenerate" || brief.action === "resume") && last?.role === "assistant") {
+          const last = [...s.messages].reverse().find(
+            (m) => m.role === "assistant" && m.turn_id === brief.turn_id,
+          ) ?? s.messages[s.messages.length - 1];
+          if (
+            (brief.action === "regenerate" || brief.action === "resume")
+            && last?.role === "assistant"
+          ) {
             return {
               ...s,
-              messages: s.messages.map((m, idx) =>
-                idx === s.messages.length - 1 ? resetAssistantMessageForRun(m, brief.id) : m,
+              messages: s.messages.map((m) =>
+                m.clientId === last.clientId
+                  ? resetAssistantMessageForRun(m, brief.id)
+                  : m,
               ),
               activeRun: {
                 id: brief.id,
@@ -494,6 +503,7 @@ export const useChatStore = create<ChatStoreState>()(
           const clientId = nextClientId("resumed");
           const placeholder: ChatMessageItem = {
             id: 0,
+            turn_id: brief.turn_id,
             clientId,
             role: "assistant",
             content: "",
@@ -502,9 +512,16 @@ export const useChatStore = create<ChatStoreState>()(
             run_id: brief.id,
             created_at: brief.created_at,
           };
+          let insertAt = s.messages.length;
+          const matchIndexes = s.messages
+            .map((m, index) => (m.turn_id === brief.turn_id ? index : -1))
+            .filter((index) => index >= 0);
+          if (matchIndexes.length > 0) insertAt = matchIndexes[matchIndexes.length - 1] + 1;
+          const nextMessages = [...s.messages];
+          nextMessages.splice(insertAt, 0, placeholder);
           return {
             ...s,
-            messages: [...s.messages, placeholder],
+            messages: nextMessages,
             activeRun: {
               id: brief.id,
               assistantClientId: clientId,
@@ -533,16 +550,22 @@ export const useChatStore = create<ChatStoreState>()(
         updateSession(convId, (s) => ({
           ...s,
           messages: s.messages.map((m) => {
-            if (m.clientId === assistantClientId) return { ...m, localOnly: false, run_id: run.id };
-            if (userClientId && m.clientId === userClientId) return { ...m, localOnly: false };
+            if (m.clientId === assistantClientId) {
+              return { ...m, localOnly: false, run_id: run.id, turn_id: run.turn_id };
+            }
+            if (userClientId && m.clientId === userClientId) {
+              return { ...m, localOnly: false, turn_id: run.turn_id };
+            }
             return m;
           }),
+          draftTurnId: null,
           activeRun: s.activeRun ? { ...s.activeRun, id: run.id } : null,
         }));
 
         if (existingRun) {
           setConversationActiveRun(convId, {
             id: run.id,
+            turn_id: run.turn_id,
             status: nextStatus,
             action,
             created_at: run.created_at,
@@ -604,6 +627,7 @@ export const useChatStore = create<ChatStoreState>()(
                 ...c,
                 active_run: {
                   id: snap.run_id,
+                  turn_id: snap.turn_id,
                   status: snap.status,
                   action: snap.action,
                   created_at: snap.created_at,
@@ -632,6 +656,7 @@ export const useChatStore = create<ChatStoreState>()(
           if (snap && isActiveStatus(snap.status) && s?.loaded && !s.loadingMessages) {
             prepareAndAttachRemoteRun(currentId, {
               id: snap.run_id,
+              turn_id: snap.turn_id,
               status: snap.status,
               action: snap.action,
               created_at: snap.created_at,
@@ -645,6 +670,7 @@ export const useChatStore = create<ChatStoreState>()(
         if (isActiveStatus(event.status)) {
           const brief: ActiveRunBrief = {
             id: event.run_id,
+            turn_id: event.turn_id,
             status: event.status,
             action: event.action,
             created_at: event.created_at,
@@ -889,12 +915,14 @@ export const useChatStore = create<ChatStoreState>()(
           if (!convId || get().sessions[convId]?.activeRun) return false;
 
           const now = new Date().toISOString();
+          const draftTurnId = get().sessions[convId]?.draftTurnId ?? 0;
           const userClientId = nextClientId("user");
           const assistantClientId = nextClientId("assistant");
           const optimisticContent = buildOptimisticUserContent(blocksToSend);
 
           const optimisticUser: ChatMessageItem = {
             id: 0,
+            turn_id: draftTurnId,
             clientId: userClientId,
             role: "user",
             content: extractCopyText(optimisticContent),
@@ -906,6 +934,7 @@ export const useChatStore = create<ChatStoreState>()(
 
           const optimisticAssistant: ChatMessageItem = {
             id: 0,
+            turn_id: draftTurnId,
             clientId: assistantClientId,
             role: "assistant",
             content: "",
@@ -934,6 +963,7 @@ export const useChatStore = create<ChatStoreState>()(
               action: "send",
               content: input,
               reasoning: buildReasoning(enableThinking, reasoningEffort),
+              ...(draftTurnId > 0 ? { turn_id: draftTurnId } : {}),
             });
             finalizeStartedRun(convId, run, "send", assistantClientId, userClientId);
             return true;
@@ -980,6 +1010,8 @@ export const useChatStore = create<ChatStoreState>()(
 
           const action: "resume" | "regenerate" =
             mode ?? (isIncompleteStatus(targetMsg.status) ? "resume" : "regenerate");
+          const targetTurnId = targetMsg.turn_id;
+          if (!targetTurnId) return;
 
           const now = new Date().toISOString();
           updateSession(convId, (s) => ({
@@ -1002,6 +1034,7 @@ export const useChatStore = create<ChatStoreState>()(
             const run = await api.startRun(convId, {
               action,
               reasoning: buildReasoning(enableThinking, reasoningEffort),
+              turn_id: targetTurnId,
             });
             finalizeStartedRun(convId, run, action, assistantClientId);
           } catch (err) {
@@ -1054,6 +1087,10 @@ export const useChatStore = create<ChatStoreState>()(
             }
             return { ...s, draftBlocks: next };
           });
+        },
+
+        setDraftTurnId(conversationId, turnId) {
+          updateSession(conversationId, (s) => ({ ...s, draftTurnId: turnId }));
         },
 
         insertAttachment(conversationId, attachment, target) {

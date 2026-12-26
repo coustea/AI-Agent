@@ -6,9 +6,8 @@ import asyncio
 import hashlib
 import json
 import weakref
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -32,7 +31,7 @@ from langchain_openai.chat_models.base import _convert_message_to_dict
 from pydantic import Field
 
 from app.core.config import settings
-from app.core.logger import error_reason, logger
+from app.core.logger import error_reason, logger, redact_log
 
 _CONTEXT_HEADER = "x-modelgate-context"
 _TRUNCATED_MESSAGE = "模型输出达到最大长度，响应未完整结束；请缩小本次输出规模后继续"
@@ -66,10 +65,6 @@ class ModelCapabilities:
     context_window: int
     max_output_tokens: int
     input_budget: int = 0
-
-
-# 当前 Chat Run 的稳定标识，透传到每个主模型物理请求的 X-Run-ID 请求头。
-ACTIVE_RUN_ID: ContextVar[str | None] = ContextVar("modelgate_run_id", default=None)
 
 
 def _source_id(base_url: str, model: str) -> str:
@@ -151,6 +146,85 @@ async def close_gateway_http_clients() -> None:
     client = _GATEWAY_HTTP_CLIENTS.pop(loop, None)
     if client is not None and not client.is_closed:
         await client.aclose()
+
+
+def _parse_capability(entry: Any) -> tuple[str, ModelCapabilities]:
+    """解析外部模型目录项的视觉能力、窗口与预算上限，拒绝结构不合法的网关响应。"""
+    if not isinstance(entry, dict):
+        raise ModelGateError("ModelGate 模型目录项结构不合法")
+    model = entry.get("id")
+    vision = entry.get("vision")
+    context_window = entry.get("context_window")
+    max_output_tokens = entry.get("max_output_tokens")
+    input_budget = entry.get("input_budget")
+    if (
+        not isinstance(model, str)
+        or not model.strip()
+        or not isinstance(vision, bool)
+        or not isinstance(context_window, int)
+        or isinstance(context_window, bool)
+        or not isinstance(max_output_tokens, int)
+        or isinstance(max_output_tokens, bool)
+        or not isinstance(input_budget, int)
+        or isinstance(input_budget, bool)
+        or input_budget <= 0
+    ):
+        raise ModelGateError("ModelGate 模型目录项结构不合法")
+    return (
+        model.strip(),
+        ModelCapabilities(
+            vision=vision,
+            context_window=context_window,
+            max_output_tokens=max_output_tokens,
+            input_budget=input_budget,
+        ),
+    )
+
+
+async def load_model_runtime(api_key: str) -> ModelRuntime:
+    """用显式用户 API Key 读取一次模型目录快照，固定当前模型与全部能力。"""
+    url = f"{settings.model_gate.base_url.rstrip('/')}/models"
+    timeout = min(10.0, settings.model_gate.timeout_seconds)
+    try:
+        response = await gateway_http_client().get(
+            url,
+            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+            timeout=timeout,
+        )
+    except httpx.HTTPError as exc:
+        logger.bind(phase="model").warning("ModelGate 目录请求连接失败；原因：{}", error_reason(exc))
+        raise ModelGateError("模型服务连接失败，请稍后重试") from exc
+    if response.status_code != 200:
+        detail = response.text.strip().replace("\n", " ")[:200]
+        logger.bind(phase="model").warning(
+            "ModelGate 目录请求返回非 200 status_code={} detail={}",
+            response.status_code, redact_log(detail),
+        )
+        raise ModelGateError("模型服务暂时不可用，请稍后重试")
+    try:
+        body = response.json()
+    except ValueError as exc:
+        logger.bind(phase="model").warning("ModelGate 目录响应 JSON 解析失败；原因：{}", error_reason(exc))
+        raise ModelGateError("模型服务返回异常，请稍后重试") from exc
+    if not isinstance(body, dict) or body.get("code") != 0:
+        logger.bind(phase="model").warning(
+            "ModelGate 目录响应信封异常 code={}",
+            body.get("code") if isinstance(body, dict) else type(body).__name__,
+        )
+        raise ModelGateError("模型服务返回异常，请稍后重试")
+    catalog = body.get("data")
+    if not isinstance(catalog, dict):
+        logger.bind(phase="model").warning("ModelGate 目录响应 data 字段异常 type={}", type(catalog).__name__)
+        raise ModelGateError("模型服务返回异常，请稍后重试")
+    current = catalog.get("current")
+    entries = catalog.get("data")
+    if not isinstance(current, str) or not current.strip() or not isinstance(entries, list):
+        raise ModelGateError("ModelGate 返回结构不合法")
+    capabilities = dict(_parse_capability(entry) for entry in entries)
+    selected = current.strip()
+    if selected not in capabilities:
+        raise ModelGateError(f"ModelGate 模型目录中不存在当前模型：{selected}")
+    return ModelRuntime(model=selected, api_key=api_key, catalog=capabilities)
 
 
 def extract_reasoning_text(message: BaseMessage) -> str:
@@ -373,14 +447,18 @@ def _response_protocol_error(response: httpx2.Response, message: str) -> ModelPr
     return error
 
 
-async def _assign_model_gate_request_headers(request: httpx2.Request) -> None:
-    """为每次物理请求分配新的 X-Call-ID，并透传当前 Run 关联头。"""
-    # 工具内审核与摘要等不记账调用不关联 Run，保持只携带 X-Usage-Mode: off。
-    if request.headers.get("X-Usage-Mode") == "off":
-        return
-    request.headers["X-Call-ID"] = uuid4().hex
-    if run_id := ACTIVE_RUN_ID.get():
-        request.headers["X-Run-ID"] = run_id
+def _model_gate_request_hook(run_id: str | None) -> Callable[[httpx2.Request], Awaitable[None]]:
+    """构造绑定本轮 Run 标识的请求钩子，每次物理尝试写入新 X-Call-ID 与 X-Run-ID。"""
+    async def assign(request: httpx2.Request) -> None:
+        """为每次物理请求分配新的 X-Call-ID，并从模型客户端绑定值透传 X-Run-ID。"""
+        # 工具内审核与摘要等不记账调用不关联 Run，保持只携带 X-Usage-Mode: off。
+        if request.headers.get("X-Usage-Mode") == "off":
+            return
+        request.headers["X-Call-ID"] = uuid4().hex
+        if run_id:
+            request.headers["X-Run-ID"] = run_id
+
+    return assign
 
 
 async def _verify_model_gate_response_headers(response: httpx2.Response) -> None:
@@ -408,8 +486,13 @@ def _build_http_timeout(timeout: float) -> httpx2.Timeout:
     return httpx2.Timeout(timeout, connect=min(timeout, _CONNECT_TIMEOUT))
 
 
-def _build_async_http_client(base_url: str, timeout: httpx2.Timeout) -> httpx2.AsyncClient:
-    """构造独立的异步 HTTP 客户端，并挂载 ModelGate 关联头与响应校验钩子。"""
+def _build_async_http_client(
+    base_url: str,
+    timeout: httpx2.Timeout,
+    *,
+    run_id: str | None = None,
+) -> httpx2.AsyncClient:
+    """构造 openai SDK 使用的异步客户端，并挂载 ModelGate 关联头与响应校验钩子。"""
     return httpx2.AsyncClient(
         base_url=base_url,
         timeout=timeout,
@@ -417,7 +500,7 @@ def _build_async_http_client(base_url: str, timeout: httpx2.Timeout) -> httpx2.A
         follow_redirects=True,
         trust_env=True,
         event_hooks={
-            "request": [_assign_model_gate_request_headers],
+            "request": [_model_gate_request_hook(run_id)],
             "response": [_verify_model_gate_response_headers],
         },
     )
@@ -659,13 +742,14 @@ def build_model(
     reasoning: Literal["off", "low", "high", "max"],
     model: str | None = None,
     record_usage: bool = True,
+    run_id: str | None = None,
 ) -> ReasoningChatOpenAI:
     """构造持有独立连接池的模型客户端；思考模式显式传入，仅主 Agent 记用量。"""
     target_model = (model or runtime.model).strip()
     capabilities = runtime.capabilities_for(target_model)
     base_url = settings.model_gate.base_url
     http_timeout = _build_http_timeout(settings.model_gate.timeout_seconds)
-    http_async_client = _build_async_http_client(base_url, http_timeout)
+    http_async_client = _build_async_http_client(base_url, http_timeout, run_id=run_id)
     return ReasoningChatOpenAI(
         model=target_model,
         api_key=runtime.api_key,

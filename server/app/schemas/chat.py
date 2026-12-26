@@ -44,18 +44,21 @@ class SendRunReq(RunOptions):
 
     action: Literal["send"]
     content: list[TextContent | AttachmentContent]
+    turn_id: int | None = None
 
 
 class RegenerateRunReq(RunOptions):
-    """删除最后一轮回答并以同一提问重新运行。"""
+    """删除目标轮回答并以同一提问重新运行。"""
 
     action: Literal["regenerate"]
+    turn_id: int
 
 
 class ResumeRunReq(RunOptions):
-    """从数据库中未完成的工具调用链继续最后一轮运行。"""
+    """从数据库中未完成的工具调用链继续目标轮运行。"""
 
     action: Literal["resume"]
+    turn_id: int
 
 
 StartRunReq = Annotated[SendRunReq | RegenerateRunReq | ResumeRunReq, Field(discriminator="action")]
@@ -65,6 +68,7 @@ class ActiveRunBrief(BaseModel):
     """会话列表内展示的活跃运行摘要。"""
 
     id: str
+    turn_id: int
     status: str
     action: str
     created_at: datetime
@@ -75,6 +79,7 @@ class RunResp(BaseModel):
 
     id: str
     conversation_id: str
+    turn_id: int
     status: str
     action: str
     error: str = ""
@@ -97,6 +102,7 @@ class AttachmentResp(BaseModel):
     """附件上传、下载与消息内联展示共用的元数据。"""
 
     id: str
+    turn_id: int
     filename: str
     kind: str
     mime: str
@@ -125,6 +131,7 @@ class MessageResp(BaseModel):
     """历史对话事实记录，直接对应 messages 表中的一行。"""
 
     id: int
+    turn_id: int
     role: Literal["user", "assistant", "tool"]
     content: str
     thinking: str = ""

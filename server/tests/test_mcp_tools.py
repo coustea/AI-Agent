@@ -20,7 +20,7 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from loguru import logger
 from mcp import MCPError
 
-from tests.token_support import get_default_model_runtime
+from tests.token_support import stream_tutor, get_default_model_runtime
 from app.agent.mcp.middleware import MCPToolsMiddleware
 from app.agent.mcp.runtime import (
     MCPConfigError,
@@ -747,7 +747,7 @@ async def test_end_to_end_load_inject_execute_unload(
         principal.workspace_dir.mkdir()
         principal.memory_dir.mkdir()
         result: RunResult | None = None
-        async for item in agent.stream_run(
+        async for item in stream_tutor(agent,
             [HumanMessage(content="调用外部工具")],
             principal=principal,
             runtime=get_default_model_runtime(),

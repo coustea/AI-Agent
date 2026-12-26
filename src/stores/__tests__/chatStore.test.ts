@@ -51,6 +51,7 @@ describe("chatStore streaming updates", () => {
     vi.spyOn(api, "startRun").mockResolvedValue({
       id: "r1",
       conversation_id: "c1",
+      turn_id: 1,
       status: "queued",
       action: "send",
       error: "",

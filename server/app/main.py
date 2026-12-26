@@ -36,10 +36,11 @@ try:
         InvalidCredentialsError,
         UserDisabledError,
         UserNotFoundError,
+        resolve_user_api_key,
     )
     from app.rag.service import KnowledgeNotFoundError
     from app.services.learner_profile import LearnerProfileUpdater
-    from app.services.runs import RunNotLocalError, RunService
+    from app.services.runs import RunService
     from app.storage.files import InvalidUploadError
     from app.storage.workspace import UnsafePathError
 except Exception as exc:
@@ -50,13 +51,14 @@ except Exception as exc:
 
 _DOMAIN_ERRORS = {
     ModelGateError: 503,
-    RunNotLocalError: 409,
-    chat_repo.ConversationBusyError: 409,
     EmailTakenError: 409,
     InvalidCredentialsError: 401,
     UserDisabledError: 403,
     UserNotFoundError: 404,
     chat_repo.RegenerateUnavailableError: 400,
+    chat_repo.TurnNotFoundError: 404,
+    chat_repo.TurnUnavailableError: 409,
+    chat_repo.RunConflictError: 409,
     InvalidUploadError: 400,
     UnsafePathError: 400,
     KnowledgeNotFoundError: 404,
@@ -143,10 +145,10 @@ def create_app() -> FastAPI:
     """装配正式运行的应用及其生命周期。"""
     cfg = settings
     mcp_runtime = MCPRuntime.load()
-    tutor = TutorAgent(cfg=cfg, mcp=mcp_runtime)
+    tutor = TutorAgent(cfg=cfg, mcp=mcp_runtime, api_key_for=resolve_user_api_key)
     run_service = RunService(
         agent=tutor,
-        profile_updater=LearnerProfileUpdater(cfg),
+        profile_updater=LearnerProfileUpdater(cfg, runtime_for=tutor.resolve_runtime),
     )
 
     @asynccontextmanager

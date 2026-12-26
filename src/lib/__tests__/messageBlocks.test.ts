@@ -21,6 +21,7 @@ function toolEvent(call_id: string, name: string, state: ProgressEventData["stat
 function userRow(id: number, content: string, overrides: Partial<Message> = {}): Message {
   return {
     id,
+    turn_id: 1,
     role: "user",
     content,
     attachments: [],
@@ -37,6 +38,7 @@ function userRow(id: number, content: string, overrides: Partial<Message> = {}):
 function assistantRow(id: number, content: string, overrides: Partial<Message> = {}): Message {
   return {
     id,
+    turn_id: 1,
     role: "assistant",
     content,
     attachments: [],
@@ -184,7 +186,7 @@ describe("backend fact message conversion", () => {
           block_index: 2,
           text_offset: 4,
           attachment: {
-            id: "img-1", filename: "shot.png", kind: "image",
+            id: "img-1", turn_id: 1, filename: "shot.png", kind: "image",
             mime: "image/png", size: 120, download_url: "/download",
           },
         }],
@@ -194,6 +196,7 @@ describe("backend fact message conversion", () => {
       }),
       {
         id: 3,
+        turn_id: 1,
         role: "tool",
         content: "a.md",
         attachments: [],
@@ -241,6 +244,7 @@ describe("backend fact message conversion", () => {
     const livePrev: ChatMessageItem[] = [
       {
         id: 2,
+        turn_id: 1,
         clientId: "msg-2",
         role: "assistant",
         status: "completed",
@@ -273,6 +277,7 @@ describe("backend fact message conversion", () => {
       }),
       {
         id: 3,
+        turn_id: 1,
         role: "tool",
         content: "Permission denied",
         attachments: [],
@@ -301,6 +306,7 @@ describe("backend fact message conversion", () => {
       }),
       {
         id: 3,
+        turn_id: 1,
         role: "tool",
         content: "doc-1",
         attachments: [],
@@ -316,6 +322,7 @@ describe("backend fact message conversion", () => {
       }),
       {
         id: 5,
+        turn_id: 1,
         role: "tool",
         content: "# Raft",
         attachments: [],
@@ -405,6 +412,7 @@ describe("backend fact message conversion", () => {
       }),
       {
         id: 3,
+        turn_id: 1,
         role: "tool",
         content: "print(1)",
         attachments: [],

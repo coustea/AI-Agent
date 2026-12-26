@@ -147,8 +147,9 @@ def gateway_server() -> Any:
 def _client(
     base_url: str, *, streaming: bool, max_retries: int = 0,
     reasoning_mode: str = "off", record_usage: bool = True,
+    run_id: str | None = None,
 ) -> tuple[ReasoningChatOpenAI, httpx2.AsyncClient]:
-    transport = _build_async_http_client(base_url, _build_http_timeout(10.0))
+    transport = _build_async_http_client(base_url, _build_http_timeout(10.0), run_id=run_id)
     model = ReasoningChatOpenAI(
         model="demo",
         api_key="test-key",
@@ -262,16 +263,12 @@ async def test_missing_gateway_model_prompts_reselection(gateway_server: Any) ->
 @pytest.mark.asyncio
 async def test_retry_uses_new_call_id_and_same_run_id(gateway_server: Any) -> None:
     """可重试的临时失败重放请求，每次物理尝试使用不同 X-Call-ID。"""
-    from app.agent.llm import ACTIVE_RUN_ID
-
     base_url, handler = gateway_server
     handler.flaky_remaining = 1
-    model, _ = _client(base_url, streaming=False, max_retries=1)
-    run_token = ACTIVE_RUN_ID.set("run-retry")
+    model, _ = _client(base_url, streaming=False, max_retries=1, run_id="run-retry")
     try:
         message = await model.ainvoke([HumanMessage(content="flaky")])
     finally:
-        ACTIVE_RUN_ID.reset(run_token)
         await close_model_client(model)
     assert message.content == "ok"
     assert len(handler.requests) == 2
@@ -294,18 +291,14 @@ def test_gateway_source_id_keeps_root_semantics() -> None:
 @pytest.mark.asyncio
 async def test_stream_retry_uses_new_call_id_and_same_run_id(gateway_server: Any) -> None:
     """流式请求在收到响应前遇到 5xx 由 SDK 重放，每次物理尝试使用新的 X-Call-ID。"""
-    from app.agent.llm import ACTIVE_RUN_ID
-
     base_url, handler = gateway_server
     handler.flaky_remaining = 1
-    model, _ = _client(base_url, streaming=True, max_retries=1)
-    run_token = ACTIVE_RUN_ID.set("run-stream-retry")
+    model, _ = _client(base_url, streaming=True, max_retries=1, run_id="run-stream-retry")
     try:
         merged = None
         async for chunk in model.astream([HumanMessage(content="flaky")]):
             merged = chunk if merged is None else merged + chunk
     finally:
-        ACTIVE_RUN_ID.reset(run_token)
         await close_model_client(model)
     assert merged is not None and merged.content == "hello"
     assert len(handler.requests) == 2

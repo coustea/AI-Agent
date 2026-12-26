@@ -123,9 +123,9 @@ describe("display components SSR rendering", () => {
 
   it.each(["cancelled", "interrupted", "failed"] as const)("offers resume and regenerate actions for an empty %s response", (status) => {
     const messages: ChatMessageItem[] = [
-      { id: 1, clientId: "u", role: "user", status: "completed", created_at: "", content: "问题" },
+      { id: 1, turn_id: 1, clientId: "u", role: "user", status: "completed", created_at: "", content: "问题" },
       {
-        id: 2, clientId: "a", role: "assistant", status, created_at: "", content: "",
+        id: 2, turn_id: 1, clientId: "a", role: "assistant", status, created_at: "", content: "",
         errorMessage: status === "cancelled" ? undefined : "运行未完成",
       },
     ];
@@ -171,6 +171,7 @@ describe("display components SSR rendering", () => {
     const restored = toClientMessages([
       {
         id: 1,
+        turn_id: 1,
         role: "user",
         content: "解释 Raft",
         attachments: [],
@@ -183,6 +184,7 @@ describe("display components SSR rendering", () => {
       },
       {
         id: 2,
+        turn_id: 1,
         role: "assistant",
         content: "",
         attachments: [],
@@ -204,9 +206,10 @@ describe("display components SSR rendering", () => {
 
   it("renders backend-pushed model progress in AgentLiveStatus", () => {
     const messages: ChatMessageItem[] = [
-      { id: 1, clientId: "u", role: "user", status: "completed", created_at: "", content: "写文档" },
+      { id: 1, turn_id: 1, clientId: "u", role: "user", status: "completed", created_at: "", content: "写文档" },
       {
         id: 2,
+        turn_id: 1,
         clientId: "a",
         role: "assistant",
         status: "streaming",
@@ -236,7 +239,7 @@ describe("display components SSR rendering", () => {
 
   it.each(["image", "text"])("allows a %s attachment without a text question", (kind) => {
     const attachment: Attachment = {
-      id: "a1", filename: kind === "image" ? "image.png" : "notes.md", kind,
+      id: "a1", turn_id: 1, filename: kind === "image" ? "image.png" : "notes.md", kind,
       mime: kind === "image" ? "image/png" : "text/markdown", size: 10, download_url: "/download",
     };
     const blocks: ComposerDraftBlock[] = [
@@ -281,10 +284,10 @@ describe("display components SSR rendering", () => {
 
   it("preserves interleaved text/image order across draft editing, payload serialization, and message rendering", () => {
     const imgA: Attachment = {
-      id: "img-a", filename: "shot.png", kind: "image", mime: "image/png", size: 120, download_url: "/d/a",
+      id: "img-a", turn_id: 1, filename: "shot.png", kind: "image", mime: "image/png", size: 120, download_url: "/d/a",
     };
     const imgB: Attachment = {
-      id: "img-b", filename: "shot.png", kind: "image", mime: "image/png", size: 140, download_url: "/d/b",
+      id: "img-b", turn_id: 1, filename: "shot.png", kind: "image", mime: "image/png", size: 140, download_url: "/d/b",
     };
 
     let draft = createEmptyDraftBlocks();
@@ -332,6 +335,7 @@ describe("display components SSR rendering", () => {
     // 校验 MessageList 按严格原始顺序渲染交错图文消息
     const userMsg: ChatMessageItem = {
       id: 1,
+      turn_id: 1,
       clientId: "msg-1",
       role: "user",
       content: "说明 A\n\n说明 B",
@@ -606,6 +610,7 @@ describe("display components SSR rendering", () => {
       const content = index === 1 ? diagram : `消息 ${index + 1}`;
       return {
         id: index + 1,
+        turn_id: 1,
         clientId: `msg-${index + 1}`,
         role,
         content,
@@ -635,6 +640,7 @@ describe("display components SSR rendering", () => {
     const messages: ChatMessageItem[] = [
       {
         id: 1,
+        turn_id: 1,
         clientId: "msg-1",
         role: "user",
         content: "画出过程",
@@ -643,6 +649,7 @@ describe("display components SSR rendering", () => {
       },
       {
         id: 2,
+        turn_id: 1,
         clientId: "msg-2",
         role: "assistant",
         content: diagram,
@@ -712,10 +719,10 @@ describe("display components SSR rendering", () => {
 
     // 4) 在两张图片之间编辑文字，仅更新目标文本块；传入不存在的块 ID 不得误改第一段文字。
     const img1: Attachment = {
-      id: "i1", filename: "a.png", kind: "image", mime: "image/png", size: 10, download_url: "/1",
+      id: "i1", turn_id: 1, filename: "a.png", kind: "image", mime: "image/png", size: 10, download_url: "/1",
     };
     const img2: Attachment = {
-      id: "i2", filename: "b.png", kind: "image", mime: "image/png", size: 10, download_url: "/2",
+      id: "i2", turn_id: 1, filename: "b.png", kind: "image", mime: "image/png", size: 10, download_url: "/2",
     };
     let blocks = createEmptyDraftBlocks();
     blocks = updateDraftTextBlock(blocks, blocks[0].id, "前文");

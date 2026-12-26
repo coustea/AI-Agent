@@ -237,6 +237,7 @@ export function buildOptimisticUserContent(blocks: ComposerDraftBlock[]): Messag
         attachment_id: att.id,
         attachment: {
           id: att.id,
+          turn_id: att.turn_id,
           filename: att.filename,
           kind: att.kind,
           mime: att.mime,

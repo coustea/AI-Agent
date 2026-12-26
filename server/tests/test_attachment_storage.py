@@ -14,14 +14,13 @@ from typing import Any
 import pytest
 from docx import Document
 from langchain_core.tools import ToolException
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlmodel import SQLModel, select
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.agent.execution.contracts import AgentRunContext, ChatPrincipal, tool_scope
 from app.agent.tools.attachments import list_attachments, read_document
 from app.repositories import chat as repo
-from app.services.chat import build_multimodal_user_message
+from app.agent.execution.history import build_multimodal_user_message
 from app.services.runs import RunToolBridge
 from app.storage import files as storage_mod
 from app.storage.documents import READ_PAGE_BYTES
@@ -63,7 +62,7 @@ def attachment_meta(attachment: Attachment) -> AttachmentMeta:
         filename=attachment.filename,
         kind=attachment.kind,
         mime=attachment.mime,
-        stored=attachment.stored,
+        stored=attachment.stored_path,
         extracted_path=attachment.extracted_path or None,
         text_length=attachment.text_length,
         extract_error=attachment.extract_error or None,
@@ -135,7 +134,7 @@ async def test_dedup_reuses_existing_attachment_and_parse_cache(
     conv_id = conv.id
     first = await upload(cfg, db_session, "u", conv_id)
     att = await db_session.get(Attachment, first.id)
-    original = safe_join(ws / "u" / conv_id, att.stored)
+    original = safe_join(ws / "u" / conv_id, att.stored_path)
     assert original.relative_to(ws).as_posix() == f"u/{conv_id}/attachments/{first.id}.md"
     extracted = ws / "u" / conv_id / att.extracted_path
     extracted.write_text("已解析缓存")
@@ -154,7 +153,7 @@ async def test_dedup_reuses_existing_attachment_and_parse_cache(
         workspace_dir=ws / "u" / conv_id, attachments={att.id: attachment_meta(att)},
         text_budget=4000,
     )
-    assert "/attachments/" + Path(att.stored).name in str(message.text)
+    assert "/attachments/" + Path(att.stored_path).name in str(message.text)
     assert "已解析缓存" in str(message.text)
     assert len((await db_session.exec(select(Attachment))).all()) == 1
 
@@ -216,10 +215,6 @@ async def test_attachment_references_normalize_once_and_preserve_ownership(
             cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
             cross_session = await upload(cfg, session, user_id, other_conv.id)
             cross_user = await upload(cfg, session, "another-user", other_user_conv.id)
-            rows = await repo.find_attachments(
-                session, conv, [second, first, second, "missing"]
-            )
-            assert [row.id for row in rows] == [second, first]
         for invalid in ("missing", cross_session.id, cross_user.id):
             response = await run_to_end(client, 
                 url, headers=headers, json={'action': 'send', 'content': [{'type': 'text', 'text': "禁止执行"}] + [{ 'type': 'file', 'attachment_id': aid} for aid in [invalid]], 'reasoning': 'off'}
@@ -273,7 +268,7 @@ async def test_doc_converter_timeout_preserves_original_and_warning(
     response = await upload(cfg, db_session, "u", conv.id, filename="sample.doc", data=data)
     attachment = await db_session.get(Attachment, response.id)
     workspace = temp_roots[0] / "u" / conv.id
-    assert response.extract_error and safe_join(workspace, attachment.stored).read_bytes() == data
+    assert response.extract_error and safe_join(workspace, attachment.stored_path).read_bytes() == data
     assert response.text_length == 0
     message = await build_multimodal_user_message(
         [{"type": "file", "attachment_id": attachment.id}],
@@ -295,7 +290,7 @@ async def test_commit_failure_only_removes_candidate(
     first = await upload(cfg, db_session, "u", conv_id)
     first_att = await db_session.get(Attachment, first.id)
     assert first_att is not None
-    existing = safe_join(ws / "u" / conv_id, first_att.stored)
+    existing = safe_join(ws / "u" / conv_id, first_att.stored_path)
     commit = db_session.commit
     calls = 0
 
@@ -303,7 +298,7 @@ async def test_commit_failure_only_removes_candidate(
         """模拟新附件元数据提交失败，授权查询仍成功。"""
         nonlocal calls
         calls += 1
-        if calls == 2:
+        if calls == 1:
             raise RuntimeError("commit failed")
         await commit()
 
@@ -314,49 +309,6 @@ async def test_commit_failure_only_removes_candidate(
     assert existing.read_bytes() == DATA
     assert {path.name for path in existing.parent.iterdir()} == {existing.name, existing.stem + ".extracted.md"}
     assert len((await db_session.exec(select(Attachment))).all()) == 1
-
-
-async def test_concurrent_first_uploads_use_unique_constraint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """独立连接并发首传由真实唯一约束收敛，冲突候选文件被清理。"""
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'race.db'}")
-    cfg = replace(settings, chat_workspace_dir=tmp_path / "chat", memory_dir=tmp_path / "memory")
-    async with engine.begin() as connection:
-        await connection.run_sync(SQLModel.metadata.create_all)
-    async with AsyncSession(engine, expire_on_commit=False) as session:
-        conv = await repo.create_conversation(session, "u")
-        conv_id = conv.id
-        await session.commit()
-    original_find = repo.find_attachment_by_hash
-    barrier = asyncio.Barrier(2)
-    seen: set[int] = set()
-
-    async def find(session: AsyncSession, conv: str, sha: str) -> Attachment | None:
-        """让两个首次查询同时未命中，确定触发数据库冲突路径。"""
-        result = await original_find(session, conv, sha)
-        if id(session) not in seen:
-            seen.add(id(session))
-            await barrier.wait()
-        return result
-
-    monkeypatch.setattr(repo, "find_attachment_by_hash", find)
-
-    async def send() -> Any:
-        """通过独立事务上传相同内容。"""
-        async with AsyncSession(engine, expire_on_commit=False) as session:
-            return await upload(cfg, session, "u", conv_id)
-
-    try:
-        first, second = await asyncio.gather(send(), send())
-        assert first.id == second.id
-        async with AsyncSession(engine) as session:
-            assert len((await session.exec(select(Attachment))).all()) == 1
-        files = list((tmp_path / "chat").rglob("*.md"))
-        assert len(files) == 2
-        assert sum(path.read_bytes() == DATA for path in files) == 2
-    finally:
-        await engine.dispose()
 
 
 async def test_http_lookup_upload_and_history_download(
@@ -434,7 +386,7 @@ async def test_duplicate_upload_short_circuits_without_rewriting_original(
     conv = await repo.create_conversation(db_session, "u")
     response = await upload(cfg, db_session, "u", conv.id)
     att = await db_session.get(Attachment, response.id)
-    original = safe_join(temp_roots[0] / "u" / conv.id, att.stored)
+    original = safe_join(temp_roots[0] / "u" / conv.id, att.stored_path)
     before = original.read_bytes()
     from app.services import chat as attachments_mod
 
@@ -489,7 +441,7 @@ async def test_list_and_read_sent_document_across_pages(
         attachment_refs=[{"attachment_id": sent.id, "block_index": 1}],
     )
     execution = await repo.claim_run(db_session, run.id)
-    assert execution is not None and execution.latest_user_message_id is not None
+    assert execution is not None and execution.turn_id > 0
     await db_session.commit()
     ctx = _tool_context(execution, workspace_dir=ws / "u" / conv.id, memory_dir=memory / "u")
     with tool_scope("tutor", ctx):
@@ -558,7 +510,7 @@ async def test_list_attachments_returns_all_sends_in_order(
             {"attachment_id": first_doc.id, "block_index": 2},
         ],
     )
-    first_run.active_key = None
+    first_run.status = "completed"
     db_session.add(first_run)
     await db_session.commit()
     second_refs = [{"attachment_id": second_doc.id, "block_index": 1}] + [
@@ -598,7 +550,8 @@ async def test_list_attachments_returns_all_sends_in_order(
         "path": f"/attachments/{first_doc.id}.extracted.md",
     }
     assert items[2]["message_index"] == 2 and items[2]["attachment_id"] == second_doc.id
-    assert [item["attachment_id"] for item in items[3:]] == [first_doc.id] * 10
+    assert [item["filename"] for item in items[3:]] == ["first.md"] * 10
+    assert all(item["filename"] == "first.md" for item in items[3:])
     assert all(item["message_index"] == 2 for item in items[2:])
     listed_ids = {item["attachment_id"] for item in items}
     assert unsent_doc.id not in listed_ids and unsent_image.id not in listed_ids

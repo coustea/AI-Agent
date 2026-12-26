@@ -17,7 +17,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import BaseTool, ToolException, tool
 from pydantic import Field
 
-from tests.token_support import get_default_model_runtime
+from tests.token_support import stream_tutor, get_default_model_runtime
 from app.agent.roles.tutor import TutorAgent
 from app.agent.execution.contracts import ChatPrincipal, LiveEvent, PersistMessage, RunResult
 from app.agent.sandbox import build_backend
@@ -129,15 +129,15 @@ async def test_parallel_workers_discover_skills_and_preserve_main_context(tmp_pa
     result: RunResult | None = None
     persisted: list[Any] = []
     events: list[tuple[str, dict[str, Any]]] = []
-    async for item in agent.stream_run([HumanMessage(content='并行编写并依序验证')], principal=principal, runtime=get_default_model_runtime(), reasoning="off"):
+    async for item in stream_tutor(agent, [HumanMessage(content='并行编写并依序验证')], principal=principal, runtime=get_default_model_runtime(), reasoning="off"):
         if isinstance(item, RunResult):
             result = item
         elif isinstance(item, LiveEvent):
             events.append((item.name, item.data))
         elif isinstance(item, PersistMessage):
-            persisted.append(item.message)
+            persisted.append(item)
     assert arrived == {"A", "B"}
-    final_messages = [m for m in persisted if isinstance(m, AIMessage) and not m.tool_calls]
+    final_messages = [m for m in persisted if m.role == "assistant" and not m.tool_calls]
     assert result is not None and result.status == "completed"
     assert final_messages and final_messages[-1].content == "主代理验收完成"
     assert {path.name for path in (principal.workspace_dir / "output").iterdir()} == {"A.md", "B.md"}
@@ -160,8 +160,8 @@ async def test_parallel_workers_discover_skills_and_preserve_main_context(tmp_pa
     assert {p["parent_call_id"] for p in progress
             if p["name"] == "rendezvous" and p["state"] == "completed"} == {"task-A", "task-B"}
     assert [data["text"] for name, data in events if name == "message"] == ["主代理验收完成"]
-    assert any(isinstance(item, AIMessage) and item.tool_calls for item in persisted)
-    assert any(isinstance(item, ToolMessage) for item in persisted)
+    assert any(item.role == "assistant" and item.tool_calls for item in persisted)
+    assert any(item.role == "tool" for item in persisted)
 
 
 async def test_cancel_parallel_workers_stops_graph_waiting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -176,7 +176,7 @@ async def test_cancel_parallel_workers_stops_graph_waiting(tmp_path: Path, monke
     async def consume() -> None:
         """持续消费生产流，使两个长命令保持受主任务监管。"""
         nonlocal result
-        async for item in agent.stream_run([HumanMessage(content='并行长任务')], principal=principal, runtime=get_default_model_runtime(), reasoning="off"):
+        async for item in stream_tutor(agent, [HumanMessage(content='并行长任务')], principal=principal, runtime=get_default_model_runtime(), reasoning="off"):
             if isinstance(item, RunResult):
                 result = item
 
@@ -213,15 +213,15 @@ async def test_worker_failure_returns_evidence_without_false_delivery(tmp_path: 
     result: RunResult | None = None
     persisted: list[Any] = []
     events: list[tuple[str, dict[str, Any]]] = []
-    async for item in agent.stream_run([HumanMessage(content='并行执行')], principal=principal, runtime=get_default_model_runtime(), reasoning="off"):
+    async for item in stream_tutor(agent, [HumanMessage(content='并行执行')], principal=principal, runtime=get_default_model_runtime(), reasoning="off"):
         if isinstance(item, RunResult):
             result = item
         elif isinstance(item, LiveEvent):
             events.append((item.name, item.data))
         elif isinstance(item, PersistMessage):
-            persisted.append(item.message)
+            persisted.append(item)
     assert result is not None and result.status == "completed"
-    final_messages = [m for m in persisted if isinstance(m, AIMessage) and not m.tool_calls]
+    final_messages = [m for m in persisted if m.role == "assistant" and not m.tool_calls]
     assert final_messages and "阻塞" in str(final_messages[-1].content)
     assert any(name == "progress" and data["name"] == "rendezvous"
                and data["state"] == "failed" and data["parent_call_id"] == "task-B"

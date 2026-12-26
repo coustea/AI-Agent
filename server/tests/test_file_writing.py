@@ -18,7 +18,7 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
-from tests.token_support import get_default_model_runtime
+from tests.token_support import stream_tutor, get_default_model_runtime
 from app.agent.roles.tutor import TutorAgent
 from deepagents.middleware.filesystem import FilesystemMiddleware
 from app.agent.sandbox import check_shell_command, build_backend
@@ -190,7 +190,7 @@ async def test_production_agents_write_and_edit(backend: CompositeBackend, deleg
     agent = TutorAgent(cfg=cfg)
     principal = ChatPrincipal("u", "c", backend.default.cwd, backend.routes["/memory/"].cwd)
     result: RunResult | None = None
-    async for item in agent.stream_run([HumanMessage(content="编写文件")], principal=principal, runtime=get_default_model_runtime(), reasoning="off"):
+    async for item in stream_tutor(agent, [HumanMessage(content="编写文件")], principal=principal, runtime=get_default_model_runtime(), reasoning="off"):
         if isinstance(item, RunResult):
             result = item
     assert (backend.default.cwd / "output/a.txt").read_text() == "完成"

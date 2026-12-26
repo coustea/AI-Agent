@@ -120,7 +120,7 @@ npm run dev
 | 业务服务 | [会话服务](server/app/services/chat.py)管理历史与产物，[运行服务](server/app/services/runs.py)单向编排事务、并发、取消、终态与模型上下文重建，[账号服务](server/app/services/account.py)负责账号认证与默认 Key 获取 |
 | 智能体引擎 | [角色装配](server/app/agent/roles/)、[执行层](server/app/agent/execution/)、[模型访问](server/app/agent/llm.py)、[MCP](server/app/agent/mcp/) 和[Agent 沙箱后端](server/app/agent/sandbox.py)基于 LangChain、Deep Agents 与 LangGraph。服务层提供初始消息和只读工具桥，Agent 只单向产出实时事件、完成消息与终态，无需访问 ORM 或数据库 |
 | 模型网关 | [ModelGate](model-gate/README.md) 是 Go 服务，负责显式模型目录与每个模型自身的请求参数、由网关计算的输入预算、模型路由与 Usage 持久化/聚合，并通过 HTTP 与 Mentorly 解耦；Mentorly 只调用并展示，不本地累计或持久化 Usage |
-| 持久化 | [SQLModel 模型](server/app/models.py)定义用户、画像、会话、消息、运行、附件与知识库元数据。[RunStreamHub](server/app/services/runs.py)只在单进程内存中做实时转发与状态广播，MySQL 消息表是历史与续跑的唯一事实来源。[本地存储](server/app/storage/)保存原件、产物和索引 |
+| 持久化 | [SQLModel 模型](server/app/models.py)定义用户、画像、会话、消息、运行、附件与知识库元数据。[RunEventBus](server/app/services/run_events.py)只在单进程内存中做实时转发与状态广播，MySQL 消息表是历史与续跑的唯一事实来源。[本地存储](server/app/storage/)保存原件、产物和索引 |
 
 ### 模型网关职责与 Usage 口径
 
@@ -160,7 +160,7 @@ npm run dev
 
 ![对话时序图。保存提问、返回运行 ID、按序订阅进程内事件，回复和时间线写入 MySQL 后推送结束事件](assets/readme/run-sequence.svg)
 
-- **并发控制**。运行服务锁定会话记录，并使用 `AgentRun.active_key` 的唯一约束防止同一会话同时运行多个任务。重复提交可能返回 HTTP 409。
+- **前端串行提交**。后端不为运行提交持有用户锁、会话行锁或唯一占用键；同一会话的重复提交、取消与删除由前端串行协调，取消接口仍按运行归属处理活动任务。
 - **断线重连**。浏览器保留最后收到的整数 SSE 事件序号，通过 `after` 续读内存通道。关闭页面不会主动取消任务。通道随运行结束关闭；晚到订阅者由数据库终态补发结束帧，不再重建历史时间线。
 - **长对话**。`messages` 表中的 `user/assistant/tool` 行同时承载历史展示和下一轮模型输入；仅最新用户轮展开附件正文，历史轮保留路径引用。上下文裁剪与摘要在单次运行内存中生效，不写回数据库。
 
@@ -193,7 +193,7 @@ Tutor 和 Explorer 使用 `search_knowledge` 检索公共语料和当前用户�
 | `security.cors_origins` | `MENTORLY_CORS_ORIGINS` | 逗号分隔的浏览器来源白名单 |
 
 - `model_gate.base_url` 填 ModelGate SDK 基地址（如 `http://127.0.0.1:9998/v1`，必须以 `/v1` 结尾）；模型目录、当前选择和每个模型的请求参数由 ModelGate 拥有，模型通过 `model-gate/model.json` 的 `default` 与 `providers` 清单登记（`vision/context/output` 由网关声明），Provider 连接位于 `provider.json`。Mentorly 在运行提交时读取完整目录快照，按 `vision` 分别使用多模态或纯文本消息构建函数，并只发送统一字段与前端必填规范 `reasoning`（`off`/`low`/`high`/`max`）；`database.url` 与 ModelGate 指向同一个 MySQL schema。
-- 运行实时事件由 Mentorly 单进程内 `RunStreamHub` 保存，按运行结束关闭通道；运行结束后或服务重启后的订阅者由数据库终态补发结束帧。
+- 运行实时事件由 Mentorly 单进程内 `RunEventBus` 保存，按运行结束关闭通道；运行结束后或服务重启后的订阅者由数据库终态补发结束帧。
 - `paths.workspace`、`paths.skills`、`paths.logs` 和 `paths.knowledge_base` 的相对路径以 `server/` 为基准。迁移环境时需同时保留数据库和本地文件。
 - [Vite](vite.config.ts) 将 `/api`、`/healthz` 和 `/readyz` 代理到 `http://127.0.0.1:9999`。后端换端口后，可从根目录运行 `VITE_API_TARGET=http://127.0.0.1:8888 npm run dev`。
 

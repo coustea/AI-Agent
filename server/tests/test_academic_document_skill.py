@@ -28,7 +28,7 @@ from app.agent.roles.tutor import TutorAgent
 from app.agent.sandbox import build_backend
 from app.core.config import settings
 from tests.test_file_writing import call, run_tools
-from tests.token_support import get_default_model_runtime
+from tests.token_support import stream_tutor, get_default_model_runtime
 
 SERVER_ROOT = Path(__file__).resolve().parents[1]
 PROMPTS_ROOT = SERVER_ROOT / "app" / "agent" / "prompts"
@@ -149,11 +149,11 @@ async def _run_tutor(
     agent: TutorAgent,
     principal: ChatPrincipal,
     prompt: str,
-) -> tuple[RunResult, list[BaseMessage]]:
+) -> tuple[RunResult, list[PersistMessage]]:
     """消费真实生产 Graph 的流，返回终态与已持久化消息。"""
     result: RunResult | None = None
-    persisted: list[BaseMessage] = []
-    async for item in agent.stream_run(
+    persisted: list[PersistMessage] = []
+    async for item in stream_tutor(agent,
         [HumanMessage(content=prompt)],
         principal=principal,
         runtime=get_default_model_runtime(),
@@ -162,7 +162,7 @@ async def _run_tutor(
         if isinstance(item, RunResult):
             result = item
         elif isinstance(item, PersistMessage):
-            persisted.append(item.message)
+            persisted.append(item)
     assert result is not None and result.status == "completed"
     return result, persisted
 
@@ -292,7 +292,7 @@ async def test_tutor_progressively_reads_only_task_relevant_references(
     for heading in REFERENCE_HEADINGS:
         assert heading not in initial_system
     tool_text = "\n".join(
-        str(message.content) for message in persisted if isinstance(message, ToolMessage)
+        str(message.content) for message in persisted if message.role == "tool"
     )
     assert "将本 Skill 作为默认文档风格与排版指导" in tool_text
     assert "默认页面与排版参数" in tool_text
@@ -313,7 +313,7 @@ async def test_ordinary_conversation_never_loads_skill_or_reference_content(tmp_
 
     assert model.requested_paths == []
     assert len(model.captured) == 1
-    assert all(not isinstance(message, ToolMessage) for message in persisted)
+    assert all(message.role != "tool" for message in persisted)
     initial_system = str(model.captured[0][0].content)
     assert f"**{SKILL_NAME}**" in initial_system and initial_system.count(GUIDANCE) == 1
     assert "将本 Skill 作为默认文档风格与排版指导" not in initial_system
@@ -345,7 +345,7 @@ async def test_worker_accesses_custom_skill_through_real_task_delegation(tmp_pat
     assert "将本 Skill 作为默认文档风格与排版指导" in str(worker_tool_messages[0].content)
     assert model.requested_paths == [SKILL_PATH]
     assert any(
-        isinstance(message, AIMessage) and message.content == "主智能体已收到 Worker 回执"
+        message.role == "assistant" and message.content == "主智能体已收到 Worker 回执"
         for message in persisted
     )
 

@@ -25,11 +25,14 @@ SERVER_ROOT = Path(__file__).resolve().parents[1]
 if str(SERVER_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVER_ROOT))
 
+from app.agent.roles import tutor as tutor_module  # noqa: E402
 from app.agent.roles.tutor import TutorAgent  # noqa: E402
-from app.services.chat import build_multimodal_user_message, build_text_user_message  # noqa: E402
+from app.agent.execution.history import build_multimodal_user_message, build_text_user_message  # noqa: E402
 from app.agent.execution.contracts import (  # noqa: E402
     AttachmentMention,
     ChatPrincipal,
+    ConversationMessage,
+    ConversationSnapshot,
     LiveEvent,
     PersistMessage,
     RunResult,
@@ -37,9 +40,9 @@ from app.agent.execution.contracts import (  # noqa: E402
 from app.agent.llm import (  # noqa: E402
     build_model,
     close_model_client,
+    load_model_runtime,
 )
 from app.core.config import AppSettings, settings  # noqa: E402
-from app.services.models import runtime_for_api_key  # noqa: E402
 from app.storage.files import AttachmentMeta  # noqa: E402
 
 
@@ -1670,56 +1673,101 @@ async def _run_single_case(
                 workspace_dir=ws_dir,
                 memory_dir=mem_dir,
             )
-            agent = TutorAgent(cfg=eval_cfg)
+            async def eval_api_key(_user_id: str) -> str:
+                """返回评测场景预置的用户 API Key。"""
+                return runtime.api_key
 
-            history: list[BaseMessage] = _build_seeded_history(case.title)
+            async def eval_load_runtime(_api_key: str) -> Any:
+                """返回评测场景预置的模型运行时快照。"""
+                return runtime
+
+            tutor_module.load_model_runtime = eval_load_runtime
+            agent = TutorAgent(cfg=eval_cfg, api_key_for=eval_api_key)
+            attachments_map: dict[str, AttachmentMeta] = dict(
+                tool_bridge.attachments if tool_bridge else {},
+            )
+            conversation_messages: list[ConversationMessage] = []
+            for msg in _build_seeded_history(case.title):
+                role = "user" if isinstance(msg, HumanMessage) else "assistant" if isinstance(msg, AIMessage) else "tool"
+                conversation_messages.append(ConversationMessage(
+                    id=len(conversation_messages) + 1,
+                    turn_id=0,
+                    role=role,
+                    content=str(msg.text),
+                    tool_calls=tuple(getattr(msg, "tool_calls", ()) or ()),
+                    tool_call_id=str(getattr(msg, "tool_call_id", "") or ""),
+                    tool_name=str(getattr(msg, "name", "") or ""),
+                    status="completed",
+                ))
             turn_records: list[TurnRecord] = []
 
             for turn_idx, turn_text in enumerate(case.turns, start=1):
-                user_msg = (
-                    await _build_turn1_message(
-                        case,
-                        ws_dir,
-                        tool_bridge.attachments if tool_bridge else {},
-                        vision=runtime.capabilities.vision,
+                attachment_refs: tuple[dict[str, Any], ...] = ()
+                if turn_idx == 1:
+                    selected_ids = [
+                        *case.attach_images_on_turn1,
+                        *(
+                            [case.attach_doc_excerpt_on_turn1]
+                            if case.attach_doc_excerpt_on_turn1 else []
+                        ),
+                    ]
+                    attachment_refs = tuple(
+                        {
+                            "block_index": index,
+                            "text_offset": len(turn_text),
+                            "attachment_id": aid,
+                        }
+                        for index, aid in enumerate(selected_ids, start=1)
                     )
-                    if turn_idx == 1
-                    else HumanMessage(content=turn_text)
+                conversation_messages.append(ConversationMessage(
+                    id=len(conversation_messages) + 1,
+                    turn_id=turn_idx,
+                    role="user",
+                    content=turn_text,
+                    attachments=attachment_refs,
+                    status="completed",
+                ))
+                snapshot = ConversationSnapshot(
+                    messages=tuple(conversation_messages),
+                    attachments=attachments_map,
+                    current_turn_id=turn_idx,
                 )
-                turn_input = [*history, user_msg]
                 t_turn = time.perf_counter()
                 result: RunResult | None = None
-                persisted: list[AIMessage | ToolMessage] = []
+                persisted: list[PersistMessage] = []
                 tool_calls: list[str] = []
                 context_tokens = 0
                 model_calls = 0
-                async for item in agent.stream_run(
-                    turn_input,
+                async with agent.create_run(
+                    snapshot,
                     principal=principal,
-                    runtime=runtime,
+                    text_budget=settings.chat.max_extract_chars,
                     reasoning="off",
                     tools=tool_bridge,
-                ):
-                    if isinstance(item, RunResult):
-                        result = item
-                    elif isinstance(item, PersistMessage):
-                        persisted.append(item.message)
-                        if isinstance(item.message, AIMessage):
-                            for call in item.message.tool_calls:
-                                name = str(call.get("name") or "")
-                                if name:
-                                    tool_calls.append(name)
-                            context = item.message.response_metadata.get("model_gate_context")
-                            if isinstance(context, dict) and isinstance(context.get("input_tokens"), int):
-                                context_tokens = context["input_tokens"]
-                    elif isinstance(item, LiveEvent) and item.name == "progress":
-                        data = item.data
-                        phase = data.get("phase")
-                        if data.get("state") == "completed":
-                            if phase == "model":
-                                model_calls += 1
-                            elif phase == "tool" and data.get("name"):
-                                tool_calls.append(str(data["name"]))
+                    run_id=f"eval-{case.case_id.lower()}-{turn_idx}",
+                ) as agent_run:
+                    async for item in agent_run.stream():
+                        if isinstance(item, RunResult):
+                            result = item
+                        elif isinstance(item, PersistMessage):
+                            persisted.append(item)
+                            if item.role == "assistant":
+                                for call in item.tool_calls:
+                                    name = str(call.get("name") or "")
+                                    if name:
+                                        tool_calls.append(name)
+                        elif isinstance(item, LiveEvent) and item.name == "progress":
+                            data = item.data
+                            phase = data.get("phase")
+                            if data.get("state") == "completed":
+                                if phase == "model":
+                                    model_calls += 1
+                                elif phase == "tool" and data.get("name"):
+                                    tool_calls.append(str(data["name"]))
+                        elif isinstance(item, LiveEvent) and item.name == "context":
+                            tokens = item.data.get("input_tokens")
+                            if isinstance(tokens, int):
+                                context_tokens = tokens
 
                 elapsed_turn = time.perf_counter() - t_turn
                 if result is None:
@@ -1740,14 +1788,11 @@ async def _run_single_case(
                 final_reply = next(
                     (
                         message for message in reversed(persisted)
-                        if isinstance(message, AIMessage) and not message.tool_calls
+                        if message.role == "assistant" and not message.tool_calls
                     ),
                     None,
                 )
-                reply_text = (
-                    str(final_reply.text).strip()
-                    if final_reply is not None else ""
-                )
+                reply_text = final_reply.content.strip() if final_reply is not None else ""
                 turn_records.append(
                     TurnRecord(
                         turn_index=turn_idx,
@@ -1761,7 +1806,17 @@ async def _run_single_case(
                     )
                 )
                 if result.status == "completed":
-                    history = [*turn_input, *persisted]
+                    for message in persisted:
+                        conversation_messages.append(ConversationMessage(
+                            id=len(conversation_messages) + 1,
+                            turn_id=turn_idx,
+                            role=message.role,
+                            content=message.content,
+                            tool_calls=message.tool_calls,
+                            tool_call_id=message.tool_call_id,
+                            tool_name=message.tool_name,
+                            status="completed",
+                        ))
                 else:
                     break
 
@@ -1820,7 +1875,7 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
     api_key = os.environ.get("MODELGATE_EVAL_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("请设置由 ModelGate 签发的 MODELGATE_EVAL_API_KEY")
-    runtime = await runtime_for_api_key(api_key)
+    runtime = await load_model_runtime(api_key)
     judge_model = build_model(runtime, streaming=False, reasoning="off")
     all_cases = _build_eval_cases()
     cases = [c for c in all_cases if selected_ids is None or c.case_id in selected_ids]
