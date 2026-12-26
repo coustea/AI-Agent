@@ -79,7 +79,7 @@ export const WorkspacePanel = memo(function WorkspacePanel({
   );
 
   const handleDownload = async (file: WorkspaceFile) => {
-    setDownloading(file.name);
+    setDownloading(file.download_url);
     try {
       await downloadAuthenticatedFile(file.download_url, file.name);
     } catch (err) {
@@ -196,14 +196,14 @@ export const WorkspacePanel = memo(function WorkspacePanel({
               {visibleFiles.map((file) => {
                 const canPreview = previewModeOf(file.name) !== "none";
                 return (
-                  <li key={file.name}>
+                  <li key={file.download_url}>
                     <FileCard
                       filename={file.name}
                       size={file.size}
                       variant="workspace"
-                      isNew={newPaths.has(file.name)}
+                      isNew={newPaths.has(file.download_url)}
                       meta={[formatShortDateTime(file.modified_at)].filter(Boolean).join(" · ")}
-                      busy={downloading === file.name}
+                      busy={downloading === file.download_url}
                       onPrimaryAction={() =>
                         canPreview ? onPreview(file) : void handleDownload(file)
                       }

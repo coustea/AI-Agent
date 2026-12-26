@@ -129,7 +129,8 @@ export default function WorkspaceShell() {
 
   const openWorkspacePreview = useCallback(
     (file: WorkspaceFile) => {
-      clearOutputNewFlag(file.name);
+      // download_url 是产物唯一键；UI 显示的 name 只含文件名，避免暴露目录路径。
+      clearOutputNewFlag(file.download_url);
       setPreviewState({ file, fromWorkspace: true });
     },
     [clearOutputNewFlag],
@@ -381,7 +382,7 @@ export default function WorkspaceShell() {
             file={previewState.file}
             files={previewState.fromWorkspace ? activeSession.outputs : undefined}
             onSelectFile={(next) => {
-              clearOutputNewFlag(next.name);
+              clearOutputNewFlag(next.download_url);
               setPreviewState({ file: next, fromWorkspace: true });
             }}
             onClose={() => setPreviewState(null)}

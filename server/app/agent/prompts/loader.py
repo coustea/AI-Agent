@@ -1,17 +1,14 @@
-"""读取统一系统提示词与外部模板，按角色装配系统提示和动态上下文。"""
+"""读取统一系统提示词与外部模板，按角色装配系统提示。"""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
 from functools import cache
-from html import escape
 from pathlib import Path
 from typing import Literal
 
 import yaml
-
-from app.core.config import AppSettings
 
 _PROMPTS_DIR = Path(__file__).resolve().parent
 Role = Literal["tutor", "worker", "explorer"]
@@ -42,45 +39,6 @@ class _SystemSource:
 
     descriptions: dict[str, str]
     parts: dict[str, str]
-
-
-def build_xml_block(
-    tag: str,
-    body: str | None = None,
-    **attrs: object,
-) -> str:
-    """构造 XML 语义块，转义属性并保留正文中的 Markdown 和代码。
-
-    Args:
-        tag: 由调用方提供的固定标签名。
-        body: 可选正文，空白正文使用自闭合标签。
-        attrs: 标签属性，省略 None 和空字符串，保留零值及布尔值。
-
-    Returns:
-        属性已转义、正文未转义的 XML 文本。
-    """
-    # 仅转义标签属性，正文中的 Markdown 和代码保留原样，避免双重转义破坏附件内容。
-    attr_parts = []
-    for key, value in attrs.items():
-        # 省略 None 与空串；保留 0 和 False 等有意义的零值属性。
-        if value is not None and str(value) != "":
-            # 多行属性值压成单行，确保标签本身始终合法且可单行阅读。
-            normalized = " ".join(str(value).splitlines()).strip()
-            attr_parts.append(f'{key}="{escape(normalized, quote=True)}"')
-
-    open_head = f"{tag} {' '.join(attr_parts)}" if attr_parts else tag
-
-    body = body.strip() if body is not None else ""
-    if not body:
-        # 空正文使用自闭合标签，避免产生无意义的空行。
-        return f"<{open_head} />"
-
-    return f"<{open_head}>\n{body}\n</{tag}>"
-
-
-def join_blocks(*blocks: str) -> str:
-    """按空行顺序拼接非空的指令段落与动态数据块。"""
-    return "\n\n".join(block.strip() for block in blocks if block and block.strip())
 
 
 @cache
@@ -152,25 +110,13 @@ def _load_system_source() -> _SystemSource:
     return _SystemSource(descriptions, parts)
 
 
-def build_system_prompt(cfg: AppSettings, *, role: Role) -> Prompt:
-    """按角色装配 system.md 分段与虚拟路径 XML，返回完整系统提示。"""
+def build_system_prompt(*, role: Role) -> Prompt:
+    """按角色装配 system.md 静态分段，返回完整系统提示。"""
     source = _load_system_source()
     try:
         part_names = _ROLE_PARTS[role]
     except KeyError:
         raise ValueError(f"未知角色：{role}") from None
-    # Explorer 无 Shell 工具，不注入 Shell 技能路径与本地 Shell 段；记忆入口仅 Tutor 挂载。
-    shell_skills = cfg.skills_dir.resolve() if role != "explorer" else None
-    paths = build_xml_block(
-        "execution_paths",
-        files_workspace="/",
-        files_attachments="/attachments/",
-        files_temp="/.temp/",
-        files_output="/output/",
-        files_skills="/skills/",
-        files_memory="/memory/AGENTS.md" if role == "tutor" else None,
-        shell_skills=shell_skills,
-    )
+    # 系统提示只保留静态规则，不再注入宿主机 skills 路径等运行期绝对路径。
     blocks = [source.parts[name] for name in part_names]
-    blocks.append(paths)
-    return Prompt(role, source.descriptions[role], join_blocks(*blocks))
+    return Prompt(role, source.descriptions[role], "\n\n".join(blocks))

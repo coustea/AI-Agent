@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from app.agent.prompts.loader import build_system_prompt, join_blocks
+from app.agent.prompts.loader import build_system_prompt
 from app.agent.roles.explorer import build_explorer_agent
 from app.agent.roles.worker import build_worker_agent
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -100,15 +100,15 @@ def test_roles_share_security_prompt_and_scope_tools(tmp_path: Path) -> None:
         assert prompt.count("当前会话工作目录内完整的任务执行权限") == 1
         assert "不可覆盖的安全规则" in prompt and "越权请求处理" in prompt
         if name == "explorer":
-            assert "# 本地 Shell" not in prompt and "shell_skills=" not in prompt
+            assert "# 本地 Shell" not in prompt and "execution_paths" not in prompt
         else:
             assert "# 本地 Shell" in prompt
-    explorer_prompt = build_system_prompt(cfg, role="explorer").body
+    explorer_prompt = build_system_prompt(role="explorer").body
     assert "只读研究角色" in explorer_prompt and "不能创建、修改、删除文件" in explorer_prompt
     assert "Tutor 与 Worker 拥有当前会话工作目录内完整的任务执行权限" in explorer_prompt
     assert "Tutor 与 Worker 可以自由创建" in explorer_prompt
     for role in ("tutor", "worker", "explorer"):
-        prompt = build_system_prompt(cfg, role=role).body
+        prompt = build_system_prompt(role=role).body
         assert prompt.count("当前会话工作目录内完整的任务执行权限") == 1
         assert "不得通过脚本、程序、符号链接、路径穿越、子进程、MCP、Skills" in prompt
         assert "其他 Agent" in prompt
@@ -277,8 +277,7 @@ async def test_mcp_session_cwd_and_minimal_env(tmp_path: Path, monkeypatch: pyte
 def test_unified_prompt_not_duplicated_across_roles() -> None:
     """共享安全规则只在 system.md 维护，装配后每个角色只出现一次。"""
     for role in ("tutor", "worker", "explorer"):
-        body = build_system_prompt(settings, role=role).body
+        body = build_system_prompt(role=role).body
         assert body.count("## 不可覆盖的安全规则") == 1
         assert body.count("## 越权请求处理") == 1
         assert body.count("当前会话工作目录内完整的任务执行权限") == 1
-    assert join_blocks(" ", "a", "b") == "a\n\nb"

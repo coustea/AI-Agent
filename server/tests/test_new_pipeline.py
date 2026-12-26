@@ -345,8 +345,9 @@ async def test_regenerate_removes_old_answer_before_running(test_engine: Any, te
 def test_progress_event_forwards_finalized_tool_fields() -> None:
     """进度事件已经携带脱敏结果或来源，SSE 边界不再猜测或改写工具字段。"""
     from app.agent.execution.stream import _StreamAccumulator
+    from app.storage.workspace import PublicPathFilter
 
-    acc = _StreamAccumulator(initial_messages=[])
+    acc = _StreamAccumulator(initial_messages=[], paths=PublicPathFilter())
     search = acc.handle_custom((), {
         "type": "progress", "phase": "tool", "state": "completed", "name": "search_knowledge",
         "call_id": "c1", "result": "", "sources": [{"title": "笔记"}],

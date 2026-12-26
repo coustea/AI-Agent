@@ -108,7 +108,7 @@ interface ChatStoreState {
   deleteConversation: (id: string) => Promise<void>;
   refreshOutputs: (conversationId?: string | null, markNew?: boolean) => Promise<void>;
   refreshContextUsage: (conversationId?: string | null) => Promise<void>;
-  clearOutputNewFlag: (name: string) => void;
+  clearOutputNewFlag: (fileKey: string) => void;
   sendMessage: (blocksToSend: ComposerDraftBlock[]) => Promise<boolean>;
   retryMessage: (assistantClientId: string, mode?: "resume" | "regenerate") => Promise<void>;
   stopGeneration: () => void;
@@ -839,12 +839,13 @@ export const useChatStore = create<ChatStoreState>()(
             const rows = (await api.listOutputs(conversationId, ctrl.signal)) ?? [];
             if (ctrl.signal.aborted) return;
             updateSession(conversationId, (s) => {
-              const known = new Set(s.outputs.map((item) => item.name));
+              // 用 download_url 标识产物，避免同名文件在不同子目录时互相覆盖“新产物”标记。
+              const known = new Set(s.outputs.map((item) => item.download_url));
               let nextNew = s.newOutputPaths;
               if (markNew && s.outputsLoaded) {
                 const added = rows
-                  .filter((item) => !known.has(item.name))
-                  .map((item) => item.name);
+                  .filter((item) => !known.has(item.download_url))
+                  .map((item) => item.download_url);
                 if (added.length) nextNew = new Set([...s.newOutputPaths, ...added]);
               }
               return {
@@ -870,13 +871,13 @@ export const useChatStore = create<ChatStoreState>()(
           }
         },
 
-        clearOutputNewFlag(name) {
+        clearOutputNewFlag(fileKey) {
           const convId = get().activeId;
           if (!convId) return;
           updateSession(convId, (s) => {
-            if (!s.newOutputPaths.has(name)) return s;
+            if (!s.newOutputPaths.has(fileKey)) return s;
             const next = new Set(s.newOutputPaths);
-            next.delete(name);
+            next.delete(fileKey);
             return { ...s, newOutputPaths: next };
           });
         },

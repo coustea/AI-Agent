@@ -476,7 +476,7 @@ async def test_observability_projects_redacted_terminal_tool_progress(
 
     async def execute_handler(_req: ToolCallRequest) -> ToolMessage:
         return ToolMessage(
-            content=f"token=super-secret {'x' * 3000}",
+            content=f"token=super-secret /.temp/a.py /output/report.pdf {'x' * 3000}",
             tool_call_id="call-exec",
             name="execute",
             status="error",
@@ -489,6 +489,8 @@ async def test_observability_projects_redacted_terminal_tool_progress(
     assert final["exit_code"] == 7
     assert "super-secret" not in final["result"]
     assert "[redacted]" in final["result"]
+    assert "/.temp/" not in final["result"] and "/output/" not in final["result"]
+    assert "临时文件" in final["result"] and "report.pdf" in final["result"]
     assert len(final["result"]) <= 2000
     assert "artifact" not in final and "raw_result" not in final
 
@@ -638,7 +640,7 @@ async def test_observability_emits_redacted_bounded_args_on_running(
     )
     await ObservabilityMiddleware("tutor").awrap_tool_call(edit_req, ok_handler)
     assert events[0]["args"] == {
-        "file_path": "/.temp/a.py",
+        "file_path": "临时文件",
         "replace_all": False,
         "old_string": "x = 1",
         "new_string": "x = 2",
@@ -658,7 +660,7 @@ async def test_observability_emits_redacted_bounded_args_on_running(
     )
     await ObservabilityMiddleware("tutor").awrap_tool_call(write_req, ok_handler)
     w_args = events[0]["args"]
-    assert w_args["file_path"] == "/output/demo.py"
+    assert w_args["file_path"] == "demo.py"
     assert w_args["characters"] == len(big_content)
     assert w_args["content_truncated"] is True
     assert len(w_args["content"]) <= 4000

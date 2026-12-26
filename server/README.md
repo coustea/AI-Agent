@@ -58,7 +58,7 @@ app/
 ├── storage/                      文件与工作空间层
 │   ├── files.py                  上传类型分派、原件存储与文档文本提取
 │   ├── documents.py              已提取正文的共享切分、分词与相关片段检索
-│   └── workspace.py              路径校验、原子写入、文件锁与产物文件访问
+│   └── workspace.py              路径校验、原子写入、文件锁、产物文件访问与用户可见路径脱敏
 └── agent/                        独立 Agent 引擎
     ├── execution/                单轮执行：contracts.py、errors.py、stream.py、middleware/*
     ├── llm.py                    ModelGate 能力快照、模型客户端、上下文估算与网关协议适配
@@ -141,7 +141,7 @@ Agent 的任务是生成产物，而不是安装环境。技能脚本在缺少�
 | 机制 | 代码位置 | 后果 |
 |------|----------|------|
 | Shell 最小基础环境 | `app/agent/sandbox.py::build_backend`（`AsyncLocalShellBackend(..., inherit_env=False, env=minimal_shell_env())`） | 仅提供 `PATH`（后端 Python `bin` 置首并注入 Node 全局模块目录）、`HOME`/`TMPDIR`（指向会话工作区及 `.temp/`）与 `LC_*` 等最小非敏感基础环境，不复制完整宿主机环境，不注入密钥 |
-| 路径约定 | `app/agent/prompts/loader.py::build_system_prompt` | 文件工具用 `files_*` 虚拟路径，Shell 用工作区真实路径与 `shell_skills`；技能文档已列明预装工具链，Agent 直接执行，仅在真实失败后针对性定位，不预检版本/字体/模块路径 |
+| 路径约定 | `app/agent/prompts/loader.py::build_system_prompt` | 文件工具用 `/output/`、`/.temp/` 等虚拟路径，Shell 用工作区相对路径与 `$SKILLS_DIR` 定位只读技能目录；系统提示不再注入宿主机绝对路径。技能文档已列明预装工具链，Agent 直接执行，仅在真实失败后针对性定位，不预检版本/字体/模块路径 |
 | TTS 强制离线 | `.agents/skills/kokoro-tts/scripts/kokoro_tts.py` | 导入 torch 前设置 `HF_HUB_OFFLINE=1`，模型缺失时直接报错并打印下载命令 |
 | 技能文档约定 | `.agents/skills/*/SKILL.md` | 明确“安装属于部署工作，生成任务不下载模型或安装依赖” |
 

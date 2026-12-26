@@ -24,6 +24,7 @@ from loguru import logger
 
 from app.agent.execution.contracts import ChatPrincipal
 from app.core.logger import redact_log
+from app.storage.workspace import PublicPathFilter
 
 _RAW_RESULT_LIMIT = 2000
 _SOURCES_JSON_LIMIT = 8192
@@ -64,8 +65,8 @@ def _redact_and_clip(value: Any, *, max_str: int, depth: int = 0) -> Any:
     return clipped
 
 
-def _bounded_args(name: str, raw_args: Any) -> dict[str, Any] | None:
-    """按工具类型提取脱敏且有界的输入参数，供前端在 running 阶段实时展示与还原 Diff/Todo。"""
+def _bounded_args(name: str, raw_args: Any, paths: PublicPathFilter) -> dict[str, Any] | None:
+    """按工具类型提取脱敏、去内部路径且有界的输入参数，供前端在 running 阶段实时展示。"""
     if not isinstance(raw_args, dict) or not raw_args:
         return None
     out: dict[str, Any] = {}
@@ -86,7 +87,7 @@ def _bounded_args(name: str, raw_args: Any) -> dict[str, Any] | None:
                     entry["status"] = status.strip()
                 todos.append(entry)
             out["todos"] = todos
-            return out
+            return paths.tool_args(name, out)
     elif name == "edit_file":
         for key in ("file_path", "path"):
             val = raw_args.get(key)
@@ -143,6 +144,8 @@ def _bounded_args(name: str, raw_args: Any) -> dict[str, Any] | None:
         for key, value in raw_args.items():
             out[str(key)] = _redact_and_clip(value, max_str=_ARG_TEXT_LIMIT)
 
+    # 在裁剪和 JSON 预算前统一去除内部路径，保证用户看到的参数不包含工作区/宿主目录。
+    out = paths.tool_args(name, out)
     # 强制整体 JSON 字节预算上限，超出时从最长的字符串字段开始收缩或跳过。
     encoded_size = len(json.dumps(out, ensure_ascii=False, default=str).encode("utf-8"))
     if encoded_size > _ARGS_JSON_LIMIT:
@@ -163,8 +166,11 @@ def _bounded_args(name: str, raw_args: Any) -> dict[str, Any] | None:
     return out or None
 
 
-def _bounded_sources(artifact: Any) -> list[dict[str, Any]] | None:
-    """仅接受显式 `sources` 制品，脱敏并限制来源条目的总 JSON 字节数。"""
+def _bounded_sources(
+    artifact: Any,
+    paths: PublicPathFilter,
+) -> list[dict[str, Any]] | None:
+    """仅接受显式 `sources` 制品，脱敏、去内部路径并限制来源条目的总 JSON 字节数。"""
     if not isinstance(artifact, dict):
         return None
     raw_sources = artifact.get("sources")
@@ -174,7 +180,7 @@ def _bounded_sources(artifact: Any) -> list[dict[str, Any]] | None:
     used = 0
     for item in raw_sources:
         cleaned = {
-            str(key): redact_log(value) if isinstance(value, str) else value
+            str(key): paths.text(redact_log(value)) if isinstance(value, str) else value
             for key, value in item.items()
         }
         encoded = json.dumps(cleaned, ensure_ascii=False, default=str)
@@ -199,28 +205,38 @@ def _command_messages(result: ToolMessage | Command) -> list[BaseMessage]:
 
 def _tool_result(
     result: ToolMessage | Command,
+    paths: PublicPathFilter,
 ) -> tuple[str, list[dict[str, Any]] | None, int | None]:
-    """提取脱敏且有界的工具文本、显式来源与退出码，供进度事件直接发送。"""
+    """提取脱敏、去内部路径且有界的工具文本、显式来源与退出码，供进度事件直接发送。"""
     messages = _command_messages(result)
     if not messages:
         return "", None, None
     parts = [str(message.text) for message in messages]
     text = redact_log("\n".join(part for part in parts if part))
+    text = paths.text(text)
     if len(text) > _RAW_RESULT_LIMIT:
         text = text[:_RAW_RESULT_LIMIT]
     artifact = messages[-1].artifact if len(messages) == 1 else None
     exit_code = artifact.get("exit_code") if isinstance(artifact, dict) else None
     if not isinstance(exit_code, int) or isinstance(exit_code, bool):
         exit_code = None
-    return text, _bounded_sources(artifact), exit_code
+    return text, _bounded_sources(artifact, paths), exit_code
 
 
 class ObservabilityMiddleware(AgentMiddleware):
     """观察模型与工具调用并发布进度事件与脱敏日志，不改变调用结果。"""
 
-    def __init__(self, role: str, *, principal: ChatPrincipal | None = None) -> None:
+    def __init__(
+        self,
+        role: str,
+        *,
+        principal: ChatPrincipal | None = None,
+        paths: PublicPathFilter | None = None,
+    ) -> None:
         self.role = role
         self.principal = principal
+        # 未传路径过滤器时仍会清理所有固定虚拟挂载路径，测试可独立验证脱敏行为。
+        self._paths = paths or PublicPathFilter()
 
     def _log(self, phase: str, name: str, call_id: str, state: str, elapsed_ms: int) -> None:
         """输出调用状态与耗时；终态使用 INFO 便于排查慢调用，启动态保持 DEBUG 降噪。"""
@@ -338,7 +354,7 @@ class ObservabilityMiddleware(AgentMiddleware):
         call = request.tool_call
         name = str(call.get("name") or "tool")
         call_id = str(call.get("id") or uuid4().hex)
-        bounded_args = _bounded_args(name, call.get("args"))
+        bounded_args = _bounded_args(name, call.get("args"), self._paths)
         result, elapsed_ms = await self._observe_call(
             phase="tool",
             name=name,
@@ -346,7 +362,7 @@ class ObservabilityMiddleware(AgentMiddleware):
             call=lambda: handler(request),
             args=bounded_args,
         )
-        result_text, sources, exit_code = _tool_result(result)
+        result_text, sources, exit_code = _tool_result(result, self._paths)
         state = (
             "failed"
             if isinstance(result, ToolMessage) and result.status == "error"

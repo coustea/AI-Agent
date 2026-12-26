@@ -9,7 +9,7 @@ description: 生成或修改视频时必读的项目制作流程：HyperFrames �
 
 `hyperframes`、`hyperframes-cli`、`hyperframes-registry` 是只读的官方技能；本项目的固定流程在本技能中维护，不修改官方脚本、模板和参考文件。官方提供的其他运行时或配音方案不用于本项目。命令使用预装 CLI：`npx --no-install hyperframes`；本地 GSAP 准备见 [pipeline.md](audio/references/pipeline.md#本地-gsap)。
 
-实际执行视频制作或修改的智能体先读取 `/skills/hyperframes/SKILL.md` 与本技能；需要配音时读取 `/skills/kokoro-tts/SKILL.md` 并使用现成脚本。复用当前上下文中已完整读取的指引。文件工具使用 `/skills/` 虚拟路径，Shell 使用 `execution_paths.shell_skills` 中的真实目录。
+实际执行视频制作或修改的智能体先读取 `/skills/hyperframes/SKILL.md` 与本技能；需要配音时读取 `/skills/kokoro-tts/SKILL.md` 并使用现成脚本。复用当前上下文中已完整读取的指引。文件工具使用 `/skills/` 虚拟路径，Shell 使用 `$SKILLS_DIR` 定位真实技能目录。
 
 禁止使用 Edge TTS（`edge-tts` / `edge_tts`）、其他在线 TTS、`hyperframes tts` 或更换动画与渲染库。
 
@@ -22,7 +22,7 @@ description: 生成或修改视频时必读的项目制作流程：HyperFrames �
 
 ## 执行流程
 
-Shell 在会话工作区内执行，不注入 `$WORKSPACE`/`$SKILLS_DIR`/`$SERVER_PYTHON` 业务环境变量；执行音频与渲染管线时直接用相对路径 `.temp/video/<slug>`、`output/<name>.mp4`、预装 `python3` 与 `execution_paths.shell_skills` 提供的真实技能目录（`video-finalize.mjs` 在 `--project .temp/...` 下会自动交付到 `output/`；`media-preflight.py` 与 `tts.mjs` 也会自动推导随包 `server/` 与 `skills/` 路径）。
+Shell 在会话工作区内执行，直接使用相对路径 `.temp/video/<slug>`、`output/<name>.mp4`、预装 `python3`，技能目录通过 `$SKILLS_DIR` 定位（`video-finalize.mjs` 在 `--project .temp/...` 下会自动交付到 `output/`；`media-preflight.py` 与 `tts.mjs` 也会自动推导随包 `server/` 与 `skills/` 路径）。
 
 ### 端到端直出 MP4 与目录隔离
 - 覆盖官方 `hyperframes` 中关于“给出 3 个剧情提案等待选择”及“停在 Studio 预览等待审批”的桌面端交互规则：本平台用户没有 Studio 预览入口，只要要求生成视频，就必须直接完成全流程并交付包含 Kokoro 旁白 + 同步字幕 + 离线音效的完整 `.mp4` 视频。
@@ -35,10 +35,9 @@ Shell 在会话工作区内执行，不注入 `$WORKSPACE`/`$SKILLS_DIR`/`$SERVE
 4. 运行 `video-finalize.mjs` 一键完成音频装配、HyperFrames 渲染、FFmpeg/ffprobe 音轨与响度校验，并自动将成品复制到 `output/<name>.mp4`。完成后直接交付该 `.mp4` 文件，由前端展示；不得以 HTML、工程目录、预览帧、渲染目录或执行命令作为最终答复。详细请求结构与分步命令见 [pipeline.md](audio/references/pipeline.md)。
 
 ```bash
-# 将 <shell_skills> 替换为 execution_paths.shell_skills 的实际绝对路径
-python3 "<shell_skills>/media-use/scripts/media-preflight.py" --pretty
+python3 "$SKILLS_DIR/media-use/scripts/media-preflight.py" --pretty
 
-node "<shell_skills>/media-use/scripts/video-finalize.mjs" \
+node "$SKILLS_DIR/media-use/scripts/video-finalize.mjs" \
   --project ".temp/video/<slug>" --name "video.mp4" --starts 0,10.8,22.9
 ```
 

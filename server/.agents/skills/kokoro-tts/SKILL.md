@@ -11,7 +11,7 @@ description: 使用本地 Kokoro 模型生成中文、英文及中英文混合�
 
 直接使用 Shell 的 `python3`：`PATH` 首位已指向项目预装 Python 环境（包含本技能依赖），无需查找 `.venv` 或假设固定解释器路径。
 
-在打开本技能后，于当前会话工作区通过 `execute` 运行。以下 `$SKILLS_DIR` 需根据 `execution_paths.shell_skills` 在同次命令中设置，后端不注入该变量：
+在打开本技能后，于当前会话工作区通过 `execute` 运行。以下命令直接使用后端注入的 `$SKILLS_DIR`：
 
 ```bash
 python3 "$SKILLS_DIR/kokoro-tts/scripts/kokoro_tts.py" \
@@ -22,7 +22,7 @@ python3 "$SKILLS_DIR/kokoro-tts/scripts/kokoro_tts.py" \
   --device auto
 ```
 
-- `execution_paths.shell_skills` 提供真实技能目录；模型仍位于后端 `models/kokoro/`；不要猜测或硬编码个人路径。
+- Shell 的 `$SKILLS_DIR` 提供真实技能目录；模型仍位于后端 `models/kokoro/`；不要猜测或硬编码个人路径。
 - `--output` 与 `--text-file` 必须位于当前会话工作区；脚本会拒绝越界路径。
 - 用户需要的独立语音最终成品放 `output/<name>.wav`（或转码后的 `output/<name>.mp3`）；讲解稿与过程音频放 `.temp/audio/<slug>/`；视频配音等中间素材放 `.temp/video/<slug>/assets/`。
 - 每次调用只加载一次模型；一个讲解稿内的所有句子在一次调用中完成，不要逐句反复启动脚本。

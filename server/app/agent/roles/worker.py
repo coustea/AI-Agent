@@ -25,6 +25,7 @@ from app.agent.execution.errors import format_tool_error
 from app.agent.mcp.runtime import mcp_policy_for
 from app.agent.tools.attachments import list_attachments, read_document
 from app.agent.tools.vision import review
+from app.storage.workspace import PublicPathFilter
 
 
 def build_worker_agent(
@@ -34,7 +35,7 @@ def build_worker_agent(
     """使用本轮共享上下文显式装配工作包执行智能体。"""
     cfg = run_ctx.cfg
     execution = cfg.agent.execution
-    prompt = build_system_prompt(cfg, role="worker")
+    prompt = build_system_prompt(role="worker")
 
     worker_backend = build_backend(
         run_ctx.principal, skills_dir=cfg.skills_dir,
@@ -53,7 +54,15 @@ def build_worker_agent(
             sources=["/skills/"],
             system_prompt=load_prompt("middleware/skills").body,
         ),
-        ObservabilityMiddleware("worker", principal=run_ctx.principal),
+        ObservabilityMiddleware(
+            "worker",
+            principal=run_ctx.principal,
+            paths=PublicPathFilter(
+                workspace_dir=run_ctx.principal.workspace_dir,
+                memory_dir=run_ctx.principal.memory_dir,
+                skills_dir=cfg.skills_dir,
+            ),
+        ),
         ToolScopeMiddleware("worker", run_ctx),
         ToolErrorMiddleware(on_error=format_tool_error),
     ]

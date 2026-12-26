@@ -28,6 +28,7 @@ from app.agent.tools.knowledge_search import search_knowledge
 from app.agent.tools.vision import review
 from app.agent.tools.web_fetch import webfetch
 from app.agent.tools.web_search import web_search
+from app.storage.workspace import PublicPathFilter
 
 
 def build_explorer_agent(
@@ -37,7 +38,7 @@ def build_explorer_agent(
     """使用本轮共享上下文显式装配只读研究型子智能体。"""
     cfg = run_ctx.cfg
     execution = cfg.agent.execution
-    prompt = build_system_prompt(cfg, role="explorer")
+    prompt = build_system_prompt(role="explorer")
 
     backend = build_backend(
         run_ctx.principal, skills_dir=cfg.skills_dir,
@@ -56,7 +57,15 @@ def build_explorer_agent(
             sources=["/skills/"],
             system_prompt=load_prompt("middleware/skills").body,
         ),
-        ObservabilityMiddleware("explorer", principal=run_ctx.principal),
+        ObservabilityMiddleware(
+            "explorer",
+            principal=run_ctx.principal,
+            paths=PublicPathFilter(
+                workspace_dir=run_ctx.principal.workspace_dir,
+                memory_dir=run_ctx.principal.memory_dir,
+                skills_dir=cfg.skills_dir,
+            ),
+        ),
         ToolScopeMiddleware("explorer", run_ctx),
         ToolErrorMiddleware(on_error=format_tool_error),
     ]

@@ -140,7 +140,7 @@ class MessageResp(BaseModel):
 
 
 class OutputFileResp(BaseModel):
-    """会话 output 目录内可下载产物的元数据。"""
+    """会话 output 目录内可下载产物的元数据；name 只承载文件名，不暴露目录结构。"""
 
     name: str
     size: int

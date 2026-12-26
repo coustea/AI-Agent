@@ -113,7 +113,8 @@ async def test_outputs_http_listing_download_and_permissions(
         other_headers = {"Authorization": "Bearer " + other.json()["data"]["token"]}
 
         files = (await client.get(f"/api/v1/conversations/{conv}/outputs", headers=headers)).json()["data"]
-        assert {item["name"] for item in files} == {"报告.md", "讲义.pdf", "工程/index.html"}
+        assert {item["name"] for item in files} == {"报告.md", "讲义.pdf", "index.html"}
+        assert all("/" not in item["name"] for item in files)
         for item in files:
             response = await client.get(item["download_url"], headers=headers)
             assert response.status_code == 200 and len(response.content) == item["size"]
@@ -127,7 +128,7 @@ async def test_outputs_http_listing_download_and_permissions(
         (output / "报告.md").unlink()
         assert (await client.get(target["download_url"], headers=headers)).status_code == 404
         remaining = (await client.get(f"/api/v1/conversations/{conv}/outputs", headers=headers)).json()["data"]
-        assert {item["name"] for item in remaining} == {"讲义.pdf"}
+        assert {item["name"] for item in remaining} == {"讲义.pdf", "index.html"}
 
 
 @pytest.mark.parametrize("external", [False, True])

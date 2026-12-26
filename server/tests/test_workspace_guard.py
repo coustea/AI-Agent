@@ -117,16 +117,16 @@ def test_role_backend_and_memory_boundaries(
         principal, skills_dir=cfg.skills_dir, shell_timeout=2, role=role,
     )
     middleware = filesystem(backend, role)
-    prompt = build_system_prompt(cfg, role=role).body
+    prompt = build_system_prompt(role=role).body
     assert ("/memory/" in backend.routes) == (role == "tutor")
     assert isinstance(backend.default, LocalShellBackend)
-    assert 'files_temp="/.temp/"' in prompt
+    assert "/output/" in prompt and "/.temp/" in prompt
     expected = (
         {"ls", "read_file", "glob", "grep"}
         if role == "explorer"
         else {"ls", "read_file", "glob", "grep", "write_file", "edit_file", "delete", "execute"}
     )
-    assert (f'shell_skills="{cfg.skills_dir.resolve()}"' in prompt) == (role != "explorer")
+    assert str(cfg.skills_dir.resolve()) not in prompt
     assert ("# 本地 Shell" in prompt) == (role != "explorer")
     assert "当前会话工作目录内完整的任务执行权限" in prompt
     assert {t.name for t in middleware.tools} == expected

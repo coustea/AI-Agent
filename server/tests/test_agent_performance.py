@@ -244,9 +244,9 @@ async def test_search_structured_error_does_not_raise_type_error(
 
 def test_prompts_require_batched_operations_and_no_repeated_work() -> None:
     """三个智能体的提示词都要求并行独立调用、以质量验收，并禁止重复验证已完成的工作。"""
-    tutor = build_system_prompt(settings, role="tutor").body
-    worker = build_system_prompt(settings, role="worker").body
-    explorer = build_system_prompt(settings, role="explorer").body
+    tutor = build_system_prompt(role="tutor").body
+    worker = build_system_prompt(role="worker").body
+    explorer = build_system_prompt(role="explorer").body
     assert "调用效率" in tutor and "同一次模型响应" in tutor
     assert "不要连续重试完全相同的调用" in tutor
     assert "复用已有文件和验证结果" in tutor
@@ -273,10 +273,10 @@ def test_prompts_require_batched_operations_and_no_repeated_work() -> None:
 def test_workspace_prompt_batches_deterministic_steps() -> None:
     """工作区规范要求把有确定顺序的检查与执行合并为一次调用。"""
     for role in ("tutor", "worker"):
-        body = build_system_prompt(settings, role=role).body
+        body = build_system_prompt(role=role).body
         assert "合并执行" in body
         assert "只补做未完成部分" in body
-    assert "只补做未完成部分" in build_system_prompt(settings, role="explorer").body
+    assert "只补做未完成部分" in build_system_prompt(role="explorer").body
 
 
 def test_generic_api_error_inside_subtask_is_recoverable() -> None:

@@ -24,6 +24,7 @@ from app.agent.execution.contracts import (
 )
 from app.agent.llm import extract_reasoning_text
 from app.core.config import AppSettings
+from app.storage.workspace import PublicPathFilter, PublicPathStream
 
 
 def apply_message_event(
@@ -63,6 +64,7 @@ class _StreamAccumulator:
         self,
         *,
         initial_messages: list[BaseMessage],
+        paths: PublicPathFilter,
     ) -> None:
         self._known_ids: set[str] = {
             str(message_id)
@@ -70,6 +72,35 @@ class _StreamAccumulator:
             if (message_id := getattr(message, "id", None))
         }
         self.final_message: AIMessage | None = None
+        self._paths = paths
+        self._text_streams: dict[str, tuple[str, PublicPathStream]] = {}
+
+    def _stream_text(self, channel: str, call_key: str, text: str) -> list[AgentOutput]:
+        """把正文/思考分片送入路径脱敏流，跨分片的内部路径完整收敛后再下发。"""
+        outputs: list[AgentOutput] = []
+        active = self._text_streams.get(channel)
+        if active is not None and active[0] != call_key:
+            residual = active[1].finish()
+            if residual:
+                outputs.append(LiveEvent(channel, {"text": residual, "call_id": active[0]}))
+            active = None
+        if active is None:
+            active = (call_key, PublicPathStream(self._paths))
+            self._text_streams[channel] = active
+        cleaned = active[1].feed(text)
+        if cleaned:
+            outputs.append(LiveEvent(channel, {"text": cleaned, "call_id": call_key}))
+        return outputs
+
+    def flush_text_streams(self) -> list[AgentOutput]:
+        """结束当前模型输出时冲刷路径流中暂存的尾部，避免丢失末尾字符。"""
+        outputs: list[AgentOutput] = []
+        for channel, (call_key, stream) in list(self._text_streams.items()):
+            residual = stream.finish()
+            if residual:
+                outputs.append(LiveEvent(channel, {"text": residual, "call_id": call_key}))
+        self._text_streams.clear()
+        return outputs
 
     def handle_updates(
         self,
@@ -79,7 +110,8 @@ class _StreamAccumulator:
         """收集根图模型与工具节点新增消息，转为待落库的 AI 与工具回执。"""
         if namespace or not isinstance(payload, dict):
             return []
-        outputs: list[AgentOutput] = []
+        # 模型节点完成时先冲刷流式文本尾部，再转发完整消息，保持事件顺序与内容一致。
+        outputs: list[AgentOutput] = self.flush_text_streams()
         for node_name, update in payload.items():
             if node_name not in _PERSISTED_UPDATE_NODES:
                 continue
@@ -127,10 +159,10 @@ class _StreamAccumulator:
         out: list[AgentOutput] = []
         reasoning = extract_reasoning_text(chunk)
         if reasoning:
-            out.append(LiveEvent("thinking", {"text": reasoning, "call_id": call_key}))
+            out.extend(self._stream_text("thinking", call_key, reasoning))
         text = str(chunk.text)
         if text:
-            out.append(LiveEvent("message", {"text": text, "call_id": call_key}))
+            out.extend(self._stream_text("message", call_key, text))
         return out
 
     def handle_custom(
@@ -160,7 +192,15 @@ async def stream_graph(
         "recursion_limit": (execution.max_model_calls + 1) * len(graph.get_graph().nodes),
         "max_concurrency": execution.max_concurrency,
     }
-    acc = _StreamAccumulator(initial_messages=messages)
+    acc = _StreamAccumulator(
+        initial_messages=messages,
+        # 这里只过滤发给用户的事件文本；数据库仍保存原始执行上下文供后续轮次使用。
+        paths=PublicPathFilter(
+            workspace_dir=principal.workspace_dir,
+            memory_dir=principal.memory_dir,
+            skills_dir=cfg.skills_dir,
+        ),
+    )
 
     try:
         async with aclosing(graph.astream(
@@ -182,6 +222,9 @@ async def stream_graph(
                 for output in outputs:
                     yield output
 
+        for output in acc.flush_text_streams():
+            yield output
+
         if acc.final_message is None or not str(acc.final_message.text).strip():
             logger.bind(phase="model").warning("Agent 运行结束但未返回有效正文")
             yield RunResult(STATUS_FAILED, "本轮未能生成有效回答，请重新生成", "empty_response")
@@ -190,4 +233,6 @@ async def stream_graph(
     except GraphBubbleUp:
         raise
     except asyncio.CancelledError:
+        for output in acc.flush_text_streams():
+            yield output
         yield RunResult(STATUS_CANCELLED, "任务已停止", "cancelled")

@@ -8,7 +8,7 @@ import contextlib
 import hashlib
 import shutil
 from collections.abc import Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
@@ -48,6 +48,7 @@ from app.storage.files import (
     validate_upload,
 )
 from app.storage.workspace import (
+    PublicPathFilter,
     ensure_single_link,
     guess_mime,
     list_output_files,
@@ -129,10 +130,16 @@ async def list_messages(
     conversation_id: str,
     user_id: str,
     limit: int = 0,
+    cfg: AppSettings = settings,
 ) -> list[MessageResp]:
-    """直接读取消息事实行，只为用户附件引用补充下载元数据。"""
+    """读取消息事实行并为用户侧展示去内部路径、补充附件下载元数据。"""
     await repo.assert_conversation_access(session, conversation_id, user_id)
     rows = await repo.list_messages(session, conversation_id, limit=limit)
+    paths = PublicPathFilter(
+        workspace_dir=safe_join(cfg.chat_workspace_dir, user_id, conversation_id),
+        memory_dir=safe_join(cfg.memory_dir, user_id),
+        skills_dir=cfg.skills_dir,
+    )
     attachment_ids = [
         str(ref.get("attachment_id") or "")
         for row in rows
@@ -163,18 +170,32 @@ async def list_messages(
             if row.role == repo.ROLE_ASSISTANT and row.status in {"failed", "interrupted"}
             else ("", "")
         )
+        # 用户原文保留原样；助手、工具记录只投影无路径文本，工具参数中的路径压缩为文件名。
+        is_user = row.role == repo.ROLE_USER
+        public_tool_calls = []
+        for call in row.tool_calls:
+            if not isinstance(call, dict):
+                continue
+            item = dict(call)
+            args = item.get("args")
+            if isinstance(args, dict):
+                item["args"] = paths.tool_args(
+                    str(item.get("name") or ""),
+                    args,
+                )
+            public_tool_calls.append(item)
         messages.append(MessageResp(
             id=int(row.id),
             role=row.role,
-            content=row.content,
-            thinking=row.thinking,
+            content=row.content if is_user else paths.text(row.content),
+            thinking=row.thinking if is_user else paths.text(row.thinking),
             attachments=refs,
-            tool_calls=list(row.tool_calls),
+            tool_calls=public_tool_calls,
             tool_call_id=row.tool_call_id,
             tool_name=row.tool_name,
             status=row.status,
             run_id=row.run_id,
-            run_error=run_error,
+            run_error=paths.text(run_error),
             run_error_code=run_error_code,
             created_at=row.created_at,
         ))
@@ -195,7 +216,8 @@ async def list_outputs(
     )
     return [
         OutputFileResp(
-            name=entry.name,
+            # 只把产物文件名返回给前端，目录层级只保留在内部下载 URL 中。
+            name=PurePosixPath(entry.name).name,
             size=entry.size,
             modified_at=entry.modified_at,
             download_url=(

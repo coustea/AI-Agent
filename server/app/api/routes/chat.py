@@ -79,10 +79,13 @@ async def list_messages(
     conversation_id: str,
     identity: CurrentUser,
     session: DbSession,
+    cfg: SettingsDep,
     limit: int = 0,
 ) -> JSONResponse:
-    """直接读取会话的 user、assistant、tool 事实消息。"""
-    items = await chat_service.list_messages(session, conversation_id, identity.user_id, limit)
+    """读取会话的 user、assistant、tool 事实消息（用户侧不暴露内部路径）。"""
+    items = await chat_service.list_messages(
+        session, conversation_id, identity.user_id, limit, cfg=cfg,
+    )
     return ok(items)
 
 

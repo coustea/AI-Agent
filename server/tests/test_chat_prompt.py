@@ -1,4 +1,4 @@
-"""统一 Prompt 加载与静/动态 XML 构建器单元测试。"""
+"""统一 Prompt 加载与角色装配单元测试。"""
 
 from __future__ import annotations
 
@@ -14,38 +14,9 @@ import app.core.config as config_mod
 from tests.token_support import get_default_model_runtime
 from app.agent.roles.tutor import TutorAgent
 from deepagents.middleware.filesystem import EXECUTE_TOOL_DESCRIPTION
-from app.agent.prompts.loader import build_system_prompt, build_xml_block, join_blocks, load_prompt
+from app.agent.prompts.loader import build_system_prompt, load_prompt
 from app.agent.execution.contracts import ChatPrincipal
 from app.agent.sandbox import build_backend
-
-
-def test_xml_block_and_compose_blocks() -> None:
-    """验证 XML 块属性安全转义、正文原样保留及空正文自闭合契约。"""
-    empty_tag = build_xml_block(
-        "attachment_history",
-        name='a"b\nc.pdf',
-        kind="pdf",
-        status="original_missing",
-        ignored=None,
-    )
-    assert (
-        empty_tag
-        == '<attachment_history name="a&quot;b c.pdf" kind="pdf" status="original_missing" />'
-    )
-
-    code_body = "if a < b && c > 0:\n    print('ok')"
-    filled = build_xml_block("attachment", code_body, name="demo.py")
-    assert filled == f'<attachment name="demo.py">\n{code_body}\n</attachment>'
-
-    composed = join_blocks("  ", filled, "", empty_tag)
-    assert composed == f"{filled}\n\n{empty_tag}"
-
-    assert build_xml_block("value", " \n ", zero=0, disabled=False, empty="", blank="\n") == (
-        '<value zero="0" disabled="False" blank="" />'
-    )
-    assert build_xml_block("value", " \n保留 <代码> & 正文\n ", name="\n甲\r\n乙 & 丙\n") == (
-        '<value name="甲 乙 &amp; 丙">\n保留 <代码> & 正文\n</value>'
-    )
 
 
 def test_static_prompt_loading_and_tutor_environment() -> None:
@@ -57,9 +28,9 @@ def test_static_prompt_loading_and_tutor_environment() -> None:
     for name in ("roles/tutor", "roles/explorer", "roles/worker", "workspace", "local_shell", "middleware/memory"):
         with pytest.raises(FileNotFoundError):
             load_prompt(name)
-    tutor_prompt = build_system_prompt(config_mod.settings, role="tutor")
-    worker = build_system_prompt(config_mod.settings, role="worker")
-    explorer = build_system_prompt(config_mod.settings, role="explorer")
+    tutor_prompt = build_system_prompt(role="tutor")
+    worker = build_system_prompt(role="worker")
+    explorer = build_system_prompt(role="explorer")
     tutor = tutor_prompt.body
     assert tutor_prompt.name == "tutor" and tutor_prompt.description
     assert "同一次模型响应" in tutor and "并行委派" in tutor
@@ -69,6 +40,9 @@ def test_static_prompt_loading_and_tutor_environment() -> None:
     assert "工作包" in worker.description and "验收证据" in worker.description
     assert "局部模块" not in worker.description
     assert "`write_file` 写入完整内容" in tutor and "1000" not in tutor
+    assert "严禁在面向用户的正文" in tutor and "最终成品文件名（不含目录" in tutor
+    assert "不要提及过程脚本" in tutor and "内部路径" in worker.body and "内部路径" in explorer.body
+    assert "execution_paths" not in tutor and "shell_skills" not in tutor
     assert "当前会话工作目录内完整的任务执行权限" in tutor and "不可覆盖的安全规则" in tutor
     assert "不要为文档技能新建虚拟环境" in tutor and "/skills/<skill>/" in tutor
     assert "使用对应官方 Skill 的检查方法与现有工具验证交付物" in tutor
@@ -174,9 +148,8 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(
     assert "# 长期学习画像" in sys_text
     assert "# 技能" in sys_text
     assert "当前会话工作目录内完整的任务执行权限" in sys_text
-    assert 'files_temp="/.temp/"' in sys_text
-    assert 'files_memory="/memory/AGENTS.md"' in sys_text
-    assert f'shell_skills="{agent.cfg.skills_dir}"' in sys_text
+    assert "files_temp=" not in sys_text and "execution_paths" not in sys_text
+    assert "shell_skills=" not in sys_text
     assert 'shell_workspace=' not in sys_text and 'project=' not in sys_text
     assert 'os="' not in sys_text and 'cpu_cores=' not in sys_text
     for field in ("python", "python_executable", "kokoro_script", "kokoro_models"):
@@ -188,7 +161,7 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(
     assert "<memory_guidelines>" not in sys_text
     assert "When in doubt, check if a skill exists" not in sys_text
     assert "Important To-Do List Usage Notes" not in sys_text
-    assert "{agent_memory}" not in build_system_prompt(cfg, role="tutor").body
+    assert "{agent_memory}" not in build_system_prompt(role="tutor").body
     assert "{skills_list}" in load_prompt("middleware/skills").body
     assert load_prompt("middleware/todo").tool_description
 
@@ -199,7 +172,7 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(
     assert execute.description == EXECUTE_TOOL_DESCRIPTION
     assert "# 本地 Shell" in sys_text
     assert "# 视频制作固定技术栈" not in sys_text
-    assert build_system_prompt(cfg, role="tutor").body in sys_text
+    assert build_system_prompt(role="tutor").body in sys_text
     assert any(t.name == "task" for t in captured["tools"])
     # 附件工具只保留列出与分页阅读两个，避免提示词再次指向已删除的检索工具。
     attachment_tools = {t.name for t in captured["tools"]} & {

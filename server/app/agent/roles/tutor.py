@@ -57,6 +57,7 @@ from app.agent.tools.vision import review
 from app.agent.tools.web_fetch import webfetch
 from app.agent.tools.web_search import web_search
 from app.core.config import AppSettings, settings
+from app.storage.workspace import PublicPathFilter
 
 
 def build_tutor_prompt_and_tools(
@@ -64,7 +65,7 @@ def build_tutor_prompt_and_tools(
 ) -> tuple[str, list[BaseTool], str]:
     """统一装配 Tutor 系统提示词、业务工具列表与角色名，供建图与静息估算共用。"""
     cfg = run_ctx.cfg
-    prompt = build_system_prompt(cfg, role="tutor")
+    prompt = build_system_prompt(role="tutor")
     # 知识库检索、网页抓取与图片分析直接挂载；联网搜索依赖配置密钥是否启用。
     tools: list[BaseTool] = [search_knowledge, webfetch, review]
     if cfg.search.api_key:
@@ -118,7 +119,15 @@ def build_tutor_agent(
             run_limit=execution.max_model_calls,
             exit_behavior="error",
         ),
-        ObservabilityMiddleware("tutor", principal=run_ctx.principal),
+        ObservabilityMiddleware(
+            "tutor",
+            principal=run_ctx.principal,
+            paths=PublicPathFilter(
+                workspace_dir=run_ctx.principal.workspace_dir,
+                memory_dir=run_ctx.principal.memory_dir,
+                skills_dir=cfg.skills_dir,
+            ),
+        ),
         ToolScopeMiddleware("tutor", run_ctx),
         ToolErrorMiddleware(on_error=format_tool_error),
     ]
