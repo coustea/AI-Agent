@@ -14,7 +14,7 @@ from langgraph.errors import GraphBubbleUp
 
 from app.agent.sandbox import resolve_workspace_path, workspace_mount_roots
 from app.agent.execution.contracts import AgentRunContext, current_role, require_run_context
-from app.agent.llm import build_model, close_model_client
+from app.agent.llm import close_model_client, create_model
 from app.storage.workspace import UnsafePathError, ensure_single_link, ensure_within
 
 # 这些异常代表任务已终止或图正在非正常退出，不能被图片分析工具的恢复式工具错误吞掉。
@@ -89,8 +89,8 @@ async def review(url: str, prompt: str) -> str:
                 data = await asyncio.to_thread(image_path.read_bytes)
                 mime = mimetypes.guess_type(image_path.name)[0] or "image/png"
                 target = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
-            model = build_model(
-                runtime, model=vision_model, streaming=False, reasoning="off", record_usage=False,
+            model = create_model(
+                runtime, model=vision_model, streaming=False, reasoning="off",
             )
             try:
                 response = await model.ainvoke([

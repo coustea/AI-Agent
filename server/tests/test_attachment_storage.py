@@ -18,13 +18,18 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.agent.execution.contracts import AgentRunContext, ChatPrincipal, tool_scope
+from app.agent.execution.history import build_history
 from app.agent.tools.attachments import list_attachments, read_document
+from app.chat_records import (
+    ROLE_USER,
+    AttachmentRecord,
+    MessageHistory,
+    MessageRow,
+)
 from app.repositories import chat as repo
-from app.agent.execution.history import build_multimodal_user_message
-from app.services.runs import RunToolBridge
 from app.storage import files as storage_mod
 from app.storage.documents import READ_PAGE_BYTES
-from app.storage.files import AttachmentMeta, InvalidUploadError
+from app.storage.files import InvalidUploadError
 from app.storage.workspace import UnsafePathError, read_verified_bytes, safe_join
 from app.services import chat as attachments_service
 from app.models import Attachment
@@ -46,27 +51,56 @@ def _parse_page(content: str) -> tuple[int | None, int, str]:
     return next_offset, int(fields["total_bytes"]), body
 
 
-def _tool_context(execution: Any, *, workspace_dir: Path, memory_dir: Path) -> AgentRunContext:
-    """构造绑定真实只读附件桥与工作区路径的测试运行上下文。"""
+def _tool_context(
+    history: MessageHistory,
+    *,
+    user_id: str,
+    conversation_id: str,
+    workspace_dir: Path,
+    memory_dir: Path,
+) -> AgentRunContext:
+    """构造绑定已加载历史的测试运行上下文。"""
     return AgentRunContext(
-        principal=ChatPrincipal(execution.user_id, execution.conversation_id, workspace_dir, memory_dir),
+        principal=ChatPrincipal(user_id, conversation_id, workspace_dir, memory_dir),
         cfg=settings,
-        tools=RunToolBridge(execution),
+        history=history,
     )
 
 
-def attachment_meta(attachment: Attachment) -> AttachmentMeta:
-    """把测试中的 ORM 附件转换为服务层消息组装元数据。"""
-    return AttachmentMeta(
-        attachment_id=attachment.id,
+def attachment_record(attachment: Attachment) -> AttachmentRecord:
+    """把测试中的 ORM 附件转换为消息组装只读记录。"""
+    return AttachmentRecord(
+        id=attachment.id,
         filename=attachment.filename,
         kind=attachment.kind,
         mime=attachment.mime,
+        size=attachment.size,
         stored=attachment.stored_path,
         extracted_path=attachment.extracted_path or None,
         text_length=attachment.text_length,
         extract_error=attachment.extract_error or None,
     )
+
+
+async def build_user_message(
+    blocks: list[dict[str, Any]],
+    *,
+    attachments: dict[str, AttachmentRecord],
+    workspace_dir: Path,
+    text_budget: int,
+    vision: bool = True,
+    turn_id: int = 1,
+    history_turn_id: int = 1,
+):
+    """用单条用户消息行驱动真实历史构建。"""
+    row = MessageRow(id=1, turn_id=turn_id, role=ROLE_USER, content_blocks=tuple(blocks))
+    messages = await build_history(
+        MessageHistory(messages=(row,), attachments=attachments, turn_id=history_turn_id),
+        workspace_dir=workspace_dir,
+        text_budget=text_budget,
+        vision=vision,
+    )
+    return messages[0]
 
 
 @pytest.mark.parametrize("max_bytes,expected_status", [(4, 400), (1024, 200)])
@@ -135,9 +169,9 @@ async def test_dedup_reuses_existing_attachment_and_parse_cache(
     first = await upload(cfg, db_session, "u", conv_id)
     att = await db_session.get(Attachment, first.id)
     original = safe_join(ws / "u" / conv_id, att.stored_path)
-    assert original.relative_to(ws).as_posix() == f"u/{conv_id}/attachments/{first.id}.md"
+    assert original.relative_to(ws).as_posix() == f"u/{conv_id}/attachments/{SHA[:2]}/{SHA}.md"
     extracted = ws / "u" / conv_id / att.extracted_path
-    extracted.write_text("已解析缓存")
+    extracted.write_text("已解析缓存", encoding="utf-8")
     att.text_length = len("已解析缓存")
     db_session.add(att)
     await db_session.commit()
@@ -148,12 +182,12 @@ async def test_dedup_reuses_existing_attachment_and_parse_cache(
     )
     assert hit.filename == "原件.MD" and hit.text_length == len("已解析缓存")
     assert original.read_bytes() == DATA
-    message = await build_multimodal_user_message(
+    message = await build_user_message(
         [{"type": "text", "text": "读取"}, {"type": "file", "attachment_id": att.id}],
-        workspace_dir=ws / "u" / conv_id, attachments={att.id: attachment_meta(att)},
+        workspace_dir=ws / "u" / conv_id, attachments={att.id: attachment_record(att)},
         text_budget=4000,
     )
-    assert "/attachments/" + Path(att.stored_path).name in str(message.text)
+    assert "/" + att.stored_path in str(message.text)
     assert "已解析缓存" in str(message.text)
     assert len((await db_session.exec(select(Attachment))).all()) == 1
 
@@ -204,7 +238,11 @@ async def test_attachment_references_normalize_once_and_preserve_ownership(
         )
         assert response.status_code == 200 and len(agent.inputs) == 1
         history = (await client.get(url.removesuffix("/runs") + "/messages", headers=headers)).json()["data"]
-        assert [ref["attachment"]["id"] for ref in history[0]["attachments"]] == [second, first]
+        assert [
+            block["attachment"]["id"]
+            for block in history[0]["content_blocks"]
+            if block["type"] == "file"
+        ] == [second, first]
         prompt = str(agent.inputs[0][-1].content)
         assert prompt.index('second.md') < prompt.index('first.md')
 
@@ -270,9 +308,9 @@ async def test_doc_converter_timeout_preserves_original_and_warning(
     workspace = temp_roots[0] / "u" / conv.id
     assert response.extract_error and safe_join(workspace, attachment.stored_path).read_bytes() == data
     assert response.text_length == 0
-    message = await build_multimodal_user_message(
+    message = await build_user_message(
         [{"type": "file", "attachment_id": attachment.id}],
-        attachments={attachment.id: attachment_meta(attachment)},
+        attachments={attachment.id: attachment_record(attachment)},
         workspace_dir=workspace, text_budget=4000,
     )
     assert response.extract_error in str(message.text)
@@ -307,7 +345,7 @@ async def test_commit_failure_only_removes_candidate(
     with pytest.raises(RuntimeError, match="commit failed"):
         await upload(cfg, db_session, "u", conv_id, data=new)
     assert existing.read_bytes() == DATA
-    assert {path.name for path in existing.parent.iterdir()} == {existing.name, existing.stem + ".extracted.md"}
+    assert {path.name for path in existing.parent.iterdir()} == {existing.name, existing.name + ".md"}
     assert len((await db_session.exec(select(Attachment))).all()) == 1
 
 
@@ -436,14 +474,23 @@ async def test_list_and_read_sent_document_across_pages(
     body = "abc" + "文档📄" * 1600 + "\r\n结尾"
     sent = await upload(cfg, db_session, "u", conv.id, data=body.encode())
     unsent = await upload(cfg, db_session, "u", conv.id, data=b"unsent")
-    run = await repo.create_run_turn(
-        db_session, user_id="u", conversation_id=conv.id, action="send",
-        attachment_refs=[{"attachment_id": sent.id, "block_index": 1}],
+    sent_row = await db_session.get(Attachment, sent.id)
+    assert sent_row is not None
+    run = await repo.create_send_run(
+        db_session, user_id="u", conversation_id=conv.id,
+        content_blocks=[
+            {"type": "text", "text": "读取"},
+            {"type": "file", "attachment_id": sent.id},
+        ],
     )
-    execution = await repo.claim_run(db_session, run.id)
-    assert execution is not None and execution.turn_id > 0
+    claimed = await repo.claim_run(db_session, run.id)
+    assert claimed is not None and claimed[0].turn_id > 0
+    _, history = claimed
     await db_session.commit()
-    ctx = _tool_context(execution, workspace_dir=ws / "u" / conv.id, memory_dir=memory / "u")
+    ctx = _tool_context(
+        history, user_id="u", conversation_id=conv.id,
+        workspace_dir=ws / "u" / conv.id, memory_dir=memory / "u",
+    )
     with tool_scope("tutor", ctx):
         listed = json.loads(await list_attachments.ainvoke({}))
     assert listed == [{
@@ -452,7 +499,7 @@ async def test_list_and_read_sent_document_across_pages(
         "attachment_id": sent.id,
         "filename": sent.filename,
         "kind": "text",
-        "path": f"/attachments/{sent.id}.extracted.md",
+        "path": "/" + sent_row.extracted_path,
     }]
     assert unsent.id != sent.id
     fragments: list[str] = []
@@ -503,28 +550,36 @@ async def test_list_attachments_returns_all_sends_in_order(
     unsent_image = await upload(
         cfg, db_session, "u", conv.id, filename="unsent.png", data=b"\x89PNG\r\n\x1a\nunsent",
     )
-    first_run = await repo.create_run_turn(
-        db_session, user_id="u", conversation_id=conv.id, action="send", text="第一轮",
-        attachment_refs=[
-            {"attachment_id": image.id, "block_index": 1},
-            {"attachment_id": first_doc.id, "block_index": 2},
+    first_run = await repo.create_send_run(
+        db_session, user_id="u", conversation_id=conv.id,
+        content_blocks=[
+            {"type": "text", "text": "第一轮"},
+            {"type": "image", "attachment_id": image.id},
+            {"type": "file", "attachment_id": first_doc.id},
         ],
     )
     first_run.status = "completed"
     db_session.add(first_run)
     await db_session.commit()
-    second_refs = [{"attachment_id": second_doc.id, "block_index": 1}] + [
-        {"attachment_id": first_doc.id, "block_index": block}
-        for block in range(2, 12)
+    second_blocks = [
+        {"type": "text", "text": "第二轮"},
+        {"type": "file", "attachment_id": second_doc.id},
+        *[{"type": "file", "attachment_id": first_doc.id} for _ in range(10)],
     ]
-    second_run = await repo.create_run_turn(
-        db_session, user_id="u", conversation_id=conv.id, action="send", text="第二轮",
-        attachment_refs=second_refs,
+    second_run = await repo.create_send_run(
+        db_session, user_id="u", conversation_id=conv.id, content_blocks=second_blocks,
     )
-    execution = await repo.claim_run(db_session, second_run.id)
-    assert execution is not None
+    claimed = await repo.claim_run(db_session, second_run.id)
+    assert claimed is not None
+    _, history = claimed
     await db_session.commit()
-    ctx = _tool_context(execution, workspace_dir=ws / "u" / conv.id, memory_dir=memory / "u")
+    ctx = _tool_context(
+        history, user_id="u", conversation_id=conv.id,
+        workspace_dir=ws / "u" / conv.id, memory_dir=memory / "u",
+    )
+    image_row = await db_session.get(Attachment, image.id)
+    first_row = await db_session.get(Attachment, first_doc.id)
+    assert image_row is not None and first_row is not None
     with tool_scope("worker", ctx):
         items = json.loads(await list_attachments.ainvoke({}))
     assert len(items) == 13
@@ -539,7 +594,7 @@ async def test_list_attachments_returns_all_sends_in_order(
         "attachment_id": image.id,
         "filename": "chart.png",
         "kind": "image",
-        "path": f"/attachments/{image.id}.png",
+        "path": "/" + image_row.stored_path,
     }
     assert items[1] == {
         "send_index": 2,
@@ -547,7 +602,7 @@ async def test_list_attachments_returns_all_sends_in_order(
         "attachment_id": first_doc.id,
         "filename": "first.md",
         "kind": "text",
-        "path": f"/attachments/{first_doc.id}.extracted.md",
+        "path": "/" + first_row.extracted_path,
     }
     assert items[2]["message_index"] == 2 and items[2]["attachment_id"] == second_doc.id
     assert [item["filename"] for item in items[3:]] == ["first.md"] * 10
@@ -564,13 +619,18 @@ async def test_list_attachments_empty_conversation_returns_empty_array(
     ws, memory = temp_roots
     cfg = replace(settings, chat_workspace_dir=ws, memory_dir=memory)
     conv = await repo.create_conversation(db_session, "u")
-    run = await repo.create_run_turn(
-        db_session, user_id="u", conversation_id=conv.id, action="send", text="无附件提问",
+    run = await repo.create_send_run(
+        db_session, user_id="u", conversation_id=conv.id,
+        content_blocks=[{"type": "text", "text": "无附件提问"}],
     )
-    execution = await repo.claim_run(db_session, run.id)
-    assert execution is not None
+    claimed = await repo.claim_run(db_session, run.id)
+    assert claimed is not None
+    _, history = claimed
     await db_session.commit()
-    ctx = _tool_context(execution, workspace_dir=ws / "u" / conv.id, memory_dir=memory / "u")
+    ctx = _tool_context(
+        history, user_id="u", conversation_id=conv.id,
+        workspace_dir=ws / "u" / conv.id, memory_dir=memory / "u",
+    )
     with tool_scope("explorer", ctx):
         assert json.loads(await list_attachments.ainvoke({})) == []
 
@@ -586,23 +646,29 @@ async def test_read_document_error_branches(
     failed = await upload(cfg, db_session, "u", conv.id, filename="failed.md", data=b"failed source")
     missing = await upload(cfg, db_session, "u", conv.id, filename="missing.md", data=b"missing source")
     failed_row = await db_session.get(Attachment, failed.id)
-    assert failed_row is not None
+    missing_row = await db_session.get(Attachment, missing.id)
+    assert failed_row is not None and missing_row is not None
     failed_row.extracted_path = ""
     failed_row.extract_error = "文档提取失败（TimeoutExpired）"
     db_session.add(failed_row)
     await db_session.commit()
-    (ws / "u" / conv.id / "attachments" / f"{missing.id}.extracted.md").unlink()
-    run = await repo.create_run_turn(
-        db_session, user_id="u", conversation_id=conv.id, action="send", text="错误分支",
-        attachment_refs=[
-            {"attachment_id": image.id, "block_index": 1},
-            {"attachment_id": failed.id, "block_index": 2},
-            {"attachment_id": missing.id, "block_index": 3},
+    (ws / "u" / conv.id / missing_row.extracted_path).unlink()
+    run = await repo.create_send_run(
+        db_session, user_id="u", conversation_id=conv.id,
+        content_blocks=[
+            {"type": "text", "text": "错误分支"},
+            {"type": "image", "attachment_id": image.id},
+            {"type": "file", "attachment_id": failed.id},
+            {"type": "file", "attachment_id": missing.id},
         ],
     )
-    execution = await repo.claim_run(db_session, run.id)
-    assert execution is not None
-    ctx = _tool_context(execution, workspace_dir=ws / "u" / conv.id, memory_dir=memory / "u")
+    claimed = await repo.claim_run(db_session, run.id)
+    assert claimed is not None
+    _, history = claimed
+    ctx = _tool_context(
+        history, user_id="u", conversation_id=conv.id,
+        workspace_dir=ws / "u" / conv.id, memory_dir=memory / "u",
+    )
     with tool_scope("tutor", ctx):
         with pytest.raises(ToolException, match="请用 review 查看图片"):
             await read_document.ainvoke({"attachment_id": image.id})
@@ -632,13 +698,13 @@ async def test_verified_reads_reject_links_and_image_fallback(tmp_path: Path) ->
     attachments = workspace / "attachments"
     attachments.mkdir(parents=True)
     (attachments / "a.png").hardlink_to(outside)
-    meta = AttachmentMeta(
-        attachment_id="a", filename="a.png", kind="image", mime="image/png",
+    record = AttachmentRecord(
+        id="a", filename="a.png", kind="image", mime="image/png", size=0,
         stored="attachments/a.png",
     )
-    message = await build_multimodal_user_message(
+    message = await build_user_message(
         [{"type": "file", "attachment_id": "a"}],
-        attachments={"a": meta}, workspace_dir=workspace, text_budget=2000,
+        attachments={"a": record}, workspace_dir=workspace, text_budget=2000,
     )
     assert all(block["type"] != "image" for block in message.content_blocks)
     assert "图片原件读取失败" in str(message.text)
@@ -651,21 +717,21 @@ async def test_over_budget_document_hint_uses_two_tools(tmp_path: Path) -> None:
     attachments.mkdir(parents=True)
     body = "互斥锁用于保护共享状态。" * 10
     (attachments / "a.extracted.md").write_text(body, encoding="utf-8")
-    meta = AttachmentMeta(
-        attachment_id="a", filename="a.txt", kind="text", mime="text/plain",
+    record = AttachmentRecord(
+        id="a", filename="a.txt", kind="text", mime="text/plain", size=0,
         stored="attachments/a.txt", extracted_path="attachments/a.extracted.md",
         text_length=len(body),
     )
     content = [{"type": "file", "attachment_id": "a"}]
-    message = await build_multimodal_user_message(
-        content, attachments={"a": meta}, workspace_dir=workspace, text_budget=20,
+    message = await build_user_message(
+        content, attachments={"a": record}, workspace_dir=workspace, text_budget=20,
     )
     text = str(message.text)
     assert "search_document" not in text
     assert "先调用 read_document(attachment_id)" in text
     assert "next_offset" in text and "grep" in text
-    historical = await build_multimodal_user_message(
-        content, attachments={"a": meta}, workspace_dir=workspace,
-        text_budget=20, expand_attachments=False,
+    historical = await build_user_message(
+        content, attachments={"a": record}, workspace_dir=workspace,
+        text_budget=20, turn_id=1, history_turn_id=2,
     )
     assert "list_attachments" in str(historical.text) and "文档检索工具" not in str(historical.text)

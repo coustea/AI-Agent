@@ -14,6 +14,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.config import settings
 from app.core.database import readonly_session
+from app.chat_records import text_blocks
 from app.models import LearnerProfile, User
 from app.repositories import chat as repo
 from app.repositories.chat import ROLE_ASSISTANT, ROLE_USER
@@ -80,7 +81,7 @@ async def _seed_messages(session: AsyncSession, user_id: str) -> tuple[str, int]
         turn_id=turn.id,
         run_id="run-1",
         role=ROLE_USER,
-        content="我在学操作系统，多级页表和 TLB 总是混。",
+        content_blocks=text_blocks("我在学操作系统，多级页表和 TLB 总是混。"),
     )
     assistant_message_id = await repo.append_message(
         session,
@@ -89,7 +90,7 @@ async def _seed_messages(session: AsyncSession, user_id: str) -> tuple[str, int]
         turn_id=turn.id,
         run_id="run-1",
         role=ROLE_ASSISTANT,
-        content="我们先从地址转换过程讲起。",
+        content_blocks=text_blocks("我们先从地址转换过程讲起。"),
     )
     await session.commit()
     return conversation.id, max(user_message_id, assistant_message_id)
@@ -191,7 +192,7 @@ async def test_profile_updates_incrementally_from_chat_and_renders_memory(
         turn_id=assistant_turn.id,
         run_id="run-1",
         role=ROLE_ASSISTANT,
-        content="补充：页表项包含权限位。",
+        content_blocks=text_blocks("补充：页表项包含权限位。"),
     )
     await db_session.commit()
     skipped_without_user = await profile_service.update_profile_for_user(
@@ -214,7 +215,7 @@ async def test_profile_updates_incrementally_from_chat_and_renders_memory(
         turn_id=new_turn.id,
         run_id="run-2",
         role=ROLE_USER,
-        content="我希望更多代码示例。",
+        content_blocks=text_blocks("我希望更多代码示例。"),
     )
     new_assistant_id = await repo.append_message(
         db_session,
@@ -223,7 +224,7 @@ async def test_profile_updates_incrementally_from_chat_and_renders_memory(
         turn_id=new_turn.id,
         run_id="run-2",
         role=ROLE_ASSISTANT,
-        content="好的，下面给出最小示例。",
+        content_blocks=text_blocks("好的，下面给出最小示例。"),
     )
     await db_session.commit()
     updated_again = await profile_service.update_profile_for_user(
@@ -277,7 +278,7 @@ async def test_profile_failure_keeps_previous_profile_and_cursor(
         turn_id=fail_turn.id,
         run_id="run-fail",
         role=ROLE_USER,
-        content="这次不更新画像。",
+        content_blocks=text_blocks("这次不更新画像。"),
     )
     await db_session.commit()
     updated = await profile_service.update_profile_for_user(

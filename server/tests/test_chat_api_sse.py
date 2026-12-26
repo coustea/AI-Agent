@@ -14,7 +14,8 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.agent.execution.contracts import LiveEvent, PersistMessage, RunResult
-from app.agent.execution.history import load_llm_history
+from app.agent.execution.history import build_history
+from app.chat_records import text_blocks
 from app.core.config import settings
 from app.models import AgentRun, Attachment, Conversation, Message
 from tests.conftest import make_test_client, run_to_end
@@ -45,7 +46,7 @@ class HttpScriptAgent:
         self.started = asyncio.Event()
 
     @asynccontextmanager
-    async def create_run(self, snapshot: Any, *, principal: Any, text_budget: int, **kwargs: Any):
+    async def create_run(self, history: Any, *, principal: Any, text_budget: int, **kwargs: Any):
         """创建假本轮 Agent，脚本不依赖真实模型与历史消息。"""
         async def stream():
             self.started.set()
@@ -57,7 +58,7 @@ class HttpScriptAgent:
                     return
             yield LiveEvent("thinking", {"text": "思考", "call_id": "m1"})
             yield LiveEvent("message", {"text": "回答", "call_id": "m1"})
-            yield PersistMessage(role="assistant", content="回答")
+            yield PersistMessage(role="assistant", content_blocks=text_blocks("回答"))
             yield RunResult("completed")
 
         yield _FakeRun(stream)
@@ -77,10 +78,10 @@ class ScriptAgent:
         self.release: asyncio.Event | None = None
 
     @asynccontextmanager
-    async def create_run(self, snapshot: Any, *, principal: Any, text_budget: int, **kwargs: Any):
+    async def create_run(self, history: Any, *, principal: Any, text_budget: int, **kwargs: Any):
         """记录主上下文并创建可控的假本轮 Agent。"""
-        messages = await load_llm_history(
-            snapshot, workspace_dir=principal.workspace_dir,
+        messages = await build_history(
+            history, workspace_dir=principal.workspace_dir,
             text_budget=text_budget, vision=False,
         )
 
@@ -115,7 +116,7 @@ class ScriptAgent:
                 yield RunResult("failed", "模拟运行失败", draft_text="未完成的正文")
                 return
             yield LiveEvent("message", {"text": "完整回答", "call_id": "m1"})
-            yield PersistMessage(role="assistant", content="完整回答")
+            yield PersistMessage(role="assistant", content_blocks=text_blocks("完整回答"))
             yield RunResult("completed")
 
         yield _FakeRun(stream)
@@ -172,10 +173,10 @@ async def test_http_send_stream_and_history(test_engine: Any, temp_roots: tuple[
         history = (await client.get(
             f"/api/v1/conversations/{conv}/messages", headers=headers,
         )).json()["data"]
-        assert [(row["role"], row["content"]) for row in history] == [
+        assert [(row["role"], row["content_blocks"][0]["text"]) for row in history] == [
             ("user", "你好"), ("assistant", "回答"),
         ]
-        assert all("思考" not in row["content"] for row in history)
+        assert all("思考" not in str(row["content_blocks"]) for row in history)
         assert "events" not in history[0]
 
 

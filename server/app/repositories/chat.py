@@ -1,11 +1,9 @@
-"""Chat 唯一数据库访问层：会话、轮次、消息、运行状态与轮次附件。"""
+"""Chat 唯一数据库访问层：会话、轮次、消息、运行与附件。"""
 
 from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
-from datetime import datetime
 from typing import Any
 
 from sqlalchemy import and_, delete, update
@@ -13,6 +11,16 @@ from sqlalchemy.orm import load_only
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from app.chat_records import (
+    ROLE_ASSISTANT,
+    ROLE_TOOL,
+    ROLE_USER,
+    AttachmentRecord,
+    MessageHistory,
+    MessageRow,
+    blocks_text,
+    text_blocks,
+)
 from app.core.database import utcnow
 from app.models import (
     AgentRun,
@@ -21,11 +29,7 @@ from app.models import (
     ConversationTurn,
     Message,
 )
-from app.storage.files import AttachmentMeta
 
-ROLE_USER = "user"
-ROLE_ASSISTANT = "assistant"
-ROLE_TOOL = "tool"
 ACTIVE_RUN_STATUSES = ("queued", "running")
 
 
@@ -35,10 +39,6 @@ class ConversationNotFoundError(Exception):
 
 class TurnNotFoundError(Exception):
     """轮次不存在或不属于当前用户与会话。"""
-
-
-class TurnUnavailableError(Exception):
-    """轮次已被提交、正在运行或当前动作不可用。"""
 
 
 class RunConflictError(Exception):
@@ -53,77 +53,37 @@ class RegenerateUnavailableError(Exception):
     """会话缺少可重新生成或继续执行的目标轮次。"""
 
 
-@dataclass(frozen=True)
-class StoredMessage:
-    """一条历史事实消息的只读快照，不携带 ORM 实体。"""
-
-    id: int
-    turn_id: int
-    role: str
-    content: str
-    attachments: tuple[dict[str, Any], ...]
-    tool_calls: tuple[dict[str, Any], ...]
-    tool_call_id: str
-    tool_name: str
-    status: str
-
-
-@dataclass(frozen=True)
-class RunExecution:
-    """单次运行领取后加载的完整输入、历史和附件视图。"""
-
-    run_id: str
-    user_id: str
-    conversation_id: str
-    turn_id: int
-    action: str
-    created_at: datetime
-    messages: tuple[StoredMessage, ...]
-    attachments: dict[str, AttachmentMeta]
-
-
-def _stored_message(row: Message, attachments: tuple[dict[str, Any], ...] = ()) -> StoredMessage:
-    """将消息实体复制为纯数据对象，并把轮次附件引用挂到用户消息上。"""
+def _message_row(row: Message) -> MessageRow:
+    """将消息实体复制为纯数据行，保持内容块与工具调用原样。"""
     assert row.id is not None
-    return StoredMessage(
+    return MessageRow(
         id=int(row.id),
         turn_id=row.turn_id,
         role=row.role,
-        content=row.content,
-        attachments=attachments,
-        tool_calls=tuple(row.tool_calls),
+        content_blocks=tuple(dict(block) for block in row.content_blocks),
+        thinking=row.thinking,
+        tool_calls=tuple(dict(call) for call in row.tool_calls),
         tool_call_id=row.tool_call_id,
         tool_name=row.tool_name,
         status=row.status,
+        run_id=row.run_id,
+        created_at=row.created_at,
     )
 
 
-def _attachment_meta(row: Attachment) -> AttachmentMeta:
-    """将附件行复制为脱离会话的元数据快照，供 Chat 消息组装使用。"""
-    return AttachmentMeta(
-        attachment_id=row.id,
+def _attachment_record(row: Attachment) -> AttachmentRecord:
+    """将附件行复制为脱离会话的只读记录。"""
+    return AttachmentRecord(
+        id=row.id,
         filename=row.filename,
         kind=row.kind,
         mime=row.mime,
+        size=row.size,
         stored=row.stored_path,
         extracted_path=row.extracted_path or None,
         text_length=row.text_length,
         extract_error=row.extract_error or None,
     )
-
-
-def _refs_by_turn(attachments: Sequence[Attachment]) -> dict[int, tuple[dict[str, Any], ...]]:
-    """按轮次收集已发送附件引用，保持 block_index 顺序。"""
-    grouped: dict[int, list[dict[str, Any]]] = {}
-    for row in attachments:
-        if row.block_index is None:
-            continue
-        grouped.setdefault(row.turn_id, []).append({
-            "block_index": int(row.block_index),
-            "text_offset": int(row.text_offset),
-            "attachment_id": row.id,
-        })
-    return {turn_id: tuple(items) for turn_id, items in grouped.items()}
 
 
 async def create_conversation(session: AsyncSession, user_id: str) -> Conversation:
@@ -266,7 +226,7 @@ async def find_run_errors(
 async def create_turn(
     session: AsyncSession, *, user_id: str, conversation_id: str,
 ) -> ConversationTurn:
-    """为当前用户会话创建新的草稿轮次。"""
+    """为当前用户会话创建新的轮次。"""
     turn = ConversationTurn(
         user_id=user_id,
         conversation_id=conversation_id,
@@ -296,25 +256,6 @@ async def get_turn(
     turn = (await session.exec(statement)).first()
     if turn is None:
         raise TurnNotFoundError("轮次不存在")
-    return turn
-
-
-async def ensure_draft_turn(
-    session: AsyncSession,
-    *,
-    user_id: str,
-    conversation_id: str,
-    turn_id: int,
-) -> ConversationTurn:
-    """校验并锁定尚未写入用户消息的草稿轮次。"""
-    turn = await get_turn(
-        session, user_id=user_id, conversation_id=conversation_id,
-        turn_id=turn_id, for_update=True,
-    )
-    if await _has_user_message(
-        session, user_id=user_id, conversation_id=conversation_id, turn_id=turn_id,
-    ):
-        raise TurnUnavailableError("该轮次已提交")
     return turn
 
 
@@ -351,7 +292,7 @@ async def _has_active_run_for_turn(
 async def _latest_assistant_in_turn(
     session: AsyncSession, *, user_id: str, conversation_id: str, turn_id: int,
 ) -> Message | None:
-    """读取目标轮次最后一条助手消息。"""
+    """读取目标轮次按创建时间最后写入的助手消息。"""
     statement = (
         select(Message)
         .where(
@@ -360,20 +301,20 @@ async def _latest_assistant_in_turn(
             Message.turn_id == turn_id,
             Message.role == ROLE_ASSISTANT,
         )
-        .order_by(col(Message.id).desc())
+        .order_by(col(Message.created_at).desc(), col(Message.id).desc())
         .limit(1)
     )
     return (await session.exec(statement)).first()
 
 
-async def _get_attachments_by_ids(
+async def _assert_attachments(
     session: AsyncSession,
     *,
     user_id: str,
     conversation_id: str,
     attachment_ids: Sequence[str],
 ) -> dict[str, Attachment]:
-    """加载当前用户会话内的指定附件行。"""
+    """校验并加载消息内容块引用的当前会话附件。"""
     unique_ids = list(dict.fromkeys(aid for aid in attachment_ids if aid))
     if not unique_ids:
         return {}
@@ -382,208 +323,239 @@ async def _get_attachments_by_ids(
             Attachment.user_id == user_id,
             Attachment.conversation_id == conversation_id,
             col(Attachment.id).in_(unique_ids),
-        ).with_for_update()
+        )
     )).all())
-    return {row.id: row for row in rows}
+    by_id = {row.id: row for row in rows}
+    if len(by_id) != len(unique_ids):
+        raise AttachmentNotFoundError("附件不存在或不属于当前会话")
+    return by_id
 
 
-def _clone_attachment(
-    source: Attachment,
-    *,
-    user_id: str,
-    conversation_id: str,
-    turn_id: int,
-    block_index: int,
-    text_offset: int,
-) -> Attachment:
-    """复制附件记录到目标轮次/位置，共享物理文件路径与摘要。"""
-    return Attachment(
-        user_id=user_id,
-        conversation_id=conversation_id,
-        turn_id=turn_id,
-        filename=source.filename,
-        ext=source.ext,
-        kind=source.kind,
-        mime=source.mime,
-        size=source.size,
-        sha256=source.sha256,
-        stored_path=source.stored_path,
-        extracted_path=source.extracted_path,
-        text_length=source.text_length,
-        extract_error=source.extract_error,
-        block_index=block_index,
-        text_offset=text_offset,
-        created_at=utcnow(),
-    )
+def _referenced_attachment_ids(content_blocks: Sequence[dict[str, Any]]) -> list[str]:
+    """按内容块顺序收集被引用的附件 ID。"""
+    return [
+        str(block.get("attachment_id") or "")
+        for block in content_blocks
+        if block.get("type") in ("image", "file") and block.get("attachment_id")
+    ]
 
 
-async def create_run_turn(
+async def create_send_run(
     session: AsyncSession,
     *,
     user_id: str,
     conversation_id: str,
-    action: str,
-    turn_id: int | None = None,
-    text: str = "",
-    attachment_refs: Sequence[dict[str, Any]] = (),
+    content_blocks: Sequence[dict[str, Any]],
 ) -> AgentRun:
-    """建立一轮运行：发送时创建或复用草稿轮次，重试时绑定目标轮次。"""
+    """发送提问：建轮次、写用户消息内容块并创建运行。"""
     conversation = await get_conversation(session, conversation_id, user_id)
     now = utcnow()
-
-    if action == "send":
-        if turn_id is None:
-            turn = await create_turn(session, user_id=user_id, conversation_id=conversation_id)
-        else:
-            turn = await get_turn(
-                session, user_id=user_id, conversation_id=conversation_id,
-                turn_id=turn_id, for_update=True,
-            )
-            if await _has_user_message(
-                session, user_id=user_id, conversation_id=conversation_id, turn_id=turn_id,
-            ) or await _has_active_run_for_turn(
-                session, user_id=user_id, conversation_id=conversation_id, turn_id=turn_id,
-            ):
-                raise TurnUnavailableError("该轮次已提交或正在运行")
-        assert turn.id is not None
-
-        refs = [
-            {
-                "block_index": int(ref.get("block_index") or 0),
-                "text_offset": int(ref.get("text_offset") or 0),
-                "attachment_id": str(ref.get("attachment_id") or ""),
-            }
-            for ref in attachment_refs
-        ]
-        attachments = await _get_attachments_by_ids(
-            session,
-            user_id=user_id,
-            conversation_id=conversation_id,
-            attachment_ids=[ref["attachment_id"] for ref in refs],
-        )
-        if len(attachments) != len({ref["attachment_id"] for ref in refs if ref["attachment_id"]}):
-            raise AttachmentNotFoundError("附件不存在或不属于当前会话")
-
-        had_user_message = (await session.exec(
-            select(Message.id).where(
-                Message.user_id == user_id,
-                Message.conversation_id == conversation_id,
-                Message.role == ROLE_USER,
-            ).limit(1)
-        )).first() is not None
-
-        run = AgentRun(
-            user_id=user_id,
-            conversation_id=conversation_id,
-            turn_id=turn.id,
-            action=action,
-            created_at=now,
-        )
-        session.add(run)
-        await session.flush()
-
-        message = Message(
-            user_id=user_id,
-            conversation_id=conversation_id,
-            turn_id=turn.id,
-            run_id=run.id,
-            role=ROLE_USER,
-            content=text,
-            tool_calls=[],
-            status="completed",
-            created_at=now,
-        )
-        session.add(message)
-        await session.flush()
-
-        first_attachment_name = ""
-        used_source_ids: set[str] = set()
-        for ref in refs:
-            source = attachments[ref["attachment_id"]]
-            if not first_attachment_name:
-                first_attachment_name = source.filename
-            can_reuse = (
-                source.block_index is None
-                and source.id not in used_source_ids
-            )
-            if can_reuse:
-                source.turn_id = turn.id
-                source.block_index = ref["block_index"]
-                source.text_offset = ref["text_offset"]
-                session.add(source)
-                used_source_ids.add(source.id)
-            else:
-                session.add(_clone_attachment(
-                    source,
-                    user_id=user_id,
-                    conversation_id=conversation_id,
-                    turn_id=turn.id,
-                    block_index=ref["block_index"],
-                    text_offset=ref["text_offset"],
-                ))
-
-        excerpt = re.sub(r"\s+", " ", text).strip()[:160]
-        if not had_user_message and not conversation.title.strip():
-            title_seed = excerpt or first_attachment_name
-            if title_seed:
-                conversation.title = title_seed[:20]
-        await session.flush()
-    else:
-        if turn_id is None:
-            raise RegenerateUnavailableError("缺少目标轮次")
-        turn = await get_turn(
-            session, user_id=user_id, conversation_id=conversation_id,
-            turn_id=turn_id, for_update=True,
-        )
-        assert turn.id is not None
-        user_message = (await session.exec(
-            select(Message).where(
-                Message.user_id == user_id,
-                Message.conversation_id == conversation_id,
-                Message.turn_id == turn.id,
-                Message.role == ROLE_USER,
-            ).limit(1)
-        )).first()
-        if user_message is None:
-            raise RegenerateUnavailableError("该轮次缺少可继续执行的提问记录")
-        if await _has_active_run_for_turn(
-            session, user_id=user_id, conversation_id=conversation_id, turn_id=turn.id,
-        ):
-            raise RunConflictError("该轮次正在运行")
-        if action == "resume":
-            last_answer = await _latest_assistant_in_turn(
-                session, user_id=user_id, conversation_id=conversation_id, turn_id=turn.id,
-            )
-            if last_answer is not None and last_answer.status == "completed":
-                raise RegenerateUnavailableError("该轮对话已完成，请使用重新生成")
-        elif action == "regenerate":
-            await session.exec(
-                delete(Message).where(
-                    Message.user_id == user_id,
-                    Message.conversation_id == conversation_id,
-                    Message.turn_id == turn.id,
-                    Message.role != ROLE_USER,
-                )
-            )
-            await session.flush()
-        run = AgentRun(
-            user_id=user_id,
-            conversation_id=conversation_id,
-            turn_id=turn.id,
-            action=action,
-            created_at=now,
-        )
-        session.add(run)
-        await session.flush()
-
+    attachment_ids = _referenced_attachment_ids(content_blocks)
+    attachments = await _assert_attachments(
+        session,
+        user_id=user_id,
+        conversation_id=conversation_id,
+        attachment_ids=attachment_ids,
+    )
+    turn = await create_turn(session, user_id=user_id, conversation_id=conversation_id)
+    assert turn.id is not None
+    run = AgentRun(
+        user_id=user_id,
+        conversation_id=conversation_id,
+        turn_id=turn.id,
+        action="send",
+        created_at=now,
+    )
+    session.add(run)
+    await session.flush()
+    session.add(Message(
+        user_id=user_id,
+        conversation_id=conversation_id,
+        turn_id=turn.id,
+        run_id=run.id,
+        role=ROLE_USER,
+        content_blocks=[dict(block) for block in content_blocks],
+        tool_calls=[],
+        status="completed",
+        created_at=now,
+    ))
+    await session.flush()
+    if not conversation.title.strip():
+        excerpt = re.sub(r"\s+", " ", blocks_text(content_blocks)).strip()[:160]
+        first_name = attachments[attachment_ids[0]].filename if attachment_ids else ""
+        title_seed = excerpt or first_name
+        if title_seed:
+            conversation.title = title_seed[:20]
     conversation.updated_at = now
     session.add(conversation)
     await session.flush()
     return run
 
 
-async def claim_run(session: AsyncSession, run_id: str) -> RunExecution | None:
-    """领取待执行运行并读取截至本轮的用户、会话、消息与附件快照。"""
+async def create_regenerate_run(
+    session: AsyncSession,
+    *,
+    user_id: str,
+    conversation_id: str,
+    turn_id: int,
+) -> AgentRun:
+    """重新生成：删除目标轮非用户消息并以同一提问创建新运行。"""
+    conversation = await get_conversation(session, conversation_id, user_id)
+    turn = await get_turn(
+        session, user_id=user_id, conversation_id=conversation_id,
+        turn_id=turn_id, for_update=True,
+    )
+    assert turn.id is not None
+    if not await _has_user_message(
+        session, user_id=user_id, conversation_id=conversation_id, turn_id=turn.id,
+    ):
+        raise RegenerateUnavailableError("该轮次缺少可继续执行的提问记录")
+    if await _has_active_run_for_turn(
+        session, user_id=user_id, conversation_id=conversation_id, turn_id=turn.id,
+    ):
+        raise RunConflictError("该轮次正在运行")
+    await session.exec(delete(Message).where(
+        Message.user_id == user_id,
+        Message.conversation_id == conversation_id,
+        Message.turn_id == turn.id,
+        Message.role != ROLE_USER,
+    ))
+    await session.flush()
+    now = utcnow()
+    run = AgentRun(
+        user_id=user_id,
+        conversation_id=conversation_id,
+        turn_id=turn.id,
+        action="regenerate",
+        created_at=now,
+    )
+    session.add(run)
+    conversation.updated_at = now
+    session.add(conversation)
+    await session.flush()
+    return run
+
+
+async def create_resume_run(
+    session: AsyncSession,
+    *,
+    user_id: str,
+    conversation_id: str,
+    turn_id: int,
+) -> AgentRun:
+    """从数据库未完成的工具调用链继续目标轮运行。"""
+    conversation = await get_conversation(session, conversation_id, user_id)
+    turn = await get_turn(
+        session, user_id=user_id, conversation_id=conversation_id,
+        turn_id=turn_id, for_update=True,
+    )
+    assert turn.id is not None
+    if not await _has_user_message(
+        session, user_id=user_id, conversation_id=conversation_id, turn_id=turn.id,
+    ):
+        raise RegenerateUnavailableError("该轮次缺少可继续执行的提问记录")
+    if await _has_active_run_for_turn(
+        session, user_id=user_id, conversation_id=conversation_id, turn_id=turn.id,
+    ):
+        raise RunConflictError("该轮次正在运行")
+    last_answer = await _latest_assistant_in_turn(
+        session, user_id=user_id, conversation_id=conversation_id, turn_id=turn.id,
+    )
+    if last_answer is not None and last_answer.status == "completed":
+        raise RegenerateUnavailableError("该轮对话已完成，请使用重新生成")
+    now = utcnow()
+    run = AgentRun(
+        user_id=user_id,
+        conversation_id=conversation_id,
+        turn_id=turn.id,
+        action="resume",
+        created_at=now,
+    )
+    session.add(run)
+    conversation.updated_at = now
+    session.add(conversation)
+    await session.flush()
+    return run
+
+
+async def load_history(
+    session: AsyncSession,
+    *,
+    user_id: str,
+    conversation_id: str,
+    max_turn_id: int,
+) -> MessageHistory:
+    """按创建时间与行 ID 顺序读取消息，并一次加载内容块引用的附件记录。"""
+    message_rows = tuple(
+        _message_row(row)
+        for row in (await session.exec(
+            select(Message)
+            .where(
+                Message.user_id == user_id,
+                Message.conversation_id == conversation_id,
+                col(Message.turn_id) <= max_turn_id,
+            )
+            .order_by(col(Message.created_at), col(Message.id))
+        )).all()
+    )
+    attachment_ids = {
+        attachment_id
+        for message in message_rows
+        for attachment_id in _referenced_attachment_ids(message.content_blocks)
+    }
+    attachments: dict[str, AttachmentRecord] = {}
+    if attachment_ids:
+        attachment_rows = (await session.exec(
+            select(Attachment).where(
+                Attachment.user_id == user_id,
+                Attachment.conversation_id == conversation_id,
+                col(Attachment.id).in_(attachment_ids),
+            )
+        )).all()
+        attachments = {row.id: _attachment_record(row) for row in attachment_rows}
+    return MessageHistory(
+        messages=message_rows,
+        attachments=attachments,
+        turn_id=max_turn_id,
+    )
+
+
+async def latest_sent_turn_id(
+    session: AsyncSession, *, user_id: str, conversation_id: str,
+) -> int | None:
+    """读取当前用户会话按创建时间最后发送的用户消息所在轮次 ID。"""
+    value = (await session.exec(
+        select(Message.turn_id)
+        .where(
+            Message.user_id == user_id,
+            Message.conversation_id == conversation_id,
+            Message.role == ROLE_USER,
+        )
+        .order_by(col(Message.created_at).desc(), col(Message.id).desc())
+        .limit(1)
+    )).first()
+    return int(value) if value is not None else None
+
+
+async def load_latest_history(
+    session: AsyncSession, *, user_id: str, conversation_id: str,
+) -> MessageHistory:
+    """读取会话截至最新已发送轮次的完整消息历史。"""
+    turn_id = await latest_sent_turn_id(
+        session, user_id=user_id, conversation_id=conversation_id,
+    )
+    if turn_id is None:
+        return MessageHistory(messages=(), attachments={}, turn_id=0)
+    return await load_history(
+        session, user_id=user_id, conversation_id=conversation_id,
+        max_turn_id=turn_id,
+    )
+
+
+async def claim_run(
+    session: AsyncSession, run_id: str,
+) -> tuple[AgentRun, MessageHistory] | None:
+    """领取待执行运行并读取截至本轮的消息与附件快照。"""
     run = (await session.exec(
         select(AgentRun).where(AgentRun.id == run_id)
     )).first()
@@ -596,44 +568,13 @@ async def claim_run(session: AsyncSession, run_id: str) -> RunExecution | None:
     run.status = "running"
     session.add(run)
     await session.flush()
-
-    rows = list((await session.exec(
-        select(Message)
-        .where(
-            Message.user_id == run.user_id,
-            Message.conversation_id == run.conversation_id,
-            col(Message.turn_id) <= run.turn_id,
-        )
-        .order_by(col(Message.turn_id), col(Message.created_at), col(Message.id))
-    )).all())
-    attachment_rows = list((await session.exec(
-        select(Attachment)
-        .where(
-            Attachment.user_id == run.user_id,
-            Attachment.conversation_id == run.conversation_id,
-            col(Attachment.turn_id) <= run.turn_id,
-            col(Attachment.block_index).is_not(None),
-        )
-        .order_by(col(Attachment.turn_id), col(Attachment.block_index))
-    )).all())
-    refs_by_turn = _refs_by_turn(attachment_rows)
-    stored = tuple(
-        _stored_message(
-            row,
-            refs_by_turn.get(row.turn_id, ()) if row.role == ROLE_USER else (),
-        )
-        for row in rows
-    )
-    return RunExecution(
-        run_id=run.id,
+    history = await load_history(
+        session,
         user_id=run.user_id,
         conversation_id=run.conversation_id,
-        turn_id=run.turn_id,
-        action=run.action,
-        created_at=run.created_at,
-        messages=stored,
-        attachments={row.id: _attachment_meta(row) for row in attachment_rows},
+        max_turn_id=run.turn_id,
     )
+    return run, history
 
 
 async def append_message(
@@ -644,7 +585,7 @@ async def append_message(
     turn_id: int,
     run_id: str,
     role: str,
-    content: str,
+    content_blocks: Sequence[dict[str, Any]],
     thinking: str = "",
     tool_calls: Sequence[dict[str, Any]] = (),
     tool_call_id: str = "",
@@ -658,9 +599,9 @@ async def append_message(
         turn_id=turn_id,
         run_id=run_id,
         role=role,
-        content=content,
+        content_blocks=[dict(block) for block in content_blocks],
         thinking=thinking,
-        tool_calls=list(tool_calls),
+        tool_calls=[dict(call) for call in tool_calls],
         tool_call_id=tool_call_id,
         tool_name=tool_name,
         status=status,
@@ -672,6 +613,53 @@ async def append_message(
     return int(row.id)
 
 
+async def _complete_pending_tool_calls(
+    session: AsyncSession, run: AgentRun,
+) -> None:
+    """为本轮未得到结果的工具调用补写占位回执，保证历史中的调用链自洽。"""
+    rows = list((await session.exec(
+        select(Message)
+        .where(
+            Message.user_id == run.user_id,
+            Message.conversation_id == run.conversation_id,
+            Message.run_id == run.id,
+            col(Message.role).in_([ROLE_ASSISTANT, ROLE_TOOL]),
+        )
+        .order_by(col(Message.created_at), col(Message.id))
+    )).all())
+    answered = {
+        row.tool_call_id
+        for row in rows
+        if row.role == ROLE_TOOL and row.tool_call_id
+    }
+    now = utcnow()
+    for row in rows:
+        if row.role != ROLE_ASSISTANT:
+            continue
+        for call in row.tool_calls:
+            call_id = str(call.get("id") or "")
+            if not call_id or call_id in answered:
+                continue
+            session.add(Message(
+                user_id=run.user_id,
+                conversation_id=run.conversation_id,
+                turn_id=run.turn_id,
+                run_id=run.id,
+                role=ROLE_TOOL,
+                content_blocks=[{
+                    "type": "text",
+                    "text": "工具调用未完成（本轮已取消或失败），未执行。",
+                }],
+                tool_calls=[],
+                tool_call_id=call_id,
+                tool_name=str(call.get("name") or ""),
+                status="interrupted",
+                created_at=now,
+            ))
+            answered.add(call_id)
+    await session.flush()
+
+
 async def finalize_run(
     session: AsyncSession,
     run_id: str,
@@ -681,7 +669,7 @@ async def finalize_run(
     error_code: str = "",
     fallback_text: str | None = None,
 ) -> tuple[AgentRun | None, bool]:
-    """写入唯一终态，返回运行与本次是否真正完成状态转移。"""
+    """写入唯一终态，补齐未完成工具回执并返回运行与是否真正完成转移。"""
     run = (await session.exec(
         select(AgentRun).where(AgentRun.id == run_id)
     )).first()
@@ -689,6 +677,8 @@ async def finalize_run(
         return None, False
     if run.status not in ACTIVE_RUN_STATUSES:
         return run, False
+    if status != "completed":
+        await _complete_pending_tool_calls(session, run)
     if fallback_text is not None:
         session.add(Message(
             user_id=run.user_id,
@@ -696,7 +686,8 @@ async def finalize_run(
             turn_id=run.turn_id,
             run_id=run.id,
             role=ROLE_ASSISTANT,
-            content=fallback_text,
+            content_blocks=[dict(block) for block in text_blocks(fallback_text)],
+            tool_calls=[],
             status=status,
             created_at=utcnow(),
         ))
@@ -725,27 +716,6 @@ async def mark_orphaned_runs_interrupted(session: AsyncSession) -> int:
     return int(result.rowcount or 0)
 
 
-async def list_messages(
-    session: AsyncSession,
-    *,
-    user_id: str,
-    conversation_id: str,
-    limit: int = 0,
-) -> list[Message]:
-    """按轮次、时间和行顺序读取当前用户会话的事实消息。"""
-    statement = (
-        select(Message)
-        .where(
-            Message.user_id == user_id,
-            Message.conversation_id == conversation_id,
-        )
-        .order_by(col(Message.turn_id), col(Message.created_at), col(Message.id))
-    )
-    if limit > 0:
-        statement = statement.limit(limit)
-    return list((await session.exec(statement)).all())
-
-
 async def get_attachment_for_user(
     session: AsyncSession, attachment_id: str, user_id: str,
 ) -> Attachment:
@@ -767,7 +737,7 @@ async def list_profile_source_messages(
     *,
     after_id: int,
     limit: int = 120,
-) -> list[StoredMessage]:
+) -> list[MessageRow]:
     """读取用户某条消息之后的已完成对话消息，供画像增量抽取。"""
     statement = (
         select(Message)
@@ -781,7 +751,7 @@ async def list_profile_source_messages(
         .limit(limit)
     )
     rows = list((await session.exec(statement)).all())
-    return [_stored_message(row) for row in reversed(rows)]
+    return [_message_row(row) for row in reversed(rows)]
 
 
 async def find_attachment_by_hash(
@@ -791,7 +761,7 @@ async def find_attachment_by_hash(
     conversation_id: str,
     sha256: str,
 ) -> Attachment | None:
-    """按用户、会话和内容摘要查询可复用附件。"""
+    """按用户、会话和内容摘要查询已上传附件。"""
     statement = (
         select(Attachment)
         .where(
@@ -799,157 +769,6 @@ async def find_attachment_by_hash(
             Attachment.conversation_id == conversation_id,
             Attachment.sha256 == sha256,
         )
-        .order_by(col(Attachment.created_at).desc())
         .limit(1)
     )
     return (await session.exec(statement)).first()
-
-
-async def find_pending_attachment(
-    session: AsyncSession,
-    *,
-    user_id: str,
-    conversation_id: str,
-    turn_id: int,
-    sha256: str,
-) -> Attachment | None:
-    """查询草稿轮次中尚未分配位置的同内容附件。"""
-    statement = (
-        select(Attachment)
-        .where(
-            Attachment.user_id == user_id,
-            Attachment.conversation_id == conversation_id,
-            Attachment.turn_id == turn_id,
-            Attachment.sha256 == sha256,
-            col(Attachment.block_index).is_(None),
-        )
-        .limit(1)
-    )
-    return (await session.exec(statement)).first()
-
-
-async def find_pending_by_hash(
-    session: AsyncSession,
-    *,
-    user_id: str,
-    conversation_id: str,
-    sha256: str,
-) -> Attachment | None:
-    """查询当前会话任意草稿轮次中尚未发送的同内容附件。"""
-    statement = (
-        select(Attachment)
-        .where(
-            Attachment.user_id == user_id,
-            Attachment.conversation_id == conversation_id,
-            Attachment.sha256 == sha256,
-            col(Attachment.block_index).is_(None),
-        )
-        .order_by(col(Attachment.created_at).desc())
-        .limit(1)
-    )
-    return (await session.exec(statement)).first()
-
-
-async def list_sent_attachments(
-    session: AsyncSession,
-    *,
-    user_id: str,
-    conversation_id: str,
-    max_turn_id: int | None = None,
-    turn_ids: Sequence[int] | None = None,
-) -> list[Attachment]:
-    """按轮次与内容块顺序读取已发送附件。"""
-    statement = select(Attachment).where(
-        Attachment.user_id == user_id,
-        Attachment.conversation_id == conversation_id,
-        col(Attachment.block_index).is_not(None),
-    )
-    if max_turn_id is not None:
-        statement = statement.where(col(Attachment.turn_id) <= max_turn_id)
-    if turn_ids is not None:
-        unique = list(dict.fromkeys(turn_ids))
-        if not unique:
-            return []
-        statement = statement.where(col(Attachment.turn_id).in_(unique))
-    statement = statement.order_by(col(Attachment.turn_id), col(Attachment.block_index))
-    return list((await session.exec(statement)).all())
-
-
-async def list_turn_user_message_ids(
-    session: AsyncSession,
-    *,
-    user_id: str,
-    conversation_id: str,
-    max_turn_id: int | None = None,
-) -> list[int]:
-    """读取有用户消息的轮次 id，用于附件发送顺序中的轮次编号。"""
-    statement = select(Message.turn_id).where(
-        Message.user_id == user_id,
-        Message.conversation_id == conversation_id,
-        Message.role == ROLE_USER,
-    ).order_by(col(Message.turn_id))
-    if max_turn_id is not None:
-        statement = statement.where(col(Message.turn_id) <= max_turn_id)
-    return [int(value) for value in (await session.exec(statement)).all()]
-
-
-async def latest_sent_turn_id(
-    session: AsyncSession, *, user_id: str, conversation_id: str,
-) -> int | None:
-    """读取当前用户会话最后一条已完成发送的轮次 id。"""
-    value = (await session.exec(
-        select(Message.turn_id)
-        .where(
-            Message.user_id == user_id,
-            Message.conversation_id == conversation_id,
-            Message.role == ROLE_USER,
-        )
-        .order_by(col(Message.turn_id).desc())
-        .limit(1)
-    )).first()
-    return int(value) if value is not None else None
-
-
-async def load_turn_execution(
-    session: AsyncSession,
-    *,
-    user_id: str,
-    conversation_id: str,
-    turn_id: int,
-    run_id: str = "",
-    action: str = "estimate",
-) -> RunExecution:
-    """按指定轮次边界加载消息、附件与用户上下文快照。"""
-    turn = await get_turn(
-        session, user_id=user_id, conversation_id=conversation_id, turn_id=turn_id,
-    )
-    rows = list((await session.exec(
-        select(Message)
-        .where(
-            Message.user_id == user_id,
-            Message.conversation_id == conversation_id,
-            col(Message.turn_id) <= turn_id,
-        )
-        .order_by(col(Message.turn_id), col(Message.created_at), col(Message.id))
-    )).all())
-    attachment_rows = await list_sent_attachments(
-        session, user_id=user_id, conversation_id=conversation_id, max_turn_id=turn_id,
-    )
-    refs_by_turn = _refs_by_turn(attachment_rows)
-    stored = tuple(
-        _stored_message(
-            row,
-            refs_by_turn.get(row.turn_id, ()) if row.role == ROLE_USER else (),
-        )
-        for row in rows
-    )
-    return RunExecution(
-        run_id=run_id,
-        user_id=user_id,
-        conversation_id=conversation_id,
-        turn_id=turn.id or turn_id,
-        action=action,
-        created_at=turn.created_at,
-        messages=stored,
-        attachments={row.id: _attachment_meta(row) for row in attachment_rows},
-    )

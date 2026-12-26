@@ -7,13 +7,16 @@ from pathlib import Path
 
 from langchain_core.messages import HumanMessage
 
-from app.agent.execution.contracts import ConversationMessage, ConversationSnapshot
-from app.agent.execution.history import (
-    build_multimodal_user_message,
-    build_text_user_message,
-    load_llm_history,
-)
-from app.storage.files import AttachmentMeta
+from app.agent.execution.history import build_history
+from app.chat_records import AttachmentRecord, MessageHistory, MessageRow
+
+
+def _image_record(attachment_id: str = "a") -> AttachmentRecord:
+    """构造图片附件只读记录。"""
+    return AttachmentRecord(
+        id=attachment_id, filename="a.png", kind="image", mime="image/png", size=0,
+        stored="attachments/a.png",
+    )
 
 
 async def test_current_image_uses_standard_block_and_history_reference(tmp_path: Path) -> None:
@@ -23,32 +26,29 @@ async def test_current_image_uses_standard_block_and_history_reference(tmp_path:
     stored.parent.mkdir(parents=True)
     raw = b"\x89PNG\r\n\x1a\nimage-bytes"
     stored.write_bytes(raw)
-    meta = AttachmentMeta(
-        attachment_id="a", filename="a.png", kind="image", mime="image/png",
-        stored="attachments/a.png", extracted_path=None,
-        text_length=0, extract_error="",
+    record = _image_record()
+    row = MessageRow(
+        id=1, turn_id=1, role="user",
+        content_blocks=(
+            {"type": "text", "text": "看图"},
+            {"type": "image", "attachment_id": "a"},
+        ),
     )
-    content = [{"type": "text", "text": "看图"}, {"type": "file", "attachment_id": "a"}]
-    latest = await build_multimodal_user_message(
-        content,
-        attachments={"a": meta},
-        workspace_dir=workspace,
-        text_budget=2000,
-        expand_attachments=True,
-    )
+    latest_history = MessageHistory(messages=(row,), attachments={"a": record}, turn_id=1)
+    latest = (await build_history(
+        latest_history, workspace_dir=workspace, text_budget=2000, vision=True,
+    ))[0]
+    assert isinstance(latest, HumanMessage)
     image_blocks = [block for block in latest.content_blocks if block["type"] == "image"]
     assert len(image_blocks) == 1
     assert image_blocks[0]["mime_type"] == "image/png"
     assert image_blocks[0]["base64"] == base64.b64encode(raw).decode("ascii")
     assert "a.png" in str(latest.text)
 
-    historical = await build_multimodal_user_message(
-        content,
-        attachments={"a": meta},
-        workspace_dir=workspace,
-        text_budget=2000,
-        expand_attachments=False,
-    )
+    historical_history = MessageHistory(messages=(row,), attachments={"a": record}, turn_id=2)
+    historical = (await build_history(
+        historical_history, workspace_dir=workspace, text_budget=2000, vision=True,
+    ))[0]
     assert all(block["type"] != "image" for block in historical.content_blocks)
     assert "/attachments/a.png" in str(historical.text)
 
@@ -60,31 +60,22 @@ async def test_only_latest_turn_inlines_attachment_text(tmp_path: Path) -> None:
     stored.parent.mkdir(parents=True)
     stored.write_text("ORIGINAL", encoding="utf-8")
     extracted.write_text("UNIQUE_ATTACHMENT_BODY", encoding="utf-8")
-    attachment = AttachmentMeta(
-        attachment_id="a", filename="a.txt", kind="text", mime="text/plain",
+    attachment = AttachmentRecord(
+        id="a", filename="a.txt", kind="text", mime="text/plain", size=0,
         stored="attachments/a.txt", extracted_path="attachments/a.extracted.md",
-        text_length=22, extract_error="",
+        text_length=22,
     )
-    ref = ({"block_index": 1, "text_offset": 0, "attachment_id": "a"},)
-    messages = (
-        ConversationMessage(
-            id=1, turn_id=1, role="user", content="第一轮", attachments=ref, tool_calls=(),
-            tool_call_id="", tool_name="", status="completed",
+    user_blocks = ({"type": "file", "attachment_id": "a"},)
+    history_data = MessageHistory(
+        messages=(
+            MessageRow(id=1, turn_id=1, role="user", content_blocks=({"type": "text", "text": "第一轮"}, *user_blocks)),
+            MessageRow(id=2, turn_id=1, role="assistant", content_blocks=({"type": "text", "text": "旧回答"},)),
+            MessageRow(id=3, turn_id=2, role="user", content_blocks=({"type": "text", "text": "最新一轮"}, *user_blocks)),
         ),
-        ConversationMessage(
-            id=2, turn_id=1, role="assistant", content="旧回答", attachments=(), tool_calls=(),
-            tool_call_id="", tool_name="", status="completed",
-        ),
-        ConversationMessage(
-            id=3, turn_id=2, role="user", content="最新一轮", attachments=ref, tool_calls=(),
-            tool_call_id="", tool_name="", status="completed",
-        ),
+        attachments={"a": attachment},
+        turn_id=2,
     )
-    snapshot = ConversationSnapshot(
-        messages=messages,
-        attachments={"a": attachment}, current_turn_id=2,
-    )
-    history = await load_llm_history(snapshot, workspace_dir=workspace, text_budget=2000, vision=True)
+    history = await build_history(history_data, workspace_dir=workspace, text_budget=2000, vision=True)
     humans = [message for message in history if isinstance(message, HumanMessage)]
     assert len(humans) == 2
     assert "UNIQUE_ATTACHMENT_BODY" not in str(humans[0].text)
@@ -98,53 +89,48 @@ async def test_text_builder_outputs_review_guidance_without_image_blocks(tmp_pat
     stored = workspace / "attachments/a.png"
     stored.parent.mkdir(parents=True)
     stored.write_bytes(b"\x89PNG\r\n\x1a\nimage-bytes")
-    meta = AttachmentMeta(
-        attachment_id="a", filename="a.png", kind="image", mime="image/png",
-        stored="attachments/a.png", extracted_path=None, text_length=0, extract_error="",
+    record = _image_record()
+    row = MessageRow(
+        id=1, turn_id=1, role="user",
+        content_blocks=(
+            {"type": "text", "text": "看图"},
+            {"type": "image", "attachment_id": "a"},
+        ),
     )
-    content = [{"type": "text", "text": "看图"}, {"type": "file", "attachment_id": "a"}]
-    message = await build_text_user_message(
-        content, attachments={"a": meta}, workspace_dir=workspace,
-        text_budget=2000, expand_attachments=True,
-    )
-    assert all(block["type"] != "image" for block in message.content_blocks)
-    text = str(message.text)
-    assert "文本模型" not in text
+    latest = (await build_history(
+        MessageHistory(messages=(row,), attachments={"a": record}, turn_id=1),
+        workspace_dir=workspace, text_budget=2000, vision=False,
+    ))[0]
+    assert all(block["type"] != "image" for block in latest.content_blocks)
+    text = str(latest.text)
     assert 'review(url="/attachments/a.png"' in text
     assert "/attachments/a.png" in text
 
-    historical = await build_text_user_message(
-        content, attachments={"a": meta}, workspace_dir=workspace,
-        text_budget=2000, expand_attachments=False,
-    )
+    historical = (await build_history(
+        MessageHistory(messages=(row,), attachments={"a": record}, turn_id=2),
+        workspace_dir=workspace, text_budget=2000, vision=False,
+    ))[0]
     assert all(block["type"] != "image" for block in historical.content_blocks)
     assert "历史附件" in str(historical.text)
     assert "review(url=" in str(historical.text)
 
 
 async def test_history_builder_selects_text_builder_for_text_model(tmp_path: Path) -> None:
-    """load_llm_history 依据 vision=False 选用文本构建器，历史与最新轮均不含图片块。"""
+    """build_history 依据 vision=False 不输出图片块，形状与纯文本模型一致。"""
     workspace = tmp_path / "ws"
     stored = workspace / "attachments/a.png"
     stored.parent.mkdir(parents=True)
     stored.write_bytes(b"\x89PNG\r\n\x1a\nimage-bytes")
-    meta = AttachmentMeta(
-        attachment_id="a", filename="a.png", kind="image", mime="image/png",
-        stored="attachments/a.png",
+    record = _image_record()
+    row = MessageRow(
+        id=1, turn_id=1, role="user",
+        content_blocks=({"type": "text", "text": "看图"}, {"type": "image", "attachment_id": "a"}),
     )
-    ref = ({"block_index": 1, "text_offset": 0, "attachment_id": "a"},)
-    messages = (
-        ConversationMessage(
-            id=1, turn_id=1, role="user", content="看图", attachments=ref, tool_calls=(),
-            tool_call_id="", tool_name="", status="completed",
-        ),
+    history = await build_history(
+        MessageHistory(messages=(row,), attachments={"a": record}, turn_id=1),
+        workspace_dir=workspace, text_budget=2000, vision=False,
     )
-    snapshot = ConversationSnapshot(
-        messages=messages,
-        attachments={"a": meta}, current_turn_id=1,
-    )
-    history = await load_llm_history(snapshot, workspace_dir=workspace, text_budget=2000, vision=False)
     human = history[0]
+    assert isinstance(human, HumanMessage)
     assert all(block["type"] != "image" for block in human.content_blocks)
-    assert "文本模型" not in str(human.text)
     assert 'review(url="/attachments/a.png"' in str(human.text)

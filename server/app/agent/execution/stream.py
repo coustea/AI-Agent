@@ -24,6 +24,7 @@ from app.agent.execution.contracts import (
 )
 from app.agent.execution.errors import classify_run_error
 from app.agent.llm import extract_reasoning_text
+from app.chat_records import text_blocks
 from app.core.config import AppSettings
 from app.core.logger import error_reason, log_exception
 
@@ -64,23 +65,15 @@ class _StreamAccumulator:
             self._draft.clear()
             return PersistMessage(
                 role="assistant",
-                content=str(message.text).strip(),
+                content_blocks=text_blocks(str(message.text)),
                 thinking=extract_reasoning_text(message).strip(),
-                tool_calls=tuple(
-                    {
-                        "id": str(call.get("id") or ""),
-                        "name": str(call.get("name") or ""),
-                        "args": call.get("args") if isinstance(call.get("args"), dict) else {},
-                        "type": "tool_call",
-                    }
-                    for call in message.tool_calls
-                ),
+                tool_calls=tuple(dict(call) for call in message.tool_calls),
                 tool_call_id="",
                 tool_name="",
             )
         return PersistMessage(
             role="tool",
-            content=str(message.text).strip(),
+            content_blocks=text_blocks(str(message.text)),
             thinking="",
             tool_calls=(),
             tool_call_id=message.tool_call_id,

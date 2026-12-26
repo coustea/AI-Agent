@@ -43,7 +43,7 @@ def build_worker_agent(
     )
 
     tools: list[BaseTool] = [review]
-    if run_ctx.tools is not None:
+    if run_ctx.history is not None:
         tools.extend([list_attachments, read_document])
     tools.extend(run_ctx.extra_tools)
 

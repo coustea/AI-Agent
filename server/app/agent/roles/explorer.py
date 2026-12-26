@@ -47,7 +47,7 @@ def build_explorer_agent(
     tools: list[BaseTool] = [search_knowledge, webfetch, review]
     if cfg.search.api_key:
         tools.append(web_search)
-    if run_ctx.tools is not None:
+    if run_ctx.history is not None:
         tools.extend([list_attachments, read_document])
 
     middleware: list[AgentMiddleware] = [

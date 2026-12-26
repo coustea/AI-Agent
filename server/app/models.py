@@ -107,9 +107,9 @@ class Conversation(SQLModel, table=True):
 
 
 class ConversationTurn(SQLModel, table=True):
-    """会话轮次；首次上传附件时可先创建草稿轮次，发送时写入消息和运行。"""
+    """会话轮次；仅在提交问题时创建，上传附件不创建轮次。"""
 
-    __tablename__ = "conversation_turns"
+    __tablename__ = "turns"
     __table_args__ = (
         Index("idx_turns_user_conversation", "user_id", "conversation_id", "id"),
     )
@@ -133,11 +133,11 @@ class ConversationTurn(SQLModel, table=True):
 
 
 class Message(SQLModel, table=True):
-    """对话事实记录：按轮次归属保存用户输入、助手正文、思考过程与工具结果。"""
+    """对话事实记录：内容保持用户输入的原始有序块结构，按创建时间与行 ID 排序。"""
 
     __tablename__ = "messages"
     __table_args__ = (
-        Index("idx_messages_conversation_turn", "user_id", "conversation_id", "turn_id", "created_at", "id"),
+        Index("idx_messages_history", "user_id", "conversation_id", "created_at", "id"),
         Index("idx_messages_run", "user_id", "run_id", "id"),
     )
 
@@ -156,16 +156,19 @@ class Message(SQLModel, table=True):
     turn_id: int = Field(
         sa_column=Column(
             _PK_BIGINT,
-            ForeignKey("conversation_turns.id", ondelete="CASCADE"),
+            ForeignKey("turns.id", ondelete="CASCADE"),
             nullable=False,
         ),
     )
     run_id: str = Field(default="", sa_column=Column(String(36), nullable=False, default=""))
     role: str = Field(sa_column=Column(String(16), nullable=False))
-    content: str = Field(default="", sa_column=Column(_LONG_TEXT, nullable=False))
+    # 有序内容块：text / image / file；图片与文件只引用 attachments.id，不存 Base64。
+    content_blocks: list[dict[str, Any]] = Field(
+        default_factory=list, sa_column=Column(JSON, nullable=False),
+    )
     # 仅用于前端回看展示的助手思考过程，严禁回传至 LLM 历史上下文；长推理可能超过 64 KB。
     thinking: str = Field(default="", sa_column=Column(_LONG_TEXT, nullable=False, default=""))
-    # 助手发起的工具调用参数，及工具结果对应的调用标识与名称。
+    # 助手发起的工具调用参数（LangChain 规范 tool_calls），及工具结果对应的调用标识与名称。
     tool_calls: list[dict[str, Any]] = Field(
         default_factory=list, sa_column=Column(JSON, nullable=False),
     )
@@ -204,7 +207,7 @@ class AgentRun(SQLModel, table=True):
     turn_id: int = Field(
         sa_column=Column(
             _PK_BIGINT,
-            ForeignKey("conversation_turns.id", ondelete="CASCADE"),
+            ForeignKey("turns.id", ondelete="CASCADE"),
             nullable=False,
         ),
     )
@@ -221,16 +224,15 @@ class AgentRun(SQLModel, table=True):
 
 
 class Attachment(SQLModel, table=True):
-    """轮次附件记录：同一行保存文件事实、所属用户/会话/轮次与发送位置。"""
+    """会话内附件文件实体：按用户、会话与内容摘要唯一；出现位置由消息内容块引用。"""
 
     __tablename__ = "attachments"
     __table_args__ = (
         UniqueConstraint(
-            "user_id", "conversation_id", "turn_id", "block_index",
-            name="uq_attachments_turn_block",
+            "user_id", "conversation_id", "sha256",
+            name="uq_attachments_conversation_sha",
         ),
-        Index("idx_attachments_user_hash", "user_id", "conversation_id", "sha256"),
-        Index("idx_attachments_user_turn", "user_id", "conversation_id", "turn_id", "block_index"),
+        Index("idx_attachments_conversation", "user_id", "conversation_id", "created_at"),
     )
 
     id: str = Field(
@@ -241,13 +243,6 @@ class Attachment(SQLModel, table=True):
     conversation_id: str = Field(sa_column=Column(
         String(36), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False,
     ))
-    turn_id: int = Field(
-        sa_column=Column(
-            _PK_BIGINT,
-            ForeignKey("conversation_turns.id", ondelete="CASCADE"),
-            nullable=False,
-        ),
-    )
     filename: str = Field(sa_column=Column(String(255), nullable=False))
     ext: str = Field(sa_column=Column(String(16), nullable=False))
     kind: str = Field(sa_column=Column(String(16), nullable=False))
@@ -258,8 +253,6 @@ class Attachment(SQLModel, table=True):
     extracted_path: str = Field(default="", sa_column=Column(String(255), nullable=False))
     text_length: int = Field(default=0, sa_column=Column(Integer, nullable=False))
     extract_error: str = Field(default="", sa_column=Column(Text, nullable=False))
-    block_index: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
-    text_offset: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
     created_at: datetime = Field(
         default_factory=utcnow,
         sa_column=Column(UtcDateTime(), nullable=False),

@@ -14,10 +14,7 @@ from app.agent.execution.contracts import (
     STATUS_CANCELLED,
     STATUS_COMPLETED,
     STATUS_FAILED,
-    AttachmentMention,
     ChatPrincipal,
-    ConversationMessage,
-    ConversationSnapshot,
     LiveEvent,
     PersistMessage,
     RunResult,
@@ -25,10 +22,10 @@ from app.agent.execution.contracts import (
 from app.agent.llm import ModelGateError
 from app.agent.roles.tutor import TutorAgent
 from app.core.cancellation import await_uninterruptible
-from app.core.database import readonly_session, session_scope, utcnow
+from app.core.database import readonly_session, session_scope
 from app.core.logger import error_reason, log_exception
+from app.models import AgentRun
 from app.repositories import chat as repo
-from app.repositories.chat import RunExecution
 from app.schemas.chat import (
     ConversationContextResp,
     RegenerateRunReq,
@@ -36,10 +33,20 @@ from app.schemas.chat import (
     RunResp,
     SendRunReq,
 )
-from app.services import chat as chat_service
 from app.services import learner_profile as learner_profile_service
 from app.services.run_events import RunEventBus, RunStreamEvent, end_payload
 from app.storage.workspace import safe_join
+
+
+def _content_blocks(payload: SendRunReq) -> list[dict[str, Any]]:
+    """把请求内容块转换为直接落库的规范内容块。"""
+    blocks: list[dict[str, Any]] = []
+    for block in payload.content:
+        if block.type == "text":
+            blocks.append({"type": "text", "text": block.text})
+        else:
+            blocks.append({"type": block.type, "attachment_id": block.attachment_id})
+    return blocks
 
 
 class RunService:
@@ -90,33 +97,30 @@ class RunService:
         """建立一轮运行并启动后台执行，立即返回可查询的运行状态。"""
         if not self._agent.enabled:
             raise ModelGateError("对话能力未启用")
-        text = ""
-        refs: list[dict[str, Any]] = []
-        if isinstance(payload, SendRunReq):
-            for block_index, block in enumerate(payload.content, start=1):
-                if block.type == "text":
-                    if text:
-                        text += "\n"
-                    text += block.text
-                else:
-                    refs.append({
-                        "block_index": block_index,
-                        "text_offset": len(text),
-                        "attachment_id": block.attachment_id,
-                    })
-
         if self._closing:
             raise ModelGateError("服务正在关闭")
         async with session_scope() as session:
-            run = await repo.create_run_turn(
-                session,
-                user_id=user_id,
-                conversation_id=conversation_id,
-                action=payload.action,
-                text=text,
-                turn_id=payload.turn_id,
-                attachment_refs=refs,
-            )
+            if isinstance(payload, SendRunReq):
+                run = await repo.create_send_run(
+                    session,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    content_blocks=_content_blocks(payload),
+                )
+            elif isinstance(payload, RegenerateRunReq):
+                run = await repo.create_regenerate_run(
+                    session,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    turn_id=payload.turn_id,
+                )
+            else:
+                run = await repo.create_resume_run(
+                    session,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    turn_id=payload.turn_id,
+                )
         # 先登记运行通道再广播状态和启动任务，保证任何拿到 run_id 的订阅都能重放实时事件。
         self._events.open_run(run.id)
         self._events.status(run)
@@ -150,6 +154,23 @@ class RunService:
             safe_join(self.cfg.memory_dir, user_id),
         )
 
+    async def _persist_message(self, run: AgentRun, output: PersistMessage) -> None:
+        """在独立短事务中保存一条已完成消息。"""
+        async with session_scope() as session:
+            await repo.append_message(
+                session,
+                user_id=run.user_id,
+                conversation_id=run.conversation_id,
+                turn_id=run.turn_id,
+                run_id=run.id,
+                role=output.role,
+                content_blocks=output.content_blocks,
+                thinking=output.thinking,
+                tool_calls=output.tool_calls,
+                tool_call_id=output.tool_call_id,
+                tool_name=output.tool_name,
+            )
+
     async def _execute(
         self,
         run_id: str,
@@ -158,64 +179,39 @@ class RunService:
     ) -> None:
         """领取运行、调用本轮 Agent 并保证最终只进入一次终态归档。"""
         result: RunResult | None = None
-        claimed: RunExecution | None = None
+        run: AgentRun | None = None
         try:
             async with session_scope() as session:
                 claimed = await repo.claim_run(session, run_id)
             if claimed is None:
                 return
+            run, history = claimed
             self._events.status_event(
-                claimed.user_id,
-                conversation_id=claimed.conversation_id,
-                run_id=claimed.run_id,
-                turn_id=claimed.turn_id,
+                run.user_id,
+                conversation_id=run.conversation_id,
+                run_id=run_id,
+                turn_id=run.turn_id,
                 status="running",
-                action=claimed.action,
-                created_at=claimed.created_at,
+                action=run.action,
+                created_at=run.created_at,
             )
-            principal = self._principal(claimed.user_id, claimed.conversation_id)
+            principal = self._principal(run.user_id, run.conversation_id)
             # 只创建本轮工作区目录，真实文件操作失败时直接向调用方报告写入错误。
             principal.workspace_dir.mkdir(parents=True, exist_ok=True)
-            await learner_profile_service.ensure_memory(claimed.user_id, self.cfg.memory_dir)
-            bridge = RunToolBridge(claimed)
+            await learner_profile_service.ensure_memory(run.user_id, self.cfg.memory_dir)
             async with self._agent.create_run(
-                build_conversation_snapshot(claimed),
+                history,
                 principal=principal,
                 text_budget=self.cfg.chat.max_extract_chars,
                 reasoning=reasoning,
-                tools=bridge,
                 run_id=run_id,
             ) as agent_run:
                 async for output in agent_run.stream():
                     if isinstance(output, LiveEvent):
                         self._events.publish(run_id, output.name, output.data)
                     elif isinstance(output, PersistMessage):
-                        cancelled = False
-
-                        async def save_message() -> None:
-                            """在独立短事务中保存一条已完成消息。"""
-                            async with session_scope() as session:
-                                await repo.append_message(
-                                    session,
-                                    user_id=claimed.user_id,
-                                    conversation_id=claimed.conversation_id,
-                                    turn_id=claimed.turn_id,
-                                    run_id=run_id,
-                                    role=output.role,
-                                    content=output.content,
-                                    thinking=output.thinking,
-                                    tool_calls=list(output.tool_calls),
-                                    tool_call_id=output.tool_call_id,
-                                    tool_name=output.tool_name,
-                                )
-
-                        try:
-                            # 提交不可被取消打断；若期间收到取消，也先记录落盘结果。
-                            await await_uninterruptible(save_message())
-                        except asyncio.CancelledError:
-                            cancelled = True
-                        if cancelled:
-                            raise asyncio.CancelledError
+                        # 提交不可被取消打断；若期间收到取消，也先记录落盘结果再向外传播。
+                        await await_uninterruptible(self._persist_message(run, output))
                     elif isinstance(output, RunResult):
                         result = output
         except asyncio.CancelledError:
@@ -235,8 +231,8 @@ class RunService:
                 exc,
                 "运行编排终止；原因：{}",
                 error_reason(exc),
-                user_id=claimed.user_id if claimed else "",
-                conversation_id=claimed.conversation_id if claimed else "",
+                user_id=run.user_id if run else "",
+                conversation_id=run.conversation_id if run else "",
                 run_id=run_id,
             )
         finally:
@@ -258,11 +254,11 @@ class RunService:
                 )
             if (
                 finalized_completed
-                and claimed is not None
+                and run is not None
                 and self._profile_updater is not None
             ):
                 self._profile_updater.schedule(
-                    user_id=claimed.user_id,
+                    user_id=run.user_id,
                     run_id=run_id,
                     reasoning=reasoning,
                 )
@@ -305,35 +301,14 @@ class RunService:
     ) -> ConversationContextResp:
         """按当前所选模型返回最新已发送轮次的上下文占用；空白会话由 Agent 返回零占用。"""
         await repo.assert_conversation_access(session, conversation_id, user_id)
-        turn_id = await repo.latest_sent_turn_id(
+        history = await repo.load_latest_history(
             session, user_id=user_id, conversation_id=conversation_id,
         )
-        if turn_id is None:
-            execution = RunExecution(
-                run_id="",
-                user_id=user_id,
-                conversation_id=conversation_id,
-                turn_id=0,
-                action="estimate",
-                created_at=utcnow(),
-                messages=(),
-                attachments={},
-            )
-        else:
-            execution = await repo.load_turn_execution(
-                session,
-                user_id=user_id,
-                conversation_id=conversation_id,
-                turn_id=turn_id,
-                action="estimate",
-            )
-        snapshot = build_conversation_snapshot(execution)
         principal = self._principal(user_id, conversation_id)
         facts = await self._agent.estimate_conversation_context(
-            snapshot,
+            history,
             principal=principal,
             text_budget=self.cfg.chat.max_extract_chars,
-            tools=RunToolBridge(execution),
         )
         ctx_cfg = self.cfg.agent.context
         return ConversationContextResp(
@@ -402,46 +377,3 @@ class RunService:
             load_snapshot=load_snapshot,
         ):
             yield event
-
-
-def build_conversation_snapshot(execution: RunExecution) -> ConversationSnapshot:
-    """把仓储层运行快照转换为能力无关的 Agent 上下文输入。"""
-    return ConversationSnapshot(
-        messages=tuple(
-            ConversationMessage(
-                id=message.id,
-                turn_id=message.turn_id,
-                role=message.role,
-                content=message.content,
-                attachments=message.attachments,
-                tool_calls=message.tool_calls,
-                tool_call_id=message.tool_call_id,
-                tool_name=message.tool_name,
-                status=message.status,
-            )
-            for message in execution.messages
-        ),
-        attachments=execution.attachments,
-        current_turn_id=execution.turn_id,
-    )
-
-
-class RunToolBridge:
-    """绑定当前用户、会话、轮次界线的只读能力实现，供 Agent 工具单次调用。"""
-
-    def __init__(self, execution: RunExecution) -> None:
-        """绑定运行已授权的会话、轮次边界和附件快照。"""
-        self.attachments = execution.attachments
-        self._user_id = execution.user_id
-        self._conversation_id = execution.conversation_id
-        self._turn_id = execution.turn_id
-
-    async def list_attachments(self) -> tuple[AttachmentMention, ...]:
-        """在独立只读事务中按轮次顺序列出截至本轮的已发送附件。"""
-        async with readonly_session() as session:
-            return await chat_service.list_conversation_attachments(
-                session,
-                user_id=self._user_id,
-                conversation_id=self._conversation_id,
-                max_turn_id=self._turn_id,
-            )

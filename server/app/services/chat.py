@@ -1,4 +1,4 @@
-"""Chat 会话、消息历史、附件消息组装与工作区产物服务。"""
+"""Chat 会话、消息历史、附件元数据与工作区产物服务。"""
 
 from __future__ import annotations
 
@@ -11,18 +11,20 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from loguru import logger
+from sqlalchemy.exc import IntegrityError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.agent.execution.contracts import AttachmentMention
+from app.chat_records import AttachmentRecord, ROLE_ASSISTANT
 from app.core.cancellation import await_uninterruptible
 from app.core.config import AppSettings, settings
+from app.core.database import utcnow
 from app.core.logger import error_reason
 from app.models import AgentRun, Attachment, Conversation
 from app.repositories import chat as repo
 from app.schemas.chat import (
     ActiveRunBrief,
-    AttachmentRefResp,
     AttachmentResp,
+    ContentBlockResp,
     ConversationResp,
     MessageResp,
     OutputFileResp,
@@ -40,7 +42,6 @@ from app.storage.workspace import (
     safe_join,
     write_atomic,
 )
-
 
 
 def to_conversation_resp(
@@ -96,8 +97,7 @@ async def delete_conversation(
     except Exception as exc:
         logger.warning(
             "清理已删除会话工作区失败 conv_id={}；原因：{}",
-            conversation_id,
-            error_reason(exc),
+            conversation_id, error_reason(exc),
         )
 
 
@@ -109,54 +109,66 @@ async def rename_conversation(
     await session.commit()
 
 
+def attachment_response(attachment: Attachment | AttachmentRecord) -> AttachmentResp:
+    """将附件行或只读记录转换为上传、查重和消息展示共用的响应。"""
+    return AttachmentResp(
+        id=attachment.id,
+        filename=attachment.filename,
+        kind=attachment.kind,
+        mime=attachment.mime,
+        size=attachment.size,
+        text_length=attachment.text_length,
+        extract_error=attachment.extract_error or "",
+        download_url=f"/api/v1/attachments/{attachment.id}/download",
+    )
+
+
 async def list_messages(
     session: AsyncSession,
     conversation_id: str,
     user_id: str,
     limit: int = 0,
 ) -> list[MessageResp]:
-    """读取事实消息，并按轮次补充已发送附件引用。"""
+    """读取事实消息，按内容块顺序内联附件元数据并补齐失败运行错误。"""
     await repo.assert_conversation_access(session, conversation_id, user_id)
-    rows = await repo.list_messages(
-        session, user_id=user_id, conversation_id=conversation_id, limit=limit,
+    history = await repo.load_latest_history(
+        session, user_id=user_id, conversation_id=conversation_id,
     )
-    turn_ids = list(dict.fromkeys(row.turn_id for row in rows if row.role == repo.ROLE_USER))
-    attachment_rows = await repo.list_sent_attachments(
-        session, user_id=user_id, conversation_id=conversation_id, turn_ids=turn_ids,
-    )
-    attachments_by_id = {
-        row.id: attachment_response(row) for row in attachment_rows
-    }
-    refs_by_turn: dict[int, list[AttachmentRefResp]] = {}
-    for row in attachment_rows:
-        if row.block_index is None:
-            continue
-        refs_by_turn.setdefault(row.turn_id, []).append(AttachmentRefResp(
-            block_index=int(row.block_index),
-            text_offset=int(row.text_offset),
-            attachment=attachments_by_id[row.id],
-        ))
+    rows = list(history.messages)
+    if limit > 0:
+        rows = rows[-limit:]
     failed_run_ids = [
         row.run_id
         for row in rows
-        if row.role == repo.ROLE_ASSISTANT and row.status in {"failed", "interrupted"} and row.run_id
+        if row.role == ROLE_ASSISTANT and row.status in {"failed", "interrupted"} and row.run_id
     ]
     run_errors = await repo.find_run_errors(session, failed_run_ids)
     messages: list[MessageResp] = []
     for row in rows:
-        assert row.id is not None
         run_error, run_error_code = (
             run_errors.get(row.run_id, ("", ""))
-            if row.role == repo.ROLE_ASSISTANT and row.status in {"failed", "interrupted"}
+            if row.role == ROLE_ASSISTANT and row.status in {"failed", "interrupted"}
             else ("", "")
         )
+        blocks: list[ContentBlockResp] = []
+        for block in row.content_blocks:
+            block_type = str(block.get("type") or "")
+            if block_type == "text":
+                blocks.append(ContentBlockResp(type="text", text=str(block.get("text") or "")))
+                continue
+            attachment_id = str(block.get("attachment_id") or "")
+            record = history.attachments.get(attachment_id)
+            blocks.append(ContentBlockResp(
+                type="image" if block_type == "image" else "file",
+                attachment_id=attachment_id,
+                attachment=attachment_response(record) if record is not None else None,
+            ))
         messages.append(MessageResp(
-            id=int(row.id),
+            id=row.id,
             turn_id=row.turn_id,
             role=row.role,
-            content=row.content,
+            content_blocks=blocks,
             thinking=row.thinking,
-            attachments=refs_by_turn.get(row.turn_id, []) if row.role == repo.ROLE_USER else [],
             tool_calls=list(row.tool_calls),
             tool_call_id=row.tool_call_id,
             tool_name=row.tool_name,
@@ -210,21 +222,6 @@ async def get_output_file(
     )
 
 
-def attachment_response(attachment: Attachment) -> AttachmentResp:
-    """将附件行转换为上传、查重和消息引用共用的响应。"""
-    return AttachmentResp(
-        id=attachment.id,
-        turn_id=attachment.turn_id,
-        filename=attachment.filename,
-        kind=attachment.kind,
-        mime=attachment.mime,
-        size=attachment.size,
-        text_length=attachment.text_length,
-        extract_error=attachment.extract_error,
-        download_url=f"/api/v1/attachments/{attachment.id}/download",
-    )
-
-
 def _extract_into_attachment(
     attachment: Attachment,
     data: bytes,
@@ -268,85 +265,40 @@ async def upload_attachment(
     conversation_id: str,
     filename: str,
     data: bytes,
-    turn_id: int | None = None,
     cfg: AppSettings = settings,
 ) -> AttachmentResp:
-    """上传文件并按草稿轮次保存附件记录；首次上传可创建草稿轮次。"""
+    """上传文件并按 (user_id, conversation_id, sha256) 唯一保存文件实体。"""
     await repo.assert_conversation_access(session, conversation_id, user_id)
     digest = hashlib.sha256(data).hexdigest()
     ext = await asyncio.to_thread(
         validate_upload, filename, data,
         max_bytes=cfg.chat.max_attachment_bytes,
     )
-    reuse = await repo.find_attachment_by_hash(
+    existing = await repo.find_attachment_by_hash(
         session, user_id=user_id, conversation_id=conversation_id, sha256=digest,
     )
-    if turn_id is None:
-        pending = await repo.find_pending_by_hash(
-            session, user_id=user_id, conversation_id=conversation_id, sha256=digest,
-        )
-        if pending is not None:
-            return attachment_response(pending)
-        turn = await repo.create_turn(
-            session, user_id=user_id, conversation_id=conversation_id,
-        )
-        assert turn.id is not None
-        turn_id = turn.id
-    else:
-        await repo.ensure_draft_turn(
-            session, user_id=user_id, conversation_id=conversation_id, turn_id=turn_id,
-        )
-    pending = await repo.find_pending_attachment(
-        session, user_id=user_id, conversation_id=conversation_id,
-        turn_id=turn_id, sha256=digest,
-    )
-    if pending is not None:
-        await session.commit()
-        return attachment_response(pending)
+    if existing is not None:
+        return attachment_response(existing)
 
     attachment_id = str(uuid4())
-    clean_filename = sanitize_filename(filename)
+    stored_rel = f"attachments/{digest[:2]}/{digest}{ext}"
+    extracted_rel = f"{stored_rel}.md"
     attachment = Attachment(
         id=attachment_id,
         user_id=user_id,
         conversation_id=conversation_id,
-        turn_id=turn_id,
-        filename=clean_filename,
+        filename=sanitize_filename(filename),
         ext=ext,
         kind=get_attachment_kind(ext),
         mime=guess_mime(filename),
         size=len(data),
         sha256=digest,
-        stored_path="",
-        block_index=None,
-        text_offset=0,
+        stored_path=stored_rel,
+        created_at=utcnow(),
     )
     workspace_dir = safe_join(cfg.chat_workspace_dir, user_id, conversation_id)
-    if reuse is not None:
-        attachment.stored_path = reuse.stored_path
-        attachment.extracted_path = reuse.extracted_path
-        attachment.text_length = reuse.text_length
-        attachment.extract_error = reuse.extract_error
-        session.add(attachment)
-        await session.flush()
-        await session.commit()
-        logger.info(
-            "附件已关联 conversation_id={} attachment_id={} turn_id={}",
-            conversation_id, attachment.id, turn_id,
-        )
-        return attachment_response(attachment)
-
-    attachment.stored_path = f"attachments/{attachment_id}{ext}"
-    extracted_rel = f"attachments/{attachment_id}.extracted.md"
-    candidate = safe_join(workspace_dir, attachment.stored_path)
+    candidate = safe_join(workspace_dir, stored_rel)
     extracted = safe_join(workspace_dir, extracted_rel)
-
-    def discard_candidates() -> None:
-        """只清理本次新建但未提交的原件与提取缓存文件。"""
-        for target in (candidate, extracted):
-            with contextlib.suppress(OSError):
-                target.unlink(missing_ok=True)
-
     try:
         await await_uninterruptible(asyncio.to_thread(write_atomic, candidate, data, private=True))
         await await_uninterruptible(
@@ -358,13 +310,25 @@ async def upload_attachment(
         session.add(attachment)
         await session.flush()
         await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        existing = await repo.find_attachment_by_hash(
+            session, user_id=user_id, conversation_id=conversation_id, sha256=digest,
+        )
+        if existing is None:
+            raise
+        return attachment_response(existing)
     except BaseException:
         await session.rollback()
-        discard_candidates()
+        for target in (candidate, extracted):
+            with contextlib.suppress(OSError):
+                target.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            candidate.parent.rmdir()
         raise
     logger.info(
-        "附件已保存 conversation_id={} attachment_id={} turn_id={} size={}",
-        conversation_id, attachment.id, turn_id, attachment.size,
+        "附件已保存 conversation_id={} attachment_id={} size={} sha256={}",
+        conversation_id, attachment.id, attachment.size, digest,
     )
     return attachment_response(attachment)
 
@@ -384,38 +348,3 @@ async def get_attachment_file(
     if not await asyncio.to_thread(path.is_file):
         raise FileNotFoundError("附件原件已丢失")
     return attachment, path
-
-
-async def list_conversation_attachments(
-    session: AsyncSession,
-    *,
-    user_id: str,
-    conversation_id: str,
-    max_turn_id: int,
-) -> tuple[AttachmentMention, ...]:
-    """列出截至指定轮次的全部已发送附件，按轮次和内容块顺序返回。"""
-    await repo.assert_conversation_access(session, conversation_id, user_id)
-    attachments = await repo.list_sent_attachments(
-        session, user_id=user_id, conversation_id=conversation_id,
-        max_turn_id=max_turn_id,
-    )
-    turn_ids = await repo.list_turn_user_message_ids(
-        session, user_id=user_id, conversation_id=conversation_id,
-        max_turn_id=max_turn_id,
-    )
-    message_index_by_turn = {
-        turn_id: index for index, turn_id in enumerate(turn_ids, start=1)
-    }
-    mentions: list[AttachmentMention] = []
-    send_index = 0
-    for attachment in attachments:
-        send_index += 1
-        mentions.append(AttachmentMention(
-            send_index=send_index,
-            message_index=message_index_by_turn.get(attachment.turn_id, 0),
-            attachment_id=attachment.id,
-            filename=attachment.filename,
-            kind=attachment.kind,
-            path="/" + (attachment.extracted_path or attachment.stored_path).lstrip("/"),
-        ))
-    return tuple(mentions)

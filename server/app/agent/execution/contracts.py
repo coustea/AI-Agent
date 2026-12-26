@@ -1,4 +1,4 @@
-"""Agent 单轮运行契约：只读工具桥、实时事件、待落盘消息与最终状态。"""
+"""Agent 单轮运行契约：实时事件、待落盘消息、历史快照与最终状态。"""
 
 from __future__ import annotations
 
@@ -8,13 +8,13 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal
 
 from langchain_core.tools import BaseTool
 
 from app.agent.llm import ModelRuntime
+from app.chat_records import MessageHistory
 from app.core.config import AppSettings
-from app.storage.files import AttachmentMeta
 
 if TYPE_CHECKING:
     from app.agent.sandbox import ProcessTracker
@@ -37,27 +37,6 @@ class ChatPrincipal:
 
 
 @dataclass(frozen=True)
-class AttachmentMention:
-    """按发送顺序定位的历史附件条目，仅携带模型决策所需字段。"""
-
-    send_index: int
-    message_index: int
-    attachment_id: str
-    filename: str
-    kind: str
-    path: str
-
-
-class AgentToolBridge(Protocol):
-    """Service 绑定当前用户与会话后提供的只读工具能力。"""
-
-    attachments: dict[str, AttachmentMeta]
-
-    async def list_attachments(self) -> tuple[AttachmentMention, ...]:
-        """按发送顺序列出当前会话截至本轮已发送的全部附件。"""
-
-
-@dataclass(frozen=True)
 class LiveEvent:
     """只推送到当前连接的瞬态事件，调用方不得将其写入数据库。"""
 
@@ -66,35 +45,11 @@ class LiveEvent:
 
 
 @dataclass(frozen=True)
-class ConversationMessage:
-    """一条历史事实消息的能力无关快照，供 Agent 按本轮模型能力构建上下文。"""
-
-    id: int
-    turn_id: int
-    role: str
-    content: str
-    attachments: tuple[dict[str, Any], ...] = ()
-    tool_calls: tuple[dict[str, Any], ...] = ()
-    tool_call_id: str = ""
-    tool_name: str = ""
-    status: str = "completed"
-
-
-@dataclass(frozen=True)
-class ConversationSnapshot:
-    """服务层提供的完整历史与附件快照，不携带模型能力或 LangChain 消息。"""
-
-    messages: tuple[ConversationMessage, ...]
-    attachments: dict[str, AttachmentMeta]
-    current_turn_id: int
-
-
-@dataclass(frozen=True)
 class PersistMessage:
-    """一条已完成模型响应或完整工具结果，字段已归一化，由服务直接落库。"""
+    """一条已完成模型响应或完整工具结果，内容块与工具字段保持规范形态。"""
 
     role: str
-    content: str
+    content_blocks: tuple[dict[str, Any], ...]
     thinking: str = ""
     tool_calls: tuple[dict[str, Any], ...] = ()
     tool_call_id: str = ""
@@ -126,7 +81,7 @@ class AgentRunContext:
     cfg: AppSettings
     mcp_session: "MCPSession | None" = None
     extra_tools: tuple[BaseTool, ...] = ()
-    tools: AgentToolBridge | None = None
+    history: MessageHistory | None = None
     process_tracker: "ProcessTracker | None" = None
     runtime: ModelRuntime | None = None
     # 默认每个运行只创建一次；子 Agent 共享同一 run_ctx，dataclasses.replace 会复制同一信号量而不是重置额度。

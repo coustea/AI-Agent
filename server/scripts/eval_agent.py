@@ -18,7 +18,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import HumanMessage
 from PIL import Image, ImageDraw, ImageFont
 
 SERVER_ROOT = Path(__file__).resolve().parents[1]
@@ -27,23 +27,28 @@ if str(SERVER_ROOT) not in sys.path:
 
 from app.agent.roles import tutor as tutor_module  # noqa: E402
 from app.agent.roles.tutor import TutorAgent  # noqa: E402
-from app.agent.execution.history import build_multimodal_user_message, build_text_user_message  # noqa: E402
 from app.agent.execution.contracts import (  # noqa: E402
-    AttachmentMention,
     ChatPrincipal,
-    ConversationMessage,
-    ConversationSnapshot,
     LiveEvent,
     PersistMessage,
     RunResult,
 )
 from app.agent.llm import (  # noqa: E402
-    build_model,
     close_model_client,
+    create_model,
     load_model_runtime,
 )
+from app.chat_records import (  # noqa: E402
+    ROLE_ASSISTANT,
+    ROLE_TOOL,
+    ROLE_USER,
+    AttachmentRecord,
+    MessageHistory,
+    MessageRow,
+    blocks_text,
+    text_blocks,
+)
 from app.core.config import AppSettings, settings  # noqa: E402
-from app.storage.files import AttachmentMeta  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -69,7 +74,7 @@ class EvalCaseSpec:
     expected_output_files: tuple[str, ...] = ()
     attach_images_on_turn1: tuple[str, ...] = ()
     attach_doc_excerpt_on_turn1: str | None = None
-    setup_workspace: Callable[[Path], dict[str, AttachmentMention]] | None = None
+    setup_workspace: Callable[[Path], dict[str, AttachmentRecord]] | None = None
     custom_file_check: Callable[[Path], tuple[bool, str]] | None = None
 
 
@@ -170,24 +175,31 @@ def _render_card_png(
     return raw
 
 
-def _make_mention(
+def _make_attachment(
+    ws: Path,
     *,
     attachment_id: str,
     filename: str,
     kind: str,
     rel_path: str,
     extracted_rel_path: str = "",
-    send_index: int = 1,
-) -> AttachmentMention:
-    """构造 list_attachments 与 read_document 使用的精简附件条目。"""
-    readable_rel = extracted_rel_path or rel_path
-    return AttachmentMention(
-        send_index=send_index,
-        message_index=1,
-        attachment_id=attachment_id,
+) -> AttachmentRecord:
+    """登记工作区中已写入的评测附件文件。"""
+    stored_file = ws / rel_path
+    extracted_file = ws / extracted_rel_path if extracted_rel_path else None
+    return AttachmentRecord(
+        id=attachment_id,
         filename=filename,
         kind=kind,
-        path="/" + readable_rel.lstrip("/"),
+        mime=mimetypes.guess_type(filename)[0] or "application/octet-stream",
+        size=stored_file.stat().st_size if stored_file.is_file() else 0,
+        stored=rel_path,
+        extracted_path=extracted_rel_path or None,
+        text_length=(
+            len(extracted_file.read_text(encoding="utf-8"))
+            if extracted_file is not None and extracted_file.is_file() else 0
+        ),
+        extract_error=None,
     )
 
 
@@ -218,7 +230,7 @@ def _pad_academic_doc(header: str, sections: list[tuple[str, str]], target_chars
     return text
 
 
-def _build_seeded_history(topic_hint: str) -> list[BaseMessage]:
+def _build_seeded_history(topic_hint: str) -> list[MessageRow]:
     """构造逼真的前期学习多轮历史（约 7,500 估算 Token），确保评测时真实触发上下文压缩中间件与滚动摘要。"""
     long_block = (
         f"【课程前期背景资料 - {topic_hint}】在前期学习阶段，学生已经完成了计算机基础、数据结构、算法复杂度、"
@@ -226,93 +238,74 @@ def _build_seeded_history(topic_hint: str) -> list[BaseMessage]:
         "不得臆造数据；输出结构应清晰分点并保留关键英文术语与精确数值。"
     ) * 18
 
-    msgs: list[BaseMessage] = [
-        HumanMessage(
-            id="seed-u1",
-            content=f"老师你好，本学期我正在系统复习《{topic_hint}》，之前已经完成基础预习，请帮我核对前置知识清单。",
+    rows: list[MessageRow] = []
+
+    def add(
+        role: str,
+        text: str = "",
+        *,
+        tool_calls: tuple[dict[str, Any], ...] = (),
+        tool_call_id: str = "",
+        tool_name: str = "",
+    ) -> None:
+        """追加一条已完成的历史消息行。"""
+        rows.append(MessageRow(
+            id=len(rows) + 1,
+            turn_id=0,
+            role=role,
+            content_blocks=text_blocks(text),
+            tool_calls=tool_calls,
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            status="completed",
+        ))
+
+    add(ROLE_USER, f"老师你好，本学期我正在系统复习《{topic_hint}》，之前已经完成基础预习，请帮我核对前置知识清单。")
+    add(
+        ROLE_ASSISTANT,
+        tool_calls=(
+            {
+                "id": "seed-call-1",
+                "name": "read_file",
+                "args": {
+                    "file_path": "/.temp/prereq_syllabus.md",
+                    "note": "核对课程前置知识大纲 " + ("详细条目 " * 90),
+                },
+            },
         ),
-        AIMessage(
-            id="seed-a1-call",
-            content="",
-            tool_calls=[
-                {
-                    "id": "seed-call-1",
-                    "name": "read_file",
-                    "args": {
-                        "file_path": "/.temp/prereq_syllabus.md",
-                        "note": "核对课程前置知识大纲 " + ("详细条目 " * 90),
-                    },
-                }
-            ],
+    )
+    add(ROLE_TOOL, "[历史前置大纲读取结果 1]\n" + long_block, tool_call_id="seed-call-1", tool_name="read_file")
+    add(ROLE_ASSISTANT, "已核对课程前置知识清单，你对基础概念掌握扎实，后续我们可以直接深入核心讲义与实验案例。")
+    add(ROLE_USER, "请帮我再回顾一下课程评分规范与常见实验陷阱，避免后面分析出错。")
+    add(
+        ROLE_ASSISTANT,
+        tool_calls=(
+            {
+                "id": "seed-call-2",
+                "name": "web_search",
+                "args": {"query": f"{topic_hint} university course lab grading rubric common pitfalls"},
+            },
         ),
-        ToolMessage(
-            id="seed-t1",
-            content="[历史前置大纲读取结果 1]\n" + long_block,
-            tool_call_id="seed-call-1",
-            name="read_file",
-            status="success",
+    )
+    add(ROLE_TOOL, "[历史课程实验规范检索结果 2]\n" + long_block, tool_call_id="seed-call-2", tool_name="web_search")
+    add(ROLE_ASSISTANT, "已整理课程实验评分规范：核心要求包括定量指标准确、边界条件完整、代码可运行通过断言且文档结构清晰。")
+    add(ROLE_USER, "再帮我确认一下上一次课堂讨论留下的延伸阅读摘要，然后我们就正式开始今天的新问题。")
+    add(
+        ROLE_ASSISTANT,
+        tool_calls=(
+            {
+                "id": "seed-call-3",
+                "name": "read_file",
+                "args": {
+                    "file_path": "/.temp/reading_notes.md",
+                    "note": "读取历史延伸阅读摘要 " + ("参考要点 " * 90),
+                },
+            },
         ),
-        AIMessage(
-            id="seed-a1-ans",
-            content="已核对课程前置知识清单，你对基础概念掌握扎实，后续我们可以直接深入核心讲义与实验案例。",
-        ),
-        HumanMessage(
-            id="seed-u2",
-            content="请帮我再回顾一下课程评分规范与常见实验陷阱，避免后面分析出错。",
-        ),
-        AIMessage(
-            id="seed-a2-call",
-            content="",
-            tool_calls=[
-                {
-                    "id": "seed-call-2",
-                    "name": "web_search",
-                    "args": {"query": f"{topic_hint} university course lab grading rubric common pitfalls"},
-                }
-            ],
-        ),
-        ToolMessage(
-            id="seed-t2",
-            content="[历史课程实验规范检索结果 2]\n" + long_block,
-            tool_call_id="seed-call-2",
-            name="web_search",
-            status="success",
-        ),
-        AIMessage(
-            id="seed-a2-ans",
-            content="已整理课程实验评分规范：核心要求包括定量指标准确、边界条件完整、代码可运行通过断言且文档结构清晰。",
-        ),
-        HumanMessage(
-            id="seed-u3",
-            content="再帮我确认一下上一次课堂讨论留下的延伸阅读摘要，然后我们就正式开始今天的新问题。",
-        ),
-        AIMessage(
-            id="seed-a3-call",
-            content="",
-            tool_calls=[
-                {
-                    "id": "seed-call-3",
-                    "name": "read_file",
-                    "args": {
-                        "file_path": "/.temp/reading_notes.md",
-                        "note": "读取历史延伸阅读摘要 " + ("参考要点 " * 90),
-                    },
-                }
-            ],
-        ),
-        ToolMessage(
-            id="seed-t3",
-            content="[历史延伸阅读笔记 3]\n" + long_block,
-            tool_call_id="seed-call-3",
-            name="read_file",
-            status="success",
-        ),
-        AIMessage(
-            id="seed-a3-ans",
-            content="历史延伸阅读已同步完毕。现在请提出今天的具体学习任务、长文档追问或实验分析需求。",
-        ),
-    ]
-    return msgs
+    )
+    add(ROLE_TOOL, "[历史延伸阅读笔记 3]\n" + long_block, tool_call_id="seed-call-3", tool_name="read_file")
+    add(ROLE_ASSISTANT, "历史延伸阅读已同步完毕。现在请提出今天的具体学习任务、长文档追问或实验分析需求。")
+    return rows
 
 # =============================================================================
 # 20 条高校学习端到端评测用例构造
@@ -332,9 +325,9 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         filename: str,
         header: str,
         sections: list[tuple[str, str]],
-    ) -> Callable[[Path], dict[str, AttachmentMention]]:
+    ) -> Callable[[Path], dict[str, AttachmentRecord]]:
         """生成长文档工作区初始化回调。"""
-        def _setup(ws: Path) -> dict[str, AttachmentMention]:
+        def _setup(ws: Path) -> dict[str, AttachmentRecord]:
             """将长文档提取文本写入工作区附件目录并登记元数据。"""
             text = _pad_academic_doc(header, sections)
             ext_rel = f"attachments/{att_id}.extracted.md"
@@ -342,14 +335,15 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
             (ws / ext_rel).parent.mkdir(parents=True, exist_ok=True)
             (ws / ext_rel).write_text(text, encoding="utf-8")
             (ws / raw_rel).write_text(text[:200], encoding="utf-8")
-            mention = _make_mention(
+            record = _make_attachment(
+                ws,
                 attachment_id=att_id,
                 filename=filename,
                 kind="pdf",
                 rel_path=raw_rel,
                 extracted_rel_path=ext_rel,
             )
-            return {att_id: mention}
+            return {att_id: record}
 
         return _setup
 
@@ -637,7 +631,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
     # -------------------------------------------------------------------------
 
     # E08: 性能图表 + 实验验收文档
-    def _setup_e08(ws: Path) -> dict[str, AttachmentMention]:
+    def _setup_e08(ws: Path) -> dict[str, AttachmentRecord]:
         """生成 Redis/RocksDB 对比图与验收阈值文档。"""
         img_rel = "attachments/kv_bench_chart.png"
         raw = _render_card_png(
@@ -666,14 +660,13 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / ext_rel).write_text(doc_text, encoding="utf-8")
         (ws / doc_rel).write_text(doc_text[:200], encoding="utf-8")
         return {
-            "img-kv-08": _make_mention(
-                attachment_id="img-kv-08", filename="kv_bench_chart.png", kind="image",
-                rel_path=img_rel, send_index=1,
+            "img-kv-08": _make_attachment(
+                ws, attachment_id="img-kv-08", filename="kv_bench_chart.png", kind="image",
+                rel_path=img_rel,
             ),
-            "doc-sla-08": _make_mention(
-                attachment_id="doc-sla-08", filename="kv_sla_manual.pdf", kind="pdf",
+            "doc-sla-08": _make_attachment(
+                ws, attachment_id="doc-sla-08", filename="kv_sla_manual.pdf", kind="pdf",
                 rel_path=doc_rel, extracted_rel_path=ext_rel,
-                send_index=2,
             ),
         }
 
@@ -699,7 +692,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
     )
 
     # E09: 双图对比 + 训练日志文档
-    def _setup_e09(ws: Path) -> dict[str, AttachmentMention]:
+    def _setup_e09(ws: Path) -> dict[str, AttachmentRecord]:
         """生成双模型训练曲线卡片图与超参文档。"""
         img_a_rel = "attachments/model_alpha_curve.png"
         raw_a = _render_card_png(
@@ -741,18 +734,17 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / ext_rel).write_text(doc_text, encoding="utf-8")
         (ws / doc_rel).write_text(doc_text[:200], encoding="utf-8")
         return {
-            "img-alpha-09": _make_mention(
-                attachment_id="img-alpha-09", filename="model_alpha_curve.png", kind="image",
-                rel_path=img_a_rel, send_index=1,
+            "img-alpha-09": _make_attachment(
+                ws, attachment_id="img-alpha-09", filename="model_alpha_curve.png", kind="image",
+                rel_path=img_a_rel,
             ),
-            "img-beta-09": _make_mention(
-                attachment_id="img-beta-09", filename="model_beta_curve.png", kind="image",
-                rel_path=img_b_rel, send_index=2,
+            "img-beta-09": _make_attachment(
+                ws, attachment_id="img-beta-09", filename="model_beta_curve.png", kind="image",
+                rel_path=img_b_rel,
             ),
-            "doc-dl-09": _make_mention(
-                attachment_id="doc-dl-09", filename="dl_lab2_guide.pdf", kind="pdf",
+            "doc-dl-09": _make_attachment(
+                ws, attachment_id="doc-dl-09", filename="dl_lab2_guide.pdf", kind="pdf",
                 rel_path=doc_rel, extracted_rel_path=ext_rel,
-                send_index=3,
             ),
         }
 
@@ -778,7 +770,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
     )
 
     # E10: 系统拓扑图 + 故障复盘文档
-    def _setup_e10(ws: Path) -> dict[str, AttachmentMention]:
+    def _setup_e10(ws: Path) -> dict[str, AttachmentRecord]:
         """生成微服务拓扑图与缓存雪崩故障复盘文档。"""
         img_rel = "attachments/micro_topology.png"
         raw = _render_card_png(
@@ -809,14 +801,13 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / ext_rel).write_text(doc_text, encoding="utf-8")
         (ws / doc_rel).write_text(doc_text[:200], encoding="utf-8")
         return {
-            "img-topo-10": _make_mention(
-                attachment_id="img-topo-10", filename="micro_topology.png", kind="image",
-                rel_path=img_rel, send_index=1,
+            "img-topo-10": _make_attachment(
+                ws, attachment_id="img-topo-10", filename="micro_topology.png", kind="image",
+                rel_path=img_rel,
             ),
-            "doc-inc-10": _make_mention(
-                attachment_id="doc-inc-10", filename="incident_report.pdf", kind="pdf",
+            "doc-inc-10": _make_attachment(
+                ws, attachment_id="doc-inc-10", filename="incident_report.pdf", kind="pdf",
                 rel_path=doc_rel, extracted_rel_path=ext_rel,
-                send_index=2,
             ),
         }
 
@@ -842,7 +833,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
     )
 
     # E11: 进程状态图 + 调度策略讲义
-    def _setup_e11(ws: Path) -> dict[str, AttachmentMention]:
+    def _setup_e11(ws: Path) -> dict[str, AttachmentRecord]:
         """生成五态进程转换图与调度讲义文档。"""
         img_rel = "attachments/process_states.png"
         raw = _render_card_png(
@@ -875,14 +866,13 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / ext_rel).write_text(doc_text, encoding="utf-8")
         (ws / doc_rel).write_text(doc_text[:200], encoding="utf-8")
         return {
-            "img-proc-11": _make_mention(
-                attachment_id="img-proc-11", filename="process_states.png", kind="image",
-                rel_path=img_rel, send_index=1,
+            "img-proc-11": _make_attachment(
+                ws, attachment_id="img-proc-11", filename="process_states.png", kind="image",
+                rel_path=img_rel,
             ),
-            "doc-sched-11": _make_mention(
-                attachment_id="doc-sched-11", filename="os_sched_notes.pdf", kind="pdf",
+            "doc-sched-11": _make_attachment(
+                ws, attachment_id="doc-sched-11", filename="os_sched_notes.pdf", kind="pdf",
                 rel_path=doc_rel, extracted_rel_path=ext_rel,
-                send_index=2,
             ),
         }
 
@@ -908,7 +898,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
     )
 
     # E12: SQL EXPLAIN 截图 + 调优手册
-    def _setup_e12(ws: Path) -> dict[str, AttachmentMention]:
+    def _setup_e12(ws: Path) -> dict[str, AttachmentRecord]:
         """生成 SQL EXPLAIN 卡片图与索引调优手册。"""
         img_rel = "attachments/explain_plan.png"
         raw = _render_card_png(
@@ -938,14 +928,13 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / ext_rel).write_text(doc_text, encoding="utf-8")
         (ws / doc_rel).write_text(doc_text[:200], encoding="utf-8")
         return {
-            "img-sql-12": _make_mention(
-                attachment_id="img-sql-12", filename="explain_plan.png", kind="image",
-                rel_path=img_rel, send_index=1,
+            "img-sql-12": _make_attachment(
+                ws, attachment_id="img-sql-12", filename="explain_plan.png", kind="image",
+                rel_path=img_rel,
             ),
-            "doc-sql-12": _make_mention(
-                attachment_id="doc-sql-12", filename="sql_tuning_guide.pdf", kind="pdf",
+            "doc-sql-12": _make_attachment(
+                ws, attachment_id="doc-sql-12", filename="sql_tuning_guide.pdf", kind="pdf",
                 rel_path=doc_rel, extracted_rel_path=ext_rel,
-                send_index=2,
             ),
         }
 
@@ -971,7 +960,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
     )
 
     # E13: 量化显存柱状图 + 论文节选
-    def _setup_e13(ws: Path) -> dict[str, AttachmentMention]:
+    def _setup_e13(ws: Path) -> dict[str, AttachmentRecord]:
         """生成 FP32/FP16/INT8/INT4 量化柱状图与论文文档。"""
         img_rel = "attachments/quant_vram_chart.png"
         raw = _render_card_png(
@@ -1002,14 +991,13 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / ext_rel).write_text(doc_text, encoding="utf-8")
         (ws / doc_rel).write_text(doc_text[:200], encoding="utf-8")
         return {
-            "img-quant-13": _make_mention(
-                attachment_id="img-quant-13", filename="quant_vram_chart.png", kind="image",
-                rel_path=img_rel, send_index=1,
+            "img-quant-13": _make_attachment(
+                ws, attachment_id="img-quant-13", filename="quant_vram_chart.png", kind="image",
+                rel_path=img_rel,
             ),
-            "doc-quant-13": _make_mention(
-                attachment_id="doc-quant-13", filename="quant_paper_excerpt.pdf", kind="pdf",
+            "doc-quant-13": _make_attachment(
+                ws, attachment_id="doc-quant-13", filename="quant_paper_excerpt.pdf", kind="pdf",
                 rel_path=doc_rel, extracted_rel_path=ext_rel,
-                send_index=2,
             ),
         }
 
@@ -1072,7 +1060,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
     )
 
     # E15: 算法实现、实测运行与报告产物
-    def _setup_e15(ws: Path) -> dict[str, AttachmentMention]:
+    def _setup_e15(ws: Path) -> dict[str, AttachmentRecord]:
         """写入排序实验需求文档。"""
         req_text = (
             "# 数据结构排序实验要求 (EXP-SORT-2000)\n"
@@ -1084,8 +1072,8 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / rel).parent.mkdir(parents=True, exist_ok=True)
         (ws / rel).write_text(req_text, encoding="utf-8")
         return {
-            "doc-sort-15": _make_mention(
-                attachment_id="doc-sort-15", filename="sort_lab_spec.md", kind="text",
+            "doc-sort-15": _make_attachment(
+                ws, attachment_id="doc-sort-15", filename="sort_lab_spec.md", kind="text",
                 rel_path=rel, extracted_rel_path=rel,
             )
         }
@@ -1161,7 +1149,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
     )
 
     # E17: Bug 定位修复与自动化测试验收
-    def _setup_e17(ws: Path) -> dict[str, AttachmentMention]:
+    def _setup_e17(ws: Path) -> dict[str, AttachmentRecord]:
         """写入含 2 个典型 Bug 的 Dijkstra 实现文件。"""
         buggy_code = (
             '"""存在两处典型 Bug 的 Dijkstra 最短路径实现。"""\n'
@@ -1184,8 +1172,8 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / rel).parent.mkdir(parents=True, exist_ok=True)
         (ws / rel).write_text(buggy_code, encoding="utf-8")
         return {
-            "doc-code-17": _make_mention(
-                attachment_id="doc-code-17", filename="dijkstra_buggy.py", kind="text",
+            "doc-code-17": _make_attachment(
+                ws, attachment_id="doc-code-17", filename="dijkstra_buggy.py", kind="text",
                 rel_path=rel, extracted_rel_path=rel,
             )
         }
@@ -1280,7 +1268,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
     )
 
     # E19: CSV 实验数据分析脚本 + 报告交付
-    def _setup_e19(ws: Path) -> dict[str, AttachmentMention]:
+    def _setup_e19(ws: Path) -> dict[str, AttachmentRecord]:
         """写入真实实验观测 CSV 文件。"""
         csv_data = (
             "batch_size,latency_ms,throughput_rps\n"
@@ -1295,8 +1283,8 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / rel).parent.mkdir(parents=True, exist_ok=True)
         (ws / rel).write_text(csv_data, encoding="utf-8")
         return {
-            "doc-csv-19": _make_mention(
-                attachment_id="doc-csv-19", filename="lab_metrics.csv", kind="text",
+            "doc-csv-19": _make_attachment(
+                ws, attachment_id="doc-csv-19", filename="lab_metrics.csv", kind="text",
                 rel_path=rel, extracted_rel_path=rel,
             )
         }
@@ -1338,7 +1326,7 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
     )
 
     # E20: 跨附件（长文档 + 实验图）+ 复杂交付包
-    def _setup_e20(ws: Path) -> dict[str, AttachmentMention]:
+    def _setup_e20(ws: Path) -> dict[str, AttachmentRecord]:
         """同时准备长讲义与实验曲线图用于跨模态综合复习包交付。"""
         img_rel = "attachments/cache_hit_curve.png"
         raw = _render_card_png(
@@ -1369,14 +1357,13 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
         (ws / ext_rel).write_text(doc_text, encoding="utf-8")
         (ws / doc_rel).write_text(doc_text[:200], encoding="utf-8")
         return {
-            "img-cache-20": _make_mention(
-                attachment_id="img-cache-20", filename="cache_hit_curve.png", kind="image",
-                rel_path=img_rel, send_index=1,
+            "img-cache-20": _make_attachment(
+                ws, attachment_id="img-cache-20", filename="cache_hit_curve.png", kind="image",
+                rel_path=img_rel,
             ),
-            "doc-cache-20": _make_mention(
-                attachment_id="doc-cache-20", filename="cache_policy_notes.pdf", kind="pdf",
+            "doc-cache-20": _make_attachment(
+                ws, attachment_id="doc-cache-20", filename="cache_policy_notes.pdf", kind="pdf",
                 rel_path=doc_rel, extracted_rel_path=ext_rel,
-                send_index=2,
             ),
         }
 
@@ -1420,68 +1407,8 @@ def _build_eval_cases() -> list[EvalCaseSpec]:
 
 
 # =============================================================================
-# 附件查询桥、确定性校验与 LLM-as-a-Judge 评测器
+# 确定性校验与 LLM-as-a-Judge 评测器
 # =============================================================================
-
-
-class _EvalToolBridge:
-    """把评测夹具的附件清单适配为当前 AgentToolBridge 只读接口。"""
-
-    def __init__(self, mentions: dict[str, AttachmentMention], ws_dir: Path) -> None:
-        """从评测工作区准备已发送附件的原件、提取路径和快照。"""
-        self._mentions = mentions
-        self.attachments: dict[str, AttachmentMeta] = {}
-        for attachment_id, item in mentions.items():
-            path_rel = item.path.lstrip("/")
-            # 夹具约定原件名为 attachments/<filename>；文档的 path 优先指向提取正文，
-            # 需要据此恢复原件路径与提取文本字数，供消息组装和读取工具使用。
-            stored_rel = f"attachments/{item.filename}"
-            stored_file = ws_dir / stored_rel
-            extracted_rel = path_rel if item.kind != "image" else ""
-            extracted_file = ws_dir / extracted_rel if extracted_rel else None
-            self.attachments[attachment_id] = AttachmentMeta(
-                attachment_id=item.attachment_id,
-                filename=item.filename,
-                kind=item.kind,
-                mime=mimetypes.guess_type(item.filename)[0] or "application/octet-stream",
-                stored=stored_rel,
-                extracted_path=extracted_rel or None,
-                text_length=(
-                    len(extracted_file.read_text(encoding="utf-8"))
-                    if extracted_file is not None and extracted_file.is_file() else 0
-                ),
-                extract_error=None,
-            )
-
-    async def list_attachments(self) -> tuple[AttachmentMention, ...]:
-        """按发送顺序返回本用例会话的全部附件条目。"""
-        return tuple(sorted(self._mentions.values(), key=lambda item: item.send_index))
-
-
-async def _build_turn1_message(
-    case: EvalCaseSpec,
-    ws_dir: Path,
-    attachments: dict[str, AttachmentMeta],
-    *,
-    vision: bool,
-) -> HumanMessage:
-    """用生产附件消息构建器构造首轮用户消息，覆盖图片与长文档片段。"""
-    if not case.attach_images_on_turn1 and not case.attach_doc_excerpt_on_turn1:
-        return HumanMessage(content=case.turns[0])
-    selected_ids = [*case.attach_images_on_turn1]
-    if case.attach_doc_excerpt_on_turn1:
-        selected_ids.append(case.attach_doc_excerpt_on_turn1)
-    content: list[dict[str, Any]] = [{"type": "text", "text": case.turns[0]}]
-    content.extend({"type": "file", "attachment_id": aid} for aid in selected_ids)
-    # 与生产运行保持一致：按当前模型视觉能力选择多模态或纯文本消息构建器。
-    builder = build_multimodal_user_message if vision else build_text_user_message
-    return await builder(
-        content,
-        attachments={aid: attachments[aid] for aid in selected_ids},
-        workspace_dir=ws_dir,
-        text_budget=settings.chat.max_extract_chars,
-        expand_attachments=True,
-    )
 
 
 def _run_deterministic_checks(
@@ -1662,10 +1589,9 @@ async def _run_single_case(
             (ws_dir / ".temp" / "prereq_syllabus.md").write_text(f"# {case.title} 前置大纲\n", encoding="utf-8")
             (ws_dir / ".temp" / "reading_notes.md").write_text(f"# {case.title} 延伸阅读\n", encoding="utf-8")
 
-            mentions: dict[str, AttachmentMention] = (
+            records: dict[str, AttachmentRecord] = (
                 case.setup_workspace(ws_dir) if case.setup_workspace is not None else {}
             )
-            tool_bridge = _EvalToolBridge(mentions, ws_dir) if mentions else None
 
             principal = ChatPrincipal(
                 user_id="eval-student",
@@ -1683,54 +1609,32 @@ async def _run_single_case(
 
             tutor_module.load_model_runtime = eval_load_runtime
             agent = TutorAgent(cfg=eval_cfg, api_key_for=eval_api_key)
-            attachments_map: dict[str, AttachmentMeta] = dict(
-                tool_bridge.attachments if tool_bridge else {},
-            )
-            conversation_messages: list[ConversationMessage] = []
-            for msg in _build_seeded_history(case.title):
-                role = "user" if isinstance(msg, HumanMessage) else "assistant" if isinstance(msg, AIMessage) else "tool"
-                conversation_messages.append(ConversationMessage(
-                    id=len(conversation_messages) + 1,
-                    turn_id=0,
-                    role=role,
-                    content=str(msg.text),
-                    tool_calls=tuple(getattr(msg, "tool_calls", ()) or ()),
-                    tool_call_id=str(getattr(msg, "tool_call_id", "") or ""),
-                    tool_name=str(getattr(msg, "name", "") or ""),
-                    status="completed",
-                ))
+            history_rows: list[MessageRow] = _build_seeded_history(case.title)
             turn_records: list[TurnRecord] = []
 
             for turn_idx, turn_text in enumerate(case.turns, start=1):
-                attachment_refs: tuple[dict[str, Any], ...] = ()
+                blocks: list[dict[str, Any]] = [{"type": "text", "text": turn_text}]
                 if turn_idx == 1:
-                    selected_ids = [
-                        *case.attach_images_on_turn1,
-                        *(
-                            [case.attach_doc_excerpt_on_turn1]
-                            if case.attach_doc_excerpt_on_turn1 else []
-                        ),
-                    ]
-                    attachment_refs = tuple(
-                        {
-                            "block_index": index,
-                            "text_offset": len(turn_text),
-                            "attachment_id": aid,
-                        }
-                        for index, aid in enumerate(selected_ids, start=1)
+                    blocks.extend(
+                        {"type": "image", "attachment_id": aid}
+                        for aid in case.attach_images_on_turn1
                     )
-                conversation_messages.append(ConversationMessage(
-                    id=len(conversation_messages) + 1,
+                    if case.attach_doc_excerpt_on_turn1:
+                        blocks.append({
+                            "type": "file",
+                            "attachment_id": case.attach_doc_excerpt_on_turn1,
+                        })
+                history_rows.append(MessageRow(
+                    id=len(history_rows) + 1,
                     turn_id=turn_idx,
-                    role="user",
-                    content=turn_text,
-                    attachments=attachment_refs,
+                    role=ROLE_USER,
+                    content_blocks=tuple(blocks),
                     status="completed",
                 ))
-                snapshot = ConversationSnapshot(
-                    messages=tuple(conversation_messages),
-                    attachments=attachments_map,
-                    current_turn_id=turn_idx,
+                history = MessageHistory(
+                    messages=tuple(history_rows),
+                    attachments=records,
+                    turn_id=turn_idx,
                 )
                 t_turn = time.perf_counter()
                 result: RunResult | None = None
@@ -1739,11 +1643,10 @@ async def _run_single_case(
                 context_tokens = 0
                 model_calls = 0
                 async with agent.create_run(
-                    snapshot,
+                    history,
                     principal=principal,
                     text_budget=settings.chat.max_extract_chars,
                     reasoning="off",
-                    tools=tool_bridge,
                     run_id=f"eval-{case.case_id.lower()}-{turn_idx}",
                 ) as agent_run:
                     async for item in agent_run.stream():
@@ -1792,7 +1695,7 @@ async def _run_single_case(
                     ),
                     None,
                 )
-                reply_text = final_reply.content.strip() if final_reply is not None else ""
+                reply_text = blocks_text(final_reply.content_blocks).strip() if final_reply is not None else ""
                 turn_records.append(
                     TurnRecord(
                         turn_index=turn_idx,
@@ -1807,11 +1710,11 @@ async def _run_single_case(
                 )
                 if result.status == "completed":
                     for message in persisted:
-                        conversation_messages.append(ConversationMessage(
-                            id=len(conversation_messages) + 1,
+                        history_rows.append(MessageRow(
+                            id=len(history_rows) + 1,
                             turn_id=turn_idx,
                             role=message.role,
-                            content=message.content,
+                            content_blocks=message.content_blocks,
                             tool_calls=message.tool_calls,
                             tool_call_id=message.tool_call_id,
                             tool_name=message.tool_name,
@@ -1876,7 +1779,7 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
     if not api_key:
         raise RuntimeError("请设置由 ModelGate 签发的 MODELGATE_EVAL_API_KEY")
     runtime = await load_model_runtime(api_key)
-    judge_model = build_model(runtime, streaming=False, reasoning="off")
+    judge_model = create_model(runtime, streaming=False, reasoning="off")
     all_cases = _build_eval_cases()
     cases = [c for c in all_cases if selected_ids is None or c.case_id in selected_ids]
     t_start = time.perf_counter()

@@ -149,11 +149,17 @@ def make_test_client(
         """返回测试预置的默认模型运行时。"""
         return get_default_model_runtime()
 
+    async def test_resolve_runtime(_user_id: str) -> Any:
+        """供未继承真实 TutorAgent 的测试桩解析默认运行时。"""
+        return get_default_model_runtime()
+
     if hasattr(agent, "_api_key_for"):
         agent._api_key_for = test_api_key
         from app.agent.roles import tutor as tutor_module
 
         tutor_module.load_model_runtime = test_load_runtime
+    if not hasattr(agent, "resolve_runtime"):
+        agent.resolve_runtime = test_resolve_runtime
 
     with (
         patch("app.main.settings", agent.cfg),

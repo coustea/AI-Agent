@@ -42,7 +42,7 @@ async def test_personal_knowledge_api_crud_and_isolation(
         skills_dir=tmp_path / "skills",
     )
     cfg.skills_dir.mkdir()
-    monkeypatch.setattr("app.agent.roles.tutor.build_model", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("app.agent.roles.tutor.create_model", lambda *_args, **_kwargs: None)
     agent = TutorAgent(cfg=cfg)
 
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:
@@ -157,7 +157,7 @@ async def test_tutor_searches_personal_kb_across_conversations(
         search=replace(settings.search, api_key=""),
     )
     cfg.skills_dir.mkdir()
-    monkeypatch.setattr("app.agent.roles.tutor.build_model", lambda *_args, **_kwargs: _PersonalKBModel())
+    monkeypatch.setattr("app.agent.roles.tutor.create_model", lambda *_args, **_kwargs: _PersonalKBModel())
     agent = TutorAgent(cfg=cfg)
 
     async with make_test_client(agent=agent, workspace_root=temp_roots[0], memory_root=temp_roots[1]) as client:

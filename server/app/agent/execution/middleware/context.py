@@ -1,8 +1,9 @@
-"""主 Agent（Tutor）专属上下文治理中间件：实测水位、按后端策略清理/摘要并推送 SSE 事件。"""
+"""主 Agent（Tutor）上下文治理中间件：标准 Token 估算、清理/摘要与 SSE 事件。"""
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import json
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 from uuid import uuid4
 
@@ -21,17 +22,13 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.config import get_stream_writer
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command
 from loguru import logger
 
-from app.agent.llm import (
-    ModelRuntime,
-    ReasoningChatOpenAI,
-    estimate_context,
-    serialize_context_payload,
-)
+from app.agent.llm import ModelRuntime
 from app.core.config import ContextSettings
 from app.core.logger import error_reason
 
@@ -40,6 +37,72 @@ _SUMMARY_SYSTEM_PROMPT = (
     "你是对话历史摘要器。请将以下较早的对话与工具交互压缩为简洁准确的中文摘要，"
     "保留关键结论、已生成文件路径、用户偏好与未完成事项；不要编造信息，不要输出开场白。"
 )
+_BREAKDOWN_KEYS = ("system", "tools", "summary", "user", "assistant", "tool_results")
+
+
+def _count_text(value: str) -> int:
+    """按 UTF-8 字节数做无依赖的近似 Token 估算，不阻塞离线运行。"""
+    return max(1, len(value.encode("utf-8")) // 4) if value else 0
+
+
+def estimate_messages(
+    messages: Sequence[BaseMessage],
+    *,
+    system_prompt: str | SystemMessage | None = None,
+    tools: Sequence[Any] | None = None,
+) -> tuple[int, dict[str, int]]:
+    """用无依赖的近似字节/4估算消息、系统提示与工具定义的输入 Token。"""
+    breakdown = {key: 0 for key in _BREAKDOWN_KEYS}
+    if isinstance(system_prompt, SystemMessage):
+        breakdown["system"] += _count_text(str(system_prompt.text)) + 4
+    elif isinstance(system_prompt, str) and system_prompt:
+        breakdown["system"] += _count_text(system_prompt) + 4
+    if tools:
+        schemas = [
+            item if isinstance(item, dict) else convert_to_openai_tool(item)
+            for item in tools
+        ]
+        breakdown["tools"] += _count_text(json.dumps(schemas, ensure_ascii=False, default=str))
+    for message in messages:
+        if isinstance(message, ToolMessage):
+            bucket = "tool_results"
+        elif isinstance(message, HumanMessage):
+            bucket = "summary" if message.additional_kwargs.get("lc_source") == "summarization" else "user"
+        elif isinstance(message, AIMessage):
+            bucket = "assistant"
+        elif isinstance(message, SystemMessage):
+            bucket = "system"
+        else:
+            bucket = "user"
+        text = str(message.text)
+        if isinstance(message, AIMessage) and message.tool_calls:
+            text += json.dumps(message.tool_calls, ensure_ascii=False, default=str)
+        breakdown[bucket] += _count_text(text) + 4
+    return sum(breakdown.values()), breakdown
+
+
+def estimate_context_facts(
+    runtime: ModelRuntime,
+    messages: Sequence[BaseMessage],
+    *,
+    model: str | None = None,
+    system_prompt: str | SystemMessage | None = None,
+    tools: Sequence[Any] | None = None,
+) -> dict[str, Any]:
+    """按当前运行时预算与标准消息估算返回上下文事实。"""
+    input_tokens, breakdown = estimate_messages(
+        messages, system_prompt=system_prompt, tools=tools,
+    )
+    capabilities = runtime.capabilities_for(model)
+    budget = capabilities.input_budget or max(1, capabilities.context_window - capabilities.max_output_tokens)
+    return {
+        "model": model or runtime.model,
+        "input_tokens": input_tokens,
+        "input_budget": budget,
+        "context_window": capabilities.context_window,
+        "exceeds": input_tokens > budget,
+        "breakdown": breakdown,
+    }
 
 
 def _clear_old_tools(messages: list[BaseMessage], keep: int) -> tuple[list[BaseMessage], bool]:
@@ -109,16 +172,14 @@ def _format_messages_for_summary(messages: list[BaseMessage]) -> str:
     return "\n\n".join(lines)
 
 
-def _extract_response_context(
-    response: ModelResponse | ExtendedModelResponse,
-) -> dict[str, Any] | None:
-    """从主模型响应的最后一条 AIMessage 中提取网关上下文事实。"""
+def _response_usage_tokens(response: ModelResponse | ExtendedModelResponse) -> int | None:
+    """读取标准 usage_metadata 中的输入 Token，供 SSE 更新最终水位。"""
     model_resp = response.model_response if isinstance(response, ExtendedModelResponse) else response
     for msg in reversed(model_resp.result):
-        if isinstance(msg, AIMessage):
-            ctx = msg.response_metadata.get("model_gate_context")
-            if isinstance(ctx, dict):
-                return ctx
+        if isinstance(msg, AIMessage) and isinstance(msg.usage_metadata, dict):
+            tokens = msg.usage_metadata.get("input_tokens")
+            if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0:
+                return tokens
     return None
 
 
@@ -126,7 +187,6 @@ class MainContextMiddleware(AgentMiddleware):
     """仅作用于主 Agent（Tutor）的上下文计量、动态清理、历史摘要与实时推送中间件。"""
 
     def __init__(self, runtime: ModelRuntime, cfg: ContextSettings) -> None:
-        """保存本轮模型运行时与后端上下文策略配置。"""
         self.runtime = runtime
         self.cfg = cfg
 
@@ -151,26 +211,22 @@ class MainContextMiddleware(AgentMiddleware):
             event["breakdown"] = dict(facts["breakdown"])
         writer(event)
 
-    async def _estimate(self, request: ModelRequest, messages: list[BaseMessage]) -> dict[str, Any] | None:
-        """按当前最终请求口径调用 ModelGate 无状态估算接口。"""
-        payload = serialize_context_payload(
+    def _estimate(self, request: ModelRequest, messages: list[BaseMessage]) -> dict[str, Any]:
+        return estimate_context_facts(
+            self.runtime,
             messages,
+            model=getattr(request.model, "model_name", None),
             system_prompt=request.system_message,
             tools=request.tools,
-            tool_choice=request.tool_choice,
-            model=self.runtime.model,
         )
-        return await estimate_context(self.runtime, payload)
 
     async def _summarize(self, model: BaseChatModel, messages: list[BaseMessage]) -> HumanMessage | None:
-        """使用不记用量的轻量模型副本将早先历史压缩为单条摘要消息。"""
+        """使用非流式模型副本将早先历史压缩为单条摘要消息。"""
         transcript = _format_messages_for_summary(messages)
         if not transcript:
             return None
         summary_model = (
-            model.model_copy(update={"record_usage": False, "streaming": False})
-            if isinstance(model, ReasoningChatOpenAI)
-            else model
+            model.model_copy(update={"streaming": False}) if hasattr(model, "streaming") else model
         )
         try:
             result = await summary_model.ainvoke([
@@ -194,50 +250,46 @@ class MainContextMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse | ExtendedModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
-        """在主模型调用前向 ModelGate 实测水位并按策略清理或摘要，调用后更新最终水位。"""
+        """调用前按标准消息估算水位并清理/摘要，调用后按标准 usage 更新水位。"""
         effective_messages = list(request.messages)
         modified = False
         summarized = False
 
-        facts = await self._estimate(request, effective_messages)
-        if facts is not None:
-            self._emit_context(facts)
-            budget = facts["input_budget"]
-            ratio = facts["input_tokens"] / budget if budget > 0 else 0.0
+        facts = self._estimate(request, effective_messages)
+        self._emit_context(facts)
+        budget = facts["input_budget"]
+        ratio = facts["input_tokens"] / budget if budget > 0 else 0.0
 
-            if self.cfg.clear_tools_ratio > 0 and ratio >= self.cfg.clear_tools_ratio:
-                cleared, did_clear = _clear_old_tools(effective_messages, self.cfg.tool_results_keep)
-                if did_clear:
-                    effective_messages = cleared
+        if self.cfg.clear_tools_ratio > 0 and ratio >= self.cfg.clear_tools_ratio:
+            cleared, did_clear = _clear_old_tools(effective_messages, self.cfg.tool_results_keep)
+            if did_clear:
+                effective_messages = cleared
+                modified = True
+                facts = self._estimate(request, effective_messages)
+                self._emit_context(facts)
+                budget = facts["input_budget"]
+                ratio = facts["input_tokens"] / budget if budget > 0 else 0.0
+
+        if self.cfg.summarize_ratio > 0 and (
+            ratio >= self.cfg.summarize_ratio or bool(facts.get("exceeds"))
+        ):
+            cutoff = _safe_cutoff(effective_messages, self.cfg.summarize_keep_messages)
+            if cutoff > 0:
+                summary_msg = await self._summarize(request.model, effective_messages[:cutoff])
+                if summary_msg is not None:
+                    effective_messages = [summary_msg, *effective_messages[cutoff:]]
                     modified = True
-                    rechecked = await self._estimate(request, effective_messages)
-                    if rechecked is not None:
-                        facts = rechecked
-                        self._emit_context(facts)
-                        budget = facts["input_budget"]
-                        ratio = facts["input_tokens"] / budget if budget > 0 else 0.0
-
-            if self.cfg.summarize_ratio > 0 and (
-                ratio >= self.cfg.summarize_ratio or bool(facts.get("exceeds"))
-            ):
-                cutoff = _safe_cutoff(effective_messages, self.cfg.summarize_keep_messages)
-                if cutoff > 0:
-                    summary_msg = await self._summarize(request.model, effective_messages[:cutoff])
-                    if summary_msg is not None:
-                        effective_messages = [summary_msg, *effective_messages[cutoff:]]
-                        modified = True
-                        summarized = True
-                        rechecked = await self._estimate(request, effective_messages)
-                        if rechecked is not None:
-                            facts = rechecked
-                            self._emit_context(facts, compacted=True)
+                    summarized = True
+                    facts = self._estimate(request, effective_messages)
+                    self._emit_context(facts, compacted=True)
 
         call_request = request.override(messages=effective_messages) if modified else request
         response = await handler(call_request)
 
-        resp_ctx = _extract_response_context(response)
-        if resp_ctx is not None:
-            self._emit_context(resp_ctx, compacted=summarized)
+        if (tokens := _response_usage_tokens(response)) is not None:
+            facts = {**facts, "input_tokens": tokens}
+            facts["exceeds"] = tokens > facts["input_budget"]
+            self._emit_context(facts, compacted=summarized)
 
         if summarized:
             model_resp = response.model_response if isinstance(response, ExtendedModelResponse) else response

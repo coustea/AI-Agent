@@ -25,7 +25,7 @@ from langchain_core.messages import BaseMessage
 from langchain_core.tools import BaseTool
 from langgraph.graph.state import CompiledStateGraph
 
-from app.agent.execution.middleware.context import MainContextMiddleware
+from app.agent.execution.middleware.context import MainContextMiddleware, estimate_context_facts
 from app.agent.execution.middleware.observability import ObservabilityMiddleware
 from app.agent.execution.middleware.tool_scope import ToolScopeMiddleware
 from app.agent.mcp.middleware import MCPToolsMiddleware
@@ -36,29 +36,25 @@ from app.agent.sandbox import ProcessTracker, build_backend
 from app.agent.execution.contracts import (
     AgentOutput,
     AgentRunContext,
-    AgentToolBridge,
     ChatPrincipal,
-    ConversationSnapshot,
 )
 from app.agent.execution.errors import format_tool_error
 from app.agent.mcp.runtime import MCPRuntime, mcp_policy_for
 from app.agent.llm import (
     ModelGateError,
     ModelRuntime,
-    ReasoningChatOpenAI,
-    build_model,
     close_model_client,
-    estimate_context,
+    create_model,
     load_model_runtime,
-    serialize_context_payload,
 )
-from app.agent.execution.history import load_llm_history
+from app.agent.execution.history import build_history
 from app.agent.execution.stream import stream_graph
 from app.agent.tools.attachments import list_attachments, read_document
 from app.agent.tools.knowledge_search import search_knowledge
 from app.agent.tools.vision import review
 from app.agent.tools.web_fetch import webfetch
 from app.agent.tools.web_search import web_search
+from app.chat_records import MessageHistory
 from app.core.config import AppSettings, settings
 
 
@@ -72,7 +68,7 @@ def build_tutor_prompt_and_tools(
     tools: list[BaseTool] = [search_knowledge, webfetch, review]
     if cfg.search.api_key:
         tools.append(web_search)
-    if run_ctx.tools is not None:
+    if run_ctx.history is not None:
         tools.extend([list_attachments, read_document])
     tools.extend(run_ctx.extra_tools)
     system_prompt = prompt.body
@@ -97,14 +93,9 @@ def build_tutor_agent(
 
     system_prompt, tools, agent_name = build_tutor_prompt_and_tools(run_ctx)
 
-    # 子 Agent 显式关闭 Usage 记账与上下文追踪，但共享同一底层连接池（仅由主模型关闭）。
-    subagent_model = (
-        model.model_copy(update={"record_usage": False})
-        if isinstance(model, ReasoningChatOpenAI)
-        else model
-    )
-    explorer = build_explorer_agent(subagent_model, run_ctx)
-    worker = build_worker_agent(subagent_model, run_ctx)
+    # 子 Agent 与主 Agent 共享同一本轮模型客户端，连接池只由主模型关闭。
+    explorer = build_explorer_agent(model, run_ctx)
+    worker = build_worker_agent(model, run_ctx)
 
     middleware: list[AgentMiddleware] = [
         TodoListMiddleware(
@@ -230,19 +221,16 @@ class TutorAgent:
     @asynccontextmanager
     async def create_run(
         self,
-        snapshot: ConversationSnapshot,
+        history: MessageHistory,
         *,
         principal: ChatPrincipal,
         text_budget: int,
         reasoning: str,
-        tools: AgentToolBridge | None = None,
         run_id: str,
     ) -> AsyncIterator[TutorRun]:
         """解析本轮模型、创建 LLM 与上下文消息并装配图，退出时释放本轮资源。"""
         runtime = await self.resolve_runtime(principal.user_id)
-        selected_model = build_model(
-            runtime, streaming=True, reasoning=reasoning, run_id=run_id,
-        )
+        selected_model = create_model(runtime, streaming=True, reasoning=reasoning)
         process_tracker = ProcessTracker()
         try:
             async with AsyncExitStack() as stack:
@@ -257,12 +245,12 @@ class TutorAgent:
                     cfg=self.cfg,
                     mcp_session=session,
                     extra_tools=self.extra_tools,
-                    tools=tools,
+                    history=history,
                     process_tracker=process_tracker,
                     runtime=runtime,
                 )
-                history = await load_llm_history(
-                    snapshot,
+                messages = await build_history(
+                    history,
                     workspace_dir=principal.workspace_dir,
                     text_budget=text_budget,
                     vision=runtime.capabilities.vision,
@@ -270,7 +258,7 @@ class TutorAgent:
                 graph = build_tutor_agent(selected_model, run_ctx)
                 yield TutorRun(
                     graph=graph,
-                    messages=history,
+                    messages=messages,
                     principal=principal,
                     cfg=self.cfg,
                 )
@@ -282,11 +270,10 @@ class TutorAgent:
 
     async def estimate_conversation_context(
         self,
-        snapshot: ConversationSnapshot,
+        history: MessageHistory,
         *,
         principal: ChatPrincipal,
         text_budget: int,
-        tools: AgentToolBridge | None = None,
     ) -> dict[str, Any]:
         """按本轮模型能力构建上下文并请求 ModelGate 估算主 Agent 消息占用。"""
         runtime = await self.resolve_runtime(principal.user_id)
@@ -298,10 +285,10 @@ class TutorAgent:
             "exceeds": False,
             "breakdown": None,
         }
-        if not snapshot.messages:
+        if not history.messages:
             return zero
-        history = await load_llm_history(
-            snapshot,
+        messages = await build_history(
+            history,
             workspace_dir=principal.workspace_dir,
             text_budget=text_budget,
             vision=runtime.capabilities.vision,
@@ -310,17 +297,13 @@ class TutorAgent:
             principal=principal,
             cfg=self.cfg,
             extra_tools=self.extra_tools,
-            tools=tools,
+            history=history,
             runtime=runtime,
         )
         system_prompt, tutor_tools, _ = build_tutor_prompt_and_tools(run_ctx)
-        payload = serialize_context_payload(
-            history,
+        return estimate_context_facts(
+            runtime,
+            messages,
             system_prompt=system_prompt,
             tools=tutor_tools,
-            model=runtime.model,
         )
-        facts = await estimate_context(runtime, payload)
-        if facts is None:
-            return zero
-        return facts

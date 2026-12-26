@@ -186,7 +186,7 @@ async def test_production_agents_write_and_edit(backend: CompositeBackend, deleg
     if delegate:
         responses = [call("task", {"subagent_type": "worker", "description": "编写局部文件"}, "task"), *responses, AIMessage(content="验收完成")]
     cfg = replace(settings, skills_dir=backend.routes["/skills/"].cwd)
-    monkeypatch.setattr("app.agent.roles.tutor.build_model", lambda *_args, **_kwargs: FileModel(responses=responses))
+    monkeypatch.setattr("app.agent.roles.tutor.create_model", lambda *_args, **_kwargs: FileModel(responses=responses))
     agent = TutorAgent(cfg=cfg)
     principal = ChatPrincipal("u", "c", backend.default.cwd, backend.routes["/memory/"].cwd)
     result: RunResult | None = None

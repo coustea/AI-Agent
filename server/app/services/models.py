@@ -1,4 +1,4 @@
-"""模型目录与当前模型选择：按 ModelGate 普通接口信封读取 data 并原样提供给调用方。
+"""模型目录与当前模型选择：读取 ModelGate 标准 OpenAI `/models` 协议并原样透传。
 
 目录结构、默认模型、模型能力和用户选择都由 ModelGate 拥有；本模块只携带用户 API Key
 转发目录与选择请求，运行模型解析与 LLM 创建由 TutorAgent 完成。
@@ -54,29 +54,24 @@ async def _request(api_key: str, method: str, path: str, payload: dict[str, Any]
             method, path, error_reason(exc),
         )
         raise ModelGateError("模型服务返回异常，请稍后重试") from exc
-    if not isinstance(body, dict) or body.get("code") != 0:
+    if not isinstance(body, dict) or (
+        path == "models" and (body.get("object") != "list" or not isinstance(body.get("data"), list))
+    ):
         logger.warning(
-            "ModelGate 响应信封异常 method={} path={} code={}",
-            method, path, body.get("code") if isinstance(body, dict) else type(body).__name__,
+            "ModelGate 目录响应结构异常 method={} path={} type={}",
+            method, path, type(body).__name__,
         )
         raise ModelGateError("模型服务返回异常，请稍后重试")
-    data = body.get("data")
-    if not isinstance(data, dict):
-        logger.warning(
-            "ModelGate 响应 data 字段异常 method={} path={} type={}",
-            method, path, type(data).__name__,
-        )
-        raise ModelGateError("模型服务返回异常，请稍后重试")
-    return data
+    return body
 
 
 async def list_models(user_id: str) -> dict[str, Any]:
-    """返回 ModelGate 信封中的模型目录与当前模型，不做字段重命名。"""
+    """返回 ModelGate 标准模型目录与当前模型，不做字段重命名。"""
     api_key = await account_service.resolve_user_api_key(user_id)
     return await _request(api_key, "GET", "models")
 
 
 async def select_model(user_id: str, model: str) -> dict[str, Any]:
-    """把用户选择交给 ModelGate 校验并保存，返回信封中的当前模型结果。"""
+    """把用户选择交给 ModelGate 校验并保存，返回当前模型。"""
     api_key = await account_service.resolve_user_api_key(user_id)
     return await _request(api_key, "POST", "models/select", {"model": model})

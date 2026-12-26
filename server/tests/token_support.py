@@ -11,10 +11,9 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from app.agent.execution.contracts import (
     AgentOutput,
     ChatPrincipal,
-    ConversationMessage,
-    ConversationSnapshot,
 )
 from app.agent.llm import ModelCapabilities, ModelRuntime
+from app.chat_records import MessageHistory, MessageRow, text_blocks
 
 _default_runtime: ModelRuntime | None = None
 
@@ -70,9 +69,9 @@ def make_runtime(
     return ModelRuntime(model, api_key=api_key, catalog={model: resolved})
 
 
-def snapshot_from_messages(messages: list[Any]) -> ConversationSnapshot:
-    """把测试直接构造的 LangChain 消息列表转为服务层会话快照。"""
-    items: list[ConversationMessage] = []
+def history_from_messages(messages: list[Any]) -> MessageHistory:
+    """把测试直接构造的 LangChain 消息列表转为消息历史快照。"""
+    items: list[MessageRow] = []
     turn_id = 0
     for index, message in enumerate(messages, start=1):
         if isinstance(message, HumanMessage):
@@ -84,20 +83,20 @@ def snapshot_from_messages(messages: list[Any]) -> ConversationSnapshot:
             role = "tool"
         else:
             role = str(getattr(message, "type", "user"))
-        items.append(ConversationMessage(
+        items.append(MessageRow(
             id=index,
             turn_id=turn_id,
             role=role,
-            content=str(message.text),
+            content_blocks=text_blocks(str(message.text)),
             tool_calls=tuple(getattr(message, "tool_calls", ()) or ()),
             tool_call_id=str(getattr(message, "tool_call_id", "") or ""),
             tool_name=str(getattr(message, "name", "") or ""),
             status="completed",
         ))
-    return ConversationSnapshot(
+    return MessageHistory(
         messages=tuple(items),
         attachments={},
-        current_turn_id=turn_id,
+        turn_id=turn_id,
     )
 
 
@@ -109,7 +108,6 @@ async def open_tutor_run(
     principal: ChatPrincipal,
     runtime: ModelRuntime | None = None,
     reasoning: str = "off",
-    tools: Any = None,
     run_id: str = "test-run",
     text_budget: int = 20000,
 ):
@@ -132,11 +130,10 @@ async def open_tutor_run(
     agent._api_key_for = api_key_for
     try:
         async with agent.create_run(
-            snapshot_from_messages(messages),
+            history_from_messages(messages),
             principal=principal,
             text_budget=text_budget,
             reasoning=reasoning,
-            tools=tools,
             run_id=run_id,
         ) as run:
             yield run
@@ -152,7 +149,6 @@ async def stream_tutor(
     principal: ChatPrincipal,
     runtime: ModelRuntime | None = None,
     reasoning: str = "off",
-    tools: Any = None,
     run_id: str = "test-run",
     text_budget: int = 20000,
 ) -> AsyncIterator[AgentOutput]:
@@ -163,7 +159,6 @@ async def stream_tutor(
         principal=principal,
         runtime=runtime,
         reasoning=reasoning,
-        tools=tools,
         run_id=run_id,
         text_budget=text_budget,
     ) as run:

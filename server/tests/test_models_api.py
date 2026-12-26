@@ -1,4 +1,4 @@
-"""模型目录服务解开网关统一响应信封后只传递 data，不重命名字段、不保存本地默认值或第二份选择。"""
+"""模型目录服务透传 ModelGate 标准 OpenAI `/models` JSON，不重命名字段或保存第二份选择。"""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ from app.services import models as model_service
 
 
 @pytest.mark.asyncio
-async def test_gateway_request_unwraps_success_envelope(monkeypatch: pytest.MonkeyPatch) -> None:
-    """模型接口从普通网关信封中只取出 data 并返回。"""
+async def test_gateway_request_returns_standard_model_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    """模型目录接口直接返回标准 OpenAI list 对象。"""
     data = {"object": "list", "data": [], "current": "Qwen/Qwen3.8-Flash-Next"}
 
     class _Response:
@@ -20,11 +20,10 @@ async def test_gateway_request_unwraps_success_envelope(monkeypatch: pytest.Monk
         text = ""
 
         def json(self) -> dict[str, Any]:
-            return {"code": 0, "message": "ok", "data": data}
+            return data
 
     class _Client:
         async def request(self, *args: Any, **kwargs: Any) -> _Response:
-            """模拟返回成功信封的共享客户端。"""
             return _Response()
 
     monkeypatch.setattr(model_service, "gateway_http_client", lambda: _Client())
@@ -36,15 +35,15 @@ async def test_gateway_request_unwraps_success_envelope(monkeypatch: pytest.Monk
     "body",
     [
         {"code": 500, "message": "failed", "data": None},
-        {"code": 0, "message": "ok", "data": []},
-        {"message": "ok", "data": {}},
+        {"object": "list", "data": {}},
+        {"message": "ok", "data": []},
     ],
 )
-async def test_gateway_request_rejects_invalid_envelope(
+async def test_gateway_request_rejects_invalid_model_list(
     monkeypatch: pytest.MonkeyPatch,
     body: dict[str, Any],
 ) -> None:
-    """非成功 code 或 data 不是对象的响应不能作为模型资源继续传递。"""
+    """非标准目录响应不能作为模型目录继续传递。"""
 
     class _Response:
         status_code = 200
@@ -55,7 +54,6 @@ async def test_gateway_request_rejects_invalid_envelope(
 
     class _Client:
         async def request(self, *args: Any, **kwargs: Any) -> _Response:
-            """模拟返回异常信封的共享客户端。"""
             return _Response()
 
     monkeypatch.setattr(model_service, "gateway_http_client", lambda: _Client())
@@ -67,7 +65,7 @@ async def test_gateway_request_rejects_invalid_envelope(
 async def test_list_models_returns_gateway_document_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     catalog = {
         "object": "list",
-        "data": [{"id": "Qwen/Qwen4-35B-A3B", "owned_by": "modelscope"}],
+        "data": [{"id": "Qwen/Qwen4-35B-A3B", "object": "model", "owned_by": "modelscope"}],
         "current": "Qwen/Qwen4-35B-A3B",
     }
     calls: list[tuple[Any, ...]] = []
@@ -107,22 +105,23 @@ async def test_select_model_delegates_validation_and_storage_to_gateway(monkeypa
 
 @pytest.mark.asyncio
 async def test_runtime_pins_gateway_current_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    """解析网关当前模型与目录能力快照，保留每个模型的 vision 标志。"""
+    """解析网关当前模型与目录能力快照，能力字段采用标准 profile 名称。"""
     from app.agent import llm as llm_module
 
     body = {
+        "object": "list",
         "data": [
             {
                 "id": "Qwen/Qwen3.8-Flash-Next",
-                "vision": True,
-                "context_window": 131072,
+                "image_inputs": True,
+                "max_input_tokens": 131072,
                 "max_output_tokens": 16384,
                 "input_budget": 108134,
             },
             {
                 "id": "text-only",
-                "vision": False,
-                "context_window": 1000,
+                "image_inputs": False,
+                "max_input_tokens": 1000,
                 "max_output_tokens": 100,
                 "input_budget": 850,
             },
@@ -131,11 +130,8 @@ async def test_runtime_pins_gateway_current_model(monkeypatch: pytest.MonkeyPatc
     }
 
     class _GatewayClient:
-        """返回固定目录响应的网关客户端替身。"""
-
         async def get(self, *args: Any, **kwargs: Any) -> Any:
-            """返回 ModelGate 信封响应。"""
-            return type("R", (), {"status_code": 200, "text": "", "json": lambda self: {"code": 0, "data": body}})()
+            return type("R", (), {"status_code": 200, "text": "", "json": lambda self: body})()
 
     monkeypatch.setattr(llm_module, "gateway_http_client", lambda: _GatewayClient())
     runtime = await llm_module.load_model_runtime("mg_key")
@@ -153,12 +149,12 @@ async def test_runtime_pins_gateway_current_model(monkeypatch: pytest.MonkeyPatc
 @pytest.mark.parametrize(
     "catalog",
     [
-        {"data": [], "current": "missing"},
-        {"data": [{"id": "text-only"}], "current": "text-only"},
-        {"data": [{"id": "text-only", "vision": True, "context_window": 1000, "max_output_tokens": 100, "input_budget": 850}], "current": 1},
-        {"data": [{"id": "text-only", "vision": True, "context_window": 1000, "max_output_tokens": 100}], "current": "text-only"},
-        {"data": [{"id": "text-only", "context_window": 1000, "max_output_tokens": 100, "input_budget": 850}], "current": "text-only"},
-        {"data": [{"id": "text-only", "vision": "yes", "context_window": 1000, "max_output_tokens": 100, "input_budget": 850}], "current": "text-only"},
+        {"object": "list", "data": [], "current": "missing"},
+        {"object": "list", "data": [{"id": "text-only"}], "current": "text-only"},
+        {"object": "list", "data": [{"id": "text-only", "image_inputs": True, "max_input_tokens": 1000, "max_output_tokens": 100, "input_budget": 850}], "current": 1},
+        {"object": "list", "data": [{"id": "text-only", "image_inputs": True, "max_input_tokens": 1000, "max_output_tokens": 100}], "current": "text-only"},
+        {"object": "list", "data": [{"id": "text-only", "max_input_tokens": 1000, "max_output_tokens": 100, "input_budget": 850}], "current": "text-only"},
+        {"object": "list", "data": [{"id": "text-only", "image_inputs": "yes", "max_input_tokens": 1000, "max_output_tokens": 100, "input_budget": 850}], "current": "text-only"},
     ],
 )
 async def test_runtime_rejects_invalid_catalog(
@@ -169,11 +165,8 @@ async def test_runtime_rejects_invalid_catalog(
     from app.agent import llm as llm_module
 
     class _GatewayClient:
-        """返回非法目录响应的网关客户端替身。"""
-
         async def get(self, *args: Any, **kwargs: Any) -> Any:
-            """返回指定非法目录载荷。"""
-            return type("R", (), {"status_code": 200, "text": "", "json": lambda self: {"code": 0, "data": catalog}})()
+            return type("R", (), {"status_code": 200, "text": "", "json": lambda self: catalog})()
 
     monkeypatch.setattr(llm_module, "gateway_http_client", lambda: _GatewayClient())
     with pytest.raises(ModelGateError):
@@ -187,11 +180,7 @@ def test_resolve_review_model_prefers_override_then_current_then_first_vision() 
     def caps(vision: bool) -> ModelCapabilities:
         return ModelCapabilities(vision=vision, context_window=1000, max_output_tokens=100, input_budget=850)
 
-    catalog = {
-        "a-text": caps(False),
-        "b-vision": caps(True),
-        "c-vision": caps(True),
-    }
+    catalog = {"a-text": caps(False), "b-vision": caps(True), "c-vision": caps(True)}
     text_runtime = ModelRuntime(model="a-text", api_key="k", catalog=catalog)
     assert text_runtime.resolve_review_model("") == "b-vision"
     assert text_runtime.resolve_review_model("c-vision") == "c-vision"

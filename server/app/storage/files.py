@@ -5,7 +5,6 @@ from __future__ import annotations
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 
@@ -36,20 +35,6 @@ SUPPORTED_EXTS = frozenset(_ATTACHMENT_KINDS)
 
 class InvalidUploadError(ValueError):
     """附件格式或大小不符合要求。"""
-
-
-@dataclass(slots=True)
-class AttachmentMeta:
-    """仓储、Service、消息组装与 Agent 工具共用的附件元数据，不携带 ORM 会话与数据库对象。"""
-
-    attachment_id: str
-    filename: str
-    kind: str
-    mime: str
-    stored: str
-    extracted_path: str | None = None
-    text_length: int = 0
-    extract_error: str | None = None
 
 
 def get_attachment_kind(ext: str) -> str:

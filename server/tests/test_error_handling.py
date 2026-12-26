@@ -203,11 +203,11 @@ async def test_failed_run_keeps_message_body_clean_and_exposes_run_error(
             select(Message).where(Message.conversation_id == "c-err", Message.role == "assistant")
         )).all())
         assert len(msg_rows) == 1
-        assert msg_rows[0].content == ""
+        assert msg_rows[0].content_blocks == []
 
         resp_messages = await chat_service.list_messages(session, "c-err", "u-err")
         assistant = next(m for m in resp_messages if m.role == "assistant")
-        assert assistant.content == ""
+        assert assistant.content_blocks == []
         assert assistant.run_error_code == "rate_limit"
         assert "限流" in assistant.run_error
         _forbidden_absent(assistant.run_error)

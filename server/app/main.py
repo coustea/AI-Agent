@@ -57,7 +57,6 @@ _DOMAIN_ERRORS = {
     UserNotFoundError: 404,
     chat_repo.RegenerateUnavailableError: 400,
     chat_repo.TurnNotFoundError: 404,
-    chat_repo.TurnUnavailableError: 409,
     chat_repo.RunConflictError: 409,
     InvalidUploadError: 400,
     UnsafePathError: 400,

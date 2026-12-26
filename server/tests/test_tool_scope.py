@@ -14,15 +14,11 @@ import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.tools import ToolException
 
-from app.agent.execution.contracts import (
-    AgentRunContext,
-    AttachmentMention,
-    ChatPrincipal,
-    tool_scope,
-)
+from app.agent.execution.contracts import AgentRunContext, ChatPrincipal, tool_scope
 from app.agent.tools.attachments import list_attachments
 from app.agent.tools.knowledge_search import search_knowledge
 from app.agent.tools.vision import review
+from app.chat_records import AttachmentRecord, MessageHistory, MessageRow
 from app.core.config import settings
 from tests.token_support import make_runtime
 from app.rag import store
@@ -32,19 +28,14 @@ def _run_ctx(
     tmp_path: Path,
     *,
     user_id: str,
-    list_attachments_fn: Any = None,
+    history: MessageHistory | None = None,
 ) -> AgentRunContext:
     """构造隔离测试用户工作区的受信运行上下文。"""
     workspace = tmp_path / user_id
-    tools = None
-    if list_attachments_fn is not None:
-        tools = SimpleNamespace(
-            list_attachments=list_attachments_fn,
-        )
     return AgentRunContext(
         principal=ChatPrincipal(user_id, "conversation", workspace, tmp_path / "memory"),
         cfg=replace(settings, skills_dir=tmp_path / "skills", personal_kb_dir=tmp_path / "personal"),
-        tools=tools,
+        history=history,
     )
 
 
@@ -52,19 +43,25 @@ def _run_ctx(
 async def test_singleton_tools_isolate_concurrent_request_contexts(tmp_path: Path) -> None:
     """并发运行各自绑定用户作用域，单例附件与个人知识库工具不会串用他人数据。"""
 
-    def lister_for(owner: str) -> Any:
-        async def lister() -> tuple[AttachmentMention, ...]:
-            await asyncio.sleep(0)
-            return (AttachmentMention(
-                send_index=1,
-                message_index=1,
-                attachment_id=f"{owner}-doc",
-                filename=f"{owner}.md",
-                kind="text",
-                path=f"/attachments/{owner}.md",
-            ),)
-
-        return lister
+    def history_for(owner: str) -> MessageHistory:
+        attachment_id = f"{owner}-doc"
+        return MessageHistory(
+            messages=(MessageRow(
+                id=1, turn_id=1, role="user",
+                content_blocks=({"type": "file", "attachment_id": attachment_id},),
+            ),),
+            attachments={
+                attachment_id: AttachmentRecord(
+                    id=attachment_id,
+                    filename=f"{owner}.md",
+                    kind="text",
+                    mime="text/markdown",
+                    size=0,
+                    stored=f"attachments/{owner}.md",
+                ),
+            },
+            turn_id=1,
+        )
 
     for owner in ("alice", "bob"):
         rows = store.document_rows("私人笔记", {
@@ -74,7 +71,7 @@ async def test_singleton_tools_isolate_concurrent_request_contexts(tmp_path: Pat
         store.write_chunks(rows)
 
     async def call_attachments(user_id: str) -> list[dict[str, Any]]:
-        run_ctx = _run_ctx(tmp_path, user_id=user_id, list_attachments_fn=lister_for(user_id))
+        run_ctx = _run_ctx(tmp_path, user_id=user_id, history=history_for(user_id))
         with tool_scope("tutor", run_ctx):
             await asyncio.sleep(0)
             result = json.loads(await list_attachments.ainvoke({}))
@@ -115,7 +112,7 @@ async def test_review_local_path_respects_role_mounts(tmp_path: Path, monkeypatc
 
     invoke = AsyncMock(return_value=AIMessage(content="图片内容"))
     monkeypatch.setattr(
-        "app.agent.tools.vision.build_model",
+        "app.agent.tools.vision.create_model",
         Mock(return_value=SimpleNamespace(ainvoke=invoke)),
     )
     run_ctx = _run_ctx(tmp_path, user_id="alice")

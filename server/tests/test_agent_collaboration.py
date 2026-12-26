@@ -21,6 +21,7 @@ from tests.token_support import stream_tutor, get_default_model_runtime
 from app.agent.roles.tutor import TutorAgent
 from app.agent.execution.contracts import ChatPrincipal, LiveEvent, PersistMessage, RunResult
 from app.agent.sandbox import build_backend
+from app.chat_records import blocks_text
 from app.core.config import settings
 
 
@@ -123,7 +124,7 @@ async def test_parallel_workers_discover_skills_and_preserve_main_context(tmp_pa
 
     model = CollaborationModel(root=tmp_path)
     cfg = replace(settings, skills_dir=skills)
-    monkeypatch.setattr("app.agent.roles.tutor.build_model", lambda *_args, **_kwargs: model)
+    monkeypatch.setattr("app.agent.roles.tutor.create_model", lambda *_args, **_kwargs: model)
     agent = TutorAgent(cfg=cfg, extra_tools=[rendezvous])
     backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role='tutor')
     result: RunResult | None = None
@@ -139,7 +140,7 @@ async def test_parallel_workers_discover_skills_and_preserve_main_context(tmp_pa
     assert arrived == {"A", "B"}
     final_messages = [m for m in persisted if m.role == "assistant" and not m.tool_calls]
     assert result is not None and result.status == "completed"
-    assert final_messages and final_messages[-1].content == "主代理验收完成"
+    assert final_messages and blocks_text(final_messages[-1].content_blocks) == "主代理验收完成"
     assert {path.name for path in (principal.workspace_dir / "output").iterdir()} == {"A.md", "B.md"}
     worker_inputs = [messages for messages in model.captured if "任务执行智能体" in str(messages[0].content)]
     assert worker_inputs
@@ -167,7 +168,7 @@ async def test_parallel_workers_discover_skills_and_preserve_main_context(tmp_pa
 async def test_cancel_parallel_workers_stops_graph_waiting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """取消主 Graph 停止流与子任务等待，本地短命令随后自然结束。"""
     principal, skills = prepare_workspace(tmp_path)
-    monkeypatch.setattr("app.agent.roles.tutor.build_model", lambda *_args, **_kwargs: CollaborationModel(root=tmp_path, cancel_mode=True))
+    monkeypatch.setattr("app.agent.roles.tutor.create_model", lambda *_args, **_kwargs: CollaborationModel(root=tmp_path, cancel_mode=True))
     agent = TutorAgent(cfg=replace(settings, skills_dir=skills))
     backend = build_backend(principal, skills_dir=skills, shell_timeout=90, role='tutor')
     result: RunResult | None = None
@@ -207,7 +208,7 @@ async def test_worker_failure_returns_evidence_without_false_delivery(tmp_path: 
             raise ToolException("测试依赖不可用")
         return "完成"
 
-    monkeypatch.setattr("app.agent.roles.tutor.build_model", lambda *_args, **_kwargs: CollaborationModel(root=tmp_path))
+    monkeypatch.setattr("app.agent.roles.tutor.create_model", lambda *_args, **_kwargs: CollaborationModel(root=tmp_path))
     agent = TutorAgent(cfg=replace(settings, skills_dir=skills), extra_tools=[rendezvous])
     backend = build_backend(principal, skills_dir=skills, shell_timeout=3, role='tutor')
     result: RunResult | None = None
@@ -222,7 +223,7 @@ async def test_worker_failure_returns_evidence_without_false_delivery(tmp_path: 
             persisted.append(item)
     assert result is not None and result.status == "completed"
     final_messages = [m for m in persisted if m.role == "assistant" and not m.tool_calls]
-    assert final_messages and "阻塞" in str(final_messages[-1].content)
+    assert final_messages and "阻塞" in blocks_text(final_messages[-1].content_blocks)
     assert any(name == "progress" and data["name"] == "rendezvous"
                and data["state"] == "failed" and data["parent_call_id"] == "task-B"
                for name, data in events)

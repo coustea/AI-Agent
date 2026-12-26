@@ -185,10 +185,9 @@ async def upload_attachment(
     session: DbSession,
     cfg: SettingsDep,
     conversation_id: str = Form(...),
-    turn_id: int | None = Form(default=None),
     file: UploadFile = File(...),
 ) -> JSONResponse:
-    """上传文档或图片附件到指定会话工作区，可绑定草稿轮次。"""
+    """上传文档或图片附件到指定会话工作区，发送时由消息内容块引用。"""
     # 多读取一个字节即可识别超限附件，无需先把任意大小的上传文件全部读入内存。
     data = await file.read(cfg.chat.max_attachment_bytes + 1)
     attachment = await chat_service.upload_attachment(
@@ -197,7 +196,6 @@ async def upload_attachment(
         conversation_id=conversation_id,
         filename=file.filename or "attachment",
         data=data,
-        turn_id=turn_id,
         cfg=cfg,
     )
     return ok(attachment)

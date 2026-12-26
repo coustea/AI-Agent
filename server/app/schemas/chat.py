@@ -44,7 +44,6 @@ class SendRunReq(RunOptions):
 
     action: Literal["send"]
     content: list[TextContent | AttachmentContent]
-    turn_id: int | None = None
 
 
 class RegenerateRunReq(RunOptions):
@@ -102,7 +101,6 @@ class AttachmentResp(BaseModel):
     """附件上传、下载与消息内联展示共用的元数据。"""
 
     id: str
-    turn_id: int
     filename: str
     kind: str
     mime: str
@@ -112,12 +110,13 @@ class AttachmentResp(BaseModel):
     extract_error: str = ""
 
 
-class AttachmentRefResp(BaseModel):
-    """用户消息中按发送顺序保留的附件引用。"""
+class ContentBlockResp(BaseModel):
+    """消息内容块；图片/文件块内联对应的附件元数据。"""
 
-    block_index: int
-    text_offset: int = 0
-    attachment: AttachmentResp
+    type: Literal["text", "image", "file"]
+    text: str = ""
+    attachment_id: str = ""
+    attachment: AttachmentResp | None = None
 
 
 class AttachmentLookupReq(BaseModel):
@@ -128,14 +127,13 @@ class AttachmentLookupReq(BaseModel):
 
 
 class MessageResp(BaseModel):
-    """历史对话事实记录，直接对应 messages 表中的一行。"""
+    """历史对话事实记录，直接对应 messages 表中的一行与有序内容块。"""
 
     id: int
     turn_id: int
     role: Literal["user", "assistant", "tool"]
-    content: str
+    content_blocks: list[ContentBlockResp] = Field(default_factory=list)
     thinking: str = ""
-    attachments: list[AttachmentRefResp] = Field(default_factory=list)
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     tool_call_id: str = ""
     tool_name: str = ""

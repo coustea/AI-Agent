@@ -741,7 +741,7 @@ async def test_end_to_end_load_inject_execute_unload(
         AIMessage(content="", tool_calls=[{"id": "x", "name": "mcp__local__echo", "args": {"value": 43}}]),
         AIMessage(content="完成"),
     ]))
-    with patch("app.agent.roles.tutor.build_model", return_value=model):
+    with patch("app.agent.roles.tutor.create_model", return_value=model):
         agent = TutorAgent(cfg=cfg, mcp=runtime)
         principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
         principal.workspace_dir.mkdir()

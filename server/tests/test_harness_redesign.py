@@ -23,6 +23,7 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, RemoveMessage, ToolMessage
 from langchain_core.messages.content import create_image_block, create_text_block
 from langchain_core.outputs import ChatResult
+from langchain_openai import ChatOpenAI
 from langgraph.errors import GraphBubbleUp
 from pydantic import Field
 
@@ -41,9 +42,8 @@ from app.agent.execution.contracts import (
 )
 from app.agent.llm import (
     ModelRuntime,
-    ReasoningChatOpenAI,
-    build_model,
     close_model_client,
+    create_model,
 )
 from app.agent.execution.stream import stream_graph
 from app.core.config import ContextSettings, settings
@@ -119,11 +119,10 @@ async def test_framework_filesystem_offloads_and_rehydrates_inline_image(
 @pytest.mark.asyncio
 async def test_framework_unsupported_content_filters_image_blocks_for_text_models() -> None:
     """文本模型由框架按 profile 移除图片块并保留应用层附件说明文字。"""
-    model = ReasoningChatOpenAI(
+    model = ChatOpenAI(
         model="text-only",
         api_key="k",
         base_url="http://127.0.0.1:9999/v1",
-        reasoning_mode="off",
         profile={"image_inputs": False, "image_tool_message": False},
     )
     middleware = UnsupportedContentMiddleware()
@@ -183,7 +182,7 @@ async def test_framework_patch_does_not_persist_synthetic_tool_message(tmp_path:
     persisted = [output for output in outputs if isinstance(output, PersistMessage)]
     assert all(output.role != "tool" for output in persisted)
     assert persisted and persisted[-1].role == "assistant"
-    assert persisted[-1].content == "修复完成"
+    assert persisted[-1].content_blocks == ({"type": "text", "text": "修复完成"},)
     assert any(isinstance(output, RunResult) and output.status == "completed" for output in outputs)
 
 
@@ -219,7 +218,7 @@ async def test_build_model_profile_follows_catalog_capabilities() -> None:
             max_output_tokens=1024,
         ),
     )
-    model = build_model(runtime, streaming=False, reasoning="off")
+    model = create_model(runtime, streaming=False, reasoning="off")
     try:
         assert model.profile["image_inputs"] is True
         assert model.profile["image_tool_message"] is True
@@ -232,7 +231,7 @@ async def test_build_model_profile_follows_catalog_capabilities() -> None:
         model="text-only",
         capabilities=make_capabilities(vision=False, context_window=4096, max_output_tokens=512),
     )
-    text_model = build_model(text_runtime, streaming=False, reasoning="off")
+    text_model = create_model(text_runtime, streaming=False, reasoning="off")
     try:
         assert text_model.profile["image_inputs"] is False
         assert text_model.profile["image_tool_message"] is False
@@ -251,7 +250,7 @@ async def test_build_model_profile_follows_catalog_capabilities() -> None:
             "model-b": override_caps,
         },
     )
-    override_model = build_model(
+    override_model = create_model(
         catalog_runtime, model="model-b", streaming=False, reasoning="off",
     )
     try:
@@ -287,11 +286,13 @@ async def test_main_context_middleware_clears_tools_and_skips_summary_after_rech
         {"model": runtime.model, "input_tokens": 500, "input_budget": 1000, "context_window": 2048, "exceeds": False},
     ])
 
-    async def fake_estimate(_runtime: ModelRuntime, _payload: dict[str, Any]) -> dict[str, Any]:
-        """按预设序列返回 ModelGate 估算结果。"""
+    def fake_estimate(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        """按预设序列返回本地估算结果。"""
         return next(estimates)
 
-    monkeypatch.setattr("app.agent.execution.middleware.context.estimate_context", fake_estimate)
+    monkeypatch.setattr(
+        "app.agent.execution.middleware.context.estimate_context_facts", fake_estimate,
+    )
     history: list[Any] = [
         HumanMessage(content="旧问题"),
         AIMessage(content="", tool_calls=[{"id": "t1", "name": "read_file", "args": {"file_path": "/a"}}]),
@@ -335,11 +336,13 @@ async def test_main_context_middleware_summarizes_and_preserves_tool_pair(
         {"model": runtime.model, "input_tokens": 300, "input_budget": 1000, "context_window": 2048, "exceeds": False},
     ])
 
-    async def fake_estimate(_runtime: ModelRuntime, _payload: dict[str, Any]) -> dict[str, Any]:
-        """按预设序列返回 ModelGate 估算结果。"""
+    def fake_estimate(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        """按预设序列返回本地估算结果。"""
         return next(estimates)
 
-    monkeypatch.setattr("app.agent.execution.middleware.context.estimate_context", fake_estimate)
+    monkeypatch.setattr(
+        "app.agent.execution.middleware.context.estimate_context_facts", fake_estimate,
+    )
     model = _BoundFakeModel(messages=iter([AIMessage(content="旧历史摘要")]))
     history: list[Any] = [
         HumanMessage(id="m1", content="很久以前的问题"),
@@ -372,20 +375,15 @@ async def test_main_context_middleware_summarizes_and_preserves_tool_pair(
 
 
 @pytest.mark.asyncio
-async def test_main_context_middleware_skips_compaction_when_estimate_unavailable(
+async def test_main_context_middleware_skips_compaction_below_thresholds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """ModelGate 估算不可用时直接透传请求，不退化为本地 Token 估算。"""
+    """未达到阈值时标准本地估算直接透传请求，不触发清理或摘要。"""
     runtime = make_runtime()
     middleware = MainContextMiddleware(runtime, ContextSettings())
 
-    async def unavailable(_runtime: ModelRuntime, _payload: dict[str, Any]) -> None:
-        """模拟网关估算接口不可用。"""
-        return None
-
-    monkeypatch.setattr("app.agent.execution.middleware.context.estimate_context", unavailable)
-    model = _BoundFakeModel(messages=iter([AIMessage(content="不应生成")]))
-    history = [HumanMessage(content="旧问题" * 100), AIMessage(content="旧回答" * 100)]
+    model = _BoundFakeModel(messages=iter([AIMessage(content="不应生成摘要")]))
+    history = [HumanMessage(content="旧问题"), AIMessage(content="旧回答")]
 
     async def handler(req: ModelRequest) -> ModelResponse:
         assert list(req.messages) == history
@@ -562,24 +560,19 @@ async def test_stream_and_persistence_work_without_observability_middleware(tmp_
         outputs.append(output)
     assert any(isinstance(item, LiveEvent) and item.name == "message" for item in outputs)
     persisted = [item for item in outputs if isinstance(item, PersistMessage)]
-    assert persisted and persisted[-1].content == "无观测回答"
+    assert persisted and persisted[-1].content_blocks == ({"type": "text", "text": "无观测回答"},)
     assert any(isinstance(item, RunResult) and item.status == "completed" for item in outputs)
 
 
-def test_reasoning_model_marks_model_source_on_content_chunk() -> None:
-    """流式首个内容分片即携带 model_source，不依赖 finish_reason 帧。"""
-    client = ReasoningChatOpenAI(
-        model="demo", api_key="k", base_url="http://127.0.0.1:9999/v1", model_source="src-1",
-        reasoning_mode="off",
-    )
-    chunk = client._convert_chunk_to_generation_chunk(
-        {"choices": [{"delta": {"content": "hello", "reasoning_content": "think"}, "finish_reason": None}]},
-        AIMessageChunk,
-        None,
-    )
-    assert chunk is not None
-    assert chunk.message.response_metadata["model_source"] == "src-1"
-    assert chunk.message.additional_kwargs["reasoning_content"] == "think"
+def test_standard_chat_model_payload_uses_reasoning_effort() -> None:
+    """薄 ChatOpenAI 客户端发送标准 reasoning_effort，不发送自定义 reasoning 字段。"""
+    runtime = make_runtime()
+    client = create_model(runtime, streaming=True, reasoning="off")
+    payload = client._get_request_payload([HumanMessage(content="hello")])
+    assert payload["reasoning_effort"] == "none"
+    assert "reasoning" not in payload
+    assert "extra_body" not in payload
+    assert "extra_headers" not in payload
 
 
 @pytest.mark.asyncio
@@ -662,23 +655,23 @@ async def test_observability_emits_redacted_bounded_args_on_running(
     assert len(w_args["content"]) <= 4000
 
 
-def test_message_text_columns_use_mysql_longtext() -> None:
-    """MySQL 下 messages.content/thinking 必须用 LONGTEXT，避免长回答或思考超过 TEXT 64 KB 导致落库失败。"""
+def test_message_columns_use_expected_mysql_types() -> None:
+    """MySQL 下 messages.thinking 必须用 LONGTEXT，content_blocks 使用 JSON 保存有序块。"""
     from sqlalchemy.dialects import mysql
 
     from app.models import Message
 
     dialect = mysql.dialect()
-    assert Message.__table__.c.content.type.compile(dialect=dialect) == "LONGTEXT"
     assert Message.__table__.c.thinking.type.compile(dialect=dialect) == "LONGTEXT"
+    assert Message.__table__.c.content_blocks.type.compile(dialect=dialect) == "JSON"
 
 
 @pytest.mark.asyncio
 async def test_persisted_thinking_does_not_leak_into_llm_history(tmp_path: Path) -> None:
-    """助手 thinking 单独提取用于落库展示，但绝不回填进 load_llm_history 上下文。"""
-    from app.agent.execution.contracts import ConversationMessage, ConversationSnapshot
-    from app.agent.execution.history import load_llm_history
+    """助手 thinking 单独提取用于落库展示，但绝不回填进 build_history 上下文。"""
+    from app.agent.execution.history import build_history
     from app.agent.execution.stream import _StreamAccumulator
+    from app.chat_records import MessageHistory, MessageRow, text_blocks
 
     msg_with_reasoning = AIMessage(
         content="最终正文",
@@ -686,18 +679,21 @@ async def test_persisted_thinking_does_not_leak_into_llm_history(tmp_path: Path)
     )
     acc = _StreamAccumulator(initial_messages=[])
     outputs = acc.handle_updates((), {"model": {"messages": [msg_with_reasoning]}})
-    assert outputs[0].content == "最终正文"
+    assert outputs[0].content_blocks == ({"type": "text", "text": "最终正文"},)
     assert outputs[0].thinking == "先分析再作答"
 
-    snapshot = ConversationSnapshot(
+    history_data = MessageHistory(
         messages=(
-            ConversationMessage(id=1, turn_id=1, role="user", content="问题"),
-            ConversationMessage(id=2, turn_id=1, role="assistant", content="最终正文"),
+            MessageRow(id=1, turn_id=1, role="user", content_blocks=text_blocks("问题")),
+            MessageRow(
+                id=2, turn_id=1, role="assistant",
+                content_blocks=text_blocks("最终正文"), thinking="先分析再作答",
+            ),
         ),
         attachments={},
-        current_turn_id=1,
+        turn_id=1,
     )
-    history = await load_llm_history(snapshot, workspace_dir=tmp_path, text_budget=10000, vision=True)
+    history = await build_history(history_data, workspace_dir=tmp_path, text_budget=10000, vision=True)
     assert len(history) == 2
     assert "先分析再作答" not in str(history[1].content)
     assert history[1].additional_kwargs == {}

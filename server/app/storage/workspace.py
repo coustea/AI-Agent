@@ -104,6 +104,11 @@ def open_verified_regular(path: Path) -> Iterator[tuple[BinaryIO, os.stat_result
     文件被并发替换为符号链接或硬链接而绕过访问边界。调用方负责按需捕获
     ``UnsafePathError`` 与 ``OSError``。
     """
+    try:
+        if stat.S_ISLNK(path.lstat().st_mode):
+            raise OSError("拒绝跟随符号链接读取文件")
+    except FileNotFoundError:
+        raise
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
         info = os.fstat(fd)

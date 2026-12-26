@@ -16,7 +16,7 @@ from langchain_core.tools import ToolException
 from app.agent.tools.vision import review
 from langchain.agents.middleware import ToolErrorMiddleware
 from app.agent.execution.errors import format_tool_error
-from app.agent.llm import ReasoningChatOpenAI
+from langchain_openai import ChatOpenAI
 from app.agent.prompts.loader import build_system_prompt
 from app.agent.tools.web_search import web_search
 from app.agent.execution.contracts import (
@@ -27,11 +27,11 @@ from app.agent.execution.contracts import (
 from app.core.config import VisionSettings, settings
 
 
-def build_model() -> ReasoningChatOpenAI:
-    """构造不发起网络请求的兼容客户端，仅用于装配测试。"""
-    return ReasoningChatOpenAI(
+def build_model() -> ChatOpenAI:
+    """构造不发起网络请求的模型客户端，仅用于装配测试。"""
+    return ChatOpenAI(
         model="unit-test", api_key="unit-test", base_url="http://127.0.0.1:1/v1",
-        max_retries=0, reasoning_mode="off",
+        max_retries=0, reasoning_effort="none",
     )
 
 
@@ -89,7 +89,7 @@ def fake_vision(monkeypatch: pytest.MonkeyPatch) -> type[FakeVisionClient]:
 
     FakeVisionClient.calls = 0
     FakeVisionClient.failures = 0
-    monkeypatch.setattr("app.agent.llm.ReasoningChatOpenAI", FakeVisionClient)
+    monkeypatch.setattr("app.agent.tools.vision.create_model", FakeVisionClient)
     return FakeVisionClient
 
 
@@ -499,7 +499,7 @@ async def test_review_concurrency_is_capped_at_five_without_total_limit(
         async def aclose_owned_transport(self) -> None:
             """模拟关闭独立视觉客户端连接池。"""
 
-    monkeypatch.setattr("app.agent.llm.ReasoningChatOpenAI", ActiveVisionClient)
+    monkeypatch.setattr("app.agent.tools.vision.create_model", ActiveVisionClient)
     from tests.token_support import make_runtime
 
     runtime = make_runtime(model="test/model")

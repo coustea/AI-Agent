@@ -151,18 +151,16 @@ async def test_tutor_agent_uses_concise_chinese_middleware_prompts(
         """替换实际客户端创建入口，保持生产构造函数不变。"""
         return _CapturingModel(messages=iter([AIMessage(content="ok")]))
 
-    monkeypatch.setattr("app.agent.roles.tutor.build_model", build_model)
+    monkeypatch.setattr("app.agent.roles.tutor.create_model", build_model)
     cfg = config_mod.settings
     agent = TutorAgent(cfg=cfg)
     principal = ChatPrincipal("u1", "c1", ws, mem)
     build_backend(principal, skills_dir=agent.cfg.skills_dir, shell_timeout=2, role="tutor")
-    bridge = SimpleNamespace(attachments={})
     async for _ in stream_tutor(agent,
         [HumanMessage(content="解释一下 goroutine")],
         principal=principal,
         runtime=get_default_model_runtime(),
         reasoning="off",
-        tools=bridge,
     ):
         pass
 

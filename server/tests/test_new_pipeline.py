@@ -11,7 +11,8 @@ import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 
 from app.agent.execution.contracts import LiveEvent, PersistMessage, RunResult
-from app.agent.execution.history import load_llm_history
+from app.agent.execution.history import build_history
+from app.chat_records import text_blocks
 from app.core.config import settings
 from app.core.database import readonly_session, session_scope
 from app.models import Message, User
@@ -53,10 +54,10 @@ class ScriptedAgent:
         self.seen_messages: list[list[Any]] = []
 
     @asynccontextmanager
-    async def create_run(self, snapshot: Any, *, principal: Any, text_budget: int, **kwargs: Any):
+    async def create_run(self, history: Any, *, principal: Any, text_budget: int, **kwargs: Any):
         """按真实历史构建路径还原消息，再交给脚本产出输出。"""
-        messages = await load_llm_history(
-            snapshot, workspace_dir=principal.workspace_dir,
+        messages = await build_history(
+            history, workspace_dir=principal.workspace_dir,
             text_budget=text_budget, vision=False,
         )
         self.seen_messages.append(messages)
@@ -100,7 +101,7 @@ async def test_thinking_live_but_not_persisted(test_engine: Any, temp_roots: Any
     async def script(messages: list[Any], kwargs: Any):
         yield LiveEvent("thinking", {"text": "internal reasoning", "call_id": "m1"})
         yield LiveEvent("message", {"text": "answer", "call_id": "m1"})
-        yield PersistMessage(role="assistant", content="answer", thinking="secret")
+        yield PersistMessage(role="assistant", content_blocks=text_blocks("answer"), thinking="secret")
         yield RunResult("completed")
 
     agent = ScriptedAgent(cfg_for(temp_roots), script)
@@ -120,24 +121,27 @@ async def test_thinking_live_but_not_persisted(test_engine: Any, temp_roots: Any
         rows = list((await session.exec(
             select(Message).where(Message.conversation_id == conv_id).order_by(Message.id)
         )).all())
-    assert [(row.role, row.content) for row in rows] == [
+    assert [(row.role, row.content_blocks[0]["text"]) for row in rows] == [
         ("user", "hello"), ("assistant", "answer"),
     ]
-    assert "secret" not in rows[1].content
+    assert "secret" not in str(rows[1].content_blocks)
+    assert rows[1].thinking == "secret"
 
 
-@pytest.mark.asyncio
-async def test_latest_attachment_inline_history_reference(temp_roots: Any) -> None:
-    from app.agent.execution.contracts import ConversationMessage
-    from app.agent.execution.history import ordered_user_blocks
+def test_content_blocks_preserve_ordered_input() -> None:
+    from app.chat_records import MessageRow
 
-    message = ConversationMessage(
-        id=1, turn_id=1, role="user", content="hello",
-        attachments=({"block_index": 2, "text_offset": 5, "attachment_id": "a"},),
+    row = MessageRow(
+        id=1, turn_id=1, role="user",
+        content_blocks=(
+            {"type": "text", "text": "hello"},
+            {"type": "file", "attachment_id": "a"},
+        ),
     )
-    assert ordered_user_blocks(message) == [
-        {"type": "text", "text": "hello"}, {"type": "file", "attachment_id": "a"},
-    ]
+    assert row.content_blocks == (
+        {"type": "text", "text": "hello"},
+        {"type": "file", "attachment_id": "a"},
+    )
 
 
 @pytest.mark.asyncio
@@ -192,10 +196,13 @@ async def test_cancel_waits_and_preserves_completed_tool_chain(test_engine: Any,
 
     async def script(messages: list[Any], kwargs: Any):
         yield PersistMessage(
-            role="assistant", content="",
+            role="assistant", content_blocks=(),
             tool_calls=({"id": "c1", "name": "read_file", "args": {}, "type": "tool_call"},),
         )
-        yield PersistMessage(role="tool", content="result", tool_call_id="c1", tool_name="read_file")
+        yield PersistMessage(
+            role="tool", content_blocks=text_blocks("result"),
+            tool_call_id="c1", tool_name="read_file",
+        )
         yield LiveEvent("message", {"text": "partial ", "call_id": "m2"})
         await gate.wait()
         yield RunResult("cancelled")
@@ -217,29 +224,25 @@ async def test_cancel_waits_and_preserves_completed_tool_chain(test_engine: Any,
         )).all())
     assert [row.role for row in rows] == ["user", "assistant", "tool", "assistant"]
     assert rows[1].tool_calls[0]["id"] == "c1"
-    assert rows[3].content.startswith("partial")
+    assert rows[3].content_blocks[0]["text"].startswith("partial")
     assert "cancelled" in rows[3].status
 
 
 @pytest.mark.asyncio
-async def test_resume_repairs_tool_pairing_only_in_memory(test_engine: Any, temp_roots: Any) -> None:
-    from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
+async def test_resume_uses_persisted_tool_compensation(test_engine: Any, temp_roots: Any) -> None:
     phase = {"value": 1}
 
     async def script(messages: list[Any], kwargs: Any):
         if phase["value"] == 1:
-            yield PersistMessage(role="assistant", content="", tool_calls=(
+            yield PersistMessage(role="assistant", content_blocks=(), tool_calls=(
                 {"id": "c1", "name": "read_file", "args": {}, "type": "tool_call"},
             ))
             await asyncio.Event().wait()
-        # 服务层只还原数据库事实；真实图中由框架中间件在模型请求前补齐未完成调用。
-        patched = PatchToolCallsMiddleware().before_agent({"messages": messages}, None)
-        assert patched is not None
-        repaired = patched["messages"]
-        assert isinstance(repaired[-1], ToolMessage)
-        assert repaired[-1].tool_call_id == "c1"
-        assert "did not complete" in str(repaired[-1].text)
-        yield PersistMessage(role="assistant", content="继续完成")
+        # 取消收尾已在数据库中补齐未完成工具回执，续跑直接读取自洽历史。
+        tool_messages = [message for message in messages if isinstance(message, ToolMessage)]
+        assert tool_messages and tool_messages[-1].tool_call_id == "c1"
+        assert "工具调用未完成" in str(tool_messages[-1].text)
+        yield PersistMessage(role="assistant", content_blocks=text_blocks("继续完成"))
         yield RunResult("completed")
 
     agent = ScriptedAgent(cfg_for(temp_roots), script)
@@ -253,7 +256,7 @@ async def test_resume_repairs_tool_pairing_only_in_memory(test_engine: Any, temp
     await service.cancel_run("u1", run.id)
     async with readonly_session() as session:
         before = list((await session.exec(select(Message).where(Message.conversation_id == conv_id))).all())
-    assert [row.role for row in before] == ["user", "assistant", "assistant"]
+    assert [row.role for row in before] == ["user", "assistant", "tool", "assistant"]
     assert before[-1].status == "cancelled"
     phase["value"] = 2
     resumed = await service.start_run(
@@ -265,8 +268,8 @@ async def test_resume_repairs_tool_pairing_only_in_memory(test_engine: Any, temp
         rows = list((await session.exec(
             select(Message).where(Message.conversation_id == conv_id).order_by(Message.id)
         )).all())
-    assert not any(row.role == "tool" for row in rows)
-    assert rows[-1].content == "继续完成"
+    assert any(row.role == "tool" and row.status == "interrupted" for row in rows)
+    assert rows[-1].content_blocks == [{"type": "text", "text": "继续完成"}]
 
 
 @pytest.mark.asyncio
@@ -331,7 +334,7 @@ async def test_regenerate_removes_old_answer_before_running(test_engine: Any, te
         round_no["value"] += 1
         if round_no["value"] > 1:
             assert all(not isinstance(message, AIMessage) for message in messages)
-        yield PersistMessage(role="assistant", content=f"回答{round_no['value']}")
+        yield PersistMessage(role="assistant", content_blocks=text_blocks(f"回答{round_no['value']}"))
         yield RunResult("completed")
 
     agent = ScriptedAgent(cfg_for(temp_roots), script)
@@ -351,7 +354,7 @@ async def test_regenerate_removes_old_answer_before_running(test_engine: Any, te
         rows = list((await session.exec(
             select(Message).where(Message.conversation_id == conv_id).order_by(Message.id)
         )).all())
-    assert [(row.role, row.content) for row in rows] == [
+    assert [(row.role, row.content_blocks[0]["text"]) for row in rows] == [
         ("user", "问题"), ("assistant", "回答2"),
     ]
 

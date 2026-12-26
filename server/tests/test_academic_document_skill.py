@@ -26,6 +26,7 @@ from app.agent.execution.contracts import (
 from app.agent.prompts.loader import load_prompt
 from app.agent.roles.tutor import TutorAgent
 from app.agent.sandbox import build_backend
+from app.chat_records import blocks_text
 from app.core.config import settings
 from tests.test_file_writing import call, run_tools
 from tests.token_support import stream_tutor, get_default_model_runtime
@@ -281,7 +282,7 @@ async def test_tutor_progressively_reads_only_task_relevant_references(
     """真实 Tutor 图按需读取 Skill、通用与目标格式参考，图表任务额外读取 figures。"""
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     model = _SkillProbeModel(mode=mode)
-    monkeypatch.setattr("app.agent.roles.tutor.build_model", lambda *_args, **_kwargs: model)
+    monkeypatch.setattr("app.agent.roles.tutor.create_model", lambda *_args, **_kwargs: model)
     agent = TutorAgent(cfg=replace(settings, skills_dir=settings.skills_dir))
     _, persisted = await _run_tutor(agent, principal, "生成专业 Word 学习资料")
 
@@ -292,7 +293,7 @@ async def test_tutor_progressively_reads_only_task_relevant_references(
     for heading in REFERENCE_HEADINGS:
         assert heading not in initial_system
     tool_text = "\n".join(
-        str(message.content) for message in persisted if message.role == "tool"
+        blocks_text(message.content_blocks) for message in persisted if message.role == "tool"
     )
     assert "将本 Skill 作为默认文档风格与排版指导" in tool_text
     assert "默认页面与排版参数" in tool_text
@@ -307,7 +308,7 @@ async def test_ordinary_conversation_never_loads_skill_or_reference_content(tmp_
     """普通对话初始系统提示只含技能元数据，不触发任何技能文件读取或参考正文注入。"""
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     model = _SkillProbeModel(mode="conversation")
-    monkeypatch.setattr("app.agent.roles.tutor.build_model", lambda *_args, **_kwargs: model)
+    monkeypatch.setattr("app.agent.roles.tutor.create_model", lambda *_args, **_kwargs: model)
     agent = TutorAgent(cfg=replace(settings, skills_dir=settings.skills_dir))
     _, persisted = await _run_tutor(agent, principal, "解释一下 goroutine 的调度")
 
@@ -326,7 +327,7 @@ async def test_worker_accesses_custom_skill_through_real_task_delegation(tmp_pat
     """Tutor 经真实 task 委派 Worker，Worker 在生产子图中发现并读取同一自定义 Skill。"""
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     model = _SkillProbeModel(mode="worker_delegation")
-    monkeypatch.setattr("app.agent.roles.tutor.build_model", lambda *_args, **_kwargs: model)
+    monkeypatch.setattr("app.agent.roles.tutor.create_model", lambda *_args, **_kwargs: model)
     agent = TutorAgent(cfg=replace(settings, skills_dir=settings.skills_dir))
     _, persisted = await _run_tutor(agent, principal, "委派 Worker 确认专业文档 Skill")
 
@@ -345,7 +346,7 @@ async def test_worker_accesses_custom_skill_through_real_task_delegation(tmp_pat
     assert "将本 Skill 作为默认文档风格与排版指导" in str(worker_tool_messages[0].content)
     assert model.requested_paths == [SKILL_PATH]
     assert any(
-        message.role == "assistant" and message.content == "主智能体已收到 Worker 回执"
+        message.role == "assistant" and blocks_text(message.content_blocks) == "主智能体已收到 Worker 回执"
         for message in persisted
     )
 

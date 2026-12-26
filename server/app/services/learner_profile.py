@@ -14,13 +14,14 @@ from pydantic import ValidationError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.agent.prompts.loader import load_prompt
-from app.agent.llm import ModelRuntime, build_model, close_model_client
+from app.agent.llm import ModelRuntime, close_model_client, create_model
+from app.chat_records import MessageRow, blocks_text
 from app.core.config import AppSettings, settings
 from app.core.database import readonly_session, session_scope, utcnow
 from app.core.logger import error_reason
 from app.models import LearnerProfile
 from app.repositories import chat as repo
-from app.repositories.chat import ROLE_ASSISTANT, ROLE_USER, StoredMessage
+from app.repositories.chat import ROLE_ASSISTANT, ROLE_USER
 from app.schemas.profile import LearnerProfileData, LearnerProfileResp
 from app.storage.workspace import path_lock, safe_join, write_atomic
 
@@ -184,7 +185,7 @@ async def _read_existing_profile(user_id: str) -> tuple[LearnerProfileData | Non
     return data, int(row.last_synced_message_id or 0)
 
 
-def _select_conversation(messages: list[StoredMessage]) -> tuple[list[dict[str, str]], int]:
+def _select_conversation(messages: list[MessageRow]) -> tuple[list[dict[str, str]], int]:
     """按最新消息优先、消息数与字符预算截取增量对话。"""
     selected: list[dict[str, str]] = []
     used_chars = 0
@@ -192,7 +193,7 @@ def _select_conversation(messages: list[StoredMessage]) -> tuple[list[dict[str, 
     for message in reversed(messages):
         if message.role == ROLE_ASSISTANT and message.tool_calls:
             continue
-        content = message.content.strip()[:_MAX_MESSAGE_CHARS]
+        content = blocks_text(message.content_blocks).strip()[:_MAX_MESSAGE_CHARS]
         if not content:
             continue
         if selected and used_chars + len(content) > _MAX_SOURCE_CHARS:
@@ -234,7 +235,7 @@ async def _extract_profile(
         },
         ensure_ascii=False,
     )
-    model = build_model(runtime, streaming=False, reasoning=reasoning, record_usage=False)
+    model = create_model(runtime, streaming=False, reasoning=reasoning)
     try:
         response = await model.ainvoke([
             SystemMessage(content=prompt.body),
