@@ -5,6 +5,21 @@ import type { ReasoningEffort, ReasoningMode } from "@/types/api";
 /** 可选的规范启用档位；默认使用 high，不保留旧别名或过渡映射。 */
 export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["low", "high", "max"];
 
+const MODE_GROUPS: Record<ReasoningEffort, readonly string[]> = {
+  low: ["minimal", "low", "medium"],
+  high: ["high"],
+  max: ["xhigh"],
+};
+
+/** 按模型目录给出的实际档位过滤界面可选项；未提供目录字段时保留全部。 */
+export function availableReasoningEfforts(modes?: readonly string[]): ReasoningEffort[] {
+  if (!Array.isArray(modes)) return [...REASONING_EFFORTS];
+  const available = REASONING_EFFORTS.filter((effort) =>
+    modes.some((mode) => MODE_GROUPS[effort].includes(mode)),
+  );
+  return available.length > 0 ? available : [];
+}
+
 /** 新会话或本地持久化值无效时使用的规范档位。 */
 export const DEFAULT_REASONING_EFFORT: ReasoningEffort = "high";
 

@@ -170,36 +170,15 @@ async def latest_sent_turn_id(
     return int(value) if value is not None else None
 
 
-async def load_agent_history_rows(
-    session: AsyncSession,
-    *,
-    user_id: str,
-    conversation_id: str,
-    max_turn_id: int,
-) -> tuple[MessageRow, ...]:
-    """按创建时间与行 ID 顺序读取 Agent 历史只读行，排除 LONGTEXT thinking 列。"""
-    statement = (
-        select(Message)
-        .options(load_only(*_AGENT_MESSAGE_COLUMNS))
-        .where(
-            Message.user_id == user_id,
-            Message.conversation_id == conversation_id,
-            col(Message.turn_id) <= max_turn_id,
-        )
-        .order_by(col(Message.created_at), col(Message.id))
-    )
-    rows = list((await session.exec(statement)).all())
-    return tuple(_message_row(row, include_thinking=False) for row in rows)
-
-
 async def load_history_message_rows(
     session: AsyncSession,
     *,
     user_id: str,
     conversation_id: str,
     max_turn_id: int,
+    include_thinking: bool = True,
 ) -> tuple[MessageRow, ...]:
-    """按创建时间与行 ID 顺序读取含 thinking 的历史只读行，供前端消息列表使用。"""
+    """按创建时间与行 ID 顺序读取历史只读行；Agent 正常发送路径可跳过 thinking LONGTEXT 列。"""
     statement = (
         select(Message)
         .where(
@@ -209,8 +188,10 @@ async def load_history_message_rows(
         )
         .order_by(col(Message.created_at), col(Message.id))
     )
+    if not include_thinking:
+        statement = statement.options(load_only(*_AGENT_MESSAGE_COLUMNS))
     rows = list((await session.exec(statement)).all())
-    return tuple(_message_row(row) for row in rows)
+    return tuple(_message_row(row, include_thinking=include_thinking) for row in rows)
 
 
 async def list_run_messages(

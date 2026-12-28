@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.agent.prompts.loader import load_prompt
-from app.agent.llm import ModelRuntime, create_model
+from app.agent.llm import ModelSpec, create_chat_model
 from app.chat_records import ROLE_ASSISTANT, ROLE_USER, MessageRow, blocks_text
 from app.core.config import AppSettings, settings
 from app.core.database import readonly_session, session_scope, utcnow
@@ -223,11 +223,11 @@ async def _extract_profile(
     existing: LearnerProfileData | None,
     conversation: list[dict[str, str]],
     *,
-    runtime: ModelRuntime,
-    reasoning: str,
+    model_spec: ModelSpec,
     run_id: str = "",
+    cfg: AppSettings = settings,
 ) -> LearnerProfileData:
-    """调用当前用户模型抽取完整画像 JSON。"""
+    """调用当前用户模型以关闭思考模式（reasoning=off）抽取完整画像 JSON。"""
     prompt = load_prompt("profile/extract")
     data_message = json.dumps(
         {
@@ -236,8 +236,13 @@ async def _extract_profile(
         },
         ensure_ascii=False,
     )
-    model = create_model(
-        runtime, streaming=False, reasoning=reasoning, run_id=run_id,
+    model = create_chat_model(
+        model_spec.id,
+        streaming=False,
+        reasoning="off",
+        spec=model_spec,
+        run_id=run_id,
+        cfg=cfg.llm,
     )
     response = await model.ainvoke([
         SystemMessage(content=prompt.body),
@@ -249,10 +254,10 @@ async def _extract_profile(
 async def update_profile_for_user(
     user_id: str,
     *,
-    runtime: ModelRuntime,
-    reasoning: str,
+    model_spec: ModelSpec,
     memory_root: Path,
     run_id: str = "",
+    cfg: AppSettings = settings,
 ) -> bool:
     """按未同步聊天消息增量更新画像；无可更新消息或失败时保留旧画像。"""
     try:
@@ -269,9 +274,9 @@ async def update_profile_for_user(
         updated = await _extract_profile(
             existing,
             conversation,
-            runtime=runtime,
-            reasoning=reasoning,
+            model_spec=model_spec,
             run_id=run_id,
+            cfg=cfg,
         )
         await _save_profile(user_id, updated, latest_id, memory_root)
         return True
@@ -284,24 +289,23 @@ async def update_profile_for_user(
 
 @dataclass(frozen=True)
 class _RefreshRequest:
-    """一次已完成运行触发的画像刷新上下文，仅在内存中短暂保存。"""
+    """一次已完成运行触发的画像刷新上下文。"""
 
     run_id: str
-    reasoning: str
 
 
 class LearnerProfileUpdater:
-    """后台画像更新器：按用户串行、合并待刷新请求，复用触发运行的模型上下文。"""
+    """后台画像更新器：按用户串行、合并待刷新请求，固定关闭思考模式避免算力争抢。"""
 
     def __init__(
         self,
         cfg: AppSettings = settings,
         *,
-        runtime_for: Callable[[str], Awaitable[ModelRuntime]],
+        model_for: Callable[[str], Awaitable[ModelSpec]],
     ) -> None:
-        """保存应用配置与用户运行时解析入口，不持有数据库会话或模型连接。"""
+        """保存应用配置与用户活动模型解析入口。"""
         self._cfg = cfg
-        self._runtime_for = runtime_for
+        self._model_for = model_for
         self._pending: dict[str, _RefreshRequest] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._closing = False
@@ -311,15 +315,11 @@ class LearnerProfileUpdater:
         *,
         user_id: str,
         run_id: str,
-        reasoning: str,
     ) -> None:
         """登记画像刷新；同一用户已有任务时由当前任务合并处理最新请求。"""
         if self._closing:
             return
-        self._pending[user_id] = _RefreshRequest(
-            run_id=run_id,
-            reasoning=reasoning,
-        )
+        self._pending[user_id] = _RefreshRequest(run_id=run_id)
         task = self._tasks.get(user_id)
         if task is None or task.done():
             self._tasks[user_id] = asyncio.create_task(
@@ -332,13 +332,13 @@ class LearnerProfileUpdater:
         try:
             while request := self._pending.pop(user_id, None):
                 try:
-                    runtime = await self._runtime_for(user_id)
+                    model_spec = await self._model_for(user_id)
                     await update_profile_for_user(
                         user_id,
-                        runtime=runtime,
-                        reasoning=request.reasoning,
+                        model_spec=model_spec,
                         memory_root=self._cfg.memory_dir,
                         run_id=request.run_id,
+                        cfg=self._cfg,
                     )
                 except Exception as exc:
                     logger.bind(user_id=user_id, run_id=request.run_id).warning(

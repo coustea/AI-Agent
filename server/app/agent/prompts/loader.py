@@ -1,7 +1,8 @@
-"""读取单主 Agent 系统提示词与外部模板，装配动态路径上下文。"""
+"""读取系统提示词、外部模板与紧凑技能索引，装配单一纯字符串系统提示词。"""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from functools import cache
 from html import escape
@@ -10,11 +11,13 @@ from pathlib import Path
 import yaml
 
 _PROMPTS_DIR = Path(__file__).resolve().parent
+_LICENSE_SUFFIX_RE = re.compile(r"\s*\(License:[^)]*\)\s*", re.IGNORECASE)
+_SKILLS_CACHE: tuple[Path, float, str] | None = None
 
 
 @dataclass(frozen=True)
 class Prompt:
-    """模板正文及实际用于工具装配的描述元数据。"""
+    """模板正文及元数据。"""
 
     name: str
     description: str
@@ -27,37 +30,19 @@ def build_xml_block(
     body: str | None = None,
     **attrs: object,
 ) -> str:
-    """构造 XML 语义块，转义属性并保留正文中的 Markdown 和代码。
-
-    Args:
-        tag: 由调用方提供的固定标签名。
-        body: 可选正文，空白正文使用自闭合标签。
-        attrs: 标签属性，省略 None 和空字符串，保留零值及布尔值。
-
-    Returns:
-        属性已转义、正文未转义的 XML 文本。
-    """
-    # 仅转义标签属性，正文中的 Markdown 和代码保留原样，避免双重转义破坏附件内容。
+    """构造 XML 语义块，转义属性并保留正文原样。"""
     attr_parts = []
     for key, value in attrs.items():
-        # 省略 None 与空串；保留 0 和 False 等有意义的零值属性。
         if value is not None and str(value) != "":
-            # 多行属性值压成单行，确保标签本身始终合法且可单行阅读。
             normalized = " ".join(str(value).splitlines()).strip()
             attr_parts.append(f'{key}="{escape(normalized, quote=True)}"')
-
     open_head = f"{tag} {' '.join(attr_parts)}" if attr_parts else tag
-
     body = body.strip() if body is not None else ""
-    if not body:
-        # 空正文使用自闭合标签，避免产生无意义的空行。
-        return f"<{open_head} />"
-
-    return f"<{open_head}>\n{body}\n</{tag}>"
+    return f"<{open_head} />" if not body else f"<{open_head}>\n{body}\n</{tag}>"
 
 
 def join_blocks(*blocks: str) -> str:
-    """按空行顺序拼接非空的指令段落与动态数据块。"""
+    """按空行顺序拼接非空段落。"""
     return "\n\n".join(block.strip() for block in blocks if block and block.strip())
 
 
@@ -74,17 +59,9 @@ def _split_frontmatter(text: str) -> tuple[str, str]:
 
 @cache
 def load_prompt(name: str) -> Prompt:
-    """读取单个外部模板（中间件或抽取提示）的 YAML 元数据与 Markdown 正文。
-
-    Args:
-        name: prompts 下不含扩展名的相对路径。
-
-    Returns:
-        名称、描述、正文及可选工具描述。
-    """
+    """读取 prompts 目录下单个外部模板的元数据与正文。"""
     path = _PROMPTS_DIR / f"{name}.md"
-    text = path.read_text(encoding="utf-8")
-    header, body = _split_frontmatter(text)
+    header, body = _split_frontmatter(path.read_text(encoding="utf-8"))
     metadata = yaml.safe_load(header)
     return Prompt(
         metadata["name"],
@@ -97,16 +74,47 @@ def load_prompt(name: str) -> Prompt:
 @cache
 def _load_system_body() -> str:
     """读取系统提示词正文并校验 frontmatter 存在。"""
-    text = (_PROMPTS_DIR / "system.md").read_text(encoding="utf-8")
-    _, body = _split_frontmatter(text)
+    _, body = _split_frontmatter((_PROMPTS_DIR / "system.md").read_text(encoding="utf-8"))
     content = body.strip()
     if not content:
         raise ValueError("system.md 正文不能为空")
     return content
 
 
-def build_system_prompt() -> str:
-    """装配单主 Agent 的系统提示词与虚拟路径 XML。"""
+def load_skills_index(skills_dir: Path | None) -> str:
+    """扫描技能目录 frontmatter 生成紧凑单行技能索引（按目录修改时间缓存）。"""
+    global _SKILLS_CACHE
+    if skills_dir is None or not skills_dir.is_dir():
+        return ""
+    resolved = skills_dir.resolve()
+    skill_files = sorted(resolved.glob("*/SKILL.md"))
+    if not skill_files:
+        return ""
+    latest_mtime = max(p.stat().st_mtime for p in skill_files)
+    if _SKILLS_CACHE is not None and _SKILLS_CACHE[0] == resolved and _SKILLS_CACHE[1] == latest_mtime:
+        return _SKILLS_CACHE[2]
+
+    lines = ["# 可用技能（按需用 read_file 读取对应 SKILL.md）"]
+    for path in skill_files:
+        try:
+            header, _ = _split_frontmatter(path.read_text(encoding="utf-8"))
+            meta = yaml.safe_load(header) or {}
+        except Exception:
+            continue
+        name = str(meta.get("name") or path.parent.name).strip()
+        desc = _LICENSE_SUFFIX_RE.sub(" ", str(meta.get("description") or "")).strip()
+        desc = " ".join(desc.split())
+        if len(desc) > 72:
+            desc = desc[:69] + "..."
+        lines.append(f"- **{name}**: {desc} (`/skills/{path.parent.name}/SKILL.md`)")
+
+    rendered = "\n".join(lines) if len(lines) > 1 else ""
+    _SKILLS_CACHE = (resolved, latest_mtime, rendered)
+    return rendered
+
+
+def build_system_prompt(skills_dir: Path | None = None) -> str:
+    """装配单主 Agent 的单一纯字符串系统提示词（含虚拟路径与紧凑技能索引）。"""
     paths = build_xml_block(
         "execution_paths",
         files_workspace=".",
@@ -116,4 +124,4 @@ def build_system_prompt() -> str:
         files_skills="/skills/",
         files_memory="/memory/AGENTS.md",
     )
-    return join_blocks(_load_system_body(), paths)
+    return join_blocks(_load_system_body(), paths, load_skills_index(skills_dir))

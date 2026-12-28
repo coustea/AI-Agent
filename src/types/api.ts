@@ -81,18 +81,15 @@ export interface ModelOption {
   image_inputs: boolean;
   image_tool_message?: boolean;
   input_budget: number;
+  reasoning_modes?: string[];
 }
 
 /** 主 Agent 会话上下文占用快照（来自标准响应 usage 与模型预算）。 */
 export interface ContextUsageSnapshot {
-  model?: string;
+  model: string;
   input_tokens: number;
   input_budget: number;
   context_window: number;
-  exceeds?: boolean;
-  clear_tools_ratio?: number;
-  summarize_ratio?: number;
-  compacted?: boolean;
 }
 
 export interface ModelCatalog {

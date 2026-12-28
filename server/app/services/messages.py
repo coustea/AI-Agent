@@ -147,17 +147,15 @@ async def load_history(
     user_id: str,
     conversation_id: str,
     max_turn_id: int,
-    include_thinking: bool = False,
+    include_thinking: bool = True,
 ) -> MessageHistory:
-    """读取消息与引用附件，生成只读历史快照；thinking 仅在消息列表回看时加载。"""
-    load_rows = (
-        repo.load_history_message_rows if include_thinking else repo.load_agent_history_rows
-    )
-    message_rows = await load_rows(
+    """读取消息与引用附件，生成只读历史快照；新建轮次可跳过历史 thinking 列加载。"""
+    message_rows = await repo.load_history_message_rows(
         session,
         user_id=user_id,
         conversation_id=conversation_id,
         max_turn_id=max_turn_id,
+        include_thinking=include_thinking,
     )
     attachment_ids = {
         attachment_id
@@ -200,7 +198,6 @@ async def list_messages(
         user_id=user_id,
         conversation_id=conversation_id,
         max_turn_id=turn_id,
-        include_thinking=True,
     )
     rows = list(history.messages)
     if limit > 0:

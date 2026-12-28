@@ -14,7 +14,7 @@ from langgraph.errors import GraphBubbleUp
 
 from app.agent.sandbox import resolve_workspace_path, workspace_mount_roots
 from app.agent.execution.contracts import AgentRunContext, require_run_context
-from app.agent.llm import create_model
+from app.agent.llm import create_chat_model
 from app.storage.workspace import UnsafePathError, ensure_single_link, ensure_within
 
 # 这些异常代表任务已终止或图正在非正常退出，不能被图片分析工具的恢复式工具错误吞掉。
@@ -67,9 +67,8 @@ async def review(url: str, prompt: str) -> str:
     """
     try:
         run_ctx = require_run_context()
-        runtime = run_ctx.runtime
-        if runtime is None:
-            raise RuntimeError("当前用户模型运行时不可用")
+        if run_ctx.model is None or run_ctx.catalog is None:
+            raise RuntimeError("当前模型目录上下文不可用")
         target = url.strip()
         if not target:
             raise ValueError("请提供图片原件路径或 HTTP/HTTPS 地址")
@@ -77,22 +76,21 @@ async def review(url: str, prompt: str) -> str:
             raise ValueError("请提供图片原件路径或 HTTP/HTTPS 地址")
         image_path: Path | None = None
         if not target.startswith(("http://", "https://")):
-            # 本地路径可以是授权挂载中的虚拟路径，也可以是官方技能展开 $PWD 得到的授权工作区内绝对路径。
             image_path = _resolve_review_image(target, run_ctx)
-        # 显式覆盖优先；留空按目录能力复用当前视觉模型或回退首个视觉模型。
-        vision_model = runtime.resolve_review_model(run_ctx.cfg.agent.vision.model)
-        # 运行级信号量覆盖真实文件读取与视觉模型请求；排队不失败，也不限制同一轮的总 review 次数。
+        vision_model = run_ctx.catalog.resolve_review_model(run_ctx.model, run_ctx.cfg.agent.vision.model)
+        vision_spec = run_ctx.catalog.get(vision_model)
         async with run_ctx.review_slots:
             if image_path is not None:
                 data = await asyncio.to_thread(image_path.read_bytes)
                 mime = mimetypes.guess_type(image_path.name)[0] or "image/png"
                 target = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
-            model = create_model(
-                runtime,
-                model=vision_model,
+            model = create_chat_model(
+                vision_model,
                 streaming=False,
                 reasoning="off",
+                spec=vision_spec,
                 run_id=run_ctx.run_id,
+                cfg=run_ctx.cfg.llm,
             )
             response = await model.ainvoke([
                 SystemMessage(

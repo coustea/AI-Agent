@@ -1,112 +1,135 @@
-"""配置驱动的模型目录与用户级切换服务测试：零外部网关控制面依赖。"""
+"""标准 OpenAI 模型目录发现、用户切换与视觉回退测试。"""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from typing import Any
+
 import pytest
 
-from app.agent.llm import ModelCapabilities, ModelError, ModelRuntime, build_model_runtime
-from app.core.config import LLMSettings, ModelSpecSettings
+from app.agent import llm as llm_module
+from app.agent.llm import ModelCatalog, ModelError, ModelSpec, fetch_model_catalog, invalidate_model_cache
+from app.core.config import LLMSettings
 from app.services import models as model_service
 
 
-def _sample_llm_cfg() -> LLMSettings:
-    """构造含两个不同提供方模型的测试 LLM 配置。"""
-    return LLMSettings(
-        default="deepseek-chat",
-        base_url="https://api.default.test/v1",
-        api_key="sk-default",
+def _catalog() -> ModelCatalog:
+    """构造测试用模型目录，包含能力与可选推理档位。"""
+    return ModelCatalog(
         models=(
-            ModelSpecSettings(
+            ModelSpec(
                 id="deepseek-chat",
-                provider="deepseek",
+                owned_by="deepseek",
                 vision=False,
                 context_window=65536,
                 max_output_tokens=8192,
+                input_budget=54000,
+                reasoning_modes=("none", "low", "high"),
             ),
-            ModelSpecSettings(
+            ModelSpec(
                 id="gpt-4o",
-                provider="openai",
-                base_url="https://api.openai.test/v1",
-                api_key="sk-openai",
+                owned_by="openai",
                 vision=True,
                 context_window=128000,
                 max_output_tokens=16384,
+                input_budget=105000,
+                reasoning_modes=("none",),
             ),
         ),
+        default_model="deepseek-chat",
     )
 
 
-def test_list_and_select_models_from_config() -> None:
-    """模型目录直接从 llm 配置生成，按用户隔离切换且可随时切回其他模型。"""
-    cfg = _sample_llm_cfg()
-    catalog = model_service.list_models("u-1", cfg)
+@pytest.mark.asyncio
+async def test_list_and_select_models_from_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """模型目录来自标准 /v1/models，用户切换只保存在本地选择表并覆盖 current。"""
+    async def fake_catalog(_cfg: Any = None) -> ModelCatalog:
+        """返回固定模型目录。"""
+        return _catalog()
+
+    monkeypatch.setattr(model_service, "fetch_model_catalog", fake_catalog)
+    model_service.clear_selected_models()
+    catalog = await model_service.list_models("u-1")
     assert catalog["object"] == "list"
     assert catalog["current"] == "deepseek-chat"
     assert [item["id"] for item in catalog["data"]] == ["deepseek-chat", "gpt-4o"]
-    assert catalog["data"][1]["owned_by"] == "openai"
-    assert catalog["data"][1]["image_inputs"] is True
+    assert catalog["data"][1]["reasoning_modes"] == ["none"]
 
-    assert model_service.select_model("u-1", "gpt-4o", cfg) == {"current": "gpt-4o"}
-    assert model_service.list_models("u-1", cfg)["current"] == "gpt-4o"
-    # 不同用户选择互不影响
-    assert model_service.list_models("u-2", cfg)["current"] == "deepseek-chat"
+    assert await model_service.select_model("u-1", "gpt-4o") == {"current": "gpt-4o"}
+    assert (await model_service.list_models("u-1"))["current"] == "gpt-4o"
+    assert (await model_service.list_models("u-2"))["current"] == "deepseek-chat"
+    model_service.clear_selected_models()
 
 
-def test_select_model_rejects_unknown_or_unconfigured_model() -> None:
-    """切换不存在或缺少凭据的模型时抛出 ModelError。"""
-    cfg = _sample_llm_cfg()
+@pytest.mark.asyncio
+async def test_select_model_rejects_unknown_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """目录中不存在的模型在本地选择前被拒绝。"""
+    async def fake_catalog(_cfg: Any = None) -> ModelCatalog:
+        """返回固定模型目录。"""
+        return _catalog()
+
+    monkeypatch.setattr(model_service, "fetch_model_catalog", fake_catalog)
     with pytest.raises(ModelError, match="不存在模型"):
-        model_service.select_model("u-1", "unknown-model", cfg)
-
-    no_key_cfg = LLMSettings(
-        default="m1",
-        base_url="https://api.example/v1",
-        api_key="",
-        models=(ModelSpecSettings(id="m1"),),
-    )
-    with pytest.raises(ModelError, match="未配置有效"):
-        model_service.select_model("u-1", "m1", no_key_cfg)
+        await model_service.select_model("u-1", "unknown-model")
 
 
-def test_build_model_runtime_resolves_selected_model_and_connection() -> None:
-    """build_model_runtime 按选中模型固定连接与目录能力快照。"""
-    cfg = _sample_llm_cfg()
-    rt_default = build_model_runtime(cfg)
-    assert rt_default.model == "deepseek-chat"
-    assert rt_default.base_url == "https://api.default.test/v1"
-    assert rt_default.api_key == "sk-default"
-    assert rt_default.capabilities.vision is False
+@pytest.mark.asyncio
+async def test_fetch_model_catalog_supports_standard_openai_models_without_extra_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """标准 OpenAI/DeepSeek/Ollama /v1/models 仅返回 id/owned_by 时也能正常工作不报错。"""
+    invalidate_model_cache()
 
-    rt_openai = build_model_runtime(cfg, selected_model="gpt-4o")
-    assert rt_openai.model == "gpt-4o"
-    assert rt_openai.base_url == "https://api.openai.test/v1"
-    assert rt_openai.api_key == "sk-openai"
-    assert rt_openai.capabilities.vision is True
-    assert rt_openai.capabilities_for("deepseek-chat").vision is False
+    class _FakeModels:
+        async def list(self) -> Any:
+            return SimpleNamespace(
+                data=[
+                    SimpleNamespace(id="gpt-4o-mini", owned_by="openai", model_extra={}),
+                    SimpleNamespace(
+                        id="gateway-model",
+                        owned_by="custom",
+                        model_extra={
+                            "image_inputs": False,
+                            "max_input_tokens": 32768,
+                            "max_output_tokens": 4096,
+                            "input_budget": 28000,
+                            "reasoning_modes": ["none", "high"],
+                        },
+                    ),
+                ],
+                model_extra={"current": "gateway-model"},
+            )
 
+    class _FakeClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.models = _FakeModels()
 
-def test_build_model_runtime_rejects_empty_or_missing_credentials() -> None:
-    """未配置模型或缺少 API Key 时抛出明确 ModelError。"""
-    with pytest.raises(ModelError, match="未在 server/config.yaml"):
-        build_model_runtime(LLMSettings())
+        async def close(self) -> None:
+            return None
 
-    with pytest.raises(ModelError, match="API Key"):
-        build_model_runtime(LLMSettings(default="m1", base_url="https://api.test/v1", api_key=""))
+    monkeypatch.setattr(llm_module.openai, "AsyncOpenAI", _FakeClient)
+    cfg = LLMSettings(base_url="http://standard.local/v1", api_key="sk-test")
+    catalog = await fetch_model_catalog(cfg)
+    assert catalog.default_model == "gateway-model"
+    plain = catalog.get("gpt-4o-mini")
+    assert plain is not None and plain.vision is True and plain.input_budget == 0 and plain.reasoning_modes is None
+    enriched = catalog.get("gateway-model")
+    assert enriched is not None and enriched.vision is False and enriched.input_budget == 28000
+    assert enriched.reasoning_modes == ("none", "high")
+    invalidate_model_cache()
 
 
 def test_resolve_review_model_prefers_override_then_current_then_first_vision() -> None:
     """review 模型解析按显式覆盖 -> 当前视觉模型 -> 目录首个视觉模型依次回退。"""
-    def caps(vision: bool) -> ModelCapabilities:
-        return ModelCapabilities(vision=vision, context_window=1000, max_output_tokens=100, input_budget=850)
+    text_spec = ModelSpec(id="a-text", vision=False)
+    vision_b = ModelSpec(id="b-vision", vision=True)
+    vision_c = ModelSpec(id="c-vision", vision=True)
+    catalog = ModelCatalog(models=(text_spec, vision_b, vision_c), default_model="a-text")
 
-    catalog = {"a-text": caps(False), "b-vision": caps(True), "c-vision": caps(True)}
-    text_runtime = ModelRuntime(model="a-text", api_key="k", base_url="https://api.test/v1", catalog=catalog)
-    assert text_runtime.resolve_review_model("") == "b-vision"
-    assert text_runtime.resolve_review_model("c-vision") == "c-vision"
+    assert catalog.resolve_review_model(text_spec, "") == "b-vision"
+    assert catalog.resolve_review_model(text_spec, "c-vision") == "c-vision"
     with pytest.raises(ModelError, match="未开启图像输入能力"):
-        text_runtime.resolve_review_model("a-text")
-
-    vision_runtime = ModelRuntime(model="b-vision", api_key="k", base_url="https://api.test/v1", catalog=catalog)
-    assert vision_runtime.resolve_review_model("") == "b-vision"
+        catalog.resolve_review_model(text_spec, "a-text")
+    assert catalog.resolve_review_model(vision_b, "") == "b-vision"
     with pytest.raises(ModelError, match="没有开启图像输入能力的模型"):
-        ModelRuntime(model="a-text", api_key="k", base_url="https://api.test/v1", catalog={"a-text": caps(False)}).resolve_review_model("")
+        ModelCatalog(models=(text_spec,), default_model="a-text").resolve_review_model(text_spec, "")

@@ -12,11 +12,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from langchain_core.tools import BaseTool
 
-from app.agent.llm import ModelRuntime
+from app.agent.llm import ModelCatalog, ModelSpec
 from app.chat_records import MessageHistory
 from app.core.config import AppSettings
 
 if TYPE_CHECKING:
+    from deepagents.backends import CompositeBackend
     from app.agent.sandbox import ProcessTracker
     from app.agent.mcp.runtime import MCPSession
 
@@ -83,7 +84,9 @@ class AgentRunContext:
     extra_tools: tuple[BaseTool, ...] = ()
     history: MessageHistory | None = None
     process_tracker: "ProcessTracker | None" = None
-    runtime: ModelRuntime | None = None
+    backend: "CompositeBackend | None" = None
+    model: ModelSpec | None = None
+    catalog: ModelCatalog | None = None
     run_id: str = ""
     # 默认每个运行只创建一次；dataclasses.replace 会复制同一信号量而不是重置额度。
     search_slots: asyncio.Semaphore = field(

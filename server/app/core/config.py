@@ -42,7 +42,7 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
         "MENTORLY_JWT_SECRET": "jwt.secret_key",
         "MENTORLY_LLM_BASE_URL": "llm.base_url",
         "MENTORLY_LLM_API_KEY": "llm.api_key",
-        "MENTORLY_LLM_DEFAULT_MODEL": "llm.default",
+        "MENTORLY_LLM_MODEL": "llm.model",
         "MENTORLY_SEARCH_API_KEY": "search.api_key",
     }
     for env_key, cfg_path in mapping.items():
@@ -57,90 +57,25 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 @dataclass(frozen=True)
-class ModelSpecSettings:
-    """单个 OpenAI 兼容模型的连接覆盖与能力声明。"""
-
-    id: str
-    provider: str = "openai"
-    base_url: str = ""
-    api_key: str = field(default="", repr=False)
-    vision: bool = False
-    context_window: PositiveInt = 128000
-    max_output_tokens: PositiveInt = 8192
-    input_budget: int = 0
-
-    @property
-    def effective_input_budget(self) -> int:
-        """返回可用输入预算：显式配置优先，否则按上下文窗口留 5% 余量并扣减输出上限。"""
-        if self.input_budget > 0:
-            return self.input_budget
-        return max(1, int(self.context_window * 0.95) - self.max_output_tokens)
-
-
-@dataclass(frozen=True)
 class LLMSettings:
-    """OpenAI 兼容 LLM 配置：统一管理默认连接、可选模型清单与默认模型。"""
+    """标准 OpenAI 兼容模型接口配置；可指向 ModelGate 或任意兼容厂商端点。"""
 
-    default: str = ""
     base_url: str = ""
     api_key: str = field(default="", repr=False)
+    model: str = ""
     timeout_seconds: float = 300.0
     max_retries: int = 3
-    models: tuple[ModelSpecSettings, ...] = ()
 
     def __post_init__(self) -> None:
-        """规范化模型列表、补齐默认模型并校验无重复模型 ID。"""
-        seen: set[str] = set()
-        normalized: list[ModelSpecSettings] = []
-        for spec in self.models:
-            model_id = spec.id.strip()
-            if not model_id:
-                raise ValueError("llm.models[].id 不能为空")
-            if model_id in seen:
-                raise ValueError(f"llm.models 存在重复模型 ID：{model_id}")
-            seen.add(model_id)
-            normalized.append(
-                ModelSpecSettings(
-                    id=model_id,
-                    provider=spec.provider.strip() or "openai",
-                    base_url=spec.base_url.strip(),
-                    api_key=spec.api_key.strip(),
-                    vision=spec.vision,
-                    context_window=spec.context_window,
-                    max_output_tokens=spec.max_output_tokens,
-                    input_budget=spec.input_budget,
-                )
-            )
-        default_id = self.default.strip()
-        if not normalized and default_id:
-            normalized.append(ModelSpecSettings(id=default_id))
-        if not default_id and normalized:
-            default_id = normalized[0].id
-        object.__setattr__(self, "default", default_id)
+        """规范化连接地址、密钥与可选默认模型。"""
         object.__setattr__(self, "base_url", self.base_url.strip())
         object.__setattr__(self, "api_key", self.api_key.strip())
-        object.__setattr__(self, "models", tuple(normalized))
-
-    def find_model(self, model_id: str | None = None) -> ModelSpecSettings | None:
-        """按模型 ID 查找声明；未传入时返回默认模型声明。"""
-        target = (model_id or self.default).strip()
-        for spec in self.models:
-            if spec.id == target:
-                return spec
-        return None
-
-    def effective_connection(self, spec: ModelSpecSettings) -> tuple[str, str]:
-        """解析单个模型生效的 (base_url, api_key)，单模型配置优先于顶层默认值。"""
-        return (spec.base_url or self.base_url, spec.api_key or self.api_key)
+        object.__setattr__(self, "model", self.model.strip())
 
     @property
     def enabled(self) -> bool:
-        """判断默认模型是否已配置且具备有效的 base_url 与 api_key。"""
-        target = self.find_model()
-        if target is None:
-            return False
-        base_url, api_key = self.effective_connection(target)
-        return bool(base_url and api_key)
+        """判断模型接口基地址与 API Key 是否已配置。"""
+        return bool(self.base_url and self.api_key)
 
 
 @dataclass(frozen=True)
@@ -182,28 +117,6 @@ class ExecutionSettings:
 
 
 @dataclass(frozen=True)
-class ContextSettings:
-    """主 Agent（Tutor）上下文治理策略：全部阈值由后端配置驱动，0 表示禁用对应动作。"""
-
-    clear_tools_ratio: float = 0.72
-    summarize_ratio: float = 0.85
-    tool_results_keep: int = 5
-    summarize_keep_messages: int = 8
-    # 摘要触发后需先回落到该输入占比以下才能重新触发摘要；0 表示关闭冷却线。
-    target_ratio: float = 0.5
-
-    def __post_init__(self) -> None:
-        """校验阈值比例与保留条数的合法区间。"""
-        for name in ("clear_tools_ratio", "summarize_ratio", "target_ratio"):
-            value = getattr(self, name)
-            if value < 0.0 or value > 1.0:
-                raise ValueError(f"agent.context.{name} 必须在 0.0 到 1.0 之间")
-        for name in ("tool_results_keep", "summarize_keep_messages"):
-            if getattr(self, name) < 0:
-                raise ValueError(f"agent.context.{name} 不能为负数")
-
-
-@dataclass(frozen=True)
 class MCPSettings:
     """MCP 工具授权规则（默认拒绝）、加载数量与 Schema 总字节上限。"""
 
@@ -222,7 +135,6 @@ class AgentSettings:
     mcp: MCPSettings = field(default_factory=MCPSettings)
     vision: VisionSettings = field(default_factory=VisionSettings)
     execution: ExecutionSettings = field(default_factory=ExecutionSettings)
-    context: ContextSettings = field(default_factory=ContextSettings)
 
 
 @dataclass(frozen=True)

@@ -48,6 +48,7 @@ import type {
   ChatMessageItem,
   ComposerDraftBlock,
   Conversation,
+  ContextUsageSnapshot,
   MessageEventData,
   ReasoningEffort,
   RunAction,
@@ -367,11 +368,7 @@ export const useChatStore = create<ChatStoreState>()(
                 if (ctrl.signal.aborted) return;
                 updateSession(convId, (s) => ({
                   ...s,
-                  contextUsage: {
-                    ...data,
-                    clear_tools_ratio: data.clear_tools_ratio ?? s.contextUsage?.clear_tools_ratio,
-                    summarize_ratio: data.summarize_ratio ?? s.contextUsage?.summarize_ratio,
-                  },
+                  contextUsage: data as ContextUsageSnapshot,
                 }));
               },
               onThinking(data) {

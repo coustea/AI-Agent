@@ -29,36 +29,14 @@ security:
     - "http://localhost:5173"
     - "http://127.0.0.1:5173"
 
-# ------------------------------ LLM 模型配置 ----------------------------------
-# 支持任意 OpenAI 兼容接口（OpenAI、DeepSeek、ModelGate、OpenRouter、Ollama、vLLM 等）。
-# 修改 default 或增删 models 条目即可切换模型；单模型可单独覆盖 base_url 与 api_key。
+# ------------------------------ OpenAI 兼容模型接口 ---------------------------
+# 使用标准 OpenAI 协议调用模型（默认指向 ModelGate，也可直接替换为 OpenAI / DeepSeek / OpenRouter / Ollama 等）。
 llm:
-  default: "deepseek-v4.1-flash"          # 默认模型 ID（对应下方 models 中的 id）
-  base_url: "http://127.0.0.1:9998/v1"    # 默认 OpenAI 兼容基地址（可用 MENTORLY_LLM_BASE_URL 覆盖）
-  api_key: ""                             # 默认 API Key（可用 MENTORLY_LLM_API_KEY 覆盖）
-  timeout_seconds: 300.0                  # HTTP 分阶段超时（秒）
-  max_retries: 3                          # 客户端额外重试次数（总尝试数 = 1 + max_retries）
-  models:
-    - id: "deepseek-v4.1-flash"
-      provider: "model-gate"              # 展示分组名（如 openai / deepseek / model-gate / ollama）
-      vision: true                        # 是否支持图片多模态输入
-      context_window: 131072              # 上下文总窗口（Token）
-      max_output_tokens: 16384            # 单次最大输出（Token）
-    # 示例：直接配置其他 OpenAI 兼容模型（取消注释并填写对应 api_key 即可切换）
-    # - id: "deepseek-chat"
-    #   provider: "deepseek"
-    #   base_url: "https://api.deepseek.com/v1"
-    #   api_key: ""
-    #   vision: false
-    #   context_window: 65536
-    #   max_output_tokens: 8192
-    # - id: "gpt-4o"
-    #   provider: "openai"
-    #   base_url: "https://api.openai.com/v1"
-    #   api_key: ""
-    #   vision: true
-    #   context_window: 128000
-    #   max_output_tokens: 16384
+  base_url: "http://127.0.0.1:9998/v1"  # OpenAI 兼容基地址（以 /v1 结尾）
+  api_key: ""                            # API Key；可用 MENTORLY_LLM_API_KEY 覆盖
+  model: ""                              # 可选默认模型；留空时使用 /v1/models 返回的默认项或首项
+  timeout_seconds: 300.0                 # HTTP 分阶段超时（秒）
+  max_retries: 3                         # 客户端额外重试次数（总尝试数 = 1 + max_retries）
 
 # 知识库嵌入直连 OpenCode Go，凭据从 OPENCODE_API_KEY 环境变量读取。
 rag:
@@ -71,14 +49,6 @@ rag:
 
 # ------------------------------ Agent Harness -------------------------------
 agent:
-  # 主 Agent 上下文压缩策略。
-  context:
-    clear_tools_ratio: 0.72         # 输入占 input_budget 达到该比例时清理早先工具结果；0 表示关闭。
-    summarize_ratio: 0.85           # 输入占 input_budget 达到该比例时触发历史摘要压缩；0 表示关闭。
-    tool_results_keep: 5            # 清理旧工具历史时，最近保留的工具结果条数。
-    summarize_keep_messages: 8      # 触发历史摘要时，尾部保留的最近完整消息条数。
-    target_ratio: 0.50              # 摘要后回落到该比例以下才重新允许摘要；0 表示关闭冷却线。
-
   # 执行与资源限制。
   execution:
     max_model_calls: 200           # 主 Agent 单次运行正常模型调用次数上限。

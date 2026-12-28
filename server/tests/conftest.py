@@ -35,9 +35,10 @@ from app import models as _models  # noqa: E402, F401
 from app.agent.sandbox import build_backend
 from app.agent.execution.contracts import ChatPrincipal
 from tests.token_support import (  # noqa: E402
-    clear_default_model_runtime,
-    get_default_model_runtime,
-    set_default_model_runtime,
+    clear_default_model_catalog,
+    get_default_model_catalog,
+    make_catalog,
+    set_default_model_catalog,
 )
 from app.agent.tools.web_search import get_search_client  # noqa: E402
 from app.main import create_app  # noqa: E402
@@ -51,16 +52,14 @@ def workspace_backend(root: Path) -> CompositeBackend:
 
 
 @pytest.fixture(autouse=True)
-def default_model_runtime() -> Iterator[Any]:
-    """为 API 测试夹具安装模型运行时替身；生产路径始终要求服务层显式传入运行时。"""
-    from tests.token_support import make_runtime
-
-    runtime = make_runtime(model="test/model")
-    set_default_model_runtime(runtime)
+def default_model_catalog() -> Iterator[Any]:
+    """为 API 测试夹具安装离线模型目录替身。"""
+    catalog = make_catalog()
+    set_default_model_catalog(catalog)
     try:
-        yield runtime
+        yield catalog
     finally:
-        clear_default_model_runtime()
+        clear_default_model_catalog()
 
 
 @pytest.fixture(autouse=True)
@@ -144,24 +143,7 @@ def make_test_client(
     profile_updater: Any = None,
 ) -> AsyncClient:
     """构造绑定测试 FastAPI 实例的异步 HTTP 客户端并注入测试模型访问夹具。"""
-    from app.core.config import ModelSpecSettings
-
     base_cfg = getattr(agent, "cfg", settings)
-    default_runtime = get_default_model_runtime()
-    default_caps = default_runtime.capabilities
-    models = base_cfg.llm.models
-    if not any(spec.id == default_runtime.model for spec in models):
-        models = (
-            ModelSpecSettings(
-                id=default_runtime.model,
-                provider=default_caps.provider,
-                vision=default_caps.vision,
-                context_window=default_caps.context_window,
-                max_output_tokens=default_caps.max_output_tokens,
-                input_budget=default_caps.input_budget,
-            ),
-            *models,
-        )
     agent.cfg = replace(
         base_cfg,
         chat_workspace_dir=workspace_root,
@@ -170,19 +152,22 @@ def make_test_client(
         chroma_dir=workspace_root.parent / "chroma",
         llm=replace(
             base_cfg.llm,
-            default=default_runtime.model,
-            base_url=default_runtime.base_url or base_cfg.llm.base_url or "http://test.local/v1",
-            api_key=base_cfg.llm.api_key or default_runtime.api_key,
-            models=models,
+            base_url=base_cfg.llm.base_url or "http://test.local/v1",
+            api_key=base_cfg.llm.api_key or "test-only",
         ),
     )
 
-    async def test_resolve_runtime(_user_id: str) -> Any:
-        """供测试桩返回预置的默认模型运行时。"""
-        return get_default_model_runtime()
+    async def test_resolve_model(_user_id: str) -> Any:
+        """供测试桩返回预置的默认模型规格与目录。"""
+        catalog = get_default_model_catalog()
+        return catalog.resolve(), catalog
 
-    if not hasattr(agent, "resolve_runtime"):
-        agent.resolve_runtime = test_resolve_runtime
+    async def test_resolve_model_spec(_user_id: str) -> Any:
+        """供测试桩返回预置的默认模型规格。"""
+        return get_default_model_catalog().resolve()
+
+    agent.resolve_model = test_resolve_model
+    agent.resolve_model_spec = test_resolve_model_spec
 
     with (
         patch("app.main.settings", agent.cfg),

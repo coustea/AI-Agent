@@ -5,6 +5,7 @@ import { toast } from "sonner";
 
 import { api } from "@/lib/api";
 import { formatUserError } from "@/lib/errors";
+import { availableReasoningEfforts } from "@/lib/thinking";
 import { useChatStore } from "@/stores/chatStore";
 import type { ModelCatalog, ModelOption } from "@/types/api";
 
@@ -44,6 +45,17 @@ export function useModelSelection() {
       toast.error("当前模型已不在可用目录中，请重新选择模型");
     }
   }, [currentModel, currentOption, models.length]);
+
+  useEffect(() => {
+    if (!currentOption?.reasoning_modes) return;
+    const efforts = availableReasoningEfforts(currentOption.reasoning_modes);
+    const state = useChatStore.getState();
+    if (efforts.length === 0) {
+      if (state.enableThinking) state.setEnableThinking(false);
+      return;
+    }
+    if (!efforts.includes(state.reasoningEffort)) state.setReasoningEffort(efforts[0]);
+  }, [currentOption]);
 
   const mutation = useMutation({
     mutationFn: (model: string) => api.selectModel(model),

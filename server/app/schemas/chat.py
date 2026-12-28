@@ -170,6 +170,3 @@ class ConversationContextResp(BaseModel):
     input_tokens: int
     input_budget: int
     context_window: int
-    exceeds: bool = False
-    clear_tools_ratio: float
-    summarize_ratio: float

@@ -68,9 +68,9 @@ class FakeVisionClient:
     failures = 0
     options: dict[str, Any] = {}
 
-    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+    def __init__(self, model: str = "", *_args: Any, **_kwargs: Any) -> None:
         """记录创建视觉客户端时传入的标准参数。"""
-        type(self).options = _kwargs
+        type(self).options = {"model": model, **_kwargs}
 
     async def aclose_owned_transport(self) -> None:
         """模拟关闭 SDK 自有连接池。"""
@@ -89,7 +89,7 @@ def fake_vision(monkeypatch: pytest.MonkeyPatch) -> type[FakeVisionClient]:
 
     FakeVisionClient.calls = 0
     FakeVisionClient.failures = 0
-    monkeypatch.setattr("app.agent.tools.vision.create_model", FakeVisionClient)
+    monkeypatch.setattr("app.agent.tools.vision.create_chat_model", FakeVisionClient)
     return FakeVisionClient
 
 
@@ -104,7 +104,7 @@ def run_ctx(tmp_path: Path) -> AgentRunContext:
 
 def test_run_context_replace_reuses_concurrency_gates(run_ctx: AgentRunContext) -> None:
     """派生运行上下文必须复用同一信号量，不能重置每轮 5 并发额度。"""
-    derived = replace(run_ctx, runtime=None)
+    derived = replace(run_ctx, model=None)
     assert derived.search_slots is run_ctx.search_slots
     assert derived.review_slots is run_ctx.review_slots
 
@@ -117,14 +117,14 @@ def test_review_registration_binds_workspace_without_loading_client(
     """系统装配直接挂载 review 工具且构图不会加载图片分析客户端。"""
     from app.agent.execution.contracts import AgentRunContext, ChatPrincipal
     from app.agent.roles.tutor import build_tutor_agent
-    from tests.token_support import make_runtime
+    from tests.token_support import make_catalog
     vision_cfg = VisionSettings(model=configured_model)
     cfg = replace(settings, agent=replace(settings.agent, vision=vision_cfg))
     local_cfg = replace(cfg, skills_dir=tmp_path / "skills")
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    runtime = make_runtime(model="test/model")
+    catalog = make_catalog()
     graphs = [
-        build_tutor_agent(build_model(), AgentRunContext(principal, local_cfg, runtime=runtime))
+        build_tutor_agent(build_model(), AgentRunContext(principal, local_cfg, model=catalog.resolve(), catalog=catalog))
         for _ in range(2)
     ]
     for graph in graphs:
@@ -137,16 +137,17 @@ async def test_vision_retry_budget_comes_from_llm_and_failure_is_tool_error(
     tmp_path: Path,
     fake_vision: type[FakeVisionClient], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """视觉重试次数只读取当前用户运行时的 max_retries，工具不叠加重试并以工具错误报告失败。"""
-    from tests.token_support import make_runtime
+    """视觉调用关闭思考且失败以工具错误报告，不叠加重试。"""
+    from tests.token_support import make_catalog
 
-    runtime = make_runtime(model="test/model", api_key="test-only")
+    catalog = make_catalog()
     run_ctx = AgentRunContext(
         principal=ChatPrincipal("u", "c", tmp_path, tmp_path / "memory"),
         cfg=replace(settings, skills_dir=tmp_path / "skills", agent=replace(
             settings.agent, vision=replace(settings.agent.vision, model="test/model"),
         )),
-        runtime=runtime,
+        model=catalog.resolve(),
+        catalog=catalog,
     )
     fake_vision.failures = 99
     with pytest.raises(ToolException, match="图片分析失败") as raised:
@@ -163,29 +164,25 @@ async def test_review_uses_current_vision_model_or_falls_back_from_text_model(
     fake_vision: type[FakeVisionClient],
 ) -> None:
     """多模态模型可直接调用 review；文本模型留空覆盖时回退目录首个视觉模型。"""
-    from tests.token_support import make_capabilities
-    from app.agent.llm import ModelRuntime
+    from tests.token_support import make_catalog, make_model_spec
 
-    catalog = {
-        "a-text": make_capabilities(vision=False),
-        "b-vision": make_capabilities(vision=True),
-        "c-vision": make_capabilities(vision=True),
-    }
+    text_spec = make_model_spec(model="a-text", vision=False)
+    vision_b = make_model_spec(model="b-vision", vision=True)
+    vision_c = make_model_spec(model="c-vision", vision=True)
+    catalog = make_catalog(text_spec, vision_b, vision_c, default_model="a-text")
     text_ctx = AgentRunContext(
         principal=ChatPrincipal("u", "c", tmp_path, tmp_path / "memory"),
         cfg=replace(settings, skills_dir=tmp_path / "skills", agent=replace(
             settings.agent, vision=replace(settings.agent.vision, model=""),
         )),
-        runtime=ModelRuntime(model="a-text", api_key="test-only", catalog=catalog),
+        model=text_spec,
+        catalog=catalog,
     )
     with tool_scope(text_ctx):
         assert await review.ainvoke({"url": "https://example.test/image.png", "prompt": "看图"}) == "版式正常"
     assert fake_vision.options["model"] == "b-vision"
 
-    vision_ctx = replace(
-        text_ctx,
-        runtime=ModelRuntime(model="c-vision", api_key="test-only", catalog=catalog),
-    )
+    vision_ctx = replace(text_ctx, model=vision_c)
     with tool_scope(vision_ctx):
         assert await review.ainvoke({"url": "https://example.test/image.png", "prompt": "复查"}) == "版式正常"
     assert fake_vision.options["model"] == "c-vision"
@@ -244,34 +241,22 @@ async def test_search_structured_error_does_not_raise_type_error(
 
 
 def test_prompts_require_batched_operations_and_no_repeated_work() -> None:
-    """主 Agent 提示要求并行独立调用、以质量验收，并禁止重复验证已完成的工作。"""
+    """精炼系统提示词要求并行独立调用、快速链式校验并杜绝重复回读与无效仪式。"""
     tutor = build_system_prompt()
-    assert "调用效率" in tutor and "同一次模型响应" in tutor
-    assert "不要连续重试完全相同的调用" in tutor
-    assert "复用已有文件和验证结果" in tutor
-    assert "不设固定检索次数上限" in tutor and "单轮最多同时 5 个" in tutor
+    assert "并行批处理" in tutor and "同一次模型响应" in tutor
+    assert "不反复回读" in tutor and "不因可选审美微调无限重渲染" in tutor
+    assert "并发 5" in tutor
     assert "子智能体" not in tutor and "`task`" not in tutor
-    assert "重复回读" in tutor and "并行发出" in tutor
-    assert "确定性检查" in tutor and "不设总次数" in tutor
-    # 不可逆操作确认、完成与停止、技能确认边界不得因压缩提示词而丢失。
     assert "不可逆操作" in tutor and "不为了确认" in tutor
-    assert "阻塞错误与核心验收失败必须修复" in tutor
-    assert "修复阻断问题后再交付" in tutor
-    assert "不因可选配色、审美建议无限重渲染打磨" in tutor
-    assert "不重复确认" in tutor and "区分阻断与非阻断" in tutor
-    assert "生成构造器" in tutor and "不设总次数" in tutor
-    # Todo 不再要求每个细粒度步骤单独更新。
-    assert "批量更新" in tutor and "完成一次工具调用本身不构成更新理由" in tutor
-    assert "交付契约" in tutor
-    # 技能按需加载，不阅读内部实现源码。
-    assert "渐进加载" in tutor and "不搜索或通读技能内部实现" in tutor
+    assert "链式命令" in tutor and "确定性结构/版式校验" in tutor
+    assert len(tutor) < 3500
 
 
 def test_workspace_prompt_batches_deterministic_steps() -> None:
-    """工作区规范要求把有确定顺序的检查与执行合并为一次调用。"""
+    """工作区规范要求把生成与校验合并为单条链式命令。"""
     body = build_system_prompt()
-    assert "合并执行" in body
-    assert "只补做未完成部分" in body
+    assert "链式命令" in body
+    assert "校验通过即交付" in body
 
 
 async def test_tool_node_runs_batched_calls_concurrently() -> None:
@@ -484,10 +469,10 @@ async def test_review_concurrency_is_capped_at_five_without_total_limit(
         async def aclose_owned_transport(self) -> None:
             """模拟关闭独立视觉客户端连接池。"""
 
-    monkeypatch.setattr("app.agent.tools.vision.create_model", ActiveVisionClient)
-    from tests.token_support import make_runtime
+    monkeypatch.setattr("app.agent.tools.vision.create_chat_model", ActiveVisionClient)
+    from tests.token_support import make_catalog
 
-    runtime = make_runtime(model="test/model")
+    catalog = make_catalog()
     cfg = replace(
         settings,
         skills_dir=tmp_path / "skills",
@@ -499,7 +484,8 @@ async def test_review_concurrency_is_capped_at_five_without_total_limit(
     run_ctx = AgentRunContext(
         principal=ChatPrincipal("u", "c", tmp_path, tmp_path / "memory"),
         cfg=cfg,
-        runtime=runtime,
+        model=catalog.resolve(),
+        catalog=catalog,
     )
 
     async def invoke(index: int) -> str:

@@ -20,7 +20,7 @@ from app.agent.tools.knowledge_search import search_knowledge
 from app.agent.tools.vision import review
 from app.chat_records import AttachmentRecord, MessageHistory, MessageRow
 from app.core.config import settings
-from tests.token_support import make_runtime
+from tests.token_support import make_catalog
 from app.rag import store
 
 
@@ -112,12 +112,12 @@ async def test_review_local_path_respects_agent_mounts(tmp_path: Path, monkeypat
 
     invoke = AsyncMock(return_value=AIMessage(content="图片内容"))
     monkeypatch.setattr(
-        "app.agent.tools.vision.create_model",
+        "app.agent.tools.vision.create_chat_model",
         Mock(return_value=SimpleNamespace(ainvoke=invoke)),
     )
     run_ctx = _run_ctx(tmp_path, user_id="alice")
-    runtime = make_runtime(model="test/model")
-    run_ctx = replace(run_ctx, runtime=runtime)
+    catalog = make_catalog()
+    run_ctx = replace(run_ctx, model=catalog.resolve(), catalog=catalog)
 
     with tool_scope(run_ctx):
         assert await review.ainvoke({"url": "/memory/picture.png", "prompt": "看图"}) == "图片内容"

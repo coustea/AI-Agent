@@ -84,8 +84,8 @@ class _DisabledAgent:
 
     enabled = False
 
-    async def resolve_runtime(self, user_id: str) -> Any:
-        """模拟运行上下文解析入口；测试应用装配只需方法存在。"""
+    async def resolve_model_spec(self, user_id: str) -> Any:
+        """模拟活动模型解析入口；测试应用装配只需方法存在。"""
         return None
 
 

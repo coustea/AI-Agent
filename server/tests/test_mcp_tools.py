@@ -20,7 +20,7 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from loguru import logger
 from mcp import MCPError
 
-from tests.token_support import stream_tutor, get_default_model_runtime
+from tests.token_support import get_default_model_catalog, stream_tutor
 from app.agent.mcp.middleware import MCPToolsMiddleware
 from app.agent.mcp.runtime import (
     MCPConfigError,
@@ -704,7 +704,7 @@ async def test_end_to_end_load_inject_execute_unload(
         AIMessage(content="", tool_calls=[{"id": "x", "name": "mcp__local__echo", "args": {"value": 43}}]),
         AIMessage(content="完成"),
     ]))
-    with patch("app.agent.roles.tutor.create_model", return_value=model):
+    with patch("app.agent.roles.tutor.create_chat_model", return_value=model):
         agent = TutorAgent(cfg=cfg, mcp=runtime)
         principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
         principal.workspace_dir.mkdir()
@@ -713,7 +713,7 @@ async def test_end_to_end_load_inject_execute_unload(
         async for item in stream_tutor(agent,
             [HumanMessage(content="调用外部工具")],
             principal=principal,
-            runtime=get_default_model_runtime(),
+            catalog=get_default_model_catalog(),
             reasoning="off",
         ):
             if isinstance(item, RunResult):

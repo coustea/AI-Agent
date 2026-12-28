@@ -1,4 +1,5 @@
 // Composer.tsx 渲染 Claude 风格多模态输入框：集成附件、深度思考、画布模式开关与模型选择器。
+import { availableReasoningEfforts } from "@/lib/thinking";
 import {
   memo,
   useCallback,
@@ -251,7 +252,6 @@ export const Composer = memo(function Composer({
         input_tokens: 0,
         input_budget: currentOption.input_budget,
         context_window: currentOption.max_input_tokens,
-        exceeds: false,
       };
     }
     return null;
@@ -655,6 +655,7 @@ export const Composer = memo(function Composer({
             <ThinkingControl
               enableThinking={enableThinking}
               reasoningEffort={reasoningEffort}
+              availableEfforts={availableReasoningEfforts(currentOption?.reasoning_modes)}
               onEnableThinkingChange={onEnableThinkingChange}
               onReasoningEffortChange={onReasoningEffortChange}
             />

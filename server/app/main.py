@@ -159,7 +159,7 @@ def create_app() -> FastAPI:
     )
     run_service = RunService(
         agent=tutor,
-        profile_updater=LearnerProfileUpdater(cfg, runtime_for=tutor.resolve_runtime),
+        profile_updater=LearnerProfileUpdater(cfg, model_for=tutor.resolve_model_spec),
     )
 
     @asynccontextmanager

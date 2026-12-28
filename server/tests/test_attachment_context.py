@@ -136,8 +136,8 @@ async def test_history_builder_selects_text_builder_for_text_model(tmp_path: Pat
     assert 'review(url="attachments/a.png"' in str(human.text)
 
 
-async def test_historical_tool_results_are_clipped_without_breaking_pairing(tmp_path: Path) -> None:
-    """历史轮工具结果保留首尾摘要，当前轮保持完整且工具调用配对不被拆散。"""
+async def test_historical_tool_results_are_preserved_without_breaking_pairing(tmp_path: Path) -> None:
+    """历史与当前工具结果均原样进入历史投影，不在 Mentorly 做上下文裁剪，且调用配对完整。"""
     long_result = "头" * 900 + "尾" * 400
     history = MessageHistory(
         messages=(
@@ -170,8 +170,5 @@ async def test_historical_tool_results_are_clipped_without_breaking_pairing(tmp_
     )
     tools = [message for message in messages if isinstance(message, ToolMessage)]
     assert len(tools) == 2
-    historical_text = str(tools[0].text)
-    assert "历史轮工具结果已省略" in historical_text
-    assert historical_text.startswith("头" * 800)
-    assert historical_text.endswith("尾" * 200)
+    assert str(tools[0].text) == long_result
     assert str(tools[1].text) == long_result

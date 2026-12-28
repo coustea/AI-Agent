@@ -10,7 +10,6 @@ from typing import Any, Literal, Sequence
 from unittest.mock import patch
 
 import pytest
-from deepagents.middleware.skills import SkillsMiddleware
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
@@ -23,19 +22,19 @@ from app.agent.execution.contracts import (
     PersistMessage,
     RunResult,
 )
-from app.agent.prompts.loader import load_prompt
+from app.agent.prompts.loader import load_skills_index
 from app.agent.roles.tutor import TutorAgent
 from app.agent.sandbox import build_backend
 from app.chat_records import blocks_text
 from app.core.config import settings
 from tests.test_file_writing import call, run_tools
-from tests.token_support import stream_tutor, get_default_model_runtime
+from tests.token_support import get_default_model_catalog, stream_tutor
 
 SERVER_ROOT = Path(__file__).resolve().parents[1]
 PROMPTS_ROOT = SERVER_ROOT / "app" / "agent" / "prompts"
 SKILL_NAME = "academic-document-style"
 SKILL_PATH = f"/skills/{SKILL_NAME}/SKILL.md"
-GUIDANCE = "生成或重新排版专业文档时，先读取 academic-document-style Skill"
+GUIDANCE = "生成专业文档时结合 `academic-document-style` 与对应官方文档技能"
 REFERENCE_NAMES = ("general", "docx", "pdf", "xlsx", "pptx", "figures")
 REFERENCE_READS = {
     "docx": (
@@ -134,7 +133,7 @@ async def _run_tutor(
     async for item in stream_tutor(agent,
         [HumanMessage(content=prompt)],
         principal=principal,
-        runtime=get_default_model_runtime(),
+        catalog=get_default_model_catalog(),
         reasoning="off",
     ):
         if isinstance(item, RunResult):
@@ -204,39 +203,23 @@ def test_academic_skill_structure_and_reference_links() -> None:
     assert all(name != SKILL_NAME for name in ("docx", "pdf", "xlsx", "pptx"))
 
 
-@pytest.mark.asyncio
-async def test_real_skill_middleware_discovers_custom_skill(tmp_path: Path) -> None:
-    """主 Agent 通过真实 /skills/ 只读挂载发现自定义与官方技能，且不自动读取参考正文。"""
-    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=settings.skills_dir, shell_timeout=2)
-    middleware = SkillsMiddleware(
-        backend=backend,
-        sources=["/skills/"],
-        system_prompt=load_prompt("middleware/skills").body,
-    )
-    # before_agent 只依赖 backend 与 state；runtime/config 参数在此加载阶段不使用。
-    update = await middleware.abefore_agent({}, None, None)  # type: ignore[arg-type]
-    assert update is not None
-    assert update["skills_load_errors"] == []
-    skills = {item["name"]: item for item in update["skills_metadata"]}
-    assert {SKILL_NAME, "docx", "pdf", "xlsx", "pptx"} <= skills.keys()
-    custom = skills[SKILL_NAME]
-    assert custom["path"] == SKILL_PATH
-    assert custom["description"]
-    assert all(item["path"].endswith("/SKILL.md") for item in skills.values())
-    assert await middleware.abefore_agent(
-        {"skills_metadata": update["skills_metadata"]}, None, None,  # type: ignore[arg-type]
-    ) is None
+def test_skills_index_discovers_custom_skill_without_loading_references() -> None:
+    """紧凑技能索引发现全部自定义与官方技能，且不包含参考正文。"""
+    index = load_skills_index(settings.skills_dir)
+    for name in (SKILL_NAME, "docx", "pdf", "xlsx", "pptx"):
+        assert f"**{name}**" in index
+        assert f"/skills/{name}/SKILL.md" in index
+    for heading in REFERENCE_HEADINGS:
+        assert heading not in index
 
 
 def test_document_skill_guidance_only_in_unified_system_prompt() -> None:
-    """文档 Skill 指导只在唯一共享系统提示出现，动态技能模板不复制规则。"""
+    """文档 Skill 指导只在唯一共享系统提示出现，无重复中间件模板。"""
     counts = {
         path.relative_to(PROMPTS_ROOT).as_posix(): path.read_text(encoding="utf-8").count(GUIDANCE)
         for path in sorted(PROMPTS_ROOT.rglob("*.md"))
     }
     assert counts["system.md"] == 1
-    assert counts["middleware/skills.md"] == 0
     assert sum(counts.values()) == 1
 
 
@@ -249,7 +232,7 @@ async def test_tutor_progressively_reads_only_task_relevant_references(
     """真实 Tutor 图按需读取 Skill、通用与目标格式参考，图表任务额外读取 figures。"""
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     model = _SkillProbeModel(mode=mode)
-    monkeypatch.setattr("app.agent.roles.tutor.create_model", lambda *_args, **_kwargs: model)
+    monkeypatch.setattr("app.agent.roles.tutor.create_chat_model", lambda *_args, **_kwargs: model)
     agent = TutorAgent(cfg=replace(settings, skills_dir=settings.skills_dir))
     _, persisted = await _run_tutor(agent, principal, "生成专业 Word 学习资料")
 
@@ -275,7 +258,7 @@ async def test_ordinary_conversation_never_loads_skill_or_reference_content(tmp_
     """普通对话初始系统提示只含技能元数据，不触发任何技能文件读取或参考正文注入。"""
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     model = _SkillProbeModel(mode="conversation")
-    monkeypatch.setattr("app.agent.roles.tutor.create_model", lambda *_args, **_kwargs: model)
+    monkeypatch.setattr("app.agent.roles.tutor.create_chat_model", lambda *_args, **_kwargs: model)
     agent = TutorAgent(cfg=replace(settings, skills_dir=settings.skills_dir))
     _, persisted = await _run_tutor(agent, principal, "解释一下 goroutine 的调度")
 
@@ -289,38 +272,21 @@ async def test_ordinary_conversation_never_loads_skill_or_reference_content(tmp_
         assert heading not in initial_system
 
 
-@pytest.mark.asyncio
-async def test_existing_skill_source_refresh_semantics(tmp_path: Path) -> None:
-    """同一状态缓存非空时跳过重载；新 Graph 或显式 skills_metadata=None 才读取新增技能。"""
+def test_skills_index_refreshes_on_new_skill(tmp_path: Path) -> None:
+    """新增技能文件更新 mtime 后，load_skills_index 自动感知并刷新索引。"""
+    import os, time
+
     skills = tmp_path / "skills"
     skills.mkdir()
     _write_skill(skills, "alpha-skill", "初始技能。")
-    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
-    middleware = SkillsMiddleware(backend=backend, sources=["/skills/"])
+    first = load_skills_index(skills)
+    assert "**alpha-skill**" in first and "**beta-skill**" not in first
 
-    first = await middleware.abefore_agent({}, None, None)  # type: ignore[arg-type]
-    assert first is not None
-    assert [item["name"] for item in first["skills_metadata"]] == ["alpha-skill"]
-
-    _write_skill(skills, "beta-skill", "后续新增技能。")
-    skipped = await middleware.abefore_agent(
-        {"skills_metadata": first["skills_metadata"]}, None, None,  # type: ignore[arg-type]
-    )
-    assert skipped is None
-    refreshed = await middleware.abefore_agent(
-        {"skills_metadata": None}, None, None,  # type: ignore[arg-type]
-    )
-    assert refreshed is not None
-    assert {item["name"] for item in refreshed["skills_metadata"]} == {
-        "alpha-skill", "beta-skill",
-    }
-    fresh_middleware = SkillsMiddleware(backend=backend, sources=["/skills/"])
-    fresh = await fresh_middleware.abefore_agent({}, None, None)  # type: ignore[arg-type]
-    assert fresh is not None
-    assert {item["name"] for item in fresh["skills_metadata"]} == {
-        "alpha-skill", "beta-skill",
-    }
+    beta = _write_skill(skills, "beta-skill", "后续新增技能。")
+    future = time.time() + 2
+    os.utime(beta, (future, future))
+    refreshed = load_skills_index(skills)
+    assert "**alpha-skill**" in refreshed and "**beta-skill**" in refreshed
 
 
 @pytest.mark.asyncio

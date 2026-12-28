@@ -34,8 +34,8 @@ from app.agent.execution.contracts import (  # noqa: E402
     RunResult,
 )
 from app.agent.llm import (  # noqa: E402
-    build_model_runtime,
-    create_model,
+    create_chat_model,
+    fetch_model_catalog,
 )
 from app.chat_records import (  # noqa: E402
     ROLE_ASSISTANT,
@@ -1772,8 +1772,10 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
     api_key = os.environ.get("MENTORLY_LLM_API_KEY", "").strip() or settings.llm.api_key
     if not api_key:
         raise RuntimeError("请在 server/config.yaml 的 llm 段配置 api_key 或设置 MENTORLY_LLM_API_KEY")
-    runtime = build_model_runtime(replace(eval_cfg.llm, api_key=api_key))
-    judge_model = create_model(runtime, streaming=False, reasoning="off")
+    eval_llm = replace(eval_cfg.llm, api_key=api_key)
+    catalog = await fetch_model_catalog(eval_llm)
+    spec = catalog.resolve(fallback_model=eval_llm.model)
+    judge_model = create_chat_model(spec.id, streaming=False, reasoning="off", spec=spec, cfg=eval_llm)
     all_cases = _build_eval_cases()
     cases = [c for c in all_cases if selected_ids is None or c.case_id in selected_ids]
     t_start = time.perf_counter()

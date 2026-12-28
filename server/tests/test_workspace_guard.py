@@ -22,8 +22,9 @@ from app.storage.workspace import (
 )
 from app.agent.prompts.loader import build_system_prompt
 from app.agent.sandbox import build_backend
+from app.agent.tools.workspace import WORKSPACE_TOOLS
 from app.core.config import settings
-from tests.test_file_writing import call, filesystem, run_tools
+from tests.test_file_writing import call, run_tools
 
 
 @pytest.fixture()
@@ -101,7 +102,7 @@ async def test_virtual_paths_share_shell_files_and_search_results(backend: Compo
     assert response.exit_code == 0 and "hello" in response.output
     result = await run_tools(backend, [call("read_file", {"file_path": "/shell.txt"}),
                                        call("glob", {"pattern": "**/*.txt", "path": "/"}, "glob")])
-    assert "shell" in str(result[0].content) and "/output/a.txt" in str(result[1].content)
+    assert "shell" in str(result[0].content) and "output/a.txt" in str(result[1].content)
     assert str(backend.default.cwd) not in str(result[1].content)
 
 
@@ -112,16 +113,15 @@ def test_main_agent_backend_and_memory_boundaries(tmp_path: Path) -> None:
     backend = build_backend(
         principal, skills_dir=cfg.skills_dir, shell_timeout=2,
     )
-    middleware = filesystem(backend)
     prompt = build_system_prompt()
     assert "/memory/" in backend.routes and "/skills/" in backend.routes
     assert isinstance(backend.default, LocalShellBackend)
     assert 'files_temp=".temp/"' in prompt
     assert "shell_skills=" not in prompt
-    assert "# 本地 Shell" in prompt
-    assert "当前会话工作目录内完整的任务执行权限" in prompt
-    assert {t.name for t in middleware.tools} == {
-        "ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep", "execute",
+    assert "# 不可覆盖的安全边界" in prompt
+    assert "$SKILLS_DIR" in prompt
+    assert {t.name for t in WORKSPACE_TOOLS} == {
+        "ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep", "execute", "write_todos",
     }
 
 

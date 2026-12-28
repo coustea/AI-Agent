@@ -266,6 +266,7 @@ class RunService:
                     user_id=claimed.user_id,
                     conversation_id=claimed.conversation_id,
                     max_turn_id=claimed.turn_id,
+                    include_thinking=(claimed.action == "resume"),
                 )
             run = claimed
             self._events.status(run)
@@ -336,7 +337,6 @@ class RunService:
                 self._profile_updater.schedule(
                     user_id=run.user_id,
                     run_id=run_id,
-                    reasoning=reasoning,
                 )
 
     async def _finalize(
@@ -387,24 +387,18 @@ class RunService:
     ) -> ConversationContextResp:
         """返回最近一次模型标准 usage 观察到的上下文水位；不进行本地 Token 估算。"""
         await conversation_repo.assert_conversation_access(session, conversation_id, user_id)
-        runtime = await self._agent.resolve_runtime(user_id)
-        capabilities = runtime.capabilities
-        budget = capabilities.effective_input_budget
+        spec, _ = await self._agent.resolve_model(user_id)
         snapshot = self._context_snapshots.get((user_id, conversation_id))
         input_tokens = 0
-        if snapshot is not None and snapshot.get("model") == runtime.model:
+        if snapshot is not None and snapshot.get("model") == spec.id:
             value = snapshot.get("input_tokens")
             if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                 input_tokens = value
-        ctx_cfg = self.cfg.agent.context
         return ConversationContextResp(
-            model=runtime.model,
+            model=spec.id,
             input_tokens=input_tokens,
-            input_budget=budget,
-            context_window=capabilities.context_window,
-            exceeds=input_tokens > budget,
-            clear_tools_ratio=ctx_cfg.clear_tools_ratio,
-            summarize_ratio=ctx_cfg.summarize_ratio,
+            input_budget=spec.input_budget,
+            context_window=spec.context_window,
         )
 
     async def cancel_run(self, user_id: str, run_id: str) -> RunResp:

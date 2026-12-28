@@ -8,7 +8,6 @@ import { Composer } from "@/components/chat/Composer";
 import {
   ContextUsageBadge,
   formatTokenCount,
-  resolveContextTone,
 } from "@/components/chat/ContextUsageBadge";
 import { MarkdownContent } from "@/components/chat/MarkdownContent";
 import { MessageErrorCard } from "@/components/chat/MessageErrorCard";
@@ -90,35 +89,29 @@ describe("display components SSR rendering", () => {
     expect(html).toContain('data-state="on"');
   });
 
-  it("renders ContextUsageBadge for blank 0% state and dynamic threshold tones", () => {
+  it("renders ContextUsageBadge with raw usage and budget", () => {
     const blankHtml = renderToStaticMarkup(createElement(ContextUsageBadge, {
       usage: {
+        model: "test/model",
         input_tokens: 0,
         input_budget: 566_000,
         context_window: 1_000_000,
-        clear_tools_ratio: 0.72,
-        summarize_ratio: 0.85,
       },
     }));
-    expect(blankHtml).toContain("0%");
-    expect(blankHtml).toContain("0 / 566K (0%)");
+    expect(blankHtml).toContain("0 / 566K");
+    expect(blankHtml).not.toContain("ModelGate");
     expect(formatTokenCount(566_000)).toBe("566K");
     expect(formatTokenCount(1_000_000)).toBe("1M");
-    expect(resolveContextTone({ input_tokens: 50, input_budget: 100, context_window: 200, clear_tools_ratio: 0.4, summarize_ratio: 0.8 })).toBe("warn");
-    expect(resolveContextTone({ input_tokens: 80, input_budget: 100, context_window: 200, clear_tools_ratio: 0.4, summarize_ratio: 0.8 })).toBe("danger");
-    const warnHtml = renderToStaticMarkup(createElement(ContextUsageBadge, {
+    const usageHtml = renderToStaticMarkup(createElement(ContextUsageBadge, {
       usage: {
+        model: "test/model",
         input_tokens: 75_000,
         input_budget: 100_000,
         context_window: 200_000,
-        clear_tools_ratio: 0.72,
-        summarize_ratio: 0.85,
-        compacted: true,
       },
     }));
-    expect(warnHtml).toContain("75%");
-    expect(warnHtml).toContain("text-amber-600");
-    expect(warnHtml).toContain("已自动压缩历史");
+    expect(usageHtml).toContain("75K / 100K");
+    expect(usageHtml).not.toContain("ModelGate");
   });
 
   it.each(["cancelled", "interrupted", "failed"] as const)("offers resume and regenerate actions for an empty %s response", (status) => {

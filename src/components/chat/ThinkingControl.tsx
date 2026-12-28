@@ -19,6 +19,7 @@ import type { ReasoningEffort } from "@/types/api";
 interface ThinkingControlProps {
   enableThinking: boolean;
   reasoningEffort: ReasoningEffort;
+  availableEfforts?: readonly ReasoningEffort[];
   onEnableThinkingChange: (enabled: boolean) => void;
   onReasoningEffortChange: (effort: ReasoningEffort) => void;
 }
@@ -27,10 +28,14 @@ interface ThinkingControlProps {
 export function ThinkingControl({
   enableThinking,
   reasoningEffort,
+  availableEfforts,
   onEnableThinkingChange,
   onReasoningEffortChange,
 }: ThinkingControlProps) {
-  const effortText = reasoningEffortLabel(reasoningEffort);
+  const efforts = availableEfforts === undefined ? REASONING_EFFORTS : availableEfforts;
+  if (efforts.length === 0) return null;
+  const effectiveEffort = efforts.includes(reasoningEffort) ? reasoningEffort : efforts[0];
+  const effortText = reasoningEffortLabel(effectiveEffort);
 
   return (
     <div
@@ -60,7 +65,7 @@ export function ThinkingControl({
         </TooltipContent>
       </Tooltip>
 
-      {enableThinking && (
+      {enableThinking && efforts.length > 1 && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button
@@ -78,13 +83,13 @@ export function ThinkingControl({
           <DropdownMenuContent side="top" align="start" className="w-36">
             <DropdownMenuLabel>思考强度</DropdownMenuLabel>
             <DropdownMenuRadioGroup
-              value={reasoningEffort}
+              value={effectiveEffort}
               onValueChange={(value) => onReasoningEffortChange(value as ReasoningEffort)}
             >
-              {REASONING_EFFORTS.map((effort) => (
+              {efforts.map((effort) => (
                 <DropdownMenuRadioItem key={effort} value={effort} className="gap-2">
                   <span className="flex-1">{reasoningEffortLabel(effort)}</span>
-                  {reasoningEffort === effort && (
+                  {effectiveEffort === effort && (
                     <Check className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
                   )}
                 </DropdownMenuRadioItem>

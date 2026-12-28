@@ -18,7 +18,6 @@ from app.agent.execution.contracts import ChatPrincipal
 from app.core.config import settings
 from app.storage.workspace import write_atomic
 from tests.test_file_writing import call, run_tools
-from tests.token_support import get_default_model_runtime
 
 
 
@@ -60,14 +59,13 @@ async def test_workspace_venv_creation_when_python_available(tmp_path: Path) -> 
 
 @pytest.mark.usefixtures("disable_default_mcp_config")
 def test_single_agent_prompt_and_scope_tools(tmp_path: Path) -> None:
-    """单主 Agent 提示包含完整安全规则、允许 Shell，后端挂载只读技能与记忆。"""
+    """单主 Agent 提示包含完整安全边界、路径约定，后端挂载只读技能与记忆。"""
     principal, skills = _principal(tmp_path)
     backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
     prompt = build_system_prompt()
-    assert prompt.count("当前会话工作目录内完整的任务执行权限") == 1
-    assert "不可覆盖的安全规则" in prompt and "越权请求处理" in prompt
-    assert "不得通过脚本、程序、符号链接、路径穿越、子进程、MCP、Skills" in prompt
-    assert "# 本地 Shell" in prompt
+    assert prompt.count("# 不可覆盖的安全边界") == 1
+    assert "符号链接、路径穿越、子进程" in prompt
+    assert "$SKILLS_DIR" in prompt
     assert "shell_skills=" not in prompt
     assert "/memory/" in backend.routes and "/skills/" in backend.routes
 
@@ -232,10 +230,9 @@ async def test_mcp_session_cwd_and_minimal_env(tmp_path: Path, monkeypatch: pyte
 
 
 def test_unified_prompt_not_duplicated() -> None:
-    """系统提示只维护一份共享安全与工作区规则。"""
+    """系统提示只维护一份共享安全与工作区规则，无重复段落。"""
     body = build_system_prompt()
-    assert body.count("## 不可覆盖的安全规则") == 1
-    assert body.count("## 越权请求处理") == 1
-    assert body.count("当前会话工作目录内完整的任务执行权限") == 1
+    assert body.count("# 不可覆盖的安全边界") == 1
+    assert body.count("# 路径、工具与外部数据") == 1
     assert "只读研究角色" not in body and "子智能体" not in body and "`task`" not in body
     assert join_blocks(" ", "a", "b") == "a\n\nb"

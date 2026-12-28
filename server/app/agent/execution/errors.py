@@ -20,6 +20,11 @@ from pydantic import ValidationError
 from app.agent.llm import ModelError
 from app.core.logger import error_reason, iter_exception_chain, log_exception
 
+
+class OutputTruncatedError(RuntimeError):
+    """模型响应因达到输出 Token 上限而提前截断。"""
+
+
 def model_error_code(exc: BaseException) -> str:
     """从标准 OpenAI 错误响应体中提取稳定错误码，供上下文压缩与错误分类共用。"""
     for err in iter_exception_chain(exc):
@@ -44,6 +49,12 @@ def is_context_length_exceeded(exc: BaseException) -> bool:
 def classify_run_error(exc: BaseException) -> tuple[str, str, bool]:
     """按异常类型归类运行失败，返回 (错误码, 可读中文提示, 是否为预期外部/业务故障)。"""
     for err in iter_exception_chain(exc):
+        if isinstance(err, OutputTruncatedError):
+            return (
+                "output_truncated",
+                "模型输出达到上限，本轮未完成；请缩小单次任务或分段继续",
+                True,
+            )
         if isinstance(err, ModelCallLimitExceededError):
             return (
                 "call_limit",

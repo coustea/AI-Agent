@@ -15,11 +15,11 @@ router = APIRouter()
 
 @router.get("/models")
 async def list_models(identity: CurrentUser) -> JSONResponse:
-    """返回配置目录中的可用模型列表与当前模型。"""
-    return ok(model_service.list_models(identity.user_id))
+    """返回标准模型目录与当前用户的显式选择。"""
+    return ok(await model_service.list_models(identity.user_id))
 
 
 @router.post("/models/select")
 async def select_model(payload: SelectModelReq, identity: CurrentUser) -> JSONResponse:
     """校验并切换当前用户的活动模型；切换不影响已经开始的运行。"""
-    return ok(model_service.select_model(identity.user_id, payload.model))
+    return ok(await model_service.select_model(identity.user_id, payload.model))

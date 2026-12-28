@@ -18,13 +18,14 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
-from tests.token_support import stream_tutor, get_default_model_runtime
+from tests.token_support import get_default_model_catalog, stream_tutor
+from app.agent.execution.middleware import RunExecutionMiddleware
 from app.agent.roles.tutor import TutorAgent
-from deepagents.middleware.filesystem import FilesystemMiddleware
+from app.agent.tools.workspace import WORKSPACE_TOOLS
 from app.agent.sandbox import check_shell_command, build_backend
 from langchain.agents.middleware import ToolErrorMiddleware
 from app.agent.execution.errors import format_tool_error
-from app.agent.execution.contracts import ChatPrincipal, RunResult
+from app.agent.execution.contracts import AgentRunContext, ChatPrincipal, RunResult
 from app.core.config import settings
 
 
@@ -43,24 +44,20 @@ def backend(tmp_path: Path) -> CompositeBackend:
                          skills_dir=tmp_path / "skills", shell_timeout=2)
 
 
-def filesystem(backend: CompositeBackend) -> FilesystemMiddleware:
-    """创建生产契约的原生文件中间件，权限由后端负责执行。"""
-    return FilesystemMiddleware(
-        backend=backend,
-        tools=["ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep", "execute"],
-        max_execute_timeout=2,
-        tool_token_limit_before_evict=4096,
-        offload_binary_content=True,
-    )
-
-
 async def run_tools(
     backend: CompositeBackend, calls: list[AIMessage],
 ) -> list[ToolMessage]:
-    """经由原生 Schema、权限与文件工具执行测试决策。"""
-    graph = create_agent(FileModel(responses=[*calls, AIMessage(content="完成")]), middleware=[
-        ToolErrorMiddleware(on_error=format_tool_error), filesystem(backend),
-    ])
+    """经由原生工具集、运行中间件与沙箱后端执行测试决策。"""
+    principal = ChatPrincipal("u", "c", backend.default.cwd, backend.routes["/memory/"].cwd)
+    run_ctx = AgentRunContext(principal=principal, cfg=settings, backend=backend)
+    graph = create_agent(
+        FileModel(responses=[*calls, AIMessage(content="完成")]),
+        tools=list(WORKSPACE_TOOLS),
+        middleware=[
+            RunExecutionMiddleware(run_ctx),
+            ToolErrorMiddleware(on_error=format_tool_error),
+        ],
+    )
     output = await graph.ainvoke({"messages": [HumanMessage(content="操作文件")]})
     return [m for m in output["messages"] if isinstance(m, ToolMessage)]
 
@@ -116,11 +113,10 @@ async def test_independent_files_can_be_created_together(backend: CompositeBacke
     messages = await run_tools(backend, [AIMessage(content="", tool_calls=calls)])
     assert {m.tool_call_id for m in messages} == {"a", "b"}
     if same_file:
-        assert sorted(m.status for m in messages) == ["error", "success"]
+        assert all(m.status == "error" for m in messages)
     else:
         assert all(m.status != "error" for m in messages)
-    assert (backend.default.cwd / "a.txt").exists()
-    if not same_file:
+        assert (backend.default.cwd / "a.txt").exists()
         assert (backend.default.cwd / "b.txt").read_text() == "B"
 
 
@@ -174,11 +170,11 @@ async def test_production_agent_writes_and_edits(backend: CompositeBackend, monk
                  call("edit_file", {"file_path": "/output/a.txt", "old_string": "初稿", "new_string": "完成"}, "edit"),
                  AIMessage(content="完成")]
     cfg = replace(settings, skills_dir=backend.routes["/skills/"].cwd)
-    monkeypatch.setattr("app.agent.roles.tutor.create_model", lambda *_args, **_kwargs: FileModel(responses=responses))
+    monkeypatch.setattr("app.agent.roles.tutor.create_chat_model", lambda *_args, **_kwargs: FileModel(responses=responses))
     agent = TutorAgent(cfg=cfg)
     principal = ChatPrincipal("u", "c", backend.default.cwd, backend.routes["/memory/"].cwd)
     result: RunResult | None = None
-    async for item in stream_tutor(agent, [HumanMessage(content="编写文件")], principal=principal, runtime=get_default_model_runtime(), reasoning="off"):
+    async for item in stream_tutor(agent, [HumanMessage(content="编写文件")], principal=principal, catalog=get_default_model_catalog(), reasoning="off"):
         if isinstance(item, RunResult):
             result = item
     assert (backend.default.cwd / "output/a.txt").read_text() == "完成"
@@ -186,9 +182,9 @@ async def test_production_agent_writes_and_edits(backend: CompositeBackend, monk
 
 
 def test_exported_schemas_are_native(backend: CompositeBackend) -> None:
-    """只导出当前框架实际支持的工具和参数。"""
-    schemas = {t.name: convert_to_openai_tool(t)["function"]["parameters"] for t in filesystem(backend).tools}
-    assert set(schemas) == {"ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep", "execute"}
+    """只导出当前原生工作区工具集及简洁参数定义。"""
+    schemas = {t.name: convert_to_openai_tool(t)["function"]["parameters"] for t in WORKSPACE_TOOLS}
+    assert set(schemas) == {"ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep", "execute", "write_todos"}
     assert set(schemas["write_file"]["properties"]) == {"file_path", "content"}
 
 

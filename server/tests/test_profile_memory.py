@@ -23,7 +23,7 @@ from app.schemas.profile import LearnerProfileData
 from app.services import learner_profile as profile_service
 from tests.conftest import make_test_client
 from tests.test_chat_api_sse import ScriptAgent, login
-from tests.token_support import get_default_model_runtime, make_runtime
+from tests.token_support import make_model_spec
 
 
 class _DisabledAgent:
@@ -147,24 +147,22 @@ async def test_profile_updates_incrementally_from_chat_and_renders_memory(
         calls.append({
             "existing": existing,
             "conversation": conversation,
-            "runtime": kwargs["runtime"],
-            "reasoning": kwargs["reasoning"],
+            "model_spec": kwargs["model_spec"],
         })
         return _sample_profile()
 
     monkeypatch.setattr(profile_service, "_extract_profile", fake_extract)
-    runtime = make_runtime(model="test/model")
+    spec = make_model_spec(model="test/model")
     updated = await profile_service.update_profile_for_user(
         user_id,
-        runtime=runtime,
-        reasoning="high",
+        model_spec=spec,
         memory_root=memory_root,
     )
     assert updated is True
     assert calls[0]["existing"] is None
     assert [item["role"] for item in calls[0]["conversation"]] == ["user", "assistant"]
     assert "多级页表" in calls[0]["conversation"][0]["content"]
-    assert calls[0]["reasoning"] == "high"
+    assert calls[0]["model_spec"].id == "test/model"
 
     async with readonly_session() as session:
         row = await session.get(LearnerProfile, user_id)
@@ -187,8 +185,7 @@ async def test_profile_updates_incrementally_from_chat_and_renders_memory(
     # 没有新消息时重复运行跳过模型调用。
     skipped = await profile_service.update_profile_for_user(
         user_id,
-        runtime=runtime,
-        reasoning="off",
+        model_spec=spec,
         memory_root=memory_root,
     )
     assert skipped is False
@@ -210,8 +207,7 @@ async def test_profile_updates_incrementally_from_chat_and_renders_memory(
     await db_session.commit()
     skipped_without_user = await profile_service.update_profile_for_user(
         user_id,
-        runtime=runtime,
-        reasoning="off",
+        model_spec=spec,
         memory_root=memory_root,
     )
     assert skipped_without_user is False
@@ -242,8 +238,7 @@ async def test_profile_updates_incrementally_from_chat_and_renders_memory(
     await db_session.commit()
     updated_again = await profile_service.update_profile_for_user(
         user_id,
-        runtime=runtime,
-        reasoning="low",
+        model_spec=spec,
         memory_root=memory_root,
     )
     assert updated_again is True
@@ -271,9 +266,9 @@ async def test_profile_failure_keeps_previous_profile_and_cursor(
         return _sample_profile("旧画像")
 
     monkeypatch.setattr(profile_service, "_extract_profile", first_extract)
-    runtime = make_runtime()
+    spec = make_model_spec()
     assert await profile_service.update_profile_for_user(
-        user_id, runtime=runtime, reasoning="off", memory_root=memory_root,
+        user_id, model_spec=spec, memory_root=memory_root,
     ) is True
 
     async def fail_extract(*args: Any, **kwargs: Any) -> LearnerProfileData:
@@ -295,7 +290,7 @@ async def test_profile_failure_keeps_previous_profile_and_cursor(
     )
     await db_session.commit()
     updated = await profile_service.update_profile_for_user(
-        user_id, runtime=runtime, reasoning="off", memory_root=memory_root,
+        user_id, model_spec=spec, memory_root=memory_root,
     )
     assert updated is False
     async with readonly_session() as session:
@@ -342,7 +337,7 @@ async def test_completed_run_schedules_profile_update_but_failed_run_does_not(
         call = updater.calls[0]
         assert call["user_id"] == user_id
         assert call["run_id"] == run_id
-        assert call["reasoning"] == "high"
+        assert "reasoning" not in call
 
         agent.fail = True
         failed = await client.post(
@@ -390,26 +385,26 @@ async def test_profile_updater_serializes_and_merges_per_user(
 
     async def fake_update(user_id: str, **kwargs: Any) -> bool:
         """记录第一次调用并阻塞，验证第二个请求被合并到后续执行。"""
-        calls.append({"user_id": user_id, "reasoning": kwargs["reasoning"]})
+        calls.append({"user_id": user_id, "run_id": kwargs["run_id"]})
         if len(calls) == 1:
             started.set()
             await release.wait()
         return True
 
     monkeypatch.setattr(profile_service, "update_profile_for_user", fake_update)
-    runtime = make_runtime()
+    spec = make_model_spec()
 
-    async def runtime_for(_user_id: str) -> Any:
-        """返回测试模型运行时。"""
-        return runtime
+    async def model_for(_user_id: str) -> Any:
+        """返回测试模型规格。"""
+        return spec
 
     updater = profile_service.LearnerProfileUpdater(
         replace(settings, memory_dir=temp_roots[1]),
-        runtime_for=runtime_for,
+        model_for=model_for,
     )
-    updater.schedule(user_id="u1", run_id="r1", reasoning="low")
+    updater.schedule(user_id="u1", run_id="r1")
     await asyncio.wait_for(started.wait(), timeout=1)
-    updater.schedule(user_id="u1", run_id="r2", reasoning="high")
+    updater.schedule(user_id="u1", run_id="r2")
     release.set()
     for _ in range(100):
         if len(calls) == 2:
@@ -417,7 +412,31 @@ async def test_profile_updater_serializes_and_merges_per_user(
         await asyncio.sleep(0.01)
     await updater.close()
     assert len(calls) == 2
-    assert [call["reasoning"] for call in calls] == ["low", "high"]
+    assert [call["run_id"] for call in calls] == ["r1", "r2"]
+
+
+@pytest.mark.asyncio
+async def test_extract_profile_always_disables_reasoning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """后台画像 JSON 抽取固定使用 reasoning=off，避免占用思考 Token 或阻塞推理服务。"""
+    captured: dict[str, Any] = {}
+
+    class _FakeModel:
+        async def ainvoke(self, _messages: Any) -> Any:
+            return type("Resp", (), {"text": _sample_profile().model_dump_json()})()
+
+    def fake_create(model: str, **kwargs: Any) -> Any:
+        captured.update(model=model, **kwargs)
+        return _FakeModel()
+
+    monkeypatch.setattr(profile_service, "create_chat_model", fake_create)
+    await profile_service._extract_profile(
+        None,
+        [{"role": "user", "content": "学页表"}],
+        model_spec=make_model_spec(model="demo"),
+    )
+    assert captured["model"] == "demo"
+    assert captured["streaming"] is False
+    assert captured["reasoning"] == "off"
 
 
 def test_profile_schema_rejects_invalid_graph() -> None:
