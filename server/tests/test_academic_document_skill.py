@@ -67,7 +67,7 @@ REQUIRED_REFERENCE_TERMS = {
     "pptx": ("幻灯片页面", "默认字号", "图表与视觉表达", "颜色与可访问性"),
     "figures": ("SVG 使用规范", "交互图解与状态展示", "数学公式排版", "最终视觉检查"),
 }
-ProbeMode = Literal["conversation", "docx", "word_figures", "worker_delegation"]
+ProbeMode = Literal["conversation", "docx", "word_figures"]
 
 
 class _SkillProbeModel(BaseChatModel):
@@ -93,37 +93,14 @@ class _SkillProbeModel(BaseChatModel):
         run_manager: CallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> ChatResult:
-        """按角色与已有工具回执生成下一步读取或最终回答。"""
+        """按模式与已有工具回执生成下一步读取或最终回答。"""
         self.captured.append(list(messages))
         system = str(messages[0].content)
         replies = [message for message in messages if isinstance(message, ToolMessage)]
         calls: list[dict[str, Any]] = []
         content = ""
 
-        # Worker 通过真实 task 子图运行，使用同一模型对象时不共享主代理的对话步骤。
-        if "你是任务执行智能体" in system:
-            if not replies:
-                self.requested_paths.append(SKILL_PATH)
-                calls = [{
-                    "name": "read_file",
-                    "args": {"file_path": SKILL_PATH, "limit": 500},
-                    "id": "worker-read-skill",
-                }]
-            else:
-                content = "Worker 已读取专业文档 Skill"
-        elif self.mode == "worker_delegation":
-            if not any(message.name == "task" for message in replies):
-                calls = [{
-                    "name": "task",
-                    "args": {
-                        "subagent_type": "worker",
-                        "description": "读取 academic-document-style Skill 并返回确认",
-                    },
-                    "id": "task-skill",
-                }]
-            else:
-                content = "主智能体已收到 Worker 回执"
-        elif self.mode == "conversation":
+        if self.mode == "conversation":
             content = "普通对话无需加载技能正文"
         else:
             reads = REFERENCE_READS[self.mode]
@@ -193,22 +170,15 @@ def test_academic_skill_structure_and_reference_links() -> None:
         "scripts/pptx_kit.cjs",
         "scripts/xlsx_kit.py",
     }
-    actual_files = {
-        path.relative_to(skill_dir).as_posix()
+    skill_files = [
+        path
         for path in skill_dir.rglob("*")
-        if path.is_file()
-    }
+        if path.is_file() and "__pycache__" not in path.parts
+    ]
+    actual_files = {path.relative_to(skill_dir).as_posix() for path in skill_files}
     assert actual_files == expected_files
-    assert all(
-        path.suffix in {".md", ".py", ".cjs"}
-        for path in skill_dir.rglob("*")
-        if path.is_file()
-    )
-    assert all(
-        path.read_text(encoding="utf-8").strip()
-        for path in skill_dir.rglob("*")
-        if path.is_file()
-    )
+    assert all(path.suffix in {".md", ".py", ".cjs"} for path in skill_files)
+    assert all(path.read_text(encoding="utf-8").strip() for path in skill_files)
 
     bodies = {
         path.relative_to(skill_dir).as_posix(): path.read_text(encoding="utf-8")
@@ -235,13 +205,10 @@ def test_academic_skill_structure_and_reference_links() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("role", ["tutor", "worker", "explorer"])
-async def test_real_skill_middleware_discovers_custom_skill_for_each_role(
-    tmp_path: Path, role: Literal["tutor", "worker", "explorer"],
-) -> None:
-    """三角色通过真实 /skills/ 只读挂载发现自定义与官方技能，且不自动读取参考正文。"""
+async def test_real_skill_middleware_discovers_custom_skill(tmp_path: Path) -> None:
+    """主 Agent 通过真实 /skills/ 只读挂载发现自定义与官方技能，且不自动读取参考正文。"""
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=settings.skills_dir, shell_timeout=2, role=role)
+    backend = build_backend(principal, skills_dir=settings.skills_dir, shell_timeout=2)
     middleware = SkillsMiddleware(
         backend=backend,
         sources=["/skills/"],
@@ -323,42 +290,13 @@ async def test_ordinary_conversation_never_loads_skill_or_reference_content(tmp_
 
 
 @pytest.mark.asyncio
-async def test_worker_accesses_custom_skill_through_real_task_delegation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Tutor 经真实 task 委派 Worker，Worker 在生产子图中发现并读取同一自定义 Skill。"""
-    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    model = _SkillProbeModel(mode="worker_delegation")
-    monkeypatch.setattr("app.agent.roles.tutor.create_model", lambda *_args, **_kwargs: model)
-    agent = TutorAgent(cfg=replace(settings, skills_dir=settings.skills_dir))
-    _, persisted = await _run_tutor(agent, principal, "委派 Worker 确认专业文档 Skill")
-
-    worker_requests = [
-        messages for messages in model.captured
-        if "你是任务执行智能体" in str(messages[0].content)
-    ]
-    assert worker_requests
-    worker_system = str(worker_requests[0][0].content)
-    assert f"**{SKILL_NAME}**" in worker_system and SKILL_PATH in worker_system
-    worker_tool_messages = [
-        message for messages in worker_requests for message in messages
-        if isinstance(message, ToolMessage) and message.name == "read_file"
-    ]
-    assert worker_tool_messages
-    assert "将本 Skill 作为默认文档风格与排版指导" in str(worker_tool_messages[0].content)
-    assert model.requested_paths == [SKILL_PATH]
-    assert any(
-        message.role == "assistant" and blocks_text(message.content_blocks) == "主智能体已收到 Worker 回执"
-        for message in persisted
-    )
-
-
-@pytest.mark.asyncio
 async def test_existing_skill_source_refresh_semantics(tmp_path: Path) -> None:
     """同一状态缓存非空时跳过重载；新 Graph 或显式 skills_metadata=None 才读取新增技能。"""
     skills = tmp_path / "skills"
     skills.mkdir()
     _write_skill(skills, "alpha-skill", "初始技能。")
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role="tutor")
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
     middleware = SkillsMiddleware(backend=backend, sources=["/skills/"])
 
     first = await middleware.abefore_agent({}, None, None)  # type: ignore[arg-type]
@@ -399,7 +337,7 @@ async def test_custom_skill_is_readonly_on_skill_mount_and_shell(tmp_path: Path)
     (copied_skill / "references" / "leak.md").symlink_to(outside)
 
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role="tutor")
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=5)
     shell_target = copied_skill / "SKILL.md"
     results = await run_tools(backend, [
         call("write_file", {"file_path": SKILL_PATH, "content": "篡改"}, "write-skill"),
@@ -422,7 +360,7 @@ async def test_custom_skill_is_readonly_on_skill_mount_and_shell(tmp_path: Path)
 
 
 def test_removed_font_config_and_delivery_gate_do_not_reappear() -> None:
-    """字体配置、运行时别名和交付产物检测器已移除，仅 Tutor 保留主模型调用上限。"""
+    """字体配置、运行时别名和交付产物检测器已移除，仅主 Agent 保留配置驱动的模型调用上限。"""
     assert not hasattr(settings, "fonts")
     assert not (SERVER_ROOT / "app" / "agent" / "execution" / "artifacts.py").exists()
     config_source = (SERVER_ROOT / "app" / "core" / "config.py").read_text(encoding="utf-8")
@@ -432,6 +370,8 @@ def test_removed_font_config_and_delivery_gate_do_not_reappear() -> None:
     assert "font_aliases" not in sandbox_source
     assert "verify_delivery_artifacts" not in tutor_source
     assert "ModelCallLimitMiddleware" in tutor_source
-    for role in ("worker", "explorer"):
-        source = (SERVER_ROOT / "app" / "agent" / "roles" / f"{role}.py").read_text(encoding="utf-8")
-        assert "ModelCallLimitMiddleware" not in source
+    assert 'exit_behavior="error"' in tutor_source
+    assert "worker_max_model_calls" not in config_source
+    assert "explorer_max_model_calls" not in config_source
+    assert not (SERVER_ROOT / "app" / "agent" / "roles" / "worker.py").exists()
+    assert not (SERVER_ROOT / "app" / "agent" / "roles" / "explorer.py").exists()

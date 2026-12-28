@@ -1,4 +1,4 @@
-"""Agent 文件与 Shell 沙箱边界、进程组生命周期及角色后端装配。
+"""Agent 文件与 Shell 沙箱边界、进程组生命周期及后端装配。
 
 复用 app.storage.workspace 的共享路径保护原语，并提供
 DeepAgents 后端装配与虚拟挂载解析。
@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -18,7 +19,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from deepagents.backends import CompositeBackend, FilesystemBackend, LocalShellBackend
 from deepagents.backends.protocol import (
@@ -150,14 +151,9 @@ def workspace_mount_roots(
     *,
     skills_dir: Path,
     memory_dir: Path,
-    role: str | None,
 ) -> dict[str, Path]:
-    """返回角色虚拟路径前缀到真实目录的唯一挂载映射，供后端与工具共用。"""
-    mounts = {"/skills/": skills_dir}
-    if role == "tutor":
-        # 只有 Tutor 可以访问长期记忆目录，子智能体不直接接触记忆文件。
-        mounts["/memory/"] = memory_dir
-    return mounts
+    """返回虚拟路径前缀到真实目录的唯一挂载映射，供后端与工具共用。"""
+    return {"/skills/": skills_dir, "/memory/": memory_dir}
 
 
 def _reject_host_absolute_path(path: str, roots: tuple[Path, ...] = ()) -> None:
@@ -170,7 +166,7 @@ def _reject_host_absolute_path(path: str, roots: tuple[Path, ...] = ()) -> None:
     )
     if in_host_prefix or in_known_root:
         raise UnsafePathError(
-            "文件工具只接受工作区虚拟路径（如 /output/report.pdf、/.temp/script.py），"
+            "文件工具只接受工作区相对路径或虚拟路径（如 output/report.pdf、.temp/script.py），"
             "禁止传入宿主机绝对路径"
         )
 
@@ -181,9 +177,8 @@ def resolve_workspace_path(
     workspace_dir: Path,
     skills_dir: Path,
     memory_dir: Path,
-    role: str | None,
 ) -> Path:
-    """无状态解析虚拟路径到角色授权目录，并拒绝宿主路径、穿越、symlink 逃逸与硬链接。"""
+    """无状态解析虚拟路径到授权目录，并拒绝宿主路径、穿越、symlink 逃逸与硬链接。"""
     normalized = validate_path(virtual_path)
     _reject_host_absolute_path(
         normalized,
@@ -192,7 +187,6 @@ def resolve_workspace_path(
     mounts = workspace_mount_roots(
         skills_dir=skills_dir,
         memory_dir=memory_dir,
-        role=role,
     )
     for prefix, root in mounts.items():
         if normalized.startswith(prefix):
@@ -858,20 +852,25 @@ def build_backend(
     *,
     skills_dir: Path,
     shell_timeout: int,
-    role: Literal["tutor", "worker", "explorer"],
     process_tracker: ProcessTracker | None = None,
 ) -> CompositeBackend:
-    """装配角色后端：统一工作区、只读技能挂载、Tutor 记忆挂载与受约束 Shell。"""
+    """装配主 Agent 后端：统一工作区、只读技能与记忆挂载、受约束 Shell。"""
     workspace = principal.workspace_dir.resolve()
     for name in ("attachments", "output", ".temp"):
         (workspace / name).mkdir(parents=True, exist_ok=True)
+    # 会话工作区位于仓库根下时避免继承根 package.json 的 ESM 类型，技能脚本默认按 CommonJS 运行。
+    workspace_package = workspace / "package.json"
+    if not workspace_package.exists():
+        workspace_package.write_text(
+            json.dumps({"private": True, "type": "commonjs"}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
 
     skills = Path(skills_dir).resolve()
     memory = principal.memory_dir.resolve()
     mounts = workspace_mount_roots(
         skills_dir=skills,
         memory_dir=memory,
-        role=role,
     )
     routes = {
         prefix: WorkspaceFilesystemBackend(
@@ -888,8 +887,6 @@ def build_backend(
         env=minimal_shell_env(workspace, skills_dir=skills),
         workspace_dir=workspace,
         allowed_roots=(workspace,),
-        # Explorer 是只读研究角色：即使未来绕过工具过滤直接调用后端，也不能改写工作区。
-        readonly_roots=(workspace,) if role == "explorer" else (),
         shell_readonly_roots=(skills, memory),
         process_tracker=process_tracker,
         protected_files=(CONFIG_FILE, SERVER_DIR / "config" / "mcp.json"),

@@ -30,7 +30,10 @@ try:
     from app.api.router import api_router
     from app.core.database import close_db, init_db
     from app.core.security import AuthError, validate_jwt_secret
-    from app.repositories import chat as chat_repo
+    from app.repositories.attachments import AttachmentNotFoundError
+    from app.repositories.conversation import ConversationNotFoundError
+    from app.repositories.messages import TurnNotFoundError
+    from app.repositories.runs import RunNotFoundError
     from app.services.account import (
         EmailTakenError,
         InvalidCredentialsError,
@@ -40,7 +43,11 @@ try:
     )
     from app.rag.service import KnowledgeNotFoundError
     from app.services.learner_profile import LearnerProfileUpdater
-    from app.services.runs import RunService
+    from app.services.runs import (
+        RegenerateUnavailableError,
+        RunConflictError,
+        RunService,
+    )
     from app.storage.files import InvalidUploadError
     from app.storage.workspace import UnsafePathError
 except Exception as exc:
@@ -55,14 +62,15 @@ _DOMAIN_ERRORS = {
     InvalidCredentialsError: 401,
     UserDisabledError: 403,
     UserNotFoundError: 404,
-    chat_repo.RegenerateUnavailableError: 400,
-    chat_repo.TurnNotFoundError: 404,
-    chat_repo.RunConflictError: 409,
+    RegenerateUnavailableError: 400,
+    TurnNotFoundError: 404,
+    RunConflictError: 409,
     InvalidUploadError: 400,
     UnsafePathError: 400,
     KnowledgeNotFoundError: 404,
-    chat_repo.ConversationNotFoundError: 404,
-    chat_repo.AttachmentNotFoundError: 400,
+    ConversationNotFoundError: 404,
+    RunNotFoundError: 404,
+    AttachmentNotFoundError: 400,
     ValueError: 400,
 }
 

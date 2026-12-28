@@ -1,4 +1,4 @@
-"""动态 MCP 工具中间件：按角色策略注入 Schema，并把动态调用交给会话出口。"""
+"""动态 MCP 工具中间件：按配置策略注入 Schema，并把动态调用交给会话出口。"""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from app.agent.mcp.tools import MCP_LOADED, build_mcp_tools
 
 
 class MCPState(AgentState):
-    """当前 Run 的 MCP 已加载集合；不进入图输入/输出，也不下发给子智能体。"""
+    """当前 Run 的 MCP 已加载集合；不进入图输入/输出。"""
 
     mcp_loaded: NotRequired[Annotated[list[str], PrivateStateAttr]]
 

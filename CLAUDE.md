@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Mentorly — multi-agent AI learning/tutoring platform. Three services in one repo:
+Mentorly — single-agent AI learning/tutoring platform. Three services in one repo:
 - `src/` — React 19 + TypeScript + Vite frontend (port 5173)
 - `server/` — FastAPI + SQLModel + MySQL async backend (port 9999)
 - `model-gate/` — Go 1.26 "ModelGate" OpenAI-compatible, user-scoped LLM gateway (port 9998)
@@ -121,32 +121,35 @@ Layered architecture plus an independent Agent engine:
 - `schemas/` — HTTP DTOs (`auth.py`, `chat.py`, `knowledge.py`, `models.py`, `profile.py`)
 - `services/` — business rules & transactions:
   - `account.py` — register/login and default gateway API-key acquisition
-  - `chat.py` — conversations, message history, attachments, outputs
+  - `conversation.py` — conversations and output files
+  - `messages.py` — message/turn persistence, history snapshot and message list
+  - `attachments.py` — attachment upload, dedupe, download and extraction
   - `runs.py` — sole run orchestrator; `run_events.py` — `RunEventBus` in-process event hook
   - `learner_profile.py` — auto-generated read-only learner profile + background updater
   - `models.py` — ModelGate catalog/selection proxy; `TutorAgent` creates each run's LLM and runtime snapshot via `load_model_runtime`
-- `repositories/chat.py` — conversation/message queries; services own transactions
+- `repositories/{conversation,messages,attachments,runs}.py` — domain queries; services own transactions
 - `models.py` — SQLModel schema for Mentorly tables (`api_keys`/`usage_records` owned by ModelGate, not mirrored)
 - `rag/` — knowledge-base domain (`service.py`, `store.py`, `ingest.py`)
 - `storage/` — disk files, document extraction/chunking, workspace utilities (`files.py`, `documents.py`, `workspace.py`)
-- `agent/` — independent multi-agent engine:
-  - `execution/` — `contracts.py`, `errors.py`, `stream.py`, `middleware/{context,observability,tool_scope}.py`
-  - `llm.py` — ModelGate snapshot (`ModelRuntime`/`ModelCapabilities`), model client, context estimate & protocol adaptation
+- `agent/` — independent single-agent engine:
+  - `compaction.py` — main-Agent `MainContextMiddleware` compaction, short anchors, 4-section summary and character-estimate fallback
+  - `execution/` — `contracts.py`, `errors.py`, `stream.py`, `history.py`, `middleware/{observability,skill_read,tool_scope}.py`
+  - `llm.py` — ModelGate catalog snapshot (`ModelRuntime`/`ModelCapabilities`) and thin standard `ChatOpenAI` factory
   - `mcp/` — `runtime.py`, `middleware.py`, `tools.py`
   - `sandbox.py` — virtual mounts, path/shell sandbox, process tracking
-  - `roles/{tutor,explorer,worker}.py` — each directly assembles its own prompts, tools, limits and middleware stack
+  - `roles/tutor.py` — assembles the single main Agent's prompt, tools, limits and middleware stack
   - `tools/` — `attachments.py`, `knowledge_search.py`, `vision.py`, `web_fetch.py`, `web_search.py`
-  - `prompts/` — `loader.py`, `system.md`, `middleware/{skills,todo,subagent}.md`, `profile/extract.md`
+  - `prompts/` — `loader.py`, `system.md`, `middleware/{skills,todo}.md`, `profile/extract.md`
 
 ### ModelGate (`model-gate/`)
 
 Go 1.26 + Gin + GORM/MySQL + go-redis. Dependency direction is fixed: `router → handler → service → repository → mysql/redis`.
 - `internal/router` — Gin engine, global middleware, routes (`/health`, `/api-keys/*` JWT, `/v1/*`).
 - `internal/handler` — endpoint handlers, bounded JSON request parsing (rejects non-identity `Content-Encoding` and trailing JSON), DTOs; no repository access.
-- `internal/middleware` — lifecycle/recovery, access log, CORS, `X-Run-ID`/`X-Call-ID` validation & echo, JWT/API-key auth, per-`user_id` rate limiting, identity context.
-- `internal/service` — orchestration only: `ModelService` resolves the model → `protocol.Compile` (request parameters) → `token` budget check → direct `protocol.Forward` or `usage.Run` wrapping forwarding; also `Auth`, `APIKey`, and `Usage` query services.
-- `internal/protocol` — protocol and transport layer with three files: `provider.go`'s `Compile(spec, req)` turns the canonical `ChatRequest` into upstream JSON using the model's `model.json` `params` (`extra`, `reasoning[<mode>]`, `tool_choice`, `temperature`/`top_p` ranges) and validates reasoning/vision/output limits (request assembly only; no upstream call); `proxy.go`'s `Build` creates one reverse-proxy handler per model from `provider.json` connection config (shared per provider + base URL) and `Forward` constructs the outbound request (clears trailers/GetBody), injects provider credentials and optional session header, streams SSE, normalizes upstream non-2xx, and returns the transport result (`Completed`/`Err`/`Aborted`) (no token/usage logic); `response.go` provides the `{code,message,data}` envelope (`Success`/`Error`) for ordinary JSON endpoints plus `OpenAIError` and `NormalizeUpstreamError` for chat protocol endpoints, shared by handler/middleware/router/usage. Provider differences live only in config (`base_url`, `api_key`, optional `session_header`, `model_base_urls`) and model params.
-- `internal/token` — pure token management: context budget (`input_budget = int(context_window * (1 - safety_ratio)) - max_output_tokens`), input/output estimation and 6-bucket breakdown, provider usage normalization, `ContextFacts` response header helper.
+- `internal/middleware` — lifecycle/recovery, access log, CORS, optional `X-Run-ID` validation (not echoed), JWT/API-key auth, per-`user_id` rate limiting, identity context.
+- `internal/service` — orchestration only: `ModelService` resolves the model → `protocol.Compile` (standard request parameters) → `token` budget check → `usage.Run` wrapping `protocol.Forward`; also `Auth`, `APIKey`, and `Usage` query services.
+- `internal/protocol` — protocol and transport layer with three files: `provider.go`'s `Compile(spec, req)` turns the canonical `ChatRequest` into upstream JSON using the model's `model.json` `params` (`extra`, `reasoning[<mode>]`, `tool_choice`, `temperature`/`top_p` ranges) and validates reasoning/vision/output limits (request assembly only; no upstream call); `proxy.go`'s `Build` creates one reverse-proxy handler per model from `provider.json` connection config (shared per provider + base URL) and `Forward` constructs the outbound request (clears trailers/GetBody), injects provider credentials and optional session header, streams SSE, normalizes upstream non-2xx, and returns the transport result (`Completed`/`Err`/`Aborted`) (no token/usage logic); `response.go` provides the `{code,message,data}` envelope (`Success`/`Error`) for ordinary JSON endpoints plus `OpenAIError` and `NormalizeUpstreamError` for standard OpenAI endpoints (chat and model catalog/retrieve), shared by handler/middleware/router/usage. Provider differences live only in config (`base_url`, `api_key`, optional `session_header`, `model_base_urls`) and model params.
+- `internal/token` — pure token management: context budget (`input_budget = int(context_window * (1 - safety_ratio)) - max_output_tokens`), configurable input/output estimation, provider usage normalization and standard OpenAI usage payload construction.
 - `internal/usage` — stateless Usage recording: `Recorder.Run` wraps a forwarding callback with an observing response writer, normalizes/estimates usage, and inserts exactly one `completed` or `unknown` record per finished call; no pending rows, leases, heartbeats, replay, or recovery. It does not build outbound requests.
 - `internal/repository` — persistence interfaces (`repository.go`); `internal/repository/{mysql,redis}` implements MySQL schema/CRUD and Redis fixed-window rate limit/current-model selection (`model:selection:<userID>`). Redis failures → 503 (`model selection unavailable` on select).
 - `internal/config`, `internal/logger`, `internal/model` — config loading/validation, logging, shared structs/schema tags.
@@ -157,12 +160,12 @@ Go 1.26 + Gin + GORM/MySQL + go-redis. Dependency direction is fixed: `router �
 
 - **Chat submission**: `POST /api/v1/conversations/{conversation_id}/runs` creates the user message and returns a run ID with status 202 after a single transaction; backend executes in a background task. Submission has no backend user/conversation lock; the frontend serializes per-conversation actions.
 - **SSE**: `GET /api/v1/runs/{run_id}/events?after=N` reads `RunEventBus` (in-process memory) with integer event IDs; terminal `end` frame; late subscribers get a terminal frame reconstructed from the DB. `GET /api/v1/runs/stream` is a user-level queue. Single-process only — a backend restart does not replay interrupted shell commands.
-- **Agent roles**: Tutor is the entry (can delegate independent chunks via `task`); Explorer is strictly read-only (`ls/read_file/glob/grep` + retrieval/search); Worker has the same rights as Tutor. All share the main model and per-run workspace. Shared public permissions live in `prompts/system.md`. Shell gets a minimal environment (no secrets).
-- **Context compaction**: only the main Tutor mounts `MainContextMiddleware` and records usage. It reads `X-ModelGate-Context` (or `POST /v1/context/estimate`) and applies `agent.context.{clear_tools_ratio,summarize_ratio,tool_results_keep,summarize_keep_messages}` in memory; never persisted. Subagents, `review` vision, summaries and learner-profile extraction run with `record_usage=False` (`X-Usage-Mode: off`).
-- **Agent workspace**: `sandbox.py` mounts `/attachments/`, read-only `/skills/` (from `server/.agents/skills/`), and read-only `/memory/` (Tutor only). Session intermediate files go in `.temp/`; deliverables go in `output/`.
+- **Main agent**: There is a single main Agent with full workspace read/write and Shell access, business tools (knowledge search, web fetch/search, attachment tools, `review`), skills, MCP and context compaction. Shared public permissions live in `prompts/system.md`. Shell gets a minimal environment (no secrets).
+- **Context compaction**: the main Agent mounts `MainContextMiddleware` (`agent/compaction.py`). It uses the standard `usage_metadata.input_tokens` observed from the most recent main-model response together with the catalog `input_budget` (a character-based estimate is used as the trigger fallback only before any usage is observed and is never pushed to SSE watermarks), applies `agent.context.{clear_tools_ratio,summarize_ratio,tool_results_keep,summarize_keep_messages,target_ratio}`, preserves short tool-call anchors and 4-section summaries, writes compacted state back via `Command` when modified, and reacts to a standard `context_length_exceeded` error with bounded clear/summarize retries; never persisted. The main Agent uses `agent.execution.max_model_calls` (`exit_behavior="error"`). All model calls (`review`, summaries, learner-profile extraction) are metered by ModelGate with no skip switch.
+- **Agent workspace**: `sandbox.py` exposes the session workspace with relative paths (`attachments/`, `.temp/`, `output/`), mounts read-only `/skills/` (from `server/.agents/skills/`), and read-only `/memory/`. `SkillReadMiddleware` returns full content for `/skills/**/SKILL.md`; image/vision guidance uses `review`.
 - **Learner profile**: never initialized at registration or first GET (`GET /api/v1/learner-profile` returns `{"profile": null}` until generated); no manual update route. After a truly completed and persisted run, `LearnerProfileUpdater` (per-user single-flight with pending merge) incrementally extracts a structured profile + graph and renders read-only `/memory/AGENTS.md`. Failed extraction keeps the previous profile/cursor.
 - **Knowledge base**: personal collections + public corpus; embeddings call OpenCode Go directly (`OPENCODE_API_KEY`, outside chat Run Usage) and store in local ChromaDB. Public corpus manifest: `server/knowledge_base/manifest.json`; ingest command above.
-- **MCP**: optional servers declared in `server/config/mcp.json`; absent file → no MCP loaded. Per-role authorization via `agent.mcp.allow.*`.
+- **MCP**: optional servers declared in `server/config/mcp.json`; absent file → no MCP loaded. Authorization via the flat `agent.mcp.allow` pattern list (empty by default).
 
 ### API boundaries
 
@@ -178,15 +181,15 @@ Backend envelope: success `{"code": 0, "message": "ok", "data": ...}`; failure `
 
 ModelGate endpoints:
 - JWT (`sub` = `user_id`, user must exist with `status=1`): `POST/GET /api-keys`, `GET/DELETE /api-keys/:id`, `PATCH /api-keys/:id/name`, `POST /api-keys/default`, `GET /v1/usage/runs/:run`, `POST /v1/usage/query` (max 100 `run_ids`).
-- API Key (`mg_...`): `POST /v1/chat/completions` (rate-limited, SSE supported), `GET /v1/models`, `POST /v1/models/select`, `POST /v1/context/estimate` (stateless, no upstream call/Usage/rate limit; returns 6 buckets `system/tools/summary/user/assistant/tool_results`; over-budget is 200 with `exceeds: true`).
+- API Key (`mg_...`): `POST /v1/chat/completions` (rate-limited, SSE supported; full standard Chat Completions fields including `response_format`, penalties, `seed`, logprobs, `n`, `metadata`, `store`, `service_tier`, `stream_options`, `max_completion_tokens`, `stop`, `user`, `parallel_tool_calls`, plus extra passthrough), `GET /v1/models`, `GET /v1/models/*model` (standard OpenAI error body on all standard endpoints), `POST /v1/models/select`. There is no custom context estimate endpoint or context response header.
 - ModelGate ordinary JSON envelope: success `code=0`, failure `code` is the HTTP status code (not ×100); `data=null`. Chat completions keeps OpenAI JSON/SSE on success and OpenAI error body `{"error":{"message":...,"type":...}}` (optional stable `code`) on failure; upstream non-2xx is normalized (3xx → 502 `upstream_error`).
-- Model list items expose `id/object/owned_by/vision/context_window/max_output_tokens/input_budget` plus top-level `current`.
+- Model list items follow OpenAI `/v1/models` plus profile fields: `id/object/created/owned_by/max_input_tokens/max_output_tokens/image_inputs/image_tool_message/input_budget`, with top-level `current`.
 
 ### Model access contract (backend ↔ ModelGate)
 
 - Each run reads one `GET /v1/models` snapshot and pins `current` + capabilities into an immutable `ModelRuntime`; switching models affects only later runs. `vision` chooses `build_multimodal_user_message` or `build_text_user_message` and builds `model.profile`; text-only models send image paths plus `review` guidance (`review` resolves its visual model from `agent.vision.model`, else the current model if vision-capable, else the first vision-capable catalog model).
-- Requests carry only canonical fields (`messages`, `stream`, `tools`, optional `tool_choice`, explicit `reasoning`); legacy fields such as `llm_options` and local capability switches do not exist. `reasoning` is required and must be one of `off`/`low`/`high`/`max`.
-- Every physical chat request carries real `X-Run-ID` and a unique `X-Call-ID`; retries generate a new `X-Call-ID`; response echo headers are validated. Vision tool calls send `X-Usage-Mode: off`.
+- Backend calls ModelGate strictly through standard `ChatOpenAI` (standard fields such as `model`, `messages`, `stream`, `stream_usage=True`, `stream_options.include_usage`, `reasoning_effort`, `tools`, `temperature`, `top_p`, `max_completion_tokens`). Frontend `reasoning` modes `off`/`low`/`high`/`max` map to standard `reasoning_effort` `none`/`low`/`high`/`xhigh`. Model differences live only in ModelGate `model.json` `params`, never in backend code.
+- Every physical chat request is metered. The backend sends the optional standard header `X-Run-ID` (default headers) for run correlation; ModelGate generates `call_id` internally per physical upstream call and echoes no custom call headers. There is no `X-Call-ID`/`X-Usage-Mode` contract; all previously custom headers and endpoints are removed.
 - Backend never persists, aggregates or queries Usage; `AgentRun`/`Message` have no usage/token columns and `RunResp`/`MessageResp` carry no usage fields. ModelGate owns `usage_records`.
 - Default user key: registration commits the user, then backend calls `POST /api-keys/default` with a user JWT (`services/account.py::resolve_user_api_key`); ModelGate locks the user row, atomically stores hash + AES-256-GCM ciphertext (`api_keys.encrypted_api_key`) and returns the plaintext default key. Backend keeps it in memory only for model clients and never reads/decrypts `api_keys`. Registration still succeeds if the gateway write fails; the first model request retries default-key creation.
 
@@ -197,12 +200,12 @@ ModelGate endpoints:
 Backend runtime config comes from tracked `server/config.yaml` (no `.env` loading). Key groups: `app`, `database`, `jwt`, `security`, `model_gate`, `rag`, `agent`, `search`, `paths`, `logging`, `attachments`. Non-empty env overrides: `MENTORLY_DB_URL`, `MENTORLY_JWT_SECRET`, `MENTORLY_CORS_ORIGINS`, `MENTORLY_SEARCH_API_KEY`, `OPENCODE_API_KEY` (RAG embeddings). `paths.*` are relative to `server/`.
 
 - `model_gate.base_url` is the SDK base ending in `/v1` (e.g. `http://127.0.0.1:9998/v1`); the root URL for `/api-keys/default` is derived by stripping `/v1`. `database.url` must point to the same MySQL schema as ModelGate.
-- `agent.context.*` controls main-Tutor compaction thresholds; `agent.execution.{max_model_calls,max_concurrency,shell_timeout}`; `agent.vision.model` is the optional `review` override.
+- `agent.context.*` controls main-Agent compaction thresholds (`target_ratio` is the re-summarize cooldown); `agent.execution.{max_model_calls,max_concurrency,shell_timeout}`; `agent.vision.model` is the optional `review` override.
 - `rag.*` configures embeddings (default `https://opencode.ai/inference/go/openai/v1`, `qwen3-embedding-8b`, local ChromaDB under `paths.workspace`).
 
 ModelGate config (read from cwd):
-- `config.yaml` (gitignored; from `config.example.yaml`): `app.server.host/port`, `app.jwt.secret_key` (`${MODELGATE_JWT_SECRET}`; missing → startup fails), `app.api_key.user_requests_per_minute`, `app.token.safety_ratio`, `database.mysql.*` (same schema as backend), `database.redis.*`. `MODELGATE_KEY_ENCRYPTION_KEY` (>=32 bytes, env only, validated at startup) encrypts/decrypts the default key and exists on ModelGate only.
-- `model.json` (tracked): top-level `default`; `providers.<vendor>.<model-id>` with `context`, `output`, optional `vision` (default false), and unified `params`. Public model ID is sent upstream as `model` (no alias/upstream override). `params` supports `extra` (static top-level fields added to every request), `reasoning` (maps each canonical mode to fields; missing mode adds nothing), `tool_choice: false` (reject explicit `tool_choice` while still forwarding `tools`), and `temperature`/`top_p` clamp ranges (defaults `[0,2]`, `[0,1]`). Startup validates modes/ranges/types and rejects overriding core request fields.
+- `config.yaml` (gitignored; from `config.example.yaml`): `app.server.host/port`, `app.jwt.secret_key` (`${MODELGATE_JWT_SECRET}`; missing → startup fails), `app.api_key.user_requests_per_minute`, `app.token.safety_ratio`, `app.upstream.request_timeout_seconds` (default 300), `database.mysql.*` (same schema as backend), `database.redis.*`. `MODELGATE_KEY_ENCRYPTION_KEY` (>=32 bytes, env only, validated at startup) encrypts/decrypts the default key and exists on ModelGate only.
+- `model.json` (tracked): top-level `default`; `providers.<vendor>.<model-id>` with `context`, `output`, optional `vision` (default false), `default_reasoning` (used when `reasoning_effort` is omitted), optional `estimate` (`ascii_chars_per_token`, `non_ascii_tokens_per_char`, `image_tokens`, `message_overhead_tokens`; defaults `4`, `1.5`, `1024`, `12`), and unified `params`. Public model ID is sent upstream as `model` (no alias/upstream override). `params` supports `extra` (static top-level fields added to every request), `reasoning` (maps each standard `reasoning_effort` mode to fields; missing mode adds nothing), `tool_choice: false` (omit `auto`, remove `tools` for `none`, reject forced tool choices), and `temperature`/`top_p` clamp ranges (defaults `[0,2]`, `[0,1]`). Startup validates modes/ranges/types/estimate values and rejects overriding core request fields.
 - `provider.json` (gitignored; from `provider.example.json`): `base_url`, `api_key` (empty allowed for local unauthenticated endpoints), optional `session_header` (valid HTTP header name; proxy generates value from `X-Run-ID` or random), optional `model_base_urls` (per-model `base_url` override). `base_url`/`api_key`/`model_base_urls` support `${ENV}`; only providers referenced by `model.json` are validated/expanded; `model_base_urls` referencing an unknown model fails startup.
 - Current registered catalog: `opencode-go` (`deepseek-v4.1-flash` default, `deepseek-v4.1-flash-fast`), `nvidia` (`nvidia/nemotron-3.5-super-vl-120b-a12b`, `minimaxai/minimax-m3.1-flash`, `stepfun-ai/step-5-preview`), `llama` (`gemma4` vision, `qwen3-coder-30b` text). NVIDIA's `nvidia/nemotron-3-ultra-550b-a55b` is not registered (NIM schema lacks `tools`/`tool_choice`).
 
@@ -234,10 +237,10 @@ JWT middleware (`server/app/api/middleware/jwt.py`) validates the token and sets
 ### Shared conventions
 
 - API responses use the `ok`/`fail` helpers in `server/app/api/response.py`, producing the `{code, message, data}` envelope. ModelGate uses `internal/protocol` equivalents.
-- Ordinary business uses `api/routes/` → `services/` → `repositories/chat.py` / `models.py`; HTTP DTOs live in `schemas/`; knowledge-base use cases, indexes, and retrieval live in `rag/`. Do not add pass-through repository classes for simple existing queries.
-- Independent `app/agent/` owns `execution/`, `llm.py`, `mcp/`, `sandbox.py`, `roles/`, `tools/`, and `prompts/`. It does not import `api`, `schemas`, `services`, `repositories`, `models`, or `core/database`.
-- Services prepare inputs, invoke Agent and persist events/results; each role module (`roles/tutor.py`, `roles/explorer.py`, `roles/worker.py`) directly assembles its complete middleware stack instead of sharing a middleware assembly helper.
-- Upload storage, document retrieval, and shared workspace operations live in `storage/{files,documents,workspace}.py`; attachment message assembly lives in `services/chat.py` using standard LangChain content blocks, with framework media offload/filtering and catalog capabilities in `model.profile`.
+- Ordinary business uses `api/routes/` → `services/{conversation,messages,attachments,runs}.py` → `repositories/{conversation,messages,attachments,runs}.py` / `models.py`; HTTP DTOs live in `schemas/`; knowledge-base use cases, indexes, and retrieval live in `rag/`. Do not add pass-through repository classes for simple existing queries.
+- Independent `app/agent/` owns `compaction.py`, `execution/`, `llm.py`, `mcp/`, `sandbox.py`, `roles/`, `tools/`, and `prompts/`. It does not import `api`, `schemas`, `services`, `repositories`, `models`, or `core/database`.
+- Services prepare inputs, invoke Agent and persist events/results; `roles/tutor.py` directly assembles the single main Agent's complete middleware stack instead of sharing a middleware assembly helper.
+- Upload storage, document retrieval, and shared workspace operations live in `storage/{files,documents,workspace}.py`; attachment message assembly and per-run LangChain history construction live in `app/agent/execution/history.py` using the run LLM's catalog capabilities, with framework media offload/filtering in `model.profile`.
 - Chat uploads and generated working files live under paths derived from `server/config.yaml`. Agent skills are in `server/.agents/skills/` (mounted read-only at `/skills/`).
 - ModelGate layering is strict: handlers never touch repositories; `internal/protocol` holds request assembly, forwarding and response protocol helpers; per-model request params live in `model.json`, never in code.
 
@@ -268,9 +271,9 @@ JWT middleware (`server/app/api/middleware/jwt.py`) validates the token and sets
 7. `server/app/core/database.py` — database session dependencies
 8. `server/app/core/security.py` — JWT auth resolution
 9. `server/app/api/routes/chat.py` — chat SSE entrypoint
-10. `server/app/services/runs.py` & `server/app/services/chat.py` — run lifecycle & chat service orchestration
+10. `server/app/services/runs.py`, `messages.py`, `conversation.py`, `attachments.py` — run lifecycle & chat domain services
 11. `server/app/agent/llm.py` & `server/app/agent/roles/tutor.py` — ModelGate runtime snapshot/client and main agent assembly
-12. `server/app/agent/execution/middleware/context.py` — `MainContextMiddleware` compaction
+12. `server/app/agent/compaction.py` — `MainContextMiddleware` compaction
 13. `model-gate/internal/protocol/{provider,proxy,response}.go`, `internal/token/context.go`, `internal/usage/usage.go` & `response.go` — request assembly, forwarding, response protocol, token management, and stateless usage statistics
 14. `model-gate/internal/service/model.go` — ModelService chat orchestration
 15. `model-gate/model.json` & `provider.example.json` — model catalog/params and provider connections

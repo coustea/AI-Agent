@@ -5,7 +5,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
-import type { ContextBreakdown, ContextUsageSnapshot } from "@/types/api";
+import type { ContextUsageSnapshot } from "@/types/api";
 
 interface ContextUsageBadgeProps {
   usage: ContextUsageSnapshot;
@@ -16,19 +16,6 @@ const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 const DEFAULT_CLEAR_RATIO = 0.72;
 const DEFAULT_SUMMARIZE_RATIO = 0.85;
 
-const BREAKDOWN_META: Array<{
-  key: keyof ContextBreakdown;
-  label: string;
-  barClass: string;
-  hideWhenZero?: boolean;
-}> = [
-  { key: "system", label: "系统指令", barClass: "bg-accent" },
-  { key: "tools", label: "工具定义", barClass: "bg-accent/70" },
-  { key: "summary", label: "历史摘要", barClass: "bg-foreground/65", hideWhenZero: true },
-  { key: "user", label: "用户消息", barClass: "bg-foreground/45" },
-  { key: "assistant", label: "助手消息", barClass: "bg-foreground/30" },
-  { key: "tool_results", label: "工具返回", barClass: "bg-foreground/18" },
-];
 
 export function formatTokenCount(tokens: number): string {
   const safe = Math.max(0, Math.round(tokens));
@@ -70,14 +57,6 @@ export function ContextUsageBadge({ usage }: ContextUsageBadgeProps) {
   const tone = resolveContextTone(usage);
   const strokeDashoffset = RING_CIRCUMFERENCE * (1 - ratio);
 
-  const rows = usage.breakdown
-    ? BREAKDOWN_META.map((item) => ({
-        ...item,
-        value: Math.max(0, usage.breakdown?.[item.key] ?? 0),
-      })).filter((item) => !item.hideWhenZero || item.value > 0)
-    : [];
-
-  const breakdownSum = rows.reduce((acc, row) => acc + row.value, 0);
 
   return (
     <DropdownMenu>
@@ -209,36 +188,11 @@ export function ContextUsageBadge({ usage }: ContextUsageBadgeProps) {
 
         {safeTokens === 0 ? (
           <p className="py-1 text-[11.5px] leading-relaxed text-muted-foreground">
-            当前为空白会话，尚未产生上下文占用。发送消息后将按 ModelGate 估算结果实时更新。
+            当前为空白会话，尚未产生上下文占用。发送消息后按标准响应 usage 更新。
           </p>
-        ) : rows.length > 0 ? (
-          <div className="space-y-2">
-            {rows.map((row) => {
-              const barPct = breakdownSum > 0 ? (row.value / breakdownSum) * 100 : 0;
-              return (
-                <div key={row.key} className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-muted-foreground">{row.label}</span>
-                    <span className="font-mono tabular-nums text-foreground">
-                      {formatFullNumber(row.value)}
-                      <span className="ml-1.5 text-muted-foreground">
-                        {barPct > 0 && barPct < 1 ? "<1%" : `${Math.round(barPct)}%`}
-                      </span>
-                    </span>
-                  </div>
-                  <div className="h-1 w-full overflow-hidden rounded-full bg-foreground/[0.06] dark:bg-white/[0.08]">
-                    <div
-                      className={cn("h-full rounded-full transition-[width] duration-300", row.barClass)}
-                      style={{ width: `${Math.max(row.value > 0 ? 1 : 0, barPct)}%` }}
-                    />
-                  </div>
-                </div>
-              );
-            })}
-          </div>
         ) : (
-          <p className="py-1 text-[11.5px] text-muted-foreground">
-            当前快照仅包含总占用数。
+          <p className="py-1 text-[11.5px] leading-relaxed text-muted-foreground">
+            上下文占用来自最近一次模型响应的标准 usage；输入预算来自 ModelGate 模型目录。
           </p>
         )}
 

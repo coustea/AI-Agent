@@ -13,8 +13,8 @@ from langchain_core.tools import ToolException, tool
 from langgraph.errors import GraphBubbleUp
 
 from app.agent.sandbox import resolve_workspace_path, workspace_mount_roots
-from app.agent.execution.contracts import AgentRunContext, current_role, require_run_context
-from app.agent.llm import close_model_client, create_model
+from app.agent.execution.contracts import AgentRunContext, require_run_context
+from app.agent.llm import create_model
 from app.storage.workspace import UnsafePathError, ensure_single_link, ensure_within
 
 # 这些异常代表任务已终止或图正在非正常退出，不能被图片分析工具的恢复式工具错误吞掉。
@@ -23,12 +23,11 @@ _TERMINAL_VISION_ERRORS = (ModelCallLimitExceededError, GraphBubbleUp)
 
 def _resolve_review_image(target: str, run_ctx: AgentRunContext) -> Path:
     """解析 review 的本地图片路径，允许虚拟路径及授权根内绝对路径并拒绝越界访问。"""
-    role = current_role()
     workspace_dir = run_ctx.principal.workspace_dir.resolve()
     skills_dir = run_ctx.cfg.skills_dir.resolve()
     memory_dir = run_ctx.principal.memory_dir.resolve()
     mounts = workspace_mount_roots(
-        skills_dir=skills_dir, memory_dir=memory_dir, role=role,
+        skills_dir=skills_dir, memory_dir=memory_dir,
     )
     if Path(target).is_absolute():
         allowed_roots = (workspace_dir, *(Path(root).resolve() for root in mounts.values()))
@@ -47,7 +46,6 @@ def _resolve_review_image(target: str, run_ctx: AgentRunContext) -> Path:
         workspace_dir=workspace_dir,
         skills_dir=skills_dir,
         memory_dir=memory_dir,
-        role=role,
     )
 
 
@@ -56,12 +54,12 @@ async def review(url: str, prompt: str) -> str:
     """分析图片内容：按 prompt 要求查看本地图片或 HTTP/HTTPS 地址并返回结果。
 
     可用于读取图片中的文字、表格、数值与结构，描述画面内容，或检查可见问题；
-    可按需多次调用或并行分析多张图片，单轮运行内所有角色合计最多同时 5 个 review，
+    可按需多次调用或并行分析多张图片，单轮运行内最多同时 5 个 review，
     并发闸门只排队等待，不设置总次数限制。消息中仅提供图片路径与指引时，需通过本工具获取图片内容。
     文档交付前的视觉缺陷检查应先完成文本、结构与几何校验，避免用视觉模型代替可判定的确定性检查。
 
     Args:
-        url: 图片的本地路径（如 /attachments/a.png）或 HTTP/HTTPS 地址。
+        url: 图片的工作区相对路径（如 attachments/a.png）或 HTTP/HTTPS 地址。
         prompt: 希望视觉模型回答的问题或分析要求。
 
     Returns:
@@ -79,7 +77,7 @@ async def review(url: str, prompt: str) -> str:
             raise ValueError("请提供图片原件路径或 HTTP/HTTPS 地址")
         image_path: Path | None = None
         if not target.startswith(("http://", "https://")):
-            # 本地路径可以是角色可见的虚拟路径，也可以是官方技能展开 $PWD 得到的授权工作区内绝对路径。
+            # 本地路径可以是授权挂载中的虚拟路径，也可以是官方技能展开 $PWD 得到的授权工作区内绝对路径。
             image_path = _resolve_review_image(target, run_ctx)
         # 显式覆盖优先；留空按目录能力复用当前视觉模型或回退首个视觉模型。
         vision_model = runtime.resolve_review_model(run_ctx.cfg.agent.vision.model)
@@ -90,27 +88,27 @@ async def review(url: str, prompt: str) -> str:
                 mime = mimetypes.guess_type(image_path.name)[0] or "image/png"
                 target = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
             model = create_model(
-                runtime, model=vision_model, streaming=False, reasoning="off",
+                runtime,
+                model=vision_model,
+                streaming=False,
+                reasoning="off",
+                run_id=run_ctx.run_id,
             )
-            try:
-                response = await model.ainvoke([
-                    SystemMessage(
-                        content=(
-                            "你是图片分析助手。严格按用户要求查看图片并用中文简洁准确回答："
-                            "需要读取内容时准确识别并转录文字、表格、数值与结构；"
-                            "需要描述时客观说明画面内容、对象、布局与关系；"
-                            "需要检查时只报告实际可见的问题（乱码、空白字形、裁切、溢出、重叠、内容缺失、可读性等），"
-                            "未发现问题时明确说明。"
-                        ),
+            response = await model.ainvoke([
+                SystemMessage(
+                    content=(
+                        "你是图片分析助手。严格按用户要求查看图片并用中文简洁准确回答："
+                        "需要读取内容时准确识别并转录文字、表格、数值与结构；"
+                        "需要描述时客观说明画面内容、对象、布局与关系；"
+                        "需要检查时只报告实际可见的问题（乱码、空白字形、裁切、溢出、重叠、内容缺失、可读性等），"
+                        "未发现问题时明确说明。"
                     ),
-                    HumanMessage(content=[
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": target}},
-                    ]),
-                ])
-            finally:
-                # 视觉子调用独立借用一个客户端，失败或取消都不能遗留连接。
-                await close_model_client(model)
+                ),
+                HumanMessage(content=[
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": target}},
+                ]),
+            ])
     except (asyncio.CancelledError, *_TERMINAL_VISION_ERRORS):
         # 取消与已有终态异常原样向上传播，避免被工具错误包装成可无限重试的回执。
         raise

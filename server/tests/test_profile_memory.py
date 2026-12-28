@@ -14,10 +14,11 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.config import settings
 from app.core.database import readonly_session
-from app.chat_records import text_blocks
-from app.models import LearnerProfile, User
-from app.repositories import chat as repo
-from app.repositories.chat import ROLE_ASSISTANT, ROLE_USER
+from app.chat_records import ROLE_ASSISTANT, ROLE_USER, text_blocks
+from app.core.database import utcnow
+from app.models import ConversationTurn, LearnerProfile, User
+from app.repositories import conversation as conversation_repo
+from app.services import messages as messages_service
 from app.schemas.profile import LearnerProfileData
 from app.services import learner_profile as profile_service
 from tests.conftest import make_test_client
@@ -68,13 +69,25 @@ def _sample_profile(summary: str = "正在学习操作系统基础。") -> Learn
     })
 
 
+async def _create_turn(
+    session: AsyncSession, *, user_id: str, conversation_id: str,
+) -> ConversationTurn:
+    """创建测试轮次。"""
+    turn = ConversationTurn(
+        user_id=user_id, conversation_id=conversation_id, created_at=utcnow(),
+    )
+    session.add(turn)
+    await session.flush()
+    return turn
+
+
 async def _seed_messages(session: AsyncSession, user_id: str) -> tuple[str, int]:
     """创建用户会话并写入一轮用户与助手消息，返回会话 ID 与最后消息 ID。"""
     user = User(id=user_id, email=f"{user_id}@example.com", username="Learner", password_hash="x")
     session.add(user)
-    conversation = await repo.create_conversation(session, user_id)
-    turn = await repo.create_turn(session, user_id=user_id, conversation_id=conversation.id)
-    user_message_id = await repo.append_message(
+    conversation = await conversation_repo.create_conversation(session, user_id)
+    turn = await _create_turn(session, user_id=user_id, conversation_id=conversation.id)
+    user_message_id = await messages_service.append_message(
         session,
         user_id=user_id,
         conversation_id=conversation.id,
@@ -83,7 +96,7 @@ async def _seed_messages(session: AsyncSession, user_id: str) -> tuple[str, int]
         role=ROLE_USER,
         content_blocks=text_blocks("我在学操作系统，多级页表和 TLB 总是混。"),
     )
-    assistant_message_id = await repo.append_message(
+    assistant_message_id = await messages_service.append_message(
         session,
         user_id=user_id,
         conversation_id=conversation.id,
@@ -182,10 +195,10 @@ async def test_profile_updates_incrementally_from_chat_and_renders_memory(
     assert len(calls) == 1
 
     # 只有助手消息、没有新的用户文字消息时也不调用模型。
-    assistant_turn = await repo.create_turn(
+    assistant_turn = await _create_turn(
         db_session, user_id=user_id, conversation_id=conversation_id,
     )
-    await repo.append_message(
+    await messages_service.append_message(
         db_session,
         user_id=user_id,
         conversation_id=conversation_id,
@@ -205,10 +218,10 @@ async def test_profile_updates_incrementally_from_chat_and_renders_memory(
     assert len(calls) == 1
 
     # 追加新一轮消息后，仅把新消息和已有画像交给抽取器。
-    new_turn = await repo.create_turn(
+    new_turn = await _create_turn(
         db_session, user_id=user_id, conversation_id=conversation_id,
     )
-    new_user_id = await repo.append_message(
+    new_user_id = await messages_service.append_message(
         db_session,
         user_id=user_id,
         conversation_id=conversation_id,
@@ -217,7 +230,7 @@ async def test_profile_updates_incrementally_from_chat_and_renders_memory(
         role=ROLE_USER,
         content_blocks=text_blocks("我希望更多代码示例。"),
     )
-    new_assistant_id = await repo.append_message(
+    new_assistant_id = await messages_service.append_message(
         db_session,
         user_id=user_id,
         conversation_id=conversation_id,
@@ -268,10 +281,10 @@ async def test_profile_failure_keeps_previous_profile_and_cursor(
         raise ValueError("invalid profile json")
 
     monkeypatch.setattr(profile_service, "_extract_profile", fail_extract)
-    fail_turn = await repo.create_turn(
+    fail_turn = await _create_turn(
         db_session, user_id=user_id, conversation_id=conversation_id,
     )
-    await repo.append_message(
+    await messages_service.append_message(
         db_session,
         user_id=user_id,
         conversation_id=conversation_id,
@@ -329,7 +342,6 @@ async def test_completed_run_schedules_profile_update_but_failed_run_does_not(
         call = updater.calls[0]
         assert call["user_id"] == user_id
         assert call["run_id"] == run_id
-        assert call["runtime"] is get_default_model_runtime()
         assert call["reasoning"] == "high"
 
         agent.fail = True

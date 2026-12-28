@@ -105,10 +105,9 @@ class RagSettings:
 class ExecutionSettings:
     """Agent 执行边界：调用次数、并发与超时。"""
 
-    # Tutor 主 Agent 单次运行（一次 Tutor 图执行）的正常模型调用上限；Worker、Explorer、
-    # 上下文摘要与 review 的直接模型请求不计入该预算。
+    # 主 Agent 单次运行（一次图执行）的正常模型调用上限，超限按错误终止本轮。
     max_model_calls: int = 200
-    # 单轮图执行中允许同时运行的工具/子任务并发上限。
+    # 单轮图执行中允许同时运行的工具并发上限。
     max_concurrency: int = 6
     # 单次本地 Shell 命令的默认超时及 execute 可指定上限（秒）。
     shell_timeout: int = 7200
@@ -122,10 +121,12 @@ class ContextSettings:
     summarize_ratio: float = 0.85
     tool_results_keep: int = 5
     summarize_keep_messages: int = 8
+    # 摘要触发后需先回落到该输入占比以下才能重新触发摘要；0 表示关闭冷却线。
+    target_ratio: float = 0.5
 
     def __post_init__(self) -> None:
         """校验阈值比例与保留条数的合法区间。"""
-        for name in ("clear_tools_ratio", "summarize_ratio"):
+        for name in ("clear_tools_ratio", "summarize_ratio", "target_ratio"):
             value = getattr(self, name)
             if value < 0.0 or value > 1.0:
                 raise ValueError(f"agent.context.{name} 必须在 0.0 到 1.0 之间")
@@ -136,18 +137,14 @@ class ContextSettings:
 
 @dataclass(frozen=True)
 class MCPSettings:
-    """MCP 工具的角色授权规则（默认拒绝）、加载数量与 Schema 总字节上限。"""
+    """MCP 工具授权规则（默认拒绝）、加载数量与 Schema 总字节上限。"""
 
-    # 角色 -> 授权模式（"*"、"server/*"、"server/tool"）；未列出的角色拒绝全部 MCP 工具。
-    allow: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # 授权模式列表（"*"、"server/*"、"server/tool"）；空集合拒绝全部 MCP 工具。
+    allow: tuple[str, ...] = ()
     # 单次模型请求内最多可见的 MCP 工具数。
     max_loaded: int = 6
     # 已加载 MCP 工具的近似字节预算上限（仅计描述 + inputSchema，不含最终请求包装与元数据）。
     max_schema_bytes: int = 32768
-
-    def allow_for(self, role: str) -> frozenset[str]:
-        """取角色的授权规则；未配置即空集（默认拒绝）。"""
-        return frozenset(self.allow.get(role, ()))
 
 
 @dataclass(frozen=True)

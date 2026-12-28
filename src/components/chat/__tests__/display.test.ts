@@ -173,8 +173,7 @@ describe("display components SSR rendering", () => {
         id: 1,
         turn_id: 1,
         role: "user",
-        content: "解释 Raft",
-        attachments: [],
+        content_blocks: [{ type: "text", text: "解释 Raft" }],
         tool_calls: [],
         tool_call_id: "",
         tool_name: "",
@@ -186,8 +185,7 @@ describe("display components SSR rendering", () => {
         id: 2,
         turn_id: 1,
         role: "assistant",
-        content: "",
-        attachments: [],
+        content_blocks: [],
         tool_calls: [],
         tool_call_id: "",
         tool_name: "",
@@ -219,7 +217,6 @@ describe("display components SSR rendering", () => {
         progress: {
           "tutor::m1": {
             type: "progress",
-            agent: "tutor",
             call_id: "m1",
             phase: "model",
             name: "model",
@@ -239,7 +236,7 @@ describe("display components SSR rendering", () => {
 
   it.each(["image", "text"])("allows a %s attachment without a text question", (kind) => {
     const attachment: Attachment = {
-      id: "a1", turn_id: 1, filename: kind === "image" ? "image.png" : "notes.md", kind,
+      id: "a1", filename: kind === "image" ? "image.png" : "notes.md", kind,
       mime: kind === "image" ? "image/png" : "text/markdown", size: 10, download_url: "/download",
     };
     const blocks: ComposerDraftBlock[] = [
@@ -284,10 +281,10 @@ describe("display components SSR rendering", () => {
 
   it("preserves interleaved text/image order across draft editing, payload serialization, and message rendering", () => {
     const imgA: Attachment = {
-      id: "img-a", turn_id: 1, filename: "shot.png", kind: "image", mime: "image/png", size: 120, download_url: "/d/a",
+      id: "img-a", filename: "shot.png", kind: "image", mime: "image/png", size: 120, download_url: "/d/a",
     };
     const imgB: Attachment = {
-      id: "img-b", turn_id: 1, filename: "shot.png", kind: "image", mime: "image/png", size: 140, download_url: "/d/b",
+      id: "img-b", filename: "shot.png", kind: "image", mime: "image/png", size: 140, download_url: "/d/b",
     };
 
     let draft = createEmptyDraftBlocks();
@@ -367,7 +364,6 @@ describe("display components SSR rendering", () => {
         steps: [
           {
             callId: "k1",
-            agent: "tutor",
             name: "search_knowledge",
             args: { query: "查找前提" },
             status: "completed",
@@ -388,7 +384,6 @@ describe("display components SSR rendering", () => {
         steps: [
           {
             callId: "pk1",
-            agent: "tutor",
             name: "search_knowledge",
             args: { query: "虚拟内存" },
             status: "completed",
@@ -411,29 +406,17 @@ describe("display components SSR rendering", () => {
     expect(personalHtml).toContain("os-notes.pdf · 分页机制");
   });
 
-  it("nests subagent tool steps under parentCallId with agent badges and extended tool verbs", () => {
+  it("renders extended tool verbs without agent roles", () => {
     const steps: ToolStep[] = [
       {
-        callId: "task-1",
-        agent: "tutor",
-        name: "task",
-        args: { subagent_type: "explorer", description: "检索架构文档" },
-        status: "completed",
-        elapsedMs: 1200,
-      },
-      {
-        callId: "child-1",
-        agent: "explorer",
-        parentCallId: "task-1",
+        callId: "review-1",
         name: "review",
         args: { prompt: "检查协议帧细节" },
         status: "completed",
         elapsedMs: 320,
       },
       {
-        callId: "child-2",
-        agent: "worker",
-        parentCallId: "task-1",
+        callId: "write-1",
         name: "write_file",
         args: { file_path: "notes.md", bytes: 1536 },
         status: "completed",
@@ -441,7 +424,6 @@ describe("display components SSR rendering", () => {
       },
       {
         callId: "del-1",
-        agent: "tutor",
         name: "delete",
         args: { file_path: "tmp.txt" },
         status: "failed",
@@ -450,7 +432,6 @@ describe("display components SSR rendering", () => {
       },
       {
         callId: "todo-1",
-        agent: "tutor",
         name: "write_todos",
         args: {
           todos: [
@@ -465,11 +446,11 @@ describe("display components SSR rendering", () => {
     ];
 
     const html = renderToStaticMarkup(createElement(ToolExecutionLedger, { steps }));
-    expect(html).toContain("已调用 5 个工具");
+    expect(html).toContain("已调用 4 个工具");
     expect(html).toContain("1 项失败");
-    expect(html).toContain("Explorer");
-    expect(html).toContain("Worker");
     expect(html).toContain("图像审阅");
+    expect(html).not.toContain("Explorer");
+    expect(html).not.toContain("Worker");
     expect(html).toContain("notes.md (1.5 KB)");
     expect(html).toContain("删除文件");
     expect(html).toContain("Permission denied");
@@ -719,10 +700,10 @@ describe("display components SSR rendering", () => {
 
     // 4) 在两张图片之间编辑文字，仅更新目标文本块；传入不存在的块 ID 不得误改第一段文字。
     const img1: Attachment = {
-      id: "i1", turn_id: 1, filename: "a.png", kind: "image", mime: "image/png", size: 10, download_url: "/1",
+      id: "i1", filename: "a.png", kind: "image", mime: "image/png", size: 10, download_url: "/1",
     };
     const img2: Attachment = {
-      id: "i2", turn_id: 1, filename: "b.png", kind: "image", mime: "image/png", size: 10, download_url: "/2",
+      id: "i2", filename: "b.png", kind: "image", mime: "image/png", size: 10, download_url: "/2",
     };
     let blocks = createEmptyDraftBlocks();
     blocks = updateDraftTextBlock(blocks, blocks[0].id, "前文");
@@ -765,7 +746,6 @@ describe("display components SSR rendering", () => {
         steps: [
           {
             callId: "e1",
-            agent: "tutor",
             name: "edit_file",
             args: {
               file_path: "/.temp/build.py",
@@ -778,7 +758,6 @@ describe("display components SSR rendering", () => {
           },
           {
             callId: "b1",
-            agent: "tutor",
             name: "execute",
             args: { command: "python .temp/build.py" },
             result: "saved ok",

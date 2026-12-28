@@ -73,34 +73,25 @@ export interface Conversation {
   updated_at: string;
 }
 
-/** ModelGate 目录中的回答模型及网关归一后的能力。 */
+/** ModelGate 标准 `/models` 目录项及其 ChatOpenAI profile 能力字段。 */
 export interface ModelOption {
   id: string;
+  object?: string;
   owned_by: string;
-  vision: boolean;
-  context_window: number;
+  max_input_tokens: number;
   max_output_tokens: number;
+  image_inputs: boolean;
+  image_tool_message?: boolean;
   input_budget: number;
 }
 
-/** 按语义分桶的输入 Token 构成（由 ModelGate 计算）。 */
-export interface ContextBreakdown {
-  system: number;
-  tools: number;
-  summary: number;
-  user: number;
-  assistant: number;
-  tool_results: number;
-}
-
-/** 主 Agent 会话上下文占用快照（来自 ModelGate 响应头或无状态估算接口）。 */
+/** 主 Agent 会话上下文占用快照（来自标准响应 usage 与 ModelGate 模型预算）。 */
 export interface ContextUsageSnapshot {
   model?: string;
   input_tokens: number;
   input_budget: number;
   context_window: number;
   exceeds?: boolean;
-  breakdown?: ContextBreakdown | null;
   clear_tools_ratio?: number;
   summarize_ratio?: number;
   compacted?: boolean;
@@ -113,7 +104,6 @@ export interface ModelCatalog {
 
 export interface AttachmentBrief {
   id: string;
-  turn_id: number;
   filename: string;
   kind: string;
   mime: string;
@@ -166,21 +156,15 @@ export type ComposerDraftBlock =
 
 export type MessageContentBlock =
   | { type: "text"; text: string }
-  | { type: "image" | "file"; attachment_id: string; attachment: AttachmentBrief };
+  | { type: "image" | "file"; attachment_id: string; attachment: AttachmentBrief | null };
 
 export type ReasoningEffort = "low" | "high" | "max";
 export type ReasoningMode = "off" | ReasoningEffort;
 
 export type StartRunPayload =
-  | { action: "send"; content: InputContentBlock[]; reasoning: ReasoningMode; turn_id?: number }
+  | { action: "send"; content: InputContentBlock[]; reasoning: ReasoningMode }
   | { action: "regenerate"; reasoning: ReasoningMode; turn_id: number }
   | { action: "resume"; reasoning: ReasoningMode; turn_id: number };
-
-export interface MessageAttachmentRef {
-  block_index: number;
-  text_offset: number;
-  attachment: AttachmentBrief;
-}
 
 export interface ToolCallRecord {
   id: string;
@@ -194,10 +178,9 @@ export interface Message {
   id: number;
   turn_id: number;
   role: "user" | "assistant" | "tool";
-  content: string;
+  content_blocks: MessageContentBlock[];
   /** 仅用于前端回看展示的思考文本，后端不会回传给 LLM。 */
   thinking?: string;
-  attachments: MessageAttachmentRef[];
   tool_calls: ToolCallRecord[];
   tool_call_id: string;
   tool_name: string;
@@ -279,10 +262,8 @@ export interface KnowledgeSearchHit {
 
 export interface ProgressEventData {
   type: "progress";
-  agent: string;
   call_id: string;
   phase: "model" | "tool";
-  parent_call_id?: string | null;
   args?: Record<string, unknown>;
   result?: string;
   exit_code?: number;
@@ -309,8 +290,6 @@ export interface ToolStep {
   sources?: KnowledgeSource[];
   startedAt?: number;
   elapsedMs?: number;
-  agent: string;
-  parentCallId?: string | null;
   status: RunStatus;
 }
 

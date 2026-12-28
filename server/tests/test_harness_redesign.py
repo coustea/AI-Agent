@@ -27,10 +27,9 @@ from langchain_openai import ChatOpenAI
 from langgraph.errors import GraphBubbleUp
 from pydantic import Field
 
-from app.agent.execution.middleware.context import MainContextMiddleware
+from app.agent.compaction import MainContextMiddleware
 from app.agent.execution.middleware.tool_scope import ToolScopeMiddleware
 from app.agent.execution.middleware.observability import ObservabilityMiddleware
-from app.agent.prompts.loader import load_prompt
 from app.agent.sandbox import AsyncLocalShellBackend
 from app.agent.execution.contracts import (
     AgentRunContext,
@@ -38,13 +37,9 @@ from app.agent.execution.contracts import (
     LiveEvent,
     PersistMessage,
     RunResult,
-    current_role,
+    current_run_context,
 )
-from app.agent.llm import (
-    ModelRuntime,
-    close_model_client,
-    create_model,
-)
+from app.agent.llm import ModelRuntime, create_model
 from app.agent.execution.stream import stream_graph
 from app.core.config import ContextSettings, settings
 from tests.conftest import workspace_backend
@@ -219,24 +214,18 @@ async def test_build_model_profile_follows_catalog_capabilities() -> None:
         ),
     )
     model = create_model(runtime, streaming=False, reasoning="off")
-    try:
-        assert model.profile["image_inputs"] is True
-        assert model.profile["image_tool_message"] is True
-        assert model.profile["max_input_tokens"] == 8192
-        assert model.profile["max_output_tokens"] == 1024
-    finally:
-        await close_model_client(model)
+    assert model.profile["image_inputs"] is True
+    assert model.profile["image_tool_message"] is True
+    assert model.profile["max_input_tokens"] == 8192
+    assert model.profile["max_output_tokens"] == 1024
 
     text_runtime = make_runtime(
         model="text-only",
         capabilities=make_capabilities(vision=False, context_window=4096, max_output_tokens=512),
     )
     text_model = create_model(text_runtime, streaming=False, reasoning="off")
-    try:
-        assert text_model.profile["image_inputs"] is False
-        assert text_model.profile["image_tool_message"] is False
-    finally:
-        await close_model_client(text_model)
+    assert text_model.profile["image_inputs"] is False
+    assert text_model.profile["image_tool_message"] is False
 
     override_caps = make_capabilities(
         context_window=65536,
@@ -253,13 +242,10 @@ async def test_build_model_profile_follows_catalog_capabilities() -> None:
     override_model = create_model(
         catalog_runtime, model="model-b", streaming=False, reasoning="off",
     )
-    try:
-        assert override_model.profile["image_inputs"] is True
-        assert override_model.profile["image_tool_message"] is True
-        assert override_model.profile["max_input_tokens"] == 65536
-        assert override_model.profile["max_output_tokens"] == 4096
-    finally:
-        await close_model_client(override_model)
+    assert override_model.profile["image_inputs"] is True
+    assert override_model.profile["image_tool_message"] is True
+    assert override_model.profile["max_input_tokens"] == 65536
+    assert override_model.profile["max_output_tokens"] == 4096
 
 
 def _tiny_png_b64() -> str:
@@ -271,28 +257,24 @@ def _tiny_png_b64() -> str:
     ).decode("ascii")
 
 
+def _budget_runtime():
+    """构造输入预算为 1000 的测试运行时。"""
+    return make_runtime(capabilities=make_capabilities(
+        context_window=2048, max_output_tokens=100, input_budget=1000,
+    ))
+
+
 @pytest.mark.asyncio
-async def test_main_context_middleware_clears_tools_and_skips_summary_after_recheck(
+async def test_main_context_middleware_clears_tools_by_last_usage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """MainContextMiddleware 实测达清理线后清理旧工具并复测；复测低于摘要线时不触发摘要。"""
-    runtime = make_runtime()
+    """上次标准 usage 达到清理线时清理旧工具结果，并在响应后推送新的上下文水位。"""
+    runtime = _budget_runtime()
     cfg = ContextSettings(
         clear_tools_ratio=0.72, summarize_ratio=0.85, tool_results_keep=1, summarize_keep_messages=2,
     )
     middleware = MainContextMiddleware(runtime, cfg)
-    estimates = iter([
-        {"model": runtime.model, "input_tokens": 800, "input_budget": 1000, "context_window": 2048, "exceeds": False},
-        {"model": runtime.model, "input_tokens": 500, "input_budget": 1000, "context_window": 2048, "exceeds": False},
-    ])
-
-    def fake_estimate(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        """按预设序列返回本地估算结果。"""
-        return next(estimates)
-
-    monkeypatch.setattr(
-        "app.agent.execution.middleware.context.estimate_context_facts", fake_estimate,
-    )
+    middleware._last_input_tokens = 800
     history: list[Any] = [
         HumanMessage(content="旧问题"),
         AIMessage(content="", tool_calls=[{"id": "t1", "name": "read_file", "args": {"file_path": "/a"}}]),
@@ -302,47 +284,50 @@ async def test_main_context_middleware_clears_tools_and_skips_summary_after_rech
         HumanMessage(content="当前问题"),
     ]
     seen: list[list[Any]] = []
-    model = _BoundFakeModel(messages=iter([AIMessage(content="不应调用摘要")]))
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "app.agent.compaction.get_stream_writer",
+        lambda: events.append,
+    )
+    model = _BoundFakeModel(messages=iter([]))
 
     async def handler(req: ModelRequest) -> ModelResponse:
         seen.append(list(req.messages))
-        return ModelResponse(result=[AIMessage(content="完成")])
+        return ModelResponse(result=[AIMessage(
+            content="完成", usage_metadata={"input_tokens": 500, "output_tokens": 2, "total_tokens": 502},
+        )])
 
     response = await middleware.awrap_model_call(
         ModelRequest(model=model, messages=history, tools=[], state={}), handler,
     )
-    assert isinstance(response, ModelResponse)
+    assert isinstance(response, ExtendedModelResponse)
+    assert response.command is not None
+    updated = response.command.update["messages"]
+    assert isinstance(updated[0], RemoveMessage)
+    assert any(isinstance(item, ToolMessage) and item.content == "[早先工具结果已清理]" for item in updated)
     sent = seen[0]
     assert sent[2].content == "[早先工具结果已清理]"
     assert sent[4].content == "新工具结果"
-    assert sent[1].tool_calls[0]["args"] == {}
+    assert sent[1].tool_calls[0]["args"] == {"file_path": "/a"}
     assert sent[3].tool_calls[0]["args"] == {"file_path": "/b"}
     assert history[2].content == "旧工具结果"
     assert history[1].tool_calls[0]["args"] == {"file_path": "/a"}
+    assert events and events[-1]["input_tokens"] == 500
+    assert events[-1]["input_budget"] == 1000
+    assert events[-1]["compacted"] is False
 
 
 @pytest.mark.asyncio
 async def test_main_context_middleware_summarizes_and_preserves_tool_pair(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """超过摘要阈值时生成摘要并保留工具调用配对，返回 ExtendedModelResponse 更新内存状态。"""
-    runtime = make_runtime()
+    """上次 usage 达到摘要阈值时生成摘要并保留工具调用配对，返回 ExtendedModelResponse 更新内存状态。"""
+    runtime = _budget_runtime()
     cfg = ContextSettings(
         clear_tools_ratio=0.0, summarize_ratio=0.85, tool_results_keep=1, summarize_keep_messages=3,
     )
     middleware = MainContextMiddleware(runtime, cfg)
-    estimates = iter([
-        {"model": runtime.model, "input_tokens": 900, "input_budget": 1000, "context_window": 2048, "exceeds": False},
-        {"model": runtime.model, "input_tokens": 300, "input_budget": 1000, "context_window": 2048, "exceeds": False},
-    ])
-
-    def fake_estimate(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        """按预设序列返回本地估算结果。"""
-        return next(estimates)
-
-    monkeypatch.setattr(
-        "app.agent.execution.middleware.context.estimate_context_facts", fake_estimate,
-    )
+    middleware._last_input_tokens = 900
     model = _BoundFakeModel(messages=iter([AIMessage(content="旧历史摘要")]))
     history: list[Any] = [
         HumanMessage(id="m1", content="很久以前的问题"),
@@ -355,7 +340,10 @@ async def test_main_context_middleware_summarizes_and_preserves_tool_pair(
 
     async def handler(req: ModelRequest) -> ModelResponse:
         seen.append(list(req.messages))
-        return ModelResponse(result=[AIMessage(id="m6", content="最终回答")])
+        return ModelResponse(result=[AIMessage(
+            id="m6", content="最终回答",
+            usage_metadata={"input_tokens": 300, "output_tokens": 2, "total_tokens": 302},
+        )])
 
     result = await middleware.awrap_model_call(
         ModelRequest(model=model, messages=history, tools=[], state={}), handler,
@@ -372,17 +360,16 @@ async def test_main_context_middleware_summarizes_and_preserves_tool_pair(
     assert any(isinstance(m, ToolMessage) and m.tool_call_id == "t1" for m in updated)
     assert updated[-1].id == "m6"
     assert history[0].content == "很久以前的问题"
+    assert seen and "旧历史摘要" in str(seen[0][0].content)
 
 
 @pytest.mark.asyncio
-async def test_main_context_middleware_skips_compaction_below_thresholds(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """未达到阈值时标准本地估算直接透传请求，不触发清理或摘要。"""
-    runtime = make_runtime()
+async def test_main_context_middleware_skips_compaction_below_thresholds() -> None:
+    """上次 usage 低于阈值时直接透传请求，不触发清理或摘要。"""
+    runtime = _budget_runtime()
     middleware = MainContextMiddleware(runtime, ContextSettings())
-
-    model = _BoundFakeModel(messages=iter([AIMessage(content="不应生成摘要")]))
+    middleware._last_input_tokens = 500
+    model = _BoundFakeModel(messages=iter([]))
     history = [HumanMessage(content="旧问题"), AIMessage(content="旧回答")]
 
     async def handler(req: ModelRequest) -> ModelResponse:
@@ -394,6 +381,162 @@ async def test_main_context_middleware_skips_compaction_below_thresholds(
     )
     assert isinstance(response, ModelResponse)
     assert response.result[0].content == "透传成功"
+
+
+@pytest.mark.asyncio
+async def test_main_context_middleware_recovers_from_context_length_exceeded() -> None:
+    """标准 context_length_exceeded 错误触发清理旧工具并重试一次模型调用。"""
+    import httpx
+    import openai
+
+    runtime = _budget_runtime()
+    middleware = MainContextMiddleware(runtime, ContextSettings(tool_results_keep=0, clear_tools_ratio=0.0, summarize_ratio=0.0))
+    model = _BoundFakeModel(messages=iter([]))
+    history: list[Any] = [
+        HumanMessage(content="旧问题"),
+        AIMessage(content="", tool_calls=[{"id": "t1", "name": "read_file", "args": {"file_path": "/a"}}]),
+        ToolMessage(content="旧工具结果", tool_call_id="t1", name="read_file"),
+        HumanMessage(content="当前问题"),
+    ]
+    calls: list[list[Any]] = []
+    request = httpx.Request("POST", "http://gateway/v1/chat/completions")
+
+    async def handler(req: ModelRequest) -> ModelResponse:
+        calls.append(list(req.messages))
+        if len(calls) == 1:
+            response = httpx.Response(400, request=request, json={
+                "error": {"message": "too long", "type": "invalid_request_error", "code": "context_length_exceeded"},
+            })
+            raise openai.BadRequestError("too long", response=response, body=response.json())
+        return ModelResponse(result=[AIMessage(content="恢复完成")])
+
+    result = await middleware.awrap_model_call(
+        ModelRequest(model=model, messages=history, tools=[], state={}), handler,
+    )
+    assert isinstance(result, ExtendedModelResponse)
+    assert len(calls) == 2
+    assert calls[1][2].content == "[早先工具结果已清理]"
+    assert result.model_response.result[0].content == "恢复完成"
+    assert result.command is not None
+    updated = result.command.update["messages"]
+    assert isinstance(updated[0], RemoveMessage)
+
+
+@pytest.mark.asyncio
+async def test_main_context_middleware_uses_character_estimate_without_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """无标准 usage 时用字符估算触发压缩，压缩后仍只推送真实 usage 水位。"""
+    runtime = _budget_runtime()
+    cfg = ContextSettings(
+        clear_tools_ratio=0.5, summarize_ratio=0.9, tool_results_keep=1, summarize_keep_messages=2,
+    )
+    middleware = MainContextMiddleware(runtime, cfg)
+    history: list[Any] = [
+        HumanMessage(content="旧问题" + "字" * 600),
+        AIMessage(content="", tool_calls=[{"id": "t1", "name": "read_file", "args": {"file_path": "/a"}}]),
+        ToolMessage(content="旧工具结果", tool_call_id="t1", name="read_file"),
+        AIMessage(content="", tool_calls=[{"id": "t2", "name": "read_file", "args": {"file_path": "/b"}}]),
+        ToolMessage(content="新工具结果", tool_call_id="t2", name="read_file"),
+        HumanMessage(content="当前问题"),
+    ]
+    seen: list[list[Any]] = []
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "app.agent.compaction.get_stream_writer",
+        lambda: events.append,
+    )
+    model = _BoundFakeModel(messages=iter([]))
+
+    async def handler(req: ModelRequest) -> ModelResponse:
+        seen.append(list(req.messages))
+        return ModelResponse(result=[AIMessage(
+            content="完成", usage_metadata={"input_tokens": 700, "output_tokens": 2, "total_tokens": 702},
+        )])
+
+    response = await middleware.awrap_model_call(
+        ModelRequest(model=model, messages=history, tools=[], state={}), handler,
+    )
+    assert isinstance(response, ExtendedModelResponse)
+    assert seen[0][2].content == "[早先工具结果已清理]"
+    assert seen[0][1].tool_calls[0]["args"] == {"file_path": "/a"}
+    assert middleware._last_input_tokens == 700
+    assert events and events[-1]["input_tokens"] == 700
+
+
+@pytest.mark.asyncio
+async def test_main_context_middleware_summary_cooldown_until_target_ratio() -> None:
+    """摘要后需先跌回 target_ratio 以下才允许再次摘要，避免连续摘要抖动。"""
+    runtime = _budget_runtime()
+    cfg = ContextSettings(
+        clear_tools_ratio=0.0, summarize_ratio=0.85, tool_results_keep=0,
+        summarize_keep_messages=1, target_ratio=0.5,
+    )
+    middleware = MainContextMiddleware(runtime, cfg)
+    model = _BoundFakeModel(messages=iter([
+        AIMessage(content="摘要一"), AIMessage(content="摘要二"),
+    ]))
+    history: list[Any] = [
+        HumanMessage(id="m1", content="旧历史"),
+        HumanMessage(id="m2", content="当前问题"),
+    ]
+    usages = iter([900, 900, 400, 900])
+
+    async def handler(req: ModelRequest) -> ModelResponse:
+        return ModelResponse(result=[AIMessage(
+            content="完成",
+            usage_metadata={"input_tokens": next(usages), "output_tokens": 2, "total_tokens": 2},
+        )])
+
+    middleware._last_input_tokens = 900
+    first = await middleware.awrap_model_call(
+        ModelRequest(model=model, messages=history, tools=[], state={}), handler,
+    )
+    assert isinstance(first, ExtendedModelResponse)
+
+    middleware._last_input_tokens = 900
+    second = await middleware.awrap_model_call(
+        ModelRequest(model=model, messages=history, tools=[], state={}), handler,
+    )
+    assert isinstance(second, ModelResponse)
+
+    middleware._last_input_tokens = 400
+    third = await middleware.awrap_model_call(
+        ModelRequest(model=model, messages=history, tools=[], state={}), handler,
+    )
+    assert isinstance(third, ModelResponse)
+
+    middleware._last_input_tokens = 900
+    fourth = await middleware.awrap_model_call(
+        ModelRequest(model=model, messages=history, tools=[], state={}), handler,
+    )
+    assert isinstance(fourth, ExtendedModelResponse)
+
+
+def test_summary_transcript_keeps_tool_calls_and_anchors() -> None:
+    """摘要输入保留助手工具调用短锚点，并采用 4 段中文摘要提示。"""
+    from app.agent.compaction import _SUMMARY_SYSTEM_PROMPT, _format_messages_for_summary
+
+    transcript = _format_messages_for_summary([
+        HumanMessage(content="查文件"),
+        AIMessage(content="", tool_calls=[{
+            "id": "t1", "name": "read_file",
+            "args": {"file_path": "/a/b.txt", "content": "x" * 300},
+        }]),
+        ToolMessage(content="ok", tool_call_id="t1", name="read_file"),
+    ])
+    assert "read_file" in transcript and "/a/b.txt" in transcript
+    assert "[已省略 300 字]" in transcript
+    for section in ("目标与约束", "已执行工具与产物", "关键结论与已确认决策", "未完成事项与下一步"):
+        assert section in _SUMMARY_SYSTEM_PROMPT
+
+
+def test_model_capabilities_effective_input_budget_prefers_gateway_value() -> None:
+    """预算优先使用 ModelGate 下发的 input_budget，仅在缺失时按窗口扣减输出回退。"""
+    from app.agent.llm import ModelCapabilities
+
+    assert ModelCapabilities(True, 1000, 100, input_budget=850).effective_input_budget == 850
+    assert ModelCapabilities(True, 1000, 100).effective_input_budget == 900
 
 
 @pytest.mark.asyncio
@@ -411,19 +554,19 @@ async def test_tool_scope_is_independent_from_observability(tmp_path: Path) -> N
     )
 
     async def handler(_req: ToolCallRequest) -> ToolMessage:
-        assert current_role() == "tutor"
+        assert current_run_context() is run_ctx
         return ToolMessage(content="ok", tool_call_id="call-1", name="lookup")
 
     async def observe_handler(_req: ToolCallRequest) -> ToolMessage:
-        assert current_role() is None
+        assert current_run_context() is None
         return ToolMessage(content="ok", tool_call_id="call-1", name="lookup")
 
-    result = await ToolScopeMiddleware("tutor", run_ctx).awrap_tool_call(request, handler)
+    result = await ToolScopeMiddleware(run_ctx).awrap_tool_call(request, handler)
     assert isinstance(result, ToolMessage) and result.status == "success"
-    assert current_role() is None
+    assert current_run_context() is None
 
     # Observability 只透传结果，不设置或清理上下文变量。
-    observed = await ObservabilityMiddleware("tutor").awrap_tool_call(request, observe_handler)
+    observed = await ObservabilityMiddleware().awrap_tool_call(request, observe_handler)
     assert isinstance(observed, ToolMessage) and observed.status == "success"
 
 
@@ -452,7 +595,7 @@ async def test_observability_projects_redacted_terminal_tool_progress(
             artifact={"sources": [{"title": "笔记", "url": "https://example.test/a?key=secret"}]},
         )
 
-    result = await ObservabilityMiddleware("tutor").awrap_tool_call(search_request, search_handler)
+    result = await ObservabilityMiddleware().awrap_tool_call(search_request, search_handler)
     assert isinstance(result, ToolMessage)
     final = events[-1]
     assert final["state"] == "completed"
@@ -479,7 +622,7 @@ async def test_observability_projects_redacted_terminal_tool_progress(
             artifact={"exit_code": 7},
         )
 
-    await ObservabilityMiddleware("tutor").awrap_tool_call(execute_request, execute_handler)
+    await ObservabilityMiddleware().awrap_tool_call(execute_request, execute_handler)
     final = events[-1]
     assert final["state"] == "failed"
     assert final["exit_code"] == 7
@@ -514,12 +657,12 @@ async def test_observability_does_not_mark_graph_bubble_up_as_cancelled(
         raise _Bubble()
 
     with pytest.raises(_Bubble):
-        await ObservabilityMiddleware("tutor").awrap_tool_call(request, bubble_handler)
+        await ObservabilityMiddleware().awrap_tool_call(request, bubble_handler)
     assert [event["state"] for event in events] == ["running"]
 
 
 def test_private_state_scanner_covers_mcp_and_framework_keys() -> None:
-    """复用 deepagents 扫描器可识别 MCP 与框架内置私有状态，避免转发给子智能体。"""
+    """复用 deepagents 扫描器可识别 MCP 与框架内置私有状态。"""
     from deepagents.middleware._state import private_state_field_names
     from deepagents.middleware.skills import SkillsMiddleware
     from langchain.agents.middleware import ModelCallLimitMiddleware
@@ -535,13 +678,11 @@ def test_private_state_scanner_covers_mcp_and_framework_keys() -> None:
 
 
 async def test_shell_backend_bounded_output_and_prompt_contracts(tmp_path: Path) -> None:
-    """Shell 输出上限生效，子智能体占位符与工作区边界提示词可加载。"""
+    """Shell 输出上限生效，工作区边界由后端守卫。"""
     shell = AsyncLocalShellBackend(root_dir=tmp_path, timeout=10, max_output_bytes=256)
     result = await shell.aexecute("python3 -c \"print('X' * 5000)\"")
     assert result.truncated is True and result.exit_code == 0
     assert len(result.output.encode("utf-8")) < 512
-    subagent_prompt = load_prompt("middleware/subagent")
-    assert "{available_agents}" in subagent_prompt.body
 
 
 @pytest.mark.asyncio
@@ -604,7 +745,7 @@ async def test_observability_emits_redacted_bounded_args_on_running(
         state={},
         runtime=None,  # type: ignore[arg-type]
     )
-    await ObservabilityMiddleware("tutor").awrap_tool_call(todo_req, ok_handler)
+    await ObservabilityMiddleware().awrap_tool_call(todo_req, ok_handler)
     running = events[0]
     assert running["state"] == "running"
     assert running["args"]["todos"][0] == {"content": "第一步", "status": "completed"}
@@ -627,7 +768,7 @@ async def test_observability_emits_redacted_bounded_args_on_running(
         state={},
         runtime=None,  # type: ignore[arg-type]
     )
-    await ObservabilityMiddleware("tutor").awrap_tool_call(edit_req, ok_handler)
+    await ObservabilityMiddleware().awrap_tool_call(edit_req, ok_handler)
     assert events[0]["args"] == {
         "file_path": "/.temp/a.py",
         "replace_all": False,
@@ -647,7 +788,7 @@ async def test_observability_emits_redacted_bounded_args_on_running(
         state={},
         runtime=None,  # type: ignore[arg-type]
     )
-    await ObservabilityMiddleware("tutor").awrap_tool_call(write_req, ok_handler)
+    await ObservabilityMiddleware().awrap_tool_call(write_req, ok_handler)
     w_args = events[0]["args"]
     assert w_args["file_path"] == "/output/demo.py"
     assert w_args["characters"] == len(big_content)

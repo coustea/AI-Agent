@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StringConstraints
 
 
 class CreateKnowledgeCollectionReq(BaseModel):
     """创建个人知识库集合请求体。"""
 
-    name: str
-    description: str = ""
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    description: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ""
 
 
 class KnowledgeCollectionResp(BaseModel):

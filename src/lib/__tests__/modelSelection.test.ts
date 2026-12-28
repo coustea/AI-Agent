@@ -4,9 +4,9 @@ import { pickRandomModel } from "@/hooks/useModelSelection";
 import type { ModelOption } from "@/types/api";
 
 const models: ModelOption[] = [
-  { id: "nvidia/a", owned_by: "nvidia", vision: false, context_window: 1, max_output_tokens: 1, input_budget: 1 },
-  { id: "spark/b", owned_by: "spark", vision: false, context_window: 1, max_output_tokens: 1, input_budget: 1 },
-  { id: "modelscope/c", owned_by: "modelscope", vision: false, context_window: 1, max_output_tokens: 1, input_budget: 1 },
+  { id: "nvidia/a", owned_by: "nvidia", image_inputs: false, max_input_tokens: 1, max_output_tokens: 1, input_budget: 1 },
+  { id: "spark/b", owned_by: "spark", image_inputs: false, max_input_tokens: 1, max_output_tokens: 1, input_budget: 1 },
+  { id: "modelscope/c", owned_by: "modelscope", image_inputs: false, max_input_tokens: 1, max_output_tokens: 1, input_budget: 1 },
 ];
 
 describe("pickRandomModel", () => {

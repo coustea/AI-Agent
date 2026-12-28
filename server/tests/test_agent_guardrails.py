@@ -144,7 +144,7 @@ async def test_shell_environment_is_isolated_and_workspace_scoped(tmp_path: Path
     principal = ChatPrincipal("u", "c", tmp_path / "workspace", tmp_path / "memory")
     skills = tmp_path / "skills"
     skills.mkdir()
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=2, role="tutor")
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
     assert "MENTORLY_JWT_SECRET" not in backend.default._env
     assert backend.default._env["HOME"] == str(principal.workspace_dir.resolve())
     assert backend.default._env["TMPDIR"] == str((principal.workspace_dir / ".temp").resolve())

@@ -47,7 +47,7 @@ from app.core.config import settings  # noqa: E402
 def workspace_backend(root: Path) -> CompositeBackend:
     """按测试提供的会话目录装配 Tutor 的真实文件挂载。"""
     return build_backend(ChatPrincipal("u", "c", root, root / "private-memory"),
-                         skills_dir=root / "test-skills", shell_timeout=2, role="tutor")
+                         skills_dir=root / "test-skills", shell_timeout=2)
 
 
 @pytest.fixture(autouse=True)
@@ -69,6 +69,16 @@ def isolate_auxiliary_models(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     get_search_client.cache_clear()
     yield
     get_search_client.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def isolate_model_runtime_cache() -> Iterator[None]:
+    """清理 ModelGate 模型目录缓存，防止测试间共享运行时快照。"""
+    from app.agent.llm import invalidate_model_cache
+
+    invalidate_model_cache()
+    yield
+    invalidate_model_cache()
 
 
 @pytest.fixture(autouse=True)

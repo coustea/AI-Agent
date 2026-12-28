@@ -218,7 +218,7 @@ def _format_trace(record: dict[str, Any]) -> None:
     for key in (
         "request_id", "user_id", "conversation_id", "run_id", "agent", "phase", "tool",
         "model", "category", "error_type", "status_code", "provider_request_id",
-        "call_id", "parent_call_id", "execution_id", "error_id", "mcp_server",
+        "call_id", "execution_id", "error_id", "mcp_server",
     ):
         if extra.get(key) is not None and extra.get(key) != "":
             fields.append(f"{key}={extra[key]}")

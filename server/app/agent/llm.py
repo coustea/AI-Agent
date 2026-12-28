@@ -1,15 +1,16 @@
-"""ModelGate 标准 OpenAI 协议客户端：模型目录快照与薄 ChatOpenAI 工厂。"""
+"""ModelGate 标准 OpenAI 协议客户端：模型目录快照与标准 ChatOpenAI 工厂。"""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import time
 import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import httpx
-from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage
 from langchain_openai import ChatOpenAI
 
@@ -27,15 +28,7 @@ _REASONING_BLOCK_TYPES = frozenset({"thinking", "reasoning", "reasoning_content"
 
 
 class ModelGateError(RuntimeError):
-    """ModelGate 不可用、拒绝请求或模型运行时配置不合法。"""
-
-
-class ModelOutputTruncatedError(RuntimeError):
-    """模型输出达到上限，响应未完整结束。"""
-
-
-class ModelProtocolError(RuntimeError):
-    """模型流或工具调用协议不完整。"""
+    """ModelGate 控制面不可用、拒绝请求或模型运行时配置不合法。"""
 
 
 @dataclass(frozen=True)
@@ -46,6 +39,13 @@ class ModelCapabilities:
     context_window: int
     max_output_tokens: int
     input_budget: int = 0
+
+    @property
+    def effective_input_budget(self) -> int:
+        """返回可用输入预算：优先采用 ModelGate 下发的 input_budget，缺失时按窗口扣减输出回退。"""
+        if self.input_budget > 0:
+            return self.input_budget
+        return max(1, self.context_window - self.max_output_tokens)
 
 
 @dataclass(frozen=True)
@@ -85,13 +85,40 @@ class ModelRuntime:
         return candidates[0]
 
 
+_MODEL_RUNTIME_CACHE_TTL_SECONDS = 45.0
+_MODEL_RUNTIME_CACHE: dict[str, tuple[float, ModelRuntime]] = {}
+
+
+def _api_key_digest(api_key: str) -> str:
+    """计算 API Key 的 SHA-256 摘要，作为模型目录缓存键。"""
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+
+
+def invalidate_model_cache(api_key: str | None = None) -> None:
+    """清除指定 API Key 或全部用户的 ModelGate 模型目录缓存。"""
+    if api_key is None:
+        _MODEL_RUNTIME_CACHE.clear()
+        return
+    _MODEL_RUNTIME_CACHE.pop(_api_key_digest(api_key), None)
+
+
+def _prune_model_cache(now: float) -> None:
+    """清理已过期的目录缓存项，避免缓存随用户规模长期增长。"""
+    expired = [
+        key for key, (expires_at, _) in _MODEL_RUNTIME_CACHE.items()
+        if expires_at <= now
+    ]
+    for key in expired:
+        del _MODEL_RUNTIME_CACHE[key]
+
+
 _GATEWAY_HTTP_CLIENTS: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, httpx.AsyncClient
 ] = weakref.WeakKeyDictionary()
 
 
 def gateway_http_client() -> httpx.AsyncClient:
-    """返回绑定当前事件循环的 ModelGate 共享 HTTP 客户端。"""
+    """返回绑定当前事件循环的 ModelGate 控制面共享 HTTP 客户端。"""
     loop = asyncio.get_running_loop()
     client = _GATEWAY_HTTP_CLIENTS.get(loop)
     if client is None or client.is_closed:
@@ -103,7 +130,7 @@ def gateway_http_client() -> httpx.AsyncClient:
 
 
 async def close_gateway_http_clients() -> None:
-    """关闭并移除当前事件循环绑定的 ModelGate HTTP 客户端。"""
+    """关闭并移除当前事件循环绑定的 ModelGate 控制面 HTTP 客户端。"""
     loop = asyncio.get_running_loop()
     client = _GATEWAY_HTTP_CLIENTS.pop(loop, None)
     if client is not None and not client.is_closed:
@@ -118,7 +145,7 @@ def _parse_capability(entry: Any) -> tuple[str, ModelCapabilities]:
     vision = entry.get("image_inputs")
     context_window = entry.get("max_input_tokens")
     max_output_tokens = entry.get("max_output_tokens")
-    input_budget = entry.get("input_budget", 0)
+    input_budget = entry.get("input_budget")
     if (
         not isinstance(model, str)
         or not model.strip()
@@ -131,11 +158,9 @@ def _parse_capability(entry: Any) -> tuple[str, ModelCapabilities]:
         or max_output_tokens <= 0
         or not isinstance(input_budget, int)
         or isinstance(input_budget, bool)
-        or input_budget < 0
+        or input_budget <= 0
     ):
         raise ModelGateError("ModelGate 模型目录项结构不合法")
-    if input_budget == 0:
-        input_budget = max(1, context_window - max_output_tokens)
     return (
         model.strip(),
         ModelCapabilities(
@@ -148,7 +173,12 @@ def _parse_capability(entry: Any) -> tuple[str, ModelCapabilities]:
 
 
 async def load_model_runtime(api_key: str) -> ModelRuntime:
-    """读取标准 OpenAI `/models` 目录快照，固定当前模型与全部能力。"""
+    """读取或复用 45 秒缓存的标准 OpenAI `/models` 目录快照，固定当前模型与全部能力。"""
+    digest = _api_key_digest(api_key)
+    now = time.monotonic()
+    cached = _MODEL_RUNTIME_CACHE.get(digest)
+    if cached is not None and now < cached[0]:
+        return cached[1]
     url = f"{settings.model_gate.base_url.rstrip('/')}/models"
     timeout = min(10.0, settings.model_gate.timeout_seconds)
     try:
@@ -182,7 +212,14 @@ async def load_model_runtime(api_key: str) -> ModelRuntime:
     selected = current.strip()
     if selected not in capabilities:
         raise ModelGateError(f"ModelGate 模型目录中不存在当前模型：{selected}")
-    return ModelRuntime(model=selected, api_key=api_key, catalog=capabilities)
+    runtime = ModelRuntime(model=selected, api_key=api_key, catalog=capabilities)
+    fetched_at = time.monotonic()
+    _prune_model_cache(fetched_at)
+    _MODEL_RUNTIME_CACHE[digest] = (
+        fetched_at + _MODEL_RUNTIME_CACHE_TTL_SECONDS,
+        runtime,
+    )
+    return runtime
 
 
 def extract_reasoning_text(message: BaseMessage) -> str:
@@ -208,13 +245,15 @@ def create_model(
     streaming: bool,
     reasoning: Literal["off", "low", "high", "max"],
     model: str | None = None,
+    run_id: str = "",
 ) -> ChatOpenAI:
-    """用标准 ChatOpenAI 参数创建模型客户端；reasoning 只映射为标准 reasoning_effort。"""
+    """用标准 langchain-openai 参数创建 ChatOpenAI；模型差异由 ModelGate 处理。"""
     effort = _REASONING_EFFORTS.get(reasoning)
     if effort is None:
         raise ModelGateError(f"不支持的 reasoning 模式：{reasoning}")
     target = (model or runtime.model).strip()
     capabilities = runtime.capabilities_for(target)
+    headers = {"X-Run-ID": run_id} if run_id else None
     return ChatOpenAI(
         model=target,
         api_key=runtime.api_key,
@@ -222,8 +261,10 @@ def create_model(
         timeout=settings.model_gate.timeout_seconds,
         max_retries=settings.model_gate.max_retries,
         streaming=streaming,
+        stream_usage=True,
         use_responses_api=False,
         reasoning_effort=effort,
+        default_headers=headers,
         profile={
             "image_inputs": capabilities.vision,
             "max_input_tokens": capabilities.context_window,
@@ -234,10 +275,3 @@ def create_model(
             "pdf_inputs": False,
         },
     )
-
-
-async def close_model_client(model: BaseChatModel) -> None:
-    """关闭本客户端持有的异步 SDK 连接池。"""
-    client = getattr(model, "root_async_client", None)
-    if client is not None:
-        await client.close()

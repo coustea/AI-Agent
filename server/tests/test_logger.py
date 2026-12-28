@@ -84,6 +84,10 @@ class _DisabledAgent:
 
     enabled = False
 
+    async def resolve_runtime(self, user_id: str) -> Any:
+        """模拟运行上下文解析入口；测试应用装配只需方法存在。"""
+        return None
+
 
 @pytest.mark.asyncio
 async def test_unhandled_exception_logged_without_leaking_details(tmp_path: Path) -> None:

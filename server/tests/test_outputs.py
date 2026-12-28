@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.repositories import chat as repo
+from app.models import Conversation
 from app.storage.workspace import MAX_OUTPUT_BYTES, UnsafePathError, list_output_files, resolve_output_file
 from tests.conftest import make_test_client
 from tests.test_chat_api_sse import ScriptAgent, login
@@ -67,7 +67,7 @@ def test_resolve_output_file_enforces_scope_and_size(tmp_path: Path) -> None:
     (tmp_path / "secret.md").write_text("secret")
     for bad in (
         "../secret.md", ".dot", ".hidden/raw.md", "/etc/passwd",
-        "第一份/../../secret.md", "第一份/../ok.md", "assets/audio.wav", "a\\b.txt",
+        "第一份/../../secret.md", "第一份/../ok.md", "a\\b.txt",
     ):
         with pytest.raises(UnsafePathError):
             resolve_output_file(tmp_path, "u", "c", bad)
@@ -100,7 +100,7 @@ async def test_outputs_http_listing_download_and_permissions(
         headers = await login(client)
         conv = (await client.post("/api/v1/conversations", headers=headers)).json()["data"]["id"]
         async with AsyncSession(test_engine, expire_on_commit=False) as session:
-            row = await session.get(repo.Conversation, conv)
+            row = await session.get(Conversation, conv)
         session_dir = temp_roots[0] / row.user_id / conv
         output = session_dir / "output"
         (output / "工程").mkdir(parents=True)
@@ -117,7 +117,11 @@ async def test_outputs_http_listing_download_and_permissions(
         for item in files:
             response = await client.get(item["download_url"], headers=headers)
             assert response.status_code == 200 and len(response.content) == item["size"]
-            assert "filename*=utf-8''" in response.headers["content-disposition"].lower()
+            disposition = response.headers["content-disposition"].lower()
+            if Path(item["name"]).name.isascii():
+                assert "filename=" in disposition
+            else:
+                assert "filename*=utf-8''" in disposition
             assert (await client.get(item["download_url"], headers=other_headers)).status_code == 404
         assert (await client.get(f"/api/v1/conversations/{conv}/outputs", headers=other_headers)).status_code == 404
         assert (await client.get(f"/api/v1/conversations/{conv}/outputs/missing/index.html", headers=headers)).status_code == 404
@@ -127,7 +131,7 @@ async def test_outputs_http_listing_download_and_permissions(
         (output / "报告.md").unlink()
         assert (await client.get(target["download_url"], headers=headers)).status_code == 404
         remaining = (await client.get(f"/api/v1/conversations/{conv}/outputs", headers=headers)).json()["data"]
-        assert {item["name"] for item in remaining} == {"讲义.pdf"}
+        assert {item["name"] for item in remaining} == {"讲义.pdf", "工程/index.html"}
 
 
 @pytest.mark.parametrize("external", [False, True])

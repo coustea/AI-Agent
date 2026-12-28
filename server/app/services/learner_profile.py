@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -14,14 +15,13 @@ from pydantic import ValidationError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.agent.prompts.loader import load_prompt
-from app.agent.llm import ModelRuntime, close_model_client, create_model
-from app.chat_records import MessageRow, blocks_text
+from app.agent.llm import ModelRuntime, create_model
+from app.chat_records import ROLE_ASSISTANT, ROLE_USER, MessageRow, blocks_text
 from app.core.config import AppSettings, settings
 from app.core.database import readonly_session, session_scope, utcnow
 from app.core.logger import error_reason
 from app.models import LearnerProfile
-from app.repositories import chat as repo
-from app.repositories.chat import ROLE_ASSISTANT, ROLE_USER
+from app.repositories import messages as repo
 from app.schemas.profile import LearnerProfileData, LearnerProfileResp
 from app.storage.workspace import path_lock, safe_join, write_atomic
 
@@ -225,8 +225,9 @@ async def _extract_profile(
     *,
     runtime: ModelRuntime,
     reasoning: str,
+    run_id: str = "",
 ) -> LearnerProfileData:
-    """调用当前用户模型抽取完整画像 JSON，并关闭本次独立客户端。"""
+    """调用当前用户模型抽取完整画像 JSON。"""
     prompt = load_prompt("profile/extract")
     data_message = json.dumps(
         {
@@ -235,14 +236,13 @@ async def _extract_profile(
         },
         ensure_ascii=False,
     )
-    model = create_model(runtime, streaming=False, reasoning=reasoning)
-    try:
-        response = await model.ainvoke([
-            SystemMessage(content=prompt.body),
-            HumanMessage(content=data_message),
-        ])
-    finally:
-        await close_model_client(model)
+    model = create_model(
+        runtime, streaming=False, reasoning=reasoning, run_id=run_id,
+    )
+    response = await model.ainvoke([
+        SystemMessage(content=prompt.body),
+        HumanMessage(content=data_message),
+    ])
     return _decode_profile_response(str(response.text))
 
 
@@ -252,6 +252,7 @@ async def update_profile_for_user(
     runtime: ModelRuntime,
     reasoning: str,
     memory_root: Path,
+    run_id: str = "",
 ) -> bool:
     """按未同步聊天消息增量更新画像；无可更新消息或失败时保留旧画像。"""
     try:
@@ -270,6 +271,7 @@ async def update_profile_for_user(
             conversation,
             runtime=runtime,
             reasoning=reasoning,
+            run_id=run_id,
         )
         await _save_profile(user_id, updated, latest_id, memory_root)
         return True
@@ -280,17 +282,12 @@ async def update_profile_for_user(
         return False
 
 
+@dataclass(frozen=True)
 class _RefreshRequest:
     """一次已完成运行触发的画像刷新上下文，仅在内存中短暂保存。"""
 
-    def __init__(
-        self,
-        *,
-        run_id: str,
-        reasoning: str,
-    ) -> None:
-        self.run_id = run_id
-        self.reasoning = reasoning
+    run_id: str
+    reasoning: str
 
 
 class LearnerProfileUpdater:
@@ -341,6 +338,7 @@ class LearnerProfileUpdater:
                         runtime=runtime,
                         reasoning=request.reasoning,
                         memory_root=self._cfg.memory_dir,
+                        run_id=request.run_id,
                     )
                 except Exception as exc:
                     logger.bind(user_id=user_id, run_id=request.run_id).warning(

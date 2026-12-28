@@ -4,7 +4,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import { MessageList } from "@/components/chat/MessageList";
-import { clearTutorModelProgress, updateProgress, updateTimelineProgress } from "@/lib/messageTimeline";
+import { clearModelProgress, updateProgress, updateTimelineProgress } from "@/lib/messageTimeline";
 import { streamRun, streamUserRunEvents } from "@/lib/sse";
 import type { ProgressEventData } from "@/types/api";
 
@@ -62,7 +62,6 @@ describe("SSE stream parsing and progress rendering", () => {
   it("shows model progress after existing text and hides it after completion", () => {
     const event: ProgressEventData = {
       type: "progress",
-      agent: "tutor",
       call_id: "c1",
       phase: "model",
       name: "model",
@@ -105,7 +104,6 @@ describe("SSE stream parsing and progress rendering", () => {
   it("renders running tool once in ToolExecutionLedger without duplicate bottom status pill", () => {
     const toolEvent: ProgressEventData = {
       type: "progress",
-      agent: "tutor",
       call_id: "c1",
       phase: "tool",
       name: "write_file",
@@ -139,43 +137,32 @@ describe("SSE stream parsing and progress rendering", () => {
     expect(html).not.toContain('role="status"');
   });
 
-  it("keeps parallel model calls until their own terminal event and filters tool phase", () => {
-    const first: ProgressEventData = { type: "progress", agent: "worker", call_id: "c1", phase: "model", name: "model", state: "running", elapsed_ms: 0 };
-    const second: ProgressEventData = { ...first, agent: "explorer" };
-    let calls = updateProgress(updateProgress(undefined, first, 100), second, 200);
-    expect(Object.keys(calls)).toHaveLength(2);
+  it("updates a model call until its terminal event and filters tool phase", () => {
+    const first: ProgressEventData = { type: "progress", call_id: "c1", phase: "model", name: "model", state: "running", elapsed_ms: 0 };
+    let calls = updateProgress(undefined, first, 100);
+    expect(Object.keys(calls)).toEqual(["c1"]);
     calls = updateProgress(calls, { ...first, state: "completed", elapsed_ms: 100 });
-    expect(Object.values(calls)).toMatchObject([{ ...second, startedAt: 200 }]);
-    calls = updateProgress(calls, { ...second, state: "cancelled", elapsed_ms: 200 });
     expect(calls).toEqual({});
     expect(updateProgress(calls, { ...first, state: "failed" })).toEqual({});
   });
 
-  it("clears tutor model waiting state once text or thinking arrives while keeping other progress", () => {
-    const tutorModel: ProgressEventData = {
-      type: "progress", agent: "tutor", call_id: "response-id-not-known-at-start", phase: "model", name: "model", state: "running", elapsed_ms: 0,
+  it("clears model waiting state once text or thinking arrives", () => {
+    const model: ProgressEventData = {
+      type: "progress", call_id: "response-id-not-known-at-start", phase: "model", name: "model", state: "running", elapsed_ms: 0,
     };
-    const workerModel: ProgressEventData = {
-      type: "progress", agent: "worker", parent_call_id: "t1", call_id: "m2", phase: "model", name: "model", state: "running", elapsed_ms: 0,
-    };
-    let calls = updateProgress(undefined, tutorModel, 100);
-    calls = updateProgress(calls, workerModel, 100);
-
-    const afterChunk = clearTutorModelProgress(calls);
-    expect(Object.keys(afterChunk ?? {})).toEqual(["worker:t1:m2"]);
-    expect(afterChunk?.["worker:t1:m2"]).toEqual({ ...workerModel, startedAt: 100 });
+    const calls = updateProgress(undefined, model, 100);
+    expect(calls[model.call_id]).toEqual({ ...model, startedAt: 100 });
+    expect(clearModelProgress(calls)).toEqual({});
   });
 
-  it("keeps repeated tool IDs in different subagent invocations separate", () => {
-    const first: ProgressEventData = { type: "progress", agent: "worker", parent_call_id: "task1", call_id: "call1", phase: "tool", name: "execute", state: "running", elapsed_ms: 0 };
-    const second = { ...first, parent_call_id: "task2" };
-    let blocks = updateTimelineProgress(updateTimelineProgress([], first, 100), second, 200);
+  it("updates repeated tool call IDs in place", () => {
+    const first: ProgressEventData = { type: "progress", call_id: "call1", phase: "tool", name: "execute", state: "running", elapsed_ms: 0 };
+    let blocks = updateTimelineProgress([], first, 100);
     blocks = updateTimelineProgress(blocks, { ...first, state: "completed", elapsed_ms: 50, result: "ok" }, 300);
     expect(blocks[0]).toMatchObject({
       type: "tools",
       steps: [
-        { callId: "call1", parentCallId: "task1", status: "completed", elapsedMs: 50, startedAt: 100 },
-        { callId: "call1", parentCallId: "task2", status: "running", startedAt: 200 },
+        { callId: "call1", status: "completed", elapsedMs: 50, startedAt: 100 },
       ],
     });
   });

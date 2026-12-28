@@ -6,6 +6,8 @@ export const ALLOWED_DOCUMENT_EXTS = [
   ".pdf",
   ".docx",
   ".doc",
+  ".xlsx",
+  ".pptx",
   ".md",
   ".txt",
   ".log",

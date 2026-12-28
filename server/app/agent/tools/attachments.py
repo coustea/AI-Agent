@@ -24,15 +24,15 @@ def _document_source(attachment_id: str) -> tuple[AttachmentRecord, Path]:
     if record is None:
         raise ToolException(f"当前会话已发送消息中不存在附件：{attachment_id}")
     if record.kind == KIND_IMAGE:
-        raise ToolException(f"请用 review 查看图片：/{record.stored}")
+        raise ToolException(f"请用 review 查看图片：{record.stored}")
     if not record.extracted_path:
         reason = record.extract_error or "没有可读取的提取正文"
-        raise ToolException(f"文档《{record.filename}》{reason}。原件：/{record.stored}")
+        raise ToolException(f"文档《{record.filename}》{reason}。原件：{record.stored}")
     try:
         path = safe_join(ctx.principal.workspace_dir, record.extracted_path)
         ensure_single_link(path)
         if not path.is_file():
-            raise ToolException(f"文档提取文件缺失：/{record.extracted_path}")
+            raise ToolException(f"文档提取文件缺失：{record.extracted_path}")
     except (ValueError, OSError) as exc:
         raise ToolException("无法在当前会话工作区定位文档正文") from exc
     return record, path
@@ -72,7 +72,7 @@ async def list_attachments() -> str:
                 "attachment_id": record.id,
                 "filename": record.filename,
                 "kind": record.kind,
-                "path": "/" + (record.extracted_path or record.stored).lstrip("/"),
+                "path": record.extracted_path or record.stored,
             })
     return json.dumps(mentions, ensure_ascii=False)
 

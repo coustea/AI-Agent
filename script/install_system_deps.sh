@@ -158,7 +158,7 @@ system_deps() {
       tool ffmpeg ffmpeg ffprobe
       tool poppler-utils pdftoppm pdftotext
       tool libreoffice soffice
-      library fonts-noto-cjk; library libcairo2; library libffi-dev; library libsndfile1
+      library fonts-noto-cjk; library fonts-arphic-uming; library libcairo2; library libffi-dev; library libsndfile1
       tool pkg-config pkg-config; tool fontconfig fc-cache
       tool tesseract-ocr tesseract
       library tesseract-ocr-chi-sim; library tesseract-ocr-eng
@@ -285,7 +285,7 @@ for (const field of ['dependencies', 'devDependencies', 'optionalDependencies', 
   const a = manifest[field] || {}, b = lock[field] || {};
   if (Object.keys(a).length !== Object.keys(b).length || Object.keys(a).some(k => a[k] !== b[k])) process.exit(1);
 }
-for (const name of ['pptxgenjs', 'react-icons', 'sharp']) require.resolve(name);
+for (const name of ['docx', 'pptxgenjs', 'react-icons', 'sharp']) require.resolve(name);
 require('sharp');
 JS
   )

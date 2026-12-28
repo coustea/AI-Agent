@@ -37,7 +37,7 @@ FIXTURE_SERVER = Path(__file__).with_name("mcp_fixture_server.py")
 
 
 def _policy(allow: frozenset[str]) -> MCPPolicy:
-    """构造测试用角色策略，统一授权与 Schema 预算上限。"""
+    """构造测试用授权策略，统一授权与 Schema 预算上限。"""
     return MCPPolicy(allow=allow, max_loaded=6, max_schema_bytes=32768)
 
 
@@ -407,43 +407,6 @@ async def test_connection_failure_message_and_log_are_redacted(
     await session.aclose()
 
 
-async def test_explorer_mounts_mcp_tools_when_role_is_authorized(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Explorer 与 Tutor/Worker 一样按角色配置挂载动态 MCP 中间件。"""
-    from app.agent.roles.explorer import build_explorer_agent
-    from app.agent.execution.contracts import AgentRunContext, ChatPrincipal
-    from app.core.config import settings
-
-    async def ping() -> str:
-        """返回固定值。"""
-        return "pong"
-
-    server = FastMCP("local")
-    server.add_tool(ping)
-    runtime = _runtime(monkeypatch, {"local": server})
-    session = runtime.open_session(tmp_path)
-    cfg = replace(settings, agent=replace(
-        settings.agent,
-        mcp=replace(settings.agent.mcp, allow={"explorer": ("local/*",)}),
-    ))
-    run_ctx = AgentRunContext(
-        principal=ChatPrincipal("u", "c", tmp_path, tmp_path / "memory"),
-        cfg=cfg,
-        mcp_session=session,
-    )
-    agent = build_explorer_agent(
-        BoundModel(messages=iter([AIMessage(content="完成")])),
-        run_ctx,
-    )
-    mcp = next(item for item in agent["middleware"] if isinstance(item, MCPToolsMiddleware))
-    assert mcp.policy.allow == frozenset({"local/*"})
-    assert {tool.name for tool in mcp.tools} == {
-        "search_mcp_tools", "load_mcp_tool", "unload_mcp_tool",
-    }
-    await session.aclose()
-
-
 async def test_load_tool_checks_permission_before_lookup_and_connect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -731,7 +694,7 @@ async def test_end_to_end_load_inject_execute_unload(
     runtime = _runtime(monkeypatch, {"local": server})
     cfg = replace(settings, agent=replace(
         settings.agent,
-        mcp=replace(settings.agent.mcp, allow={"tutor": ("local/*",)}),
+        mcp=replace(settings.agent.mcp, allow=("local/*",)),
     ))
     model = BoundModel(messages=iter([
         AIMessage(content="", tool_calls=[{"id": "s", "name": "search_mcp_tools", "args": {"query": "echo"}}]),

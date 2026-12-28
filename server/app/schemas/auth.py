@@ -2,22 +2,28 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, StringConstraints
+
+UsernameField = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=50)]
+EmailField = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=191)]
+PasswordField = Annotated[str, StringConstraints(min_length=6, max_length=72)]
 
 
 class RegisterReq(BaseModel):
     """邮箱注册请求。"""
 
-    username: str
-    email: str
-    password: str
+    username: UsernameField
+    email: EmailField
+    password: PasswordField
 
 
 class LoginReq(BaseModel):
     """邮箱登录请求。"""
 
-    email: str
-    password: str
+    email: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=191)]
+    password: Annotated[str, StringConstraints(min_length=1, max_length=72)]
 
 
 class UserResp(BaseModel):

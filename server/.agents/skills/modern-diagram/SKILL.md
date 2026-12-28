@@ -23,7 +23,7 @@ description: 仅用于对话内联 HTML/CSS/JS/SVG/Canvas 交互图解与模拟�
 | **结构拓扑、状态环路、时序生命线、链表指针、位域、决策树** | **内嵌 `<svg viewBox="...">`** + 轻量 JS 步进/高亮 | `/skills/modern-diagram/references/svg_diagrams.md` |
 | **数学函数与滑块、物理/算法动态动画、真实数据图表** | **`<svg>` / `<canvas>`** + JS（`<canvas>` 监听 `themechange`） | `/skills/modern-diagram/references/science_and_charts.md` |
 | **亮/暗语义令牌、宿主原语表与防重叠规则** | — | `/skills/modern-diagram/references/visual_system.md` |
-| **用户明确要求导出可编辑 `.excalidraw` / Infographic 长图** | 写入 `/output/` 顶层 | `/skills/excalidraw-diagram/SKILL.md` / `/skills/antv-infographic/SKILL.md` |
+| **用户明确要求导出可编辑 `.excalidraw` / Infographic 长图** | 写入 `output/` 顶层 | `/skills/excalidraw-diagram/SKILL.md` / `/skills/antv-infographic/SKILL.md` |
 
 ---
 
@@ -41,4 +41,4 @@ description: 仅用于对话内联 HTML/CSS/JS/SVG/Canvas 交互图解与模拟�
 2. **亮/暗双主题**：全程使用 `var(--fg)`、`var(--muted)`、`var(--card)`、`var(--surface)`、`var(--accent)`、`var(--tone-*)`、`var(--chart-1..6)`，禁止写死纯白背景。
 3. **首行语义标题**：写 `<div class="g-header"><h2 class="g-title">图解标题</h2>...</div>`；含 `g-root`/`<svg>`/`<canvas>`/`<style>` 即自动进入预览态。
 4. **防重叠与均衡构图**：SVG 用固定整数 `viewBox`、双向弯弧控制点错开与 `.g-svg-edge-label` 光晕描边；HTML 动画用 `transform` / `left` 过渡，流动虚线用 `.g-flow-line`；面板、节点与时间线在画布内均衡分布并充分利用宽度，连线与文字保持足够对比度，不要把节点堆在一侧而留下大面积空白。
-5. **默认落盘**：常规随文图解直接内联输出 ` ```html `；需导出独立网页时默认直接写入 `/output/<语义文件名>.html`（无需用户额外声明路径）。
+5. **默认落盘**：常规随文图解直接内联输出 ` ```html `；需导出独立网页时默认直接写入 `output/<语义文件名>.html`（无需用户额外声明路径）。

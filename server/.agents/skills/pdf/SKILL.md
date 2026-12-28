@@ -28,8 +28,9 @@ CJK_CANDIDATES = (
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
     "/System/Library/Fonts/Supplemental/Songti.ttc",
     "/Library/Fonts/Arial Unicode.ttf",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/arphic/uming.ttc",
+    "/usr/share/fonts/truetype/arphic/ukai.ttc",
 )
 font_path = next((p for p in CJK_CANDIDATES if Path(p).is_file()), None)
 if font_path is None:
@@ -344,3 +345,8 @@ with open("encrypted.pdf", "wb") as output:
 - For JavaScript libraries (pdf-lib), see REFERENCE.md
 - If you need to fill out a PDF form, follow the instructions in FORMS.md
 - For troubleshooting guides, see REFERENCE.md
+
+## 修改与自检
+
+- 修改已有文档时直接在用户指定或既有 `output/` 文件上覆盖保存，不默认生成 `_modified` 或新的副本文件名。
+- 修改后重新读取实际文件或运行本技能提供的校验脚本，并以真实输出报告修改点与检查结果；不要凭预期声称通过。

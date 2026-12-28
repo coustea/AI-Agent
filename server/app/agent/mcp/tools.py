@@ -1,4 +1,4 @@
-"""按角色构造的 MCP 管理工具：搜索目录、加载与卸载，供中间件按需注入 Schema。"""
+"""MCP 管理工具：搜索目录、加载与卸载，供中间件按需注入 Schema。"""
 
 from __future__ import annotations
 
@@ -15,11 +15,11 @@ _SEARCH_DESCRIPTION_LIMIT = 240
 
 
 def build_mcp_tools(session: MCPSession, policy: MCPPolicy) -> tuple[BaseTool, ...]:
-    """绑定同一次 Run 的 MCP 会话与角色策略，返回搜索、加载、卸载三个工具。"""
+    """绑定同一次 Run 的 MCP 会话与授权策略，返回搜索、加载、卸载三个工具。"""
 
     @tool
     async def search_mcp_tools(query: str = "", refresh: bool = False) -> str:
-        """搜索当前角色可用的 MCP 工具目录。
+        """搜索当前可用的 MCP 工具目录。
 
         返回 `server/tool`、一句话描述，不含参数 Schema；query 为空时列出全部。
         先用 load_mcp_tool 加载后，工具的参数定义才会出现在下一次模型请求中。
@@ -55,7 +55,7 @@ def build_mcp_tools(session: MCPSession, policy: MCPPolicy) -> tuple[BaseTool, .
         if ref is None:
             return "没有找到该 MCP 工具的记录，请先搜索当前可用目录。"
         if not _allowed(policy.allow, ref):
-            return f"当前角色无权使用 {ref.key}。"
+            return f"当前配置无权使用 {ref.key}。"
         info = await session.lookup(ref)
         if info is None:
             return "当前 MCP 目录中没有该工具，请先搜索。"

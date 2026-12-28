@@ -71,8 +71,6 @@ export default function WorkspaceShell() {
   const stopGeneration = useChatStore((s) => s.stopGeneration);
   const setDraftBlocks = useChatStore((s) => s.setDraftBlocks);
   const setDraftText = useChatStore((s) => s.setDraftText);
-  const draftTurnId = useChatStore((s) => getDraftSession(s.sessions, s.activeId).draftTurnId);
-  const setDraftTurnId = useChatStore((s) => s.setDraftTurnId);
   const insertAttachment = useChatStore((s) => s.insertAttachment);
   const ensureConversationId = useChatStore((s) => s.ensureConversationId);
   const setEnableThinking = useChatStore((s) => s.setEnableThinking);
@@ -193,8 +191,6 @@ export default function WorkspaceShell() {
       blocks={draftBlocks}
       onChangeBlocks={setDraftBlocks}
       onInsertAttachment={insertAttachment}
-      draftTurnId={draftTurnId}
-      onDraftTurnIdChange={setDraftTurnId}
       streaming={streaming}
       centered={isEmpty}
       enableThinking={enableThinking}

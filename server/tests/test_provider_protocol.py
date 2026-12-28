@@ -78,6 +78,10 @@ def test_agent_settings_keep_application_policies_only() -> None:
     assert default.context.clear_tools_ratio == 0.72
     assert default.context.summarize_ratio == 0.85
     assert default.context.summarize_keep_messages == 8
+    assert default.context.target_ratio == 0.5
+    assert default.execution.max_model_calls == 200
+    assert not hasattr(default.execution, "worker_max_model_calls")
+    assert not hasattr(default.execution, "explorer_max_model_calls")
     for removed in ("context_window", "max_output_tokens", "supports_vision", "supports_tools"):
         assert not hasattr(default, removed)
         assert not hasattr(settings.agent, removed)

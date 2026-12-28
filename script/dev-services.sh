@@ -284,7 +284,8 @@ launch_service() {
             info "启动 ModelGate（:${GATEWAY_PORT}）…"
             (
                 cd "$ROOT/model-gate"
-                nohup env GOCACHE="$RUNTIME_DIR/go-cache" "$RUNTIME_DIR/modelgate" \
+                # 移除不兼容的 socks ALL_PROXY，HTTP(S)_PROXY 仍可供外部上游使用。
+                nohup env -u ALL_PROXY -u all_proxy GOCACHE="$RUNTIME_DIR/go-cache" "$RUNTIME_DIR/modelgate" \
                     >> "$LOG_DIR/gateway.log" 2>&1 &
                 echo $! > "$pidfile"
             )
@@ -294,7 +295,8 @@ launch_service() {
             info "启动后端（:${BACKEND_PORT}）…"
             (
                 cd "$ROOT/server"
-                nohup env \
+                # httpx 初始化时会解析 ALL_PROXY 且不接受 socks:// 方案，需在本地启动前移除。
+                nohup env -u ALL_PROXY -u all_proxy \
                     NO_PROXY="127.0.0.1,localhost,::1" \
                     no_proxy="127.0.0.1,localhost,::1" \
                     "$ROOT/server/myvenv/bin/python" -m app.main \

@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   appendText,
   appendThinking,
-  clearTutorModelProgress,
+  clearModelProgress,
   extractCopyText,
   extractLatestTodos,
   finalizeBlocks,
@@ -15,7 +15,11 @@ import { toClientMessages } from "@/lib/chatSession";
 import type { ChatMessageItem, Message, MessageBlock, ProgressEventData } from "@/types/api";
 
 function toolEvent(call_id: string, name: string, state: ProgressEventData["state"], result?: string, elapsed_ms = 0): ProgressEventData {
-  return { type: "progress", agent: "tutor", phase: "tool", call_id, name, state, result, elapsed_ms };
+  return { type: "progress", phase: "tool", call_id, name, state, result, elapsed_ms };
+}
+
+function textBlocks(content: string): Message["content_blocks"] {
+  return content ? [{ type: "text", text: content }] : [];
 }
 
 function userRow(id: number, content: string, overrides: Partial<Message> = {}): Message {
@@ -23,8 +27,7 @@ function userRow(id: number, content: string, overrides: Partial<Message> = {}):
     id,
     turn_id: 1,
     role: "user",
-    content,
-    attachments: [],
+    content_blocks: textBlocks(content),
     tool_calls: [],
     tool_call_id: "",
     tool_name: "",
@@ -40,8 +43,7 @@ function assistantRow(id: number, content: string, overrides: Partial<Message> =
     id,
     turn_id: 1,
     role: "assistant",
-    content,
-    attachments: [],
+    content_blocks: textBlocks(content),
     tool_calls: [],
     tool_call_id: "",
     tool_name: "",
@@ -70,14 +72,14 @@ describe("messageBlocks chronological timeline reducer", () => {
     expect(blocks[1]).toMatchObject({
       type: "tools",
       steps: [
-        { agent: "tutor", callId: "c1", name: "ls", result: "a.md", elapsedMs: 10, status: "completed" },
-        { agent: "tutor", callId: "c2", name: "read_file", result: "# Title", elapsedMs: 8, status: "completed" },
+        { callId: "c1", name: "ls", result: "a.md", elapsedMs: 10, status: "completed" },
+        { callId: "c2", name: "read_file", result: "# Title", elapsedMs: 8, status: "completed" },
       ],
     });
     expect(blocks[2]).toEqual({ type: "text", text: "资料已读完，开始写入报告。" });
     expect(blocks[3]).toMatchObject({
       type: "tools",
-      steps: [{ agent: "tutor", callId: "c3", name: "write_file", result: "ok", elapsedMs: 15, status: "completed" }],
+      steps: [{ callId: "c3", name: "write_file", result: "ok", elapsedMs: 15, status: "completed" }],
     });
     expect(blocks[4]).toEqual({ type: "text", text: "报告已生成！" });
     expect(extractCopyText(blocks)).toBe(
@@ -98,7 +100,7 @@ describe("messageBlocks chronological timeline reducer", () => {
     expect(blocks).toMatchObject([
       { type: "thinking", text: "步1思考", startedAt: 1000, elapsedMs: 400, streaming: false },
       { type: "text", text: "先查一下目录" },
-      { type: "tools", steps: [{ agent: "tutor", callId: "c1", name: "ls", result: "ok", elapsedMs: 5, status: "completed" }] },
+      { type: "tools", steps: [{ callId: "c1", name: "ls", result: "ok", elapsedMs: 5, status: "completed" }] },
       { type: "thinking", text: "完整思路", startedAt: 2500, elapsedMs: 600, streaming: false },
       { type: "text", text: "最终回答" },
     ]);
@@ -108,14 +110,14 @@ describe("messageBlocks chronological timeline reducer", () => {
     const partial = finalizeBlocks(
       [
         { type: "text", text: "前文已流出" },
-        { type: "tools", steps: [{ agent: "tutor", callId: "c1", name: "execute", status: "running" }] },
+        { type: "tools", steps: [{ callId: "c1", name: "execute", status: "running" }] },
       ],
       500,
       { fallbackText: "[本轮生成已停止]", status: "cancelled" },
     );
     expect(partial).toEqual([
       { type: "text", text: "前文已流出" },
-      { type: "tools", steps: [{ agent: "tutor", callId: "c1", name: "execute", status: "cancelled" }] },
+      { type: "tools", steps: [{ callId: "c1", name: "execute", status: "cancelled" }] },
     ]);
 
     const empty = finalizeBlocks([], 500, { fallbackText: "[本轮生成已停止]" });
@@ -125,26 +127,23 @@ describe("messageBlocks chronological timeline reducer", () => {
   it("preserves tool errors and marks unfinished tools as failed", () => {
     const blocks = updateTimelineProgress([], toolEvent("c1", "execute", "running"));
     expect(finalizeBlocks(blocks, 500, { status: "failed" })).toMatchObject([
-      { type: "tools", steps: [{ agent: "tutor", callId: "c1", name: "execute", status: "failed" }] },
+      { type: "tools", steps: [{ callId: "c1", name: "execute", status: "failed" }] },
     ]);
     const finished = updateTimelineProgress(blocks, toolEvent("c1", "execute", "failed", "exit 1"));
     expect(finalizeBlocks(finished)).toEqual(finished);
   });
 
-  it("tracks startedAt and parentCallId across live tool updates", () => {
+  it("tracks startedAt across live tool updates", () => {
     let blocks = updateTimelineProgress([], {
       type: "progress",
-      agent: "tutor",
-      call_id: "task-1",
+      call_id: "glob-1",
       phase: "tool",
-      name: "task",
+      name: "glob",
       state: "running",
       elapsed_ms: 0,
     }, 1000);
     blocks = updateTimelineProgress(blocks, {
       type: "progress",
-      agent: "explorer",
-      parent_call_id: "task-1",
       call_id: "glob-1",
       phase: "tool",
       name: "glob",
@@ -156,40 +155,38 @@ describe("messageBlocks chronological timeline reducer", () => {
       {
         type: "tools",
         steps: [
-          { callId: "task-1", agent: "tutor", startedAt: 1000, status: "running" },
-          { callId: "glob-1", agent: "explorer", parentCallId: "task-1", status: "completed", elapsedMs: 25 },
+          { callId: "glob-1", startedAt: 1000, status: "completed", elapsedMs: 25 },
         ],
       },
     ]);
   });
 
-  it("tracks and clears model progress without removing other callers", () => {
-    let progress = updateProgress(undefined, {
-      type: "progress", agent: "tutor", call_id: "m1", phase: "model",
+  it("tracks and clears model progress", () => {
+    const progress = updateProgress(undefined, {
+      type: "progress", call_id: "m1", phase: "model",
       name: "model", state: "running", elapsed_ms: 0,
     }, 1000);
-    progress = updateProgress(progress, {
-      type: "progress", agent: "worker", parent_call_id: "t1", call_id: "m2", phase: "model",
-      name: "model", state: "running", elapsed_ms: 0,
-    }, 1000);
-    expect(Object.values(progress)).toHaveLength(2);
-    expect(clearTutorModelProgress(progress)?.["worker:t1:m2"]).toBeDefined();
-    expect(clearTutorModelProgress(progress)?.["tutor::m1"]).toBeUndefined();
+    expect(progress["m1"]).toMatchObject({ startedAt: 1000, state: "running" });
+    expect(clearModelProgress(progress)).toEqual({});
   });
 });
 
 describe("backend fact message conversion", () => {
   it("converts user attachments and assistant/tool rows into ordered timeline blocks", () => {
     const rows: Message[] = [
-      userRow(1, "说明 A\n说明 B", {
-        attachments: [{
-          block_index: 2,
-          text_offset: 4,
-          attachment: {
-            id: "img-1", turn_id: 1, filename: "shot.png", kind: "image",
-            mime: "image/png", size: 120, download_url: "/download",
+      userRow(1, "", {
+        content_blocks: [
+          { type: "text", text: "说明 A" },
+          {
+            type: "image",
+            attachment_id: "img-1",
+            attachment: {
+              id: "img-1", filename: "shot.png", kind: "image",
+              mime: "image/png", size: 120, download_url: "/download",
+            },
           },
-        }],
+          { type: "text", text: "\n说明 B" },
+        ],
       }),
       assistantRow(2, "先查资料", {
         tool_calls: [{ id: "c1", name: "ls", args: { path: "/" }, type: "tool_call" }],
@@ -198,8 +195,7 @@ describe("backend fact message conversion", () => {
         id: 3,
         turn_id: 1,
         role: "tool",
-        content: "a.md",
-        attachments: [],
+        content_blocks: [{ type: "text", text: "a.md" }],
         tool_calls: [],
         tool_call_id: "c1",
         tool_name: "ls",
@@ -228,7 +224,6 @@ describe("backend fact message conversion", () => {
       {
         type: "tools",
         steps: [{
-          agent: "tutor",
           callId: "c1",
           name: "ls",
           args: { path: "/" },
@@ -279,8 +274,7 @@ describe("backend fact message conversion", () => {
         id: 3,
         turn_id: 1,
         role: "tool",
-        content: "Permission denied",
-        attachments: [],
+        content_blocks: [{ type: "text", text: "Permission denied" }],
         tool_calls: [],
         tool_call_id: "call-1",
         tool_name: "execute",
@@ -308,8 +302,7 @@ describe("backend fact message conversion", () => {
         id: 3,
         turn_id: 1,
         role: "tool",
-        content: "doc-1",
-        attachments: [],
+        content_blocks: [{ type: "text", text: "doc-1" }],
         tool_calls: [],
         tool_call_id: "c1",
         tool_name: "search_knowledge",
@@ -324,8 +317,7 @@ describe("backend fact message conversion", () => {
         id: 5,
         turn_id: 1,
         role: "tool",
-        content: "# Raft",
-        attachments: [],
+        content_blocks: [{ type: "text", text: "# Raft" }],
         tool_calls: [],
         tool_call_id: "c2",
         tool_name: "read_file",
@@ -357,7 +349,6 @@ describe("backend fact message conversion", () => {
     let blocks: MessageBlock[] = [];
     blocks = updateTimelineProgress(blocks, {
       type: "progress",
-      agent: "tutor",
       phase: "tool",
       call_id: "t1",
       name: "write_todos",
@@ -372,7 +363,6 @@ describe("backend fact message conversion", () => {
     });
     blocks = updateTimelineProgress(blocks, {
       type: "progress",
-      agent: "tutor",
       phase: "tool",
       call_id: "t1",
       name: "write_todos",
@@ -382,7 +372,6 @@ describe("backend fact message conversion", () => {
     });
     blocks = updateTimelineProgress(blocks, {
       type: "progress",
-      agent: "tutor",
       phase: "tool",
       call_id: "t2",
       name: "write_todos",
@@ -414,8 +403,7 @@ describe("backend fact message conversion", () => {
         id: 3,
         turn_id: 1,
         role: "tool",
-        content: "print(1)",
-        attachments: [],
+        content_blocks: [{ type: "text", text: "print(1)" }],
         tool_calls: [],
         tool_call_id: "c1",
         tool_name: "read_file",

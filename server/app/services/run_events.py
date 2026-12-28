@@ -5,49 +5,22 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any
-
-
-def run_status_event(
-    *,
-    user_id: str,
-    conversation_id: str,
-    run_id: str,
-    turn_id: int,
-    status: str,
-    action: str,
-    created_at: datetime,
-    error: str = "",
-    error_code: str = "",
-) -> dict[str, Any]:
-    """构造用户级运行状态事件。"""
-    return {
-        "type": "run_status",
-        "conversation_id": conversation_id,
-        "run_id": run_id,
-        "turn_id": turn_id,
-        "status": status,
-        "action": action,
-        "created_at": created_at.isoformat(),
-        "error": error,
-        "error_code": error_code,
-    }
 
 
 def run_status_payload(run: Any) -> dict[str, Any]:
     """从运行记录构造用户级状态事件。"""
-    return run_status_event(
-        user_id=run.user_id,
-        conversation_id=run.conversation_id,
-        run_id=run.id,
-        turn_id=run.turn_id,
-        status=run.status,
-        action=run.action,
-        created_at=run.created_at,
-        error=run.error,
-        error_code=run.error_code,
-    )
+    return {
+        "type": "run_status",
+        "conversation_id": run.conversation_id,
+        "run_id": run.id,
+        "turn_id": run.turn_id,
+        "status": run.status,
+        "action": run.action,
+        "created_at": run.created_at.isoformat(),
+        "error": run.error,
+        "error_code": run.error_code,
+    }
 
 
 def end_payload(run: Any) -> dict[str, Any]:
@@ -142,32 +115,6 @@ class RunEventBus:
         """将运行状态非阻塞分发给该用户的所有状态订阅队列。"""
         for queue in tuple(self._user_queues.get(user_id, ())):
             queue.put_nowait(payload)
-
-    def status_event(
-        self,
-        user_id: str,
-        *,
-        conversation_id: str,
-        run_id: str,
-        turn_id: int,
-        status: str,
-        action: str,
-        created_at: datetime,
-        error: str = "",
-        error_code: str = "",
-    ) -> None:
-        """广播一条运行状态变更。"""
-        self.broadcast_status(user_id, run_status_event(
-            user_id=user_id,
-            conversation_id=conversation_id,
-            run_id=run_id,
-            turn_id=turn_id,
-            status=status,
-            action=action,
-            created_at=created_at,
-            error=error,
-            error_code=error_code,
-        ))
 
     def status(self, run: Any) -> None:
         """广播运行对象当前状态。"""

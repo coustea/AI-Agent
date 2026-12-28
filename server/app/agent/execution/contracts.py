@@ -84,7 +84,8 @@ class AgentRunContext:
     history: MessageHistory | None = None
     process_tracker: "ProcessTracker | None" = None
     runtime: ModelRuntime | None = None
-    # 默认每个运行只创建一次；子 Agent 共享同一 run_ctx，dataclasses.replace 会复制同一信号量而不是重置额度。
+    run_id: str = ""
+    # 默认每个运行只创建一次；dataclasses.replace 会复制同一信号量而不是重置额度。
     search_slots: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(SEARCH_CONCURRENCY_LIMIT),
         compare=False,
@@ -107,22 +108,16 @@ async def search_slot() -> AsyncIterator[None]:
 _RUN_CONTEXT: ContextVar[AgentRunContext | None] = ContextVar(
     "agent_run_context", default=None,
 )
-_TOOL_ROLE: ContextVar[str | None] = ContextVar("agent_tool_role", default=None)
 
 
 @contextmanager
-def tool_scope(role: str, run_ctx: AgentRunContext | None = None) -> Iterator[None]:
-    """为单次工具调用绑定受信上下文与当前角色。"""
-    tokens: list[tuple[ContextVar[Any], Any]] = [
-        (_TOOL_ROLE, _TOOL_ROLE.set(role)),
-    ]
-    if run_ctx is not None:
-        tokens.append((_RUN_CONTEXT, _RUN_CONTEXT.set(run_ctx)))
+def tool_scope(run_ctx: AgentRunContext) -> Iterator[None]:
+    """为单次工具调用绑定受信运行上下文。"""
+    token = _RUN_CONTEXT.set(run_ctx)
     try:
         yield
     finally:
-        for variable, token in reversed(tokens):
-            variable.reset(token)
+        _RUN_CONTEXT.reset(token)
 
 
 def current_run_context() -> AgentRunContext | None:
@@ -136,8 +131,3 @@ def require_run_context() -> AgentRunContext:
     if run_ctx is None:
         raise RuntimeError("当前未绑定 Agent 运行上下文")
     return run_ctx
-
-
-def current_role() -> str | None:
-    """返回当前工具调用所属角色，用于按角色解析授权路径与 MCP 权限。"""
-    return _TOOL_ROLE.get()

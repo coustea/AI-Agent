@@ -8,7 +8,6 @@ from pathlib import Path
 import os
 import shutil
 import sys
-from typing import Literal
 
 import pytest
 from deepagents.backends import CompositeBackend, LocalShellBackend
@@ -34,7 +33,7 @@ def backend(tmp_path: Path) -> CompositeBackend:
     skills.mkdir()
     (skills / "SKILL.md").write_text("技能原件")
     value = build_backend(ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory"),
-                          skills_dir=skills, shell_timeout=1, role="tutor")
+                          skills_dir=skills, shell_timeout=1)
     (value.default.cwd / "attachments" / "a.txt").write_text("附件原件")
     return value
 
@@ -106,41 +105,24 @@ async def test_virtual_paths_share_shell_files_and_search_results(backend: Compo
     assert str(backend.default.cwd) not in str(result[1].content)
 
 
-@pytest.mark.parametrize("role", ["tutor", "worker", "explorer"])
-def test_role_backend_and_memory_boundaries(
-    tmp_path: Path, role: Literal["tutor", "worker", "explorer"],
-) -> None:
-    """三角色共享工作区与安全边界，Explorer 为只读且不加载 Shell 说明。"""
+def test_main_agent_backend_and_memory_boundaries(tmp_path: Path) -> None:
+    """单主 Agent 后端始终挂载只读技能与记忆，并暴露完整读写与 Shell 工具。"""
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     cfg = replace(settings, skills_dir=tmp_path / "skills")
     backend = build_backend(
-        principal, skills_dir=cfg.skills_dir, shell_timeout=2, role=role,
+        principal, skills_dir=cfg.skills_dir, shell_timeout=2,
     )
-    middleware = filesystem(backend, role)
-    prompt = build_system_prompt(cfg, role=role).body
-    assert ("/memory/" in backend.routes) == (role == "tutor")
+    middleware = filesystem(backend)
+    prompt = build_system_prompt()
+    assert "/memory/" in backend.routes and "/skills/" in backend.routes
     assert isinstance(backend.default, LocalShellBackend)
-    assert 'files_temp="/.temp/"' in prompt
-    expected = (
-        {"ls", "read_file", "glob", "grep"}
-        if role == "explorer"
-        else {"ls", "read_file", "glob", "grep", "write_file", "edit_file", "delete", "execute"}
-    )
-    assert (f'shell_skills="{cfg.skills_dir.resolve()}"' in prompt) == (role != "explorer")
-    assert ("# 本地 Shell" in prompt) == (role != "explorer")
+    assert 'files_temp=".temp/"' in prompt
+    assert "shell_skills=" not in prompt
+    assert "# 本地 Shell" in prompt
     assert "当前会话工作目录内完整的任务执行权限" in prompt
-    assert {t.name for t in middleware.tools} == expected
-
-
-async def test_explorer_backend_rejects_writes(tmp_path: Path) -> None:
-    """Explorer 后端即使被直接调用也拒绝改写工作区。"""
-    principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(
-        principal, skills_dir=tmp_path / "skills", shell_timeout=2, role="explorer",
-    )
-    result = await backend.awrite("/blocked.txt", "不应写入")
-    assert result.error and "只读" in result.error
-    assert not (principal.workspace_dir / "blocked.txt").exists()
+    assert {t.name for t in middleware.tools} == {
+        "ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep", "execute",
+    }
 
 
 @pytest.mark.parametrize("operation", ["read_file", "write_file"])
@@ -239,7 +221,6 @@ async def test_shell_uses_minimal_env_with_original_path(
         ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory"),
         skills_dir=tmp_path / "skills",
         shell_timeout=1,
-        role="tutor",
     )
     runtime_bin = str(Path(sys.prefix) / "bin")
     shell_path = backend.default._env.get("PATH", "").split(os.pathsep)

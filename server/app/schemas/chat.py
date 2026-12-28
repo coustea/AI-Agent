@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 # 前端与网关共享的唯一规范思考模式；旧伪档位和任意字符串不再接受。
 ReasoningMode = Literal["off", "low", "high", "max"]
@@ -14,7 +14,7 @@ ReasoningMode = Literal["off", "low", "high", "max"]
 class RenameConversationReq(BaseModel):
     """重命名会话请求参数。"""
 
-    title: str
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 
 
 class TextContent(BaseModel):
@@ -28,7 +28,7 @@ class AttachmentContent(BaseModel):
     """已上传图片或文件的引用，不接收图片二进制。"""
 
     type: Literal["image", "file"]
-    attachment_id: str
+    attachment_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
 
 
 class RunOptions(BaseModel):
@@ -43,7 +43,17 @@ class SendRunReq(RunOptions):
     """发送有序的文字、图片或文件内容块。"""
 
     action: Literal["send"]
-    content: list[TextContent | AttachmentContent]
+    content: list[TextContent | AttachmentContent] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def _require_effective_content(self) -> "SendRunReq":
+        """拒绝没有任何有效文本或附件引用的空内容消息。"""
+        if not any(
+            isinstance(block, AttachmentContent) or (isinstance(block, TextContent) and block.text.strip())
+            for block in self.content
+        ):
+            raise ValueError("消息内容不能为空")
+        return self
 
 
 class RegenerateRunReq(RunOptions):
@@ -161,6 +171,5 @@ class ConversationContextResp(BaseModel):
     input_budget: int
     context_window: int
     exceeds: bool = False
-    breakdown: dict[str, int] | None = None
     clear_tools_ratio: float
     summarize_ratio: float

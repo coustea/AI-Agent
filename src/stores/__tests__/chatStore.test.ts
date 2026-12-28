@@ -89,7 +89,6 @@ describe("chatStore streaming updates", () => {
     handlers.onMessage?.({ text: "尾", call_id: "m1" });
     handlers.onProgress?.({
       type: "progress",
-      agent: "tutor",
       call_id: "t1",
       phase: "tool",
       name: "read_file",

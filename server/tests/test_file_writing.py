@@ -40,20 +40,11 @@ class FileModel(FakeMessagesListChatModel):
 def backend(tmp_path: Path) -> CompositeBackend:
     """为每个测试装配隔离会话的原生 Tutor 后端。"""
     return build_backend(ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory"),
-                         skills_dir=tmp_path / "skills", shell_timeout=2, role="tutor")
+                         skills_dir=tmp_path / "skills", shell_timeout=2)
 
 
-def filesystem(backend: CompositeBackend, role: str = "tutor") -> FilesystemMiddleware:
-    """按角色创建生产契约的原生文件中间件，权限由后端负责执行。"""
-    if role == "explorer":
-        # 研究角色与生产装配一致：只暴露只读文件工具。
-        tools = ["ls", "read_file", "glob", "grep"]
-        return FilesystemMiddleware(
-            backend=backend,
-            tools=tools,
-            tool_token_limit_before_evict=4096,
-            offload_binary_content=True,
-        )
+def filesystem(backend: CompositeBackend) -> FilesystemMiddleware:
+    """创建生产契约的原生文件中间件，权限由后端负责执行。"""
     return FilesystemMiddleware(
         backend=backend,
         tools=["ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep", "execute"],
@@ -64,11 +55,11 @@ def filesystem(backend: CompositeBackend, role: str = "tutor") -> FilesystemMidd
 
 
 async def run_tools(
-    backend: CompositeBackend, calls: list[AIMessage], *, role: str = "tutor",
+    backend: CompositeBackend, calls: list[AIMessage],
 ) -> list[ToolMessage]:
     """经由原生 Schema、权限与文件工具执行测试决策。"""
     graph = create_agent(FileModel(responses=[*calls, AIMessage(content="完成")]), middleware=[
-        ToolErrorMiddleware(on_error=format_tool_error), filesystem(backend, role),
+        ToolErrorMiddleware(on_error=format_tool_error), filesystem(backend),
     ])
     output = await graph.ainvoke({"messages": [HumanMessage(content="操作文件")]})
     return [m for m in output["messages"] if isinstance(m, ToolMessage)]
@@ -136,7 +127,7 @@ async def test_independent_files_can_be_created_together(backend: CompositeBacke
 async def test_concurrent_edits_share_file_lock_across_backends(
     backend: CompositeBackend, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """两个 Worker 共享同文件锁，原生读改写不会互相丢失修改。"""
+    """并发后端共享同文件锁，原生读改写不会互相丢失修改。"""
     import deepagents.backends.filesystem as native
     original = native.perform_string_replacement
 
@@ -147,7 +138,7 @@ async def test_concurrent_edits_share_file_lock_across_backends(
 
     monkeypatch.setattr(native, "perform_string_replacement", delayed)
     principal = ChatPrincipal("u", "c", backend.default.cwd, backend.routes["/memory/"].cwd)
-    other = build_backend(principal, skills_dir=backend.routes["/skills/"].cwd, shell_timeout=2, role="worker")
+    other = build_backend(principal, skills_dir=backend.routes["/skills/"].cwd, shell_timeout=2)
     tokens = [f"old-{i:02d}" for i in range(12)]
     await backend.awrite("shared.txt", "\n".join(tokens))
     results = await asyncio.gather(*[
@@ -162,7 +153,7 @@ async def test_concurrent_edits_share_file_lock_across_backends(
 
 
 async def test_memory_mount_is_readonly(backend: CompositeBackend) -> None:
-    """Tutor 只能读取系统生成的画像文件，写入、编辑和删除都被拒绝。"""
+    """主 Agent 只能读取系统生成的画像文件，写入、编辑和删除都被拒绝。"""
     memory_dir = backend.routes["/memory/"].cwd
     memory_dir.mkdir(parents=True, exist_ok=True)
     memory_file = memory_dir / "AGENTS.md"
@@ -177,14 +168,11 @@ async def test_memory_mount_is_readonly(backend: CompositeBackend) -> None:
     assert not (backend.default.cwd / "memory").exists()
 
 
-@pytest.mark.parametrize("delegate", [False, True])
-async def test_production_agents_write_and_edit(backend: CompositeBackend, delegate: bool, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Tutor 和 Worker 均经真实装配使用原生写入及修改工具。"""
+async def test_production_agent_writes_and_edits(backend: CompositeBackend, monkeypatch: pytest.MonkeyPatch) -> None:
+    """单主 Agent 经真实装配使用原生写入及修改工具。"""
     responses = [call("write_file", {"file_path": "/output/a.txt", "content": "初稿"}),
                  call("edit_file", {"file_path": "/output/a.txt", "old_string": "初稿", "new_string": "完成"}, "edit"),
                  AIMessage(content="完成")]
-    if delegate:
-        responses = [call("task", {"subagent_type": "worker", "description": "编写局部文件"}, "task"), *responses, AIMessage(content="验收完成")]
     cfg = replace(settings, skills_dir=backend.routes["/skills/"].cwd)
     monkeypatch.setattr("app.agent.roles.tutor.create_model", lambda *_args, **_kwargs: FileModel(responses=responses))
     agent = TutorAgent(cfg=cfg)

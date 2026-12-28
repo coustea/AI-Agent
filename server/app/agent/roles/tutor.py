@@ -1,4 +1,4 @@
-"""装配 Tutor 主智能体，复用模型与工具客户端并转发每轮执行输出。"""
+"""装配单主 Agent，持有模型客户端与工具并转发每轮执行输出。"""
 
 from __future__ import annotations
 
@@ -6,11 +6,9 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from typing import Any
 
-from deepagents.middleware._state import private_state_field_names
 from deepagents.middleware.filesystem import FilesystemMiddleware
 from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
 from deepagents.middleware.skills import SkillsMiddleware
-from deepagents.middleware.subagents import SubAgentMiddleware
 from deepagents.middleware.unsupported_content import UnsupportedContentMiddleware
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
@@ -25,30 +23,28 @@ from langchain_core.messages import BaseMessage
 from langchain_core.tools import BaseTool
 from langgraph.graph.state import CompiledStateGraph
 
-from app.agent.execution.middleware.context import MainContextMiddleware, estimate_context_facts
-from app.agent.execution.middleware.observability import ObservabilityMiddleware
-from app.agent.execution.middleware.tool_scope import ToolScopeMiddleware
-from app.agent.mcp.middleware import MCPToolsMiddleware
-from app.agent.prompts.loader import build_system_prompt, load_prompt
-from app.agent.roles.explorer import build_explorer_agent
-from app.agent.roles.worker import build_worker_agent
-from app.agent.sandbox import ProcessTracker, build_backend
+from app.agent.compaction import MainContextMiddleware
 from app.agent.execution.contracts import (
     AgentOutput,
     AgentRunContext,
     ChatPrincipal,
 )
 from app.agent.execution.errors import format_tool_error
-from app.agent.mcp.runtime import MCPRuntime, mcp_policy_for
+from app.agent.execution.history import build_history
+from app.agent.execution.middleware.observability import ObservabilityMiddleware
+from app.agent.execution.middleware.skill_read import SkillReadMiddleware
+from app.agent.execution.middleware.tool_scope import ToolScopeMiddleware
+from app.agent.execution.stream import stream_graph
 from app.agent.llm import (
     ModelGateError,
     ModelRuntime,
-    close_model_client,
     create_model,
     load_model_runtime,
 )
-from app.agent.execution.history import build_history
-from app.agent.execution.stream import stream_graph
+from app.agent.mcp.middleware import MCPToolsMiddleware
+from app.agent.mcp.runtime import MCPRuntime, mcp_policy_for
+from app.agent.prompts.loader import build_system_prompt, load_prompt
+from app.agent.sandbox import ProcessTracker, build_backend
 from app.agent.tools.attachments import list_attachments, read_document
 from app.agent.tools.knowledge_search import search_knowledge
 from app.agent.tools.vision import review
@@ -60,10 +56,10 @@ from app.core.config import AppSettings, settings
 
 def build_tutor_prompt_and_tools(
     run_ctx: AgentRunContext,
-) -> tuple[str, list[BaseTool], str]:
-    """统一装配 Tutor 系统提示词、业务工具列表与角色名，供建图与静息估算共用。"""
+) -> tuple[str, list[BaseTool]]:
+    """装配单主 Agent 的系统提示词与业务工具列表。"""
     cfg = run_ctx.cfg
-    prompt = build_system_prompt(cfg, role="tutor")
+    system_prompt = build_system_prompt()
     # 知识库检索、网页抓取与图片分析直接挂载；联网搜索依赖配置密钥是否启用。
     tools: list[BaseTool] = [search_knowledge, webfetch, review]
     if cfg.search.api_key:
@@ -71,35 +67,31 @@ def build_tutor_prompt_and_tools(
     if run_ctx.history is not None:
         tools.extend([list_attachments, read_document])
     tools.extend(run_ctx.extra_tools)
-    system_prompt = prompt.body
-    return system_prompt, tools, prompt.name
+    return system_prompt, tools
 
 
 def build_tutor_agent(
     model: BaseChatModel,
     run_ctx: AgentRunContext,
 ) -> CompiledStateGraph[Any, Any]:
-    """使用同一本轮模型显式装配 Tutor、Explorer 与 Worker；仅主 Agent 计用量与管上下文。"""
+    """使用本轮模型显式装配单主 Agent 及其完整中间件栈。"""
     cfg = run_ctx.cfg
     execution = cfg.agent.execution
     backend = build_backend(
-        run_ctx.principal, skills_dir=cfg.skills_dir,
-        shell_timeout=execution.shell_timeout, role="tutor",
+        run_ctx.principal,
+        skills_dir=cfg.skills_dir,
+        shell_timeout=execution.shell_timeout,
         process_tracker=run_ctx.process_tracker,
     )
     todo_prompt = load_prompt("middleware/todo")
     if todo_prompt.tool_description is None:
         raise ValueError("Todo 提示词缺少 tool_description")
 
-    system_prompt, tools, agent_name = build_tutor_prompt_and_tools(run_ctx)
-
-    # 子 Agent 与主 Agent 共享同一本轮模型客户端，连接池只由主模型关闭。
-    explorer = build_explorer_agent(model, run_ctx)
-    worker = build_worker_agent(model, run_ctx)
+    system_prompt, tools = build_tutor_prompt_and_tools(run_ctx)
 
     middleware: list[AgentMiddleware] = [
         TodoListMiddleware(
-            # 进度规则统一放在 system.md 的 Tutor 段，中间件只提供 write_todos 工具及描述。
+            # 进度规则统一放在 system.md 中，中间件只提供 write_todos 工具及描述。
             system_prompt="",
             tool_description=todo_prompt.tool_description,
         ),
@@ -112,12 +104,13 @@ def build_tutor_agent(
             run_limit=execution.max_model_calls,
             exit_behavior="error",
         ),
-        ObservabilityMiddleware("tutor", principal=run_ctx.principal),
-        ToolScopeMiddleware("tutor", run_ctx),
+        ObservabilityMiddleware(principal=run_ctx.principal),
+        ToolScopeMiddleware(run_ctx),
+        SkillReadMiddleware(),
         ToolErrorMiddleware(on_error=format_tool_error),
     ]
     if run_ctx.mcp_session is not None:
-        mcp_policy = mcp_policy_for(cfg, "tutor")
+        mcp_policy = mcp_policy_for(cfg)
         if mcp_policy is not None:
             middleware.append(MCPToolsMiddleware(run_ctx.mcp_session, mcp_policy))
     middleware.append(
@@ -138,30 +131,18 @@ def build_tutor_agent(
         ModelRefusalMiddleware(),
     ])
 
-    private_state_keys = private_state_field_names(
-        *(item.state_schema for item in middleware)
-    )
-
     return create_agent(
         model=model,
         tools=tools,
-        middleware=[
-            SubAgentMiddleware(
-                backend=backend,
-                subagents=[explorer, worker],
-                task_description=load_prompt("middleware/subagent").body,
-                private_state_keys=private_state_keys,
-            ),
-            *middleware,
-        ],
-        name=agent_name,
+        middleware=middleware,
+        name="tutor",
         system_prompt=system_prompt,
         context_schema=ChatPrincipal,
     )
 
 
 class TutorRun:
-    """单轮已装配好的 Tutor Agent：持有本轮 LLM、上下文消息与图，仅暴露流式输出。"""
+    """单轮已装配好的主 Agent：持有本轮 LLM、上下文消息与图，仅暴露流式输出。"""
 
     def __init__(
         self,
@@ -190,7 +171,7 @@ class TutorRun:
 
 
 class TutorAgent:
-    """装配每轮 Agent 图与进程级 MCP 运行时；模型运行时在创建本轮 LLM 时解析。"""
+    """装配每轮主 Agent 图与进程级 MCP 运行时；模型运行时在创建本轮 LLM 时解析。"""
 
     def __init__(
         self,
@@ -230,7 +211,9 @@ class TutorAgent:
     ) -> AsyncIterator[TutorRun]:
         """解析本轮模型、创建 LLM 与上下文消息并装配图，退出时释放本轮资源。"""
         runtime = await self.resolve_runtime(principal.user_id)
-        selected_model = create_model(runtime, streaming=True, reasoning=reasoning)
+        selected_model = create_model(
+            runtime, streaming=True, reasoning=reasoning, run_id=run_id,
+        )
         process_tracker = ProcessTracker()
         try:
             async with AsyncExitStack() as stack:
@@ -248,6 +231,7 @@ class TutorAgent:
                     history=history,
                     process_tracker=process_tracker,
                     runtime=runtime,
+                    run_id=run_id,
                 )
                 messages = await build_history(
                     history,
@@ -263,47 +247,4 @@ class TutorAgent:
                     cfg=self.cfg,
                 )
         finally:
-            try:
-                await process_tracker.terminate_all()
-            finally:
-                await close_model_client(selected_model)
-
-    async def estimate_conversation_context(
-        self,
-        history: MessageHistory,
-        *,
-        principal: ChatPrincipal,
-        text_budget: int,
-    ) -> dict[str, Any]:
-        """按本轮模型能力构建上下文并请求 ModelGate 估算主 Agent 消息占用。"""
-        runtime = await self.resolve_runtime(principal.user_id)
-        zero = {
-            "model": runtime.model,
-            "input_tokens": 0,
-            "input_budget": runtime.capabilities.input_budget,
-            "context_window": runtime.capabilities.context_window,
-            "exceeds": False,
-            "breakdown": None,
-        }
-        if not history.messages:
-            return zero
-        messages = await build_history(
-            history,
-            workspace_dir=principal.workspace_dir,
-            text_budget=text_budget,
-            vision=runtime.capabilities.vision,
-        )
-        run_ctx = AgentRunContext(
-            principal=principal,
-            cfg=self.cfg,
-            extra_tools=self.extra_tools,
-            history=history,
-            runtime=runtime,
-        )
-        system_prompt, tutor_tools, _ = build_tutor_prompt_and_tools(run_ctx)
-        return estimate_context_facts(
-            runtime,
-            messages,
-            system_prompt=system_prompt,
-            tools=tutor_tools,
-        )
+            await process_tracker.terminate_all()

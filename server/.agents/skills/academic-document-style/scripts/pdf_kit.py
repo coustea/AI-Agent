@@ -44,35 +44,43 @@ _TABLE_CELL_PADDING = 5.0
 _MIN_COLUMN_WIDTH = _TABLE_CELL_PADDING * 2 + 12.0
 _CAPTION_RESERVE_PT = 36.0
 
-# 候选顺序沿用官方 PDF Skill 中已验证能嵌入子集的中文 TrueType 字体路径。
+# 候选顺序按平台排列：只保留可被 ReportLab 嵌入且覆盖拉丁与中文的 TrueType 字体。
 _FONT_CANDIDATES = (
     Path("/System/Library/Fonts/STHeiti Medium.ttc"),
     Path("/System/Library/Fonts/Hiragino Sans GB.ttc"),
     Path("/System/Library/Fonts/Supplemental/Songti.ttc"),
     Path("/Library/Fonts/Arial Unicode.ttf"),
-    Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
     Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
+    Path("/usr/share/fonts/truetype/arphic/uming.ttc"),
+    Path("/usr/share/fonts/truetype/arphic/ukai.ttc"),
 )
 _FONT_REGISTERED = False
 
 
 def register_fonts() -> str:
-    """注册首个可用中文字体到 ReportLab；缺少字体时明确失败，不生成看似成功但乱码的 PDF。"""
+    """按候选顺序注册首个可嵌入的 TrueType 中文字体；失败时明确报错而非生成缺字 PDF。"""
     global _FONT_REGISTERED
     if _FONT_REGISTERED:
         return FONT_NAME
-    path = next((candidate for candidate in _FONT_CANDIDATES if candidate.is_file()), None)
-    if path is None:
-        raise RuntimeError("未找到可嵌入的中文 TrueType 字体，无法生成中文 PDF")
-    # TTC 集合指定子字体 0；TTF 直接注册。ReportLab 生成 PDF 时默认按使用字符子集嵌入。
-    font_options = {"subfontIndex": 0} if path.suffix.lower() == ".ttc" else {}
-    pdfmetrics.registerFont(TTFont(FONT_NAME, str(path), **font_options))
-    # 允许 ReportLab 的粗体标签复用同一 CJK 字形，避免未注册的 Helvetica-Bold 遇到中文缺字。
-    pdfmetrics.registerFontFamily(
-        FONT_NAME, normal=FONT_NAME, bold=FONT_NAME, italic=FONT_NAME, boldItalic=FONT_NAME,
-    )
-    _FONT_REGISTERED = True
-    return FONT_NAME
+    failures: list[str] = []
+    for path in _FONT_CANDIDATES:
+        if not path.is_file():
+            continue
+        font_options = {"subfontIndex": 0} if path.suffix.lower() == ".ttc" else {}
+        try:
+            font = TTFont(FONT_NAME, str(path), **font_options)
+        except Exception as exc:
+            failures.append(f"{path.name}: {type(exc).__name__}")
+            continue
+        pdfmetrics.registerFont(font)
+        # 允许 ReportLab 的粗体标签复用同一 CJK 字形，避免未注册的 Helvetica-Bold 遇到中文缺字。
+        pdfmetrics.registerFontFamily(
+            FONT_NAME, normal=FONT_NAME, bold=FONT_NAME, italic=FONT_NAME, boldItalic=FONT_NAME,
+        )
+        _FONT_REGISTERED = True
+        return FONT_NAME
+    detail = f"（尝试失败：{', '.join(failures)}）" if failures else ""
+    raise RuntimeError(f"未找到可嵌入的中文 TrueType 字体，无法生成中文 PDF{detail}")
 
 
 def build_styles() -> dict[str, ParagraphStyle]:

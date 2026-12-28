@@ -32,7 +32,7 @@ import { formatRunToastError, formatUserError } from "@/lib/errors";
 import {
   appendText,
   appendThinking,
-  clearTutorModelProgress,
+  clearModelProgress,
   extractCopyText,
   finalizeBlocks,
   isIncompleteStatus,
@@ -116,7 +116,6 @@ interface ChatStoreState {
     next: ComposerDraftBlock[] | ((prev: ComposerDraftBlock[]) => ComposerDraftBlock[]),
   ) => void;
   setDraftText: (text: string) => void;
-  setDraftTurnId: (conversationId: string, turnId: number | null) => void;
   insertAttachment: (
     conversationId: string,
     attachment: Attachment,
@@ -299,7 +298,7 @@ export const useChatStore = create<ChatStoreState>()(
             let blocks = m.blocks ?? [];
             let progress = m.progress;
             for (const chunk of batch) {
-              if (chunk.data.text) progress = clearTutorModelProgress(progress);
+              if (chunk.data.text) progress = clearModelProgress(progress);
               blocks =
                 chunk.kind === "thinking"
                   ? appendThinking(blocks, chunk.data)
@@ -558,7 +557,6 @@ export const useChatStore = create<ChatStoreState>()(
             }
             return m;
           }),
-          draftTurnId: null,
           activeRun: s.activeRun ? { ...s.activeRun, id: run.id } : null,
         }));
 
@@ -915,14 +913,13 @@ export const useChatStore = create<ChatStoreState>()(
           if (!convId || get().sessions[convId]?.activeRun) return false;
 
           const now = new Date().toISOString();
-          const draftTurnId = get().sessions[convId]?.draftTurnId ?? 0;
           const userClientId = nextClientId("user");
           const assistantClientId = nextClientId("assistant");
           const optimisticContent = buildOptimisticUserContent(blocksToSend);
 
           const optimisticUser: ChatMessageItem = {
             id: 0,
-            turn_id: draftTurnId,
+            turn_id: 0,
             clientId: userClientId,
             role: "user",
             content: extractCopyText(optimisticContent),
@@ -934,7 +931,7 @@ export const useChatStore = create<ChatStoreState>()(
 
           const optimisticAssistant: ChatMessageItem = {
             id: 0,
-            turn_id: draftTurnId,
+            turn_id: 0,
             clientId: assistantClientId,
             role: "assistant",
             content: "",
@@ -963,7 +960,6 @@ export const useChatStore = create<ChatStoreState>()(
               action: "send",
               content: input,
               reasoning: buildReasoning(enableThinking, reasoningEffort),
-              ...(draftTurnId > 0 ? { turn_id: draftTurnId } : {}),
             });
             finalizeStartedRun(convId, run, "send", assistantClientId, userClientId);
             return true;
@@ -1087,10 +1083,6 @@ export const useChatStore = create<ChatStoreState>()(
             }
             return { ...s, draftBlocks: next };
           });
-        },
-
-        setDraftTurnId(conversationId, turnId) {
-          updateSession(conversationId, (s) => ({ ...s, draftTurnId: turnId }));
         },
 
         insertAttachment(conversationId, attachment, target) {

@@ -26,19 +26,70 @@ from app.chat_records import (
     MessageHistory,
     MessageRow,
 )
-from app.repositories import chat as repo
+from app.repositories import conversation as conversation_repo
+from app.repositories import runs as run_repo
+from app.services import attachments as attachments_service
+from app.services import messages as message_service
 from app.storage import files as storage_mod
 from app.storage.documents import READ_PAGE_BYTES
 from app.storage.files import InvalidUploadError
 from app.storage.workspace import UnsafePathError, read_verified_bytes, safe_join
-from app.services import chat as attachments_service
-from app.models import Attachment
+from app.models import AgentRun, Attachment
 from app.core.config import settings
 from tests.conftest import make_test_client, run_to_end
 from tests.test_chat_api_sse import ScriptAgent, login
 
 DATA = b"# original notes"
 SHA = hashlib.sha256(DATA).hexdigest()
+
+
+async def _create_sent_run(
+    session: AsyncSession,
+    *,
+    user_id: str,
+    conversation_id: str,
+    content_blocks: list[dict[str, Any]],
+) -> AgentRun:
+    """按发送用例写入轮次、运行与用户消息，返回运行。"""
+    turn, _ = await message_service.prepare_send_turn(
+        session,
+        user_id=user_id,
+        conversation_id=conversation_id,
+        content_blocks=content_blocks,
+    )
+    assert turn.id is not None
+    run = await run_repo.create_run(
+        session,
+        user_id=user_id,
+        conversation_id=conversation_id,
+        turn_id=turn.id,
+        action="send",
+    )
+    await message_service.append_message(
+        session,
+        user_id=user_id,
+        conversation_id=conversation_id,
+        turn_id=turn.id,
+        run_id=run.id,
+        role=ROLE_USER,
+        content_blocks=content_blocks,
+    )
+    return run
+
+
+async def _claim_with_history(
+    session: AsyncSession, run: AgentRun,
+) -> tuple[AgentRun, MessageHistory]:
+    """领取运行并按本轮读取消息历史。"""
+    claimed = await run_repo.claim_run(session, run.id)
+    assert claimed is not None
+    history = await message_service.load_history(
+        session,
+        user_id=claimed.user_id,
+        conversation_id=claimed.conversation_id,
+        max_turn_id=claimed.turn_id,
+    )
+    return claimed, history
 
 
 def _parse_page(content: str) -> tuple[int | None, int, str]:
@@ -128,6 +179,8 @@ def test_attachment_types_share_supported_extensions() -> None:
     expected = {
         ".doc": "doc",
         ".docx": "docx",
+        ".xlsx": "xlsx",
+        ".pptx": "pptx",
         ".pdf": "pdf",
         **dict.fromkeys(".txt .md .log .csv .json .yaml .yml .toml .ini .xml .py .go .js .ts .sql".split(), "text"),
         ".png": "image",
@@ -164,7 +217,7 @@ async def test_dedup_reuses_existing_attachment_and_parse_cache(
     """相同内容按数据库摘要复用 ID、名称和解析缓存，不重复写入原件。"""
     ws, mem = temp_roots
     cfg = replace(settings, chat_workspace_dir=ws, memory_dir=mem)
-    conv = await repo.create_conversation(db_session, "u")
+    conv = await conversation_repo.create_conversation(db_session, "u")
     conv_id = conv.id
     first = await upload(cfg, db_session, "u", conv_id)
     att = await db_session.get(Attachment, first.id)
@@ -187,7 +240,7 @@ async def test_dedup_reuses_existing_attachment_and_parse_cache(
         workspace_dir=ws / "u" / conv_id, attachments={att.id: attachment_record(att)},
         text_budget=4000,
     )
-    assert "/" + att.stored_path in str(message.text)
+    assert att.stored_path in str(message.text)
     assert "已解析缓存" in str(message.text)
     assert len((await db_session.exec(select(Attachment))).all()) == 1
 
@@ -199,10 +252,10 @@ async def test_dedup_scope_and_ownership(
     cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
     ids = []
     for user in ("u", "u", "other"):
-        conv = await repo.create_conversation(db_session, user)
+        conv = await conversation_repo.create_conversation(db_session, user)
         ids.append((await upload(cfg, db_session, user, conv.id)).id)
     assert len(set(ids)) == 3
-    with pytest.raises(repo.ConversationNotFoundError):
+    with pytest.raises(conversation_repo.ConversationNotFoundError):
         await attachments_service.lookup_attachment(
             db_session, user_id="u", conversation_id=conv.id, sha256=SHA
         )
@@ -248,8 +301,8 @@ async def test_attachment_references_normalize_once_and_preserve_ownership(
 
         async with AsyncSession(test_engine, expire_on_commit=False) as session:
             user_id = agent.principals[0].user_id
-            other_conv = await repo.create_conversation(session, user_id)
-            other_user_conv = await repo.create_conversation(session, "another-user")
+            other_conv = await conversation_repo.create_conversation(session, user_id)
+            other_user_conv = await conversation_repo.create_conversation(session, "another-user")
             cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
             cross_session = await upload(cfg, session, user_id, other_conv.id)
             cross_user = await upload(cfg, session, "another-user", other_user_conv.id)
@@ -266,7 +319,7 @@ async def test_invalid_upload_does_not_write(
 ) -> None:
     """不支持的扩展名不创建附件原件或记录。"""
     cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
-    conv = await repo.create_conversation(db_session, "u")
+    conv = await conversation_repo.create_conversation(db_session, "u")
     with pytest.raises(InvalidUploadError):
         await upload(cfg, db_session, "u", conv.id, **changes)
     assert not list(temp_roots[0].rglob("attachments/*"))
@@ -294,7 +347,7 @@ async def test_doc_converter_timeout_preserves_original_and_warning(
 ) -> None:
     """上传期提取超时仍保存原件，提问时使用警告而不重新提取。"""
     cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
-    conv = await repo.create_conversation(db_session, "u")
+    conv = await conversation_repo.create_conversation(db_session, "u")
     data = bytes.fromhex("D0CF11E0A1B11AE1") + DATA
 
     def timeout(command: list[str], **kwargs: Any) -> Any:
@@ -323,7 +376,7 @@ async def test_commit_failure_only_removes_candidate(
     """提交失败回滚新记录且清理候选原件，不影响已经存在的附件。"""
     ws, mem = temp_roots
     cfg = replace(settings, chat_workspace_dir=ws, memory_dir=mem)
-    conv = await repo.create_conversation(db_session, "u")
+    conv = await conversation_repo.create_conversation(db_session, "u")
     conv_id = conv.id
     first = await upload(cfg, db_session, "u", conv_id)
     first_att = await db_session.get(Attachment, first.id)
@@ -388,7 +441,7 @@ async def test_cancelled_upload_waits_for_disk_then_cleans_candidate(
     """取消上传先等待实际磁盘写入，再回滚清理，防止后台线程留下孤儿文件。"""
     import threading
 
-    from app.services import chat as attachments_mod
+    from app.services import attachments as attachments_mod
 
     started, release = threading.Event(), threading.Event()
     write = attachments_mod.write_atomic
@@ -401,7 +454,7 @@ async def test_cancelled_upload_waits_for_disk_then_cleans_candidate(
 
     monkeypatch.setattr(attachments_mod, "write_atomic", slow_write)
     cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
-    conv = await repo.create_conversation(db_session, "u")
+    conv = await conversation_repo.create_conversation(db_session, "u")
     task = asyncio.create_task(upload(cfg, db_session, "u", conv.id))
     assert await asyncio.to_thread(started.wait, 2)
     task.cancel()
@@ -421,12 +474,12 @@ async def test_duplicate_upload_short_circuits_without_rewriting_original(
 ) -> None:
     """重复上传直接复用既有记录，不再触碰磁盘原件或解析缓存。"""
     cfg = replace(settings, chat_workspace_dir=temp_roots[0], memory_dir=temp_roots[1])
-    conv = await repo.create_conversation(db_session, "u")
+    conv = await conversation_repo.create_conversation(db_session, "u")
     response = await upload(cfg, db_session, "u", conv.id)
     att = await db_session.get(Attachment, response.id)
     original = safe_join(temp_roots[0] / "u" / conv.id, att.stored_path)
     before = original.read_bytes()
-    from app.services import chat as attachments_mod
+    from app.services import attachments as attachments_mod
 
     writes = 0
     original_write = attachments_mod.write_atomic
@@ -467,31 +520,29 @@ def test_doc_converter_keeps_exit_code_and_stderr(tmp_path: Path, monkeypatch: p
 async def test_list_and_read_sent_document_across_pages(
     db_session: AsyncSession, temp_roots: tuple[Path, Path],
 ) -> None:
-    """列出并分页读取已发送文档：三角色无损续读长单行，未发送附件不可读。"""
+    """列出并分页读取已发送文档：主 Agent 无损续读长单行，未发送附件不可读。"""
     ws, memory = temp_roots
     cfg = replace(settings, chat_workspace_dir=ws, memory_dir=memory)
-    conv = await repo.create_conversation(db_session, "u")
+    conv = await conversation_repo.create_conversation(db_session, "u")
     body = "abc" + "文档📄" * 1600 + "\r\n结尾"
     sent = await upload(cfg, db_session, "u", conv.id, data=body.encode())
     unsent = await upload(cfg, db_session, "u", conv.id, data=b"unsent")
     sent_row = await db_session.get(Attachment, sent.id)
     assert sent_row is not None
-    run = await repo.create_send_run(
+    run = await _create_sent_run(
         db_session, user_id="u", conversation_id=conv.id,
         content_blocks=[
             {"type": "text", "text": "读取"},
             {"type": "file", "attachment_id": sent.id},
         ],
     )
-    claimed = await repo.claim_run(db_session, run.id)
-    assert claimed is not None and claimed[0].turn_id > 0
-    _, history = claimed
+    claimed, history = await _claim_with_history(db_session, run)
     await db_session.commit()
     ctx = _tool_context(
         history, user_id="u", conversation_id=conv.id,
         workspace_dir=ws / "u" / conv.id, memory_dir=memory / "u",
     )
-    with tool_scope("tutor", ctx):
+    with tool_scope(ctx):
         listed = json.loads(await list_attachments.ainvoke({}))
     assert listed == [{
         "send_index": 1,
@@ -499,17 +550,15 @@ async def test_list_and_read_sent_document_across_pages(
         "attachment_id": sent.id,
         "filename": sent.filename,
         "kind": "text",
-        "path": "/" + sent_row.extracted_path,
+        "path": sent_row.extracted_path,
     }]
     assert unsent.id != sent.id
     fragments: list[str] = []
     offset: int | None = 0
     pages = 0
-    roles = ("tutor", "worker", "explorer")
     total_bytes = len(body.encode())
     while offset is not None:
-        role = roles[pages % len(roles)]
-        with tool_scope(role, ctx):
+        with tool_scope(ctx):
             with pytest.raises(ToolException, match="不存在附件"):
                 await read_document.ainvoke({"attachment_id": unsent.id})
             # 首次调用省略 offset，验证默认从正文开头读取。
@@ -526,7 +575,7 @@ async def test_list_and_read_sent_document_across_pages(
         pages += 1
     assert pages >= 2
     assert "".join(fragments) == body
-    with tool_scope("tutor", ctx):
+    with tool_scope(ctx):
         for invalid, reason in (
             (-1, "不能为负数"),
             (4, "字符边界"),  # 第 4 字节落在“文”字的 UTF-8 续字节上
@@ -542,7 +591,7 @@ async def test_list_attachments_returns_all_sends_in_order(
     """列表工具按发送顺序返回全部记录（含重复与超过 10 条），排除未发送上传并给出可读路径。"""
     ws, memory = temp_roots
     cfg = replace(settings, chat_workspace_dir=ws, memory_dir=memory)
-    conv = await repo.create_conversation(db_session, "u")
+    conv = await conversation_repo.create_conversation(db_session, "u")
     image = await upload(cfg, db_session, "u", conv.id, filename="chart.png", data=b"\x89PNG\r\n\x1a\nchart")
     first_doc = await upload(cfg, db_session, "u", conv.id, filename="first.md", data=b"first doc")
     second_doc = await upload(cfg, db_session, "u", conv.id, filename="second.md", data=b"second doc")
@@ -550,7 +599,7 @@ async def test_list_attachments_returns_all_sends_in_order(
     unsent_image = await upload(
         cfg, db_session, "u", conv.id, filename="unsent.png", data=b"\x89PNG\r\n\x1a\nunsent",
     )
-    first_run = await repo.create_send_run(
+    first_run = await _create_sent_run(
         db_session, user_id="u", conversation_id=conv.id,
         content_blocks=[
             {"type": "text", "text": "第一轮"},
@@ -566,12 +615,10 @@ async def test_list_attachments_returns_all_sends_in_order(
         {"type": "file", "attachment_id": second_doc.id},
         *[{"type": "file", "attachment_id": first_doc.id} for _ in range(10)],
     ]
-    second_run = await repo.create_send_run(
+    second_run = await _create_sent_run(
         db_session, user_id="u", conversation_id=conv.id, content_blocks=second_blocks,
     )
-    claimed = await repo.claim_run(db_session, second_run.id)
-    assert claimed is not None
-    _, history = claimed
+    claimed, history = await _claim_with_history(db_session, second_run)
     await db_session.commit()
     ctx = _tool_context(
         history, user_id="u", conversation_id=conv.id,
@@ -580,7 +627,7 @@ async def test_list_attachments_returns_all_sends_in_order(
     image_row = await db_session.get(Attachment, image.id)
     first_row = await db_session.get(Attachment, first_doc.id)
     assert image_row is not None and first_row is not None
-    with tool_scope("worker", ctx):
+    with tool_scope(ctx):
         items = json.loads(await list_attachments.ainvoke({}))
     assert len(items) == 13
     assert all(
@@ -594,7 +641,7 @@ async def test_list_attachments_returns_all_sends_in_order(
         "attachment_id": image.id,
         "filename": "chart.png",
         "kind": "image",
-        "path": "/" + image_row.stored_path,
+        "path": image_row.stored_path,
     }
     assert items[1] == {
         "send_index": 2,
@@ -602,7 +649,7 @@ async def test_list_attachments_returns_all_sends_in_order(
         "attachment_id": first_doc.id,
         "filename": "first.md",
         "kind": "text",
-        "path": "/" + first_row.extracted_path,
+        "path": first_row.extracted_path,
     }
     assert items[2]["message_index"] == 2 and items[2]["attachment_id"] == second_doc.id
     assert [item["filename"] for item in items[3:]] == ["first.md"] * 10
@@ -618,20 +665,18 @@ async def test_list_attachments_empty_conversation_returns_empty_array(
     """无已发送附件的会话返回空 JSON 数组。"""
     ws, memory = temp_roots
     cfg = replace(settings, chat_workspace_dir=ws, memory_dir=memory)
-    conv = await repo.create_conversation(db_session, "u")
-    run = await repo.create_send_run(
+    conv = await conversation_repo.create_conversation(db_session, "u")
+    run = await _create_sent_run(
         db_session, user_id="u", conversation_id=conv.id,
         content_blocks=[{"type": "text", "text": "无附件提问"}],
     )
-    claimed = await repo.claim_run(db_session, run.id)
-    assert claimed is not None
-    _, history = claimed
+    claimed, history = await _claim_with_history(db_session, run)
     await db_session.commit()
     ctx = _tool_context(
         history, user_id="u", conversation_id=conv.id,
         workspace_dir=ws / "u" / conv.id, memory_dir=memory / "u",
     )
-    with tool_scope("explorer", ctx):
+    with tool_scope(ctx):
         assert json.loads(await list_attachments.ainvoke({})) == []
 
 
@@ -641,7 +686,7 @@ async def test_read_document_error_branches(
     """图片、提取失败与缺失提取文件分别返回明确错误，不回退读取原件。"""
     ws, memory = temp_roots
     cfg = replace(settings, chat_workspace_dir=ws, memory_dir=memory)
-    conv = await repo.create_conversation(db_session, "u")
+    conv = await conversation_repo.create_conversation(db_session, "u")
     image = await upload(cfg, db_session, "u", conv.id, filename="pic.png", data=b"\x89PNG\r\n\x1a\npic")
     failed = await upload(cfg, db_session, "u", conv.id, filename="failed.md", data=b"failed source")
     missing = await upload(cfg, db_session, "u", conv.id, filename="missing.md", data=b"missing source")
@@ -653,7 +698,7 @@ async def test_read_document_error_branches(
     db_session.add(failed_row)
     await db_session.commit()
     (ws / "u" / conv.id / missing_row.extracted_path).unlink()
-    run = await repo.create_send_run(
+    run = await _create_sent_run(
         db_session, user_id="u", conversation_id=conv.id,
         content_blocks=[
             {"type": "text", "text": "错误分支"},
@@ -662,14 +707,12 @@ async def test_read_document_error_branches(
             {"type": "file", "attachment_id": missing.id},
         ],
     )
-    claimed = await repo.claim_run(db_session, run.id)
-    assert claimed is not None
-    _, history = claimed
+    claimed, history = await _claim_with_history(db_session, run)
     ctx = _tool_context(
         history, user_id="u", conversation_id=conv.id,
         workspace_dir=ws / "u" / conv.id, memory_dir=memory / "u",
     )
-    with tool_scope("tutor", ctx):
+    with tool_scope(ctx):
         with pytest.raises(ToolException, match="请用 review 查看图片"):
             await read_document.ainvoke({"attachment_id": image.id})
         with pytest.raises(ToolException, match="文档提取失败"):
@@ -728,8 +771,8 @@ async def test_over_budget_document_hint_uses_two_tools(tmp_path: Path) -> None:
     )
     text = str(message.text)
     assert "search_document" not in text
-    assert "先调用 read_document(attachment_id)" in text
-    assert "next_offset" in text and "grep" in text
+    assert "read_document(attachment_id)" in text
+    assert "grep" in text and "next_offset" not in text
     historical = await build_user_message(
         content, attachments={"a": record}, workspace_dir=workspace,
         text_budget=20, turn_id=1, history_turn_id=2,

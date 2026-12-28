@@ -30,6 +30,21 @@ from app.storage.workspace import ensure_single_link, read_verified_bytes, safe_
 
 
 _REVIEW_PROMPT = "请描述图片内容，并准确转录其中的文字、表格与数值"
+_HISTORY_TOOL_MAX_CHARS = 1200
+_HISTORY_TOOL_HEAD_CHARS = 800
+_HISTORY_TOOL_TAIL_CHARS = 200
+
+
+def _clip_history_tool_text(text: str) -> str:
+    """对历史轮工具结果保留首尾摘要，避免跨轮全量重放占用上下文。"""
+    if len(text) <= _HISTORY_TOOL_MAX_CHARS:
+        return text
+    omitted = len(text) - _HISTORY_TOOL_HEAD_CHARS - _HISTORY_TOOL_TAIL_CHARS
+    return (
+        f"{text[:_HISTORY_TOOL_HEAD_CHARS]}\n"
+        f"...[历史轮工具结果已省略 {omitted} 字]...\n"
+        f"{text[-_HISTORY_TOOL_TAIL_CHARS:]}"
+    )
 
 
 def _attachment_reference(
@@ -38,13 +53,13 @@ def _attachment_reference(
     index: int | None = None,
     historical: bool = False,
 ) -> str:
-    """生成附件说明文本；保留文件名、附件 ID 和虚拟原件路径供模型定位。"""
+    """生成附件说明文本；保留文件名、附件 ID 和工作区相对原件路径供模型定位。"""
     label = f"附件{index}" if index is not None else "附件"
     if historical:
         label = f"历史{label}"
     return (
         f"{label}：{record.filename}（attachment_id={record.id}）；"
-        f"原件：/{record.stored.lstrip('/')}"
+        f"原件：{record.stored}"
     )
 
 
@@ -68,7 +83,9 @@ async def _document_text(
         ensure_single_link(extracted_file)
         if not extracted_file.is_file():
             return intro + "\n文档提取缓存已缺失，请重新读取原件或重新上传。"
-        intro += f"全文：/{record.extracted_path.lstrip('/')}（{record.text_length} 字）。"
+        intro += f"全文：{record.extracted_path}（{record.text_length} 字）。"
+        if budget <= 0:
+            return intro + "当前未配置文档摘录预算，请调用 read_document(attachment_id) 分页读取全文。"
         body = await asyncio.to_thread(read_document_excerpt, extracted_file, question, budget)
         if not body.strip():
             return intro + "\n文档没有可提取的正文。"
@@ -76,9 +93,8 @@ async def _document_text(
         if record.text_length > budget:
             return (
                 intro
-                + "以下仅展示与当前问题相关的片段。通读全文先调用 read_document(attachment_id)，"
-                "再把每页头部 next_offset 原样作为下一次 offset，直到返回 null；"
-                "局部核对可直接用 grep 或 read_file 读取全文路径。\n"
+                + "以下仅展示与当前问题相关的片段；通读全文请调用 read_document(attachment_id) 分页读取，"
+                "局部核对可用 grep 或 read_file 读取全文路径。\n"
                 + body
             )
         return intro + "\n" + body
@@ -125,12 +141,11 @@ async def _build_human_message(
             content.append(create_text_block(text=f"附件缺失：attachment_id={attachment_id}"))
             continue
         if block_type == "image" or record.kind == KIND_IMAGE:
-            path = f"/{record.stored.lstrip('/')}"
+            path = record.stored
             if not inline:
                 content.append(create_text_block(text=(
                     f"{_attachment_reference(record, historical=True)}。"
-                    f"需要查看时请调用 review(url=\"{path}\", prompt=\"{_REVIEW_PROMPT}\") "
-                    "或 read_file 查看图片。"
+                    f"需要查看时请调用 review(url=\"{path}\", prompt=\"{_REVIEW_PROMPT}\") 查看图片。"
                 )))
                 continue
             image_seq += 1
@@ -165,8 +180,7 @@ async def _build_human_message(
         if not inline:
             content.append(create_text_block(text=(
                 f"{_attachment_reference(record, historical=True)}。"
-                "需要内容时调用 read_document 按页读取，"
-                "或按 list_attachments 返回的 path 用 read_file / grep 查看。"
+                "需要内容时调用 read_document 或按 list_attachments 返回的 path 用 read_file / grep 查看。"
             )))
             continue
         content.append(create_text_block(text=await _document_text(
@@ -224,9 +238,17 @@ async def build_history(
         elif row.role == ROLE_TOOL:
             if not row.tool_call_id or row.tool_call_id not in included_call_ids:
                 continue
+            blocks = [dict(block) for block in row.content_blocks]
+            if row.turn_id != history.turn_id:
+                blocks = [
+                    {**block, "text": _clip_history_tool_text(str(block.get("text") or ""))}
+                    if block.get("type") == "text"
+                    else block
+                    for block in blocks
+                ]
             messages.append(ToolMessage(
                 id=f"db:{row.id}",
-                content_blocks=[dict(block) for block in row.content_blocks],
+                content_blocks=blocks,
                 tool_call_id=row.tool_call_id,
                 name=row.tool_name or None,
             ))

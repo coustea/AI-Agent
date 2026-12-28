@@ -66,3 +66,12 @@ def blocks_text(blocks: Iterable[Mapping[str, Any]]) -> str:
         for block in blocks
         if block.get("type") == "text"
     )
+
+
+def referenced_attachment_ids(blocks: Iterable[Mapping[str, Any]]) -> list[str]:
+    """按内容块顺序收集被引用的附件 ID。"""
+    return [
+        str(block.get("attachment_id") or "")
+        for block in blocks
+        if block.get("type") in ("image", "file") and block.get("attachment_id")
+    ]

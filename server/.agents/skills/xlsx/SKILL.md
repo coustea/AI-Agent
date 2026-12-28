@@ -107,3 +107,8 @@ lone edited cell mid-row is the commonest silent error · guard denominators tha
 ## Dependencies
 
 `openpyxl`, `pandas`, `markitdown` (pip, preinstalled — install only if an import fails or the command is missing) · LibreOffice (`soffice`, auto-configured for sandboxed environments via `scripts/office/soffice.py`)
+
+## 修改与自检
+
+- 修改已有文档时直接在用户指定或既有 `output/` 文件上覆盖保存，不默认生成 `_modified` 或新的副本文件名。
+- 修改后重新读取实际文件或运行本技能提供的校验脚本，并以真实输出报告修改点与检查结果；不要凭预期声称通过。

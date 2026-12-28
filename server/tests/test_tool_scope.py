@@ -1,4 +1,4 @@
-"""单例工具请求作用域、并发隔离与角色路径限制回归测试。"""
+"""单例工具请求作用域、并发隔离与授权路径限制回归测试。"""
 
 from __future__ import annotations
 
@@ -72,7 +72,7 @@ async def test_singleton_tools_isolate_concurrent_request_contexts(tmp_path: Pat
 
     async def call_attachments(user_id: str) -> list[dict[str, Any]]:
         run_ctx = _run_ctx(tmp_path, user_id=user_id, history=history_for(user_id))
-        with tool_scope("tutor", run_ctx):
+        with tool_scope(run_ctx):
             await asyncio.sleep(0)
             result = json.loads(await list_attachments.ainvoke({}))
             assert isinstance(result, list)
@@ -80,7 +80,7 @@ async def test_singleton_tools_isolate_concurrent_request_contexts(tmp_path: Pat
 
     async def call_personal_kb(user_id: str) -> str:
         run_ctx = _run_ctx(tmp_path, user_id=user_id)
-        with tool_scope("explorer", run_ctx):
+        with tool_scope(run_ctx):
             await asyncio.sleep(0)
             result = await search_knowledge.ainvoke({"query": "概念", "scope": "personal"})
             assert isinstance(result, str)
@@ -102,8 +102,8 @@ async def test_personal_search_requires_user_identity() -> None:
         await search_knowledge.ainvoke({"query": "概念", "scope": "personal"})
 
 
-async def test_review_local_path_respects_role_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """review 仅解析当前角色授权目录：Tutor 可读 /memory，Explorer 被拒绝且宿主绝对路径不可逃逸。"""
+async def test_review_local_path_respects_agent_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """review 解析单主 Agent 授权挂载：可读 /memory，宿主绝对越界路径被拒绝。"""
     memory = tmp_path / "memory"
     memory.mkdir()
     (memory / "picture.png").write_bytes(b"image")
@@ -119,11 +119,8 @@ async def test_review_local_path_respects_role_mounts(tmp_path: Path, monkeypatc
     runtime = make_runtime(model="test/model")
     run_ctx = replace(run_ctx, runtime=runtime)
 
-    with tool_scope("tutor", run_ctx):
+    with tool_scope(run_ctx):
         assert await review.ainvoke({"url": "/memory/picture.png", "prompt": "看图"}) == "图片内容"
-    with tool_scope("explorer", run_ctx):
-        with pytest.raises(ToolException, match="图片分析失败"):
-            await review.ainvoke({"url": "/memory/picture.png", "prompt": "看图"})
         with pytest.raises(ToolException, match="图片分析失败"):
             await review.ainvoke({"url": str(outside), "prompt": "看图"})
     assert invoke.await_count == 1

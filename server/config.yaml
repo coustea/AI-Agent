@@ -46,17 +46,18 @@ rag:
 
 # ------------------------------ Agent Harness -------------------------------
 agent:
-  # 主 Agent 上下文压缩策略（仅作用于 Tutor，子 Agent 不追踪/不压缩）。
+  # 主 Agent 上下文压缩策略。
   context:
     clear_tools_ratio: 0.72         # 输入占 input_budget 达到该比例时清理早先工具结果；0 表示关闭。
     summarize_ratio: 0.85           # 输入占 input_budget 达到该比例时触发历史摘要压缩；0 表示关闭。
     tool_results_keep: 5            # 清理旧工具历史时，最近保留的工具结果条数。
     summarize_keep_messages: 8      # 触发历史摘要时，尾部保留的最近完整消息条数。
+    target_ratio: 0.50              # 摘要后回落到该比例以下才重新允许摘要；0 表示关闭冷却线。
 
-  # 执行与资源限制。max_model_calls 仅限制 Tutor；子 Agent、摘要与图片分析调用不设独立次数预算。
+  # 执行与资源限制。
   execution:
-    max_model_calls: 200           # Tutor 主 Agent 单次运行正常模型调用次数上限。
-    max_concurrency: 6             # 单轮图执行中允许同时运行的工具/子任务上限。
+    max_model_calls: 200           # 主 Agent 单次运行正常模型调用次数上限。
+    max_concurrency: 6             # 单轮图执行中允许同时运行的工具并发上限。
     shell_timeout: 300             # 单次 Shell 命令默认超时，也是 execute 工具可指定的上限（秒）。
 
   # review 图片分析模型覆盖；留空时当前模型支持视觉则复用，否则回退网关目录首个支持视觉的模型。

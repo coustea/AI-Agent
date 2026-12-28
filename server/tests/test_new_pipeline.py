@@ -15,8 +15,9 @@ from app.agent.execution.history import build_history
 from app.chat_records import text_blocks
 from app.core.config import settings
 from app.core.database import readonly_session, session_scope
-from app.models import Message, User
-from app.repositories import chat as repo
+from app.models import AgentRun, Message, User
+from app.repositories import conversation as conversation_repo
+from app.repositories import runs as run_repo
 from app.services.runs import RunService
 from app.schemas.chat import SendRunReq, RegenerateRunReq, ResumeRunReq
 from sqlmodel import select
@@ -78,8 +79,8 @@ async def wait_terminal(run_id: str, timeout: float = 5.0) -> str:
     deadline = asyncio.get_running_loop().time() + timeout
     while True:
         async with readonly_session() as session:
-            run = await session.get(repo.AgentRun, run_id)
-            if run is not None and run.status not in repo.ACTIVE_RUN_STATUSES:
+            run = await session.get(AgentRun, run_id)
+            if run is not None and run.status not in run_repo.ACTIVE_RUN_STATUSES:
                 return run.status
         if asyncio.get_running_loop().time() > deadline:
             raise AssertionError("run did not finish")
@@ -92,7 +93,7 @@ async def new_conversation(user_id: str = "u1") -> str:
     """创建测试账号与会话；新账号不会初始化学习画像。"""
     async with session_scope() as session:
         session.add(User(id=user_id, email=f"{user_id}@example.com", username=user_id, password_hash="x"))
-        conv = await repo.create_conversation(session, user_id)
+        conv = await conversation_repo.create_conversation(session, user_id)
         await session.flush()
         return conv.id
 
@@ -290,17 +291,17 @@ async def test_close_marks_interrupted_and_start_clears_orphans(
     await asyncio.sleep(0.05)
     await service.close()
     async with readonly_session() as session:
-        row = await session.get(repo.AgentRun, run.id)
+        row = await session.get(AgentRun, run.id)
         assert row.status == "interrupted" and row.finished_at is not None
     async with session_scope() as session:
-        orphan = repo.AgentRun(user_id="u1", conversation_id=conv_id, turn_id=run.turn_id, status="running")
+        orphan = AgentRun(user_id="u1", conversation_id=conv_id, turn_id=run.turn_id, status="running")
         session.add(orphan)
         await session.flush()
         orphan_id = orphan.id
     fresh = RunService(agent=agent)
     await fresh.start()
     async with readonly_session() as session:
-        row = await session.get(repo.AgentRun, orphan_id)
+        row = await session.get(AgentRun, orphan_id)
         assert row.status == "interrupted" and row.finished_at is not None
 
 

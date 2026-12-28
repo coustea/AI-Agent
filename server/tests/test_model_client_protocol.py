@@ -59,3 +59,25 @@ def test_standard_request_payload_uses_reasoning_effort_without_custom_reasoning
 def test_create_model_rejects_unknown_reasoning_mode() -> None:
     with pytest.raises(ModelGateError):
         create_model(_runtime(), streaming=False, reasoning="unknown")  # type: ignore[arg-type]
+
+
+def test_create_model_uses_standard_stream_usage_and_run_header() -> None:
+    """流式模型启用标准 stream_usage，并通过标准 default_headers 传递可选 X-Run-ID。"""
+    model = create_model(_runtime(), streaming=True, reasoning="off", run_id="run-123")
+    assert model.streaming is True
+    assert model.stream_usage is True
+    assert model._should_stream_usage() is True
+    assert model.default_headers == {"X-Run-ID": "run-123"}
+    payload = model._get_request_payload([HumanMessage(content="hello")])
+    assert payload["model"] == "demo-model"
+    assert payload["stream"] is True
+    assert payload["reasoning_effort"] == "none"
+    assert "extra_body" not in payload and "extra_headers" not in payload
+
+
+def test_create_model_without_run_id_omits_run_header() -> None:
+    """未提供 run_id 时不附加自定义默认请求头。"""
+    model = create_model(_runtime(), streaming=False, reasoning="low")
+    assert not model.default_headers
+    assert model.stream_usage is True
+    assert model.streaming is False

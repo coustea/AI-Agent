@@ -21,6 +21,14 @@ describe("file helpers and attachment validation", () => {
     expect(validateAttachmentFile(okCode)).toBeNull();
     expect(validateKnowledgeFile(okCode)).toBeNull();
 
+    const okXlsx = new File(["xlsx"], "scores.xlsx");
+    expect(validateAttachmentFile(okXlsx)).toBeNull();
+    expect(validateKnowledgeFile(okXlsx)).toBeNull();
+
+    const okPptx = new File(["pptx"], "brief.pptx");
+    expect(validateAttachmentFile(okPptx)).toBeNull();
+    expect(validateKnowledgeFile(okPptx)).toBeNull();
+
     const okImg = new File(["img"], "photo.png", { type: "image/png" });
     expect(validateAttachmentFile(okImg)).toBeNull();
     expect(validateKnowledgeFile(okImg)).toContain("不支持图片");

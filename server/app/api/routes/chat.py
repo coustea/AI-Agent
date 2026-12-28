@@ -16,13 +16,15 @@ from app.api.deps import (
     SettingsDep,
 )
 from app.api.response import fail, ok
-from app.repositories.chat import AttachmentNotFoundError
+from app.repositories.attachments import AttachmentNotFoundError
 from app.schemas.chat import (
     AttachmentLookupReq,
     RenameConversationReq,
     StartRunReq,
 )
-from app.services import chat as chat_service
+from app.services import attachments as attachment_service
+from app.services import conversation as conversation_service
+from app.services import messages as message_service
 
 router = APIRouter()
 
@@ -33,7 +35,7 @@ async def create_conversation(
     session: DbSession,
 ) -> JSONResponse:
     """创建未命名会话；首轮提问自动生成标题或通过重命名接口设置。"""
-    conversation = await chat_service.create_conversation(session, identity.user_id)
+    conversation = await conversation_service.create_conversation(session, identity.user_id)
     return ok(conversation)
 
 
@@ -44,7 +46,7 @@ async def list_conversations(
     limit: int = 50,
 ) -> JSONResponse:
     """查询当前登录用户的会话列表。"""
-    items = await chat_service.list_conversations(session, identity.user_id, limit)
+    items = await conversation_service.list_conversations(session, identity.user_id, limit)
     return ok(items)
 
 
@@ -56,7 +58,7 @@ async def rename_conversation(
     session: DbSession,
 ) -> JSONResponse:
     """校验归属后修改会话标题。"""
-    await chat_service.rename_conversation(session, conversation_id, identity.user_id, payload.title)
+    await conversation_service.rename_conversation(session, conversation_id, identity.user_id, payload.title)
     return ok({"ok": True})
 
 
@@ -68,7 +70,7 @@ async def delete_conversation(
     cfg: SettingsDep,
 ) -> JSONResponse:
     """物理删除指定会话、关联记录与工作区目录。"""
-    await chat_service.delete_conversation(
+    await conversation_service.delete_conversation(
         session, conversation_id, identity.user_id, cfg=cfg,
     )
     return ok({"ok": True})
@@ -82,7 +84,7 @@ async def list_messages(
     limit: int = 0,
 ) -> JSONResponse:
     """直接读取会话的 user、assistant、tool 事实消息。"""
-    items = await chat_service.list_messages(session, conversation_id, identity.user_id, limit)
+    items = await message_service.list_messages(session, conversation_id, identity.user_id, limit)
     return ok(items)
 
 
@@ -170,7 +172,7 @@ async def lookup_attachment(
     session: DbSession,
 ) -> JSONResponse:
     """校验会话归属后查询可复用附件，未命中时明确返回 null。"""
-    attachment = await chat_service.lookup_attachment(
+    attachment = await attachment_service.lookup_attachment(
         session,
         user_id=identity.user_id,
         conversation_id=payload.conversation_id,
@@ -190,7 +192,7 @@ async def upload_attachment(
     """上传文档或图片附件到指定会话工作区，发送时由消息内容块引用。"""
     # 多读取一个字节即可识别超限附件，无需先把任意大小的上传文件全部读入内存。
     data = await file.read(cfg.chat.max_attachment_bytes + 1)
-    attachment = await chat_service.upload_attachment(
+    attachment = await attachment_service.upload_attachment(
         session,
         user_id=identity.user_id,
         conversation_id=conversation_id,
@@ -211,7 +213,7 @@ async def download_attachment(
     """校验归属后下载或预览原始附件文件。"""
     try:
         # 下载文件前先校验用户归属，客户端传入的附件 ID 不能直接转换为磁盘路径。
-        attachment, path = await chat_service.get_attachment_file(
+        attachment, path = await attachment_service.get_attachment_file(
             session,
             user_id=identity.user_id,
             attachment_id=attachment_id,
@@ -239,7 +241,7 @@ async def list_outputs(
     cfg: SettingsDep,
 ) -> JSONResponse:
     """读取当前会话 output 目录内的产物列表。"""
-    return ok(await chat_service.list_outputs(
+    return ok(await conversation_service.list_outputs(
         session,
         user_id=identity.user_id,
         conversation_id=conversation_id,
@@ -257,7 +259,7 @@ async def output_content(
 ) -> FileResponse | JSONResponse:
     """鉴权后按路径传输 output 成品，复用 FileResponse 的 MIME、Range 和下载支持。"""
     try:
-        path = await chat_service.get_output_file(
+        path = await conversation_service.get_output_file(
             session,
             user_id=identity.user_id,
             conversation_id=conversation_id,

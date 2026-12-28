@@ -9,16 +9,6 @@ import type {
   ToolStep,
 } from "@/types/api";
 
-const AGENT_LABELS: Record<string, string> = {
-  explorer: "Explorer",
-  worker: "Worker",
-};
-
-/** 映射子代理标识为可读标签。 */
-export function formatAgentLabel(agent: string): string {
-  return AGENT_LABELS[agent] ?? agent;
-}
-
 /** 判断消息状态是否属于可断点续跑的未完成终态（统一替代各处重复判断）。 */
 export function isIncompleteStatus(status: string): boolean {
   return status === "failed" || status === "interrupted" || status === "cancelled";
@@ -49,7 +39,7 @@ export function groupUserContentBlocks(blocks: MessageContentBlock[]): UserRende
   return segments;
 }
 
-/** 按 Agent 和调用 ID 更新模型阶段等待进度；工具阶段由时间线账本单独维护。 */
+/** 按调用 ID 更新模型阶段等待进度；工具阶段由时间线账本单独维护。 */
 export function updateProgress(
   current: Record<string, ProgressEventData> | undefined,
   event: ProgressEventData,
@@ -57,7 +47,7 @@ export function updateProgress(
 ): Record<string, ProgressEventData> {
   if (event.phase !== "model") return current ?? {};
   const next = { ...current };
-  const key = `${event.agent}:${event.parent_call_id ?? ""}:${event.call_id}`;
+  const key = event.call_id;
   if (event.state === "running") {
     next[key] = { ...event, startedAt: current?.[key]?.startedAt ?? now };
   } else {
@@ -66,21 +56,12 @@ export function updateProgress(
   return next;
 }
 
-/** 主 Agent 开始输出正文或思考后清除其模型等待占位，保留并行子代理进度。 */
-export function clearTutorModelProgress(
+/** 主 Agent 开始输出正文或思考后清除模型等待占位。 */
+export function clearModelProgress(
   current: Record<string, ProgressEventData> | undefined,
 ): Record<string, ProgressEventData> | undefined {
-  if (!current) return current;
-  let changed = false;
-  const next: Record<string, ProgressEventData> = {};
-  for (const [key, item] of Object.entries(current)) {
-    if (item.agent === "tutor" && item.phase === "model") {
-      changed = true;
-      continue;
-    }
-    next[key] = item;
-  }
-  return changed ? next : current;
+  if (!current || Object.keys(current).length === 0) return current;
+  return {};
 }
 
 /** 闭合时间线中所有仍在流式输出中的思考块，并结算其各自耗时。 */
@@ -143,12 +124,7 @@ export function updateTimelineProgress(
   for (let i = 0; i < base.length; i += 1) {
     const block = base[i];
     if (block.type !== "tools") continue;
-    const index = block.steps.findIndex(
-      (s) =>
-        s.callId === data.call_id &&
-        s.agent === data.agent &&
-        (s.parentCallId ?? null) === (data.parent_call_id ?? null),
-    );
+    const index = block.steps.findIndex((s) => s.callId === data.call_id);
     if (index < 0) continue;
     const steps = [...block.steps];
     steps[index] = {
@@ -164,8 +140,6 @@ export function updateTimelineProgress(
   }
   const step: ToolStep = {
     callId: data.call_id,
-    agent: data.agent,
-    parentCallId: data.parent_call_id,
     name: data.name,
     ...(data.args !== undefined ? { args: data.args } : {}),
     result: data.result,

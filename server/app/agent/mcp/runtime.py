@@ -59,16 +59,16 @@ class MCPConfigError(ValueError):
 
 @dataclass(frozen=True)
 class MCPPolicy:
-    """单个角色在同一 Run 内共享的 MCP 授权与加载预算。"""
+    """单次 Run 内共享的 MCP 授权与加载预算。"""
 
     allow: frozenset[str]
     max_loaded: int
     max_schema_bytes: int
 
 
-def mcp_policy_for(cfg: AppSettings, role: str) -> MCPPolicy | None:
-    """按角色读取唯一一份 MCP 授权；未配置任何授权时返回 None。"""
-    allow = cfg.agent.mcp.allow_for(role)
+def mcp_policy_for(cfg: AppSettings) -> MCPPolicy | None:
+    """读取 MCP 授权；未配置任何授权时返回 None。"""
+    allow = frozenset(cfg.agent.mcp.allow)
     if not allow:
         return None
     return MCPPolicy(
@@ -727,7 +727,7 @@ class MCPSession:
             return await handler(request)
         if ref.key not in set(loaded) or not _allowed(allow, ref):
             return _error_tool_message(
-                call, f"工具 {call['name']} 未加载或当前角色无权使用，请先搜索并加载。",
+                call, f"工具 {call['name']} 未加载或当前配置无权使用，请先搜索并加载。",
             )
 
         # 阶段 A：取得一次调用许可（必要时建连）。此阶段尚未发送 tools/call，失败可确定“未执行”。

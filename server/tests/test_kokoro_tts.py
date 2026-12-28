@@ -228,7 +228,7 @@ async def test_skill_script_runs_from_agent_workspace(tmp_path: Path) -> None:
 
     backend = build_backend(
         ChatPrincipal("u", "c", tmp_path / "workspace", tmp_path / "memory"),
-        skills_dir=SERVER_DIR / ".agents/skills", shell_timeout=5, role="tutor",
+        skills_dir=SERVER_DIR / ".agents/skills", shell_timeout=5,
     )
     result = await backend.aexecute(
         f'"{sys.executable}" "{SCRIPT}" --help'

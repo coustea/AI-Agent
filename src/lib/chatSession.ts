@@ -46,7 +46,6 @@ export interface ConversationSession {
   newOutputPaths: Set<string>;
   outputError: string | null;
   draftBlocks: ComposerDraftBlock[];
-  draftTurnId: number | null;
   contextUsage: ContextUsageSnapshot | null;
 }
 
@@ -72,7 +71,6 @@ export function createEmptySession(): ConversationSession {
     newOutputPaths: new Set(),
     outputError: null,
     draftBlocks: INITIAL_EMPTY_DRAFT_BLOCKS,
-    draftTurnId: null,
     contextUsage: null,
   };
 }
@@ -99,30 +97,12 @@ export function applySessionUpdate(
   return { ...sessions, [key]: next };
 }
 
-/** 按附件发送位置与文本偏移把后端纯文本用户消息还原为交错内容块。 */
-function userContentBlocks(msg: Message): MessageContentBlock[] {
-  const refs = [...msg.attachments].sort((a, b) => a.block_index - b.block_index);
-  if (refs.length === 0) {
-    return msg.content ? [{ type: "text", text: msg.content }] : [];
-  }
-  const blocks: MessageContentBlock[] = [];
-  let cursor = 0;
-  for (const ref of refs) {
-    const offset = Math.max(cursor, Math.min(msg.content.length, ref.text_offset));
-    if (offset > cursor) {
-      blocks.push({ type: "text", text: msg.content.slice(cursor, offset) });
-    }
-    blocks.push({
-      type: ref.attachment.kind === "image" ? "image" : "file",
-      attachment_id: ref.attachment.id,
-      attachment: ref.attachment,
-    });
-    cursor = offset;
-  }
-  if (cursor < msg.content.length) {
-    blocks.push({ type: "text", text: msg.content.slice(cursor) });
-  }
-  return blocks;
+/** 拼接事实消息内容块中的全部文本，供助手/工具历史回放与复制文本降级共用。 */
+function messageText(blocks: MessageContentBlock[]): string {
+  return blocks
+    .filter((block): block is Extract<MessageContentBlock, { type: "text" }> => block.type === "text")
+    .map((block) => block.text)
+    .join("");
 }
 
 /** 将一轮内的助手/工具事实行重建为前端时间线块，并从 tool_calls 恢复账本参数。 */
@@ -130,10 +110,11 @@ function assistantTurnBlocks(rows: Message[]): MessageBlock[] {
   const blocks: MessageBlock[] = [];
   const stepsByCallId = new Map<string, ToolStep>();
   for (const row of rows) {
+    const rowText = messageText(row.content_blocks);
     if (row.role === "tool") {
       const step = stepsByCallId.get(row.tool_call_id);
       if (step) {
-        step.result = row.content;
+        step.result = rowText;
         step.status = row.status === "failed" || row.status === "cancelled"
           ? row.status
           : "completed";
@@ -143,14 +124,13 @@ function assistantTurnBlocks(rows: Message[]): MessageBlock[] {
     if (row.thinking?.trim()) {
       blocks.push({ type: "thinking", text: row.thinking, streaming: false });
     }
-    if (row.content.trim()) {
-      blocks.push({ type: "text", text: row.content });
+    if (rowText.trim()) {
+      blocks.push({ type: "text", text: rowText });
     }
     if (row.tool_calls.length > 0) {
       const steps: ToolStep[] = row.tool_calls.map((call) => {
         const step: ToolStep = {
           callId: call.id,
-          agent: "tutor",
           name: call.name,
           args: call.args,
           status: "running",
@@ -206,8 +186,8 @@ export function toClientMessages(
         turn_id: userRow.turn_id,
         clientId: `msg-${userRow.id}`,
         role: "user",
-        content: userRow.content,
-        contentBlocks: userContentBlocks(userRow),
+        content: extractCopyText(userRow.content_blocks, ""),
+        contentBlocks: userRow.content_blocks,
         status: userRow.status,
         run_id: userRow.run_id,
         created_at: userRow.created_at,
@@ -227,7 +207,10 @@ export function toClientMessages(
         const thinkingBlocks = prev.blocks.filter((block) => block.type === "thinking");
         mergedBlocks = [...thinkingBlocks, ...blocks];
       }
-      const content = extractCopyText(mergedBlocks, lastAssistant?.content ?? "");
+      const content = extractCopyText(
+        mergedBlocks,
+        lastAssistant ? messageText(lastAssistant.content_blocks) : "",
+      );
       items.push({
         id: lastAssistant?.id ?? 0,
         turn_id: group.turnId,

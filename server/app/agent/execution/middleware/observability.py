@@ -17,7 +17,7 @@ from langchain.agents.middleware.types import (
     ToolCallRequest,
 )
 from langchain_core.messages import BaseMessage, ToolMessage, convert_to_messages
-from langgraph.config import get_config, get_stream_writer
+from langgraph.config import get_stream_writer
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 from loguru import logger
@@ -129,16 +129,6 @@ def _bounded_args(name: str, raw_args: Any) -> dict[str, Any] | None:
         timeout = raw_args.get("timeout")
         if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
             out["timeout"] = timeout
-    elif name == "task":
-        subagent = raw_args.get("subagent_type")
-        if isinstance(subagent, str):
-            out["subagent_type"], _ = _clip_text(subagent, 120)
-        desc = raw_args.get("description")
-        if isinstance(desc, str):
-            clipped, truncated = _clip_text(desc, 2000)
-            out["description"] = clipped
-            if truncated:
-                out["description_truncated"] = True
     else:
         for key, value in raw_args.items():
             out[str(key)] = _redact_and_clip(value, max_str=_ARG_TEXT_LIMIT)
@@ -218,15 +208,13 @@ def _tool_result(
 class ObservabilityMiddleware(AgentMiddleware):
     """观察模型与工具调用并发布进度事件与脱敏日志，不改变调用结果。"""
 
-    def __init__(self, role: str, *, principal: ChatPrincipal | None = None) -> None:
-        self.role = role
+    def __init__(self, *, principal: ChatPrincipal | None = None) -> None:
         self.principal = principal
 
     def _log(self, phase: str, name: str, call_id: str, state: str, elapsed_ms: int) -> None:
         """输出调用状态与耗时；终态使用 INFO 便于排查慢调用，启动态保持 DEBUG 降噪。"""
         level = "DEBUG" if state == "running" else "INFO"
         logger.bind(
-            agent=self.role,
             phase=phase,
             call_id=call_id,
             user_id=self.principal.user_id if self.principal is not None else None,
@@ -246,17 +234,11 @@ class ObservabilityMiddleware(AgentMiddleware):
         sources: list[dict[str, Any]] | None = None,
         exit_code: int | None = None,
     ) -> None:
-        try:
-            metadata = get_config().get("metadata", {})
-        except (KeyError, RuntimeError):
-            metadata = {}
         event: dict[str, Any] = {
             "type": "progress",
-            "agent": self.role,
             "phase": phase,
             "name": name,
             "call_id": call_id,
-            "parent_call_id": metadata.get("lc_subagent_tool_call_id"),
             "state": state,
             "elapsed_ms": elapsed_ms,
         }

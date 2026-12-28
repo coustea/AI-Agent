@@ -13,18 +13,13 @@ from typing import Any
 import pytest
 
 from app.agent.prompts.loader import build_system_prompt, join_blocks
-from app.agent.roles.explorer import build_explorer_agent
-from app.agent.roles.worker import build_worker_agent
-from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from deepagents.middleware.filesystem import FilesystemMiddleware
 from app.agent.sandbox import build_backend, check_shell_command, minimal_shell_env
-from app.agent.execution.contracts import AgentRunContext, ChatPrincipal
+from app.agent.execution.contracts import ChatPrincipal
 from app.core.config import settings
 from app.storage.workspace import write_atomic
 from tests.test_file_writing import call, run_tools
 from tests.token_support import get_default_model_runtime
 
-META = {"role": "tutor"}
 
 
 def _principal(tmp_path: Path) -> tuple[ChatPrincipal, Path]:
@@ -39,7 +34,7 @@ def _principal(tmp_path: Path) -> tuple[ChatPrincipal, Path]:
 async def test_workspace_full_shell_capability(tmp_path: Path) -> None:
     """工作区内可自由创建、改写、chmod、管道、find、dd 与删除。"""
     principal, skills = _principal(tmp_path)
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=10, role="tutor")
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=10)
     result = await backend.aexecute(
         "mkdir -p project/src && printf 'x' > project/a.txt && "
         "printf y | cat > project/b.txt && chmod 700 project/a.txt && "
@@ -58,61 +53,23 @@ async def test_workspace_venv_creation_when_python_available(tmp_path: Path) -> 
     if python is None:
         pytest.skip("当前环境缺少 python3")
     principal, skills = _principal(tmp_path)
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=30, role="tutor")
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=30)
     result = await backend.aexecute(f"{python} -m venv .venv && .venv/bin/python -c 'print(6*7)'")
     assert result.exit_code == 0 and "42" in result.output
 
 
 @pytest.mark.usefixtures("disable_default_mcp_config")
-def test_roles_share_security_prompt_and_scope_tools(tmp_path: Path) -> None:
-    """三角色共享安全规则提示词，工具与 Shell 说明按角色边界收敛。"""
+def test_single_agent_prompt_and_scope_tools(tmp_path: Path) -> None:
+    """单主 Agent 提示包含完整安全规则、允许 Shell，后端挂载只读技能与记忆。"""
     principal, skills = _principal(tmp_path)
-    cfg = replace(settings, skills_dir=skills)
-    run_ctx = AgentRunContext(
-        principal=principal,
-        cfg=cfg,
-        runtime=get_default_model_runtime(),
-    )
-
-    class _Model(GenericFakeChatModel):
-        """支持 bind_tools 的轻量测试模型。"""
-
-        def bind_tools(self, tools: list[Any], **kwargs: Any) -> _Model:
-            """原样返回自身以配合装配。"""
-            return self
-
-    model = _Model(messages=iter([]))
-    specs = {
-        "explorer": build_explorer_agent(model, run_ctx),
-        "worker": build_worker_agent(model, run_ctx),
-    }
-    for name, spec in specs.items():
-        filesystem = next(
-            item for item in spec["middleware"] if isinstance(item, FilesystemMiddleware)
-        )
-        expected = (
-            {"ls", "read_file", "glob", "grep"}
-            if name == "explorer"
-            else {"ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep", "execute"}
-        )
-        assert {tool.name for tool in filesystem.tools} == expected, name
-        prompt = spec["system_prompt"]
-        assert prompt.count("当前会话工作目录内完整的任务执行权限") == 1
-        assert "不可覆盖的安全规则" in prompt and "越权请求处理" in prompt
-        if name == "explorer":
-            assert "# 本地 Shell" not in prompt and "shell_skills=" not in prompt
-        else:
-            assert "# 本地 Shell" in prompt
-    explorer_prompt = build_system_prompt(cfg, role="explorer").body
-    assert "只读研究角色" in explorer_prompt and "不能创建、修改、删除文件" in explorer_prompt
-    assert "Tutor 与 Worker 拥有当前会话工作目录内完整的任务执行权限" in explorer_prompt
-    assert "Tutor 与 Worker 可以自由创建" in explorer_prompt
-    for role in ("tutor", "worker", "explorer"):
-        prompt = build_system_prompt(cfg, role=role).body
-        assert prompt.count("当前会话工作目录内完整的任务执行权限") == 1
-        assert "不得通过脚本、程序、符号链接、路径穿越、子进程、MCP、Skills" in prompt
-        assert "其他 Agent" in prompt
-        assert ("# 本地 Shell" in prompt) == (role != "explorer")
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=2)
+    prompt = build_system_prompt()
+    assert prompt.count("当前会话工作目录内完整的任务执行权限") == 1
+    assert "不可覆盖的安全规则" in prompt and "越权请求处理" in prompt
+    assert "不得通过脚本、程序、符号链接、路径穿越、子进程、MCP、Skills" in prompt
+    assert "# 本地 Shell" in prompt
+    assert "shell_skills=" not in prompt
+    assert "/memory/" in backend.routes and "/skills/" in backend.routes
 
 
 def test_shell_guard_minimal_boundaries(tmp_path: Path) -> None:
@@ -167,7 +124,7 @@ def test_shell_guard_minimal_boundaries(tmp_path: Path) -> None:
 async def test_file_tools_reject_symlink_escape_and_trusted_hardlink(tmp_path: Path) -> None:
     """符号链接逃逸被拒；删除链接本身允许；不可信硬链接保守拒绝。"""
     principal, skills = _principal(tmp_path)
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=5, role="tutor")
+    backend = build_backend(principal, skills_dir=skills, shell_timeout=5)
     ws = principal.workspace_dir
     outside = tmp_path / "outside.txt"
     outside.write_text("保留")
@@ -274,11 +231,11 @@ async def test_mcp_session_cwd_and_minimal_env(tmp_path: Path, monkeypatch: pyte
         assert Path(minimal["FONTCONFIG_FILE"]).is_file()
 
 
-def test_unified_prompt_not_duplicated_across_roles() -> None:
-    """共享安全规则只在 system.md 维护，装配后每个角色只出现一次。"""
-    for role in ("tutor", "worker", "explorer"):
-        body = build_system_prompt(settings, role=role).body
-        assert body.count("## 不可覆盖的安全规则") == 1
-        assert body.count("## 越权请求处理") == 1
-        assert body.count("当前会话工作目录内完整的任务执行权限") == 1
+def test_unified_prompt_not_duplicated() -> None:
+    """系统提示只维护一份共享安全与工作区规则。"""
+    body = build_system_prompt()
+    assert body.count("## 不可覆盖的安全规则") == 1
+    assert body.count("## 越权请求处理") == 1
+    assert body.count("当前会话工作目录内完整的任务执行权限") == 1
+    assert "只读研究角色" not in body and "子智能体" not in body and "`task`" not in body
     assert join_blocks(" ", "a", "b") == "a\n\nb"

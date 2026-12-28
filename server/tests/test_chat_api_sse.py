@@ -93,7 +93,7 @@ class ScriptAgent:
             self.started.set()
             backend = build_backend(
                 principal, skills_dir=self.cfg.skills_dir,
-                shell_timeout=self.cfg.agent.execution.shell_timeout, role="tutor",
+                shell_timeout=self.cfg.agent.execution.shell_timeout,
             )
             await backend.awrite("/output/demo.md", "# Demo\nHello Mentorly")
             if self.release is not None:
@@ -103,12 +103,12 @@ class ScriptAgent:
                     yield RunResult("cancelled", "任务已停止")
                     return
             yield LiveEvent("progress", {
-                "type": "progress", "agent": "tutor", "phase": "tool", "name": "write_file",
+                "type": "progress", "phase": "tool", "name": "write_file",
                 "call_id": "c1", "state": "running", "elapsed_ms": 0,
                 "args": {"file_path": "/output/demo.md", "content": "代码" * 150 + "…"},
             })
             yield LiveEvent("progress", {
-                "type": "progress", "agent": "tutor", "phase": "tool", "name": "write_file",
+                "type": "progress", "phase": "tool", "name": "write_file",
                 "call_id": "c1", "state": "completed", "elapsed_ms": 1, "result": "已保存",
             })
             if self.fail:
@@ -188,8 +188,14 @@ async def test_http_send_stream_and_history(test_engine: Any, temp_roots: tuple[
         {"action": "send", "content": [{"type": "text", "text": "q"}], "reasoning": "xhigh"},
         {"action": "send", "content": [{"type": "text", "text": "q"}], "reasoning": "off", "llm_options": {}},
         {"action": "send", "content": [{"type": "text", "text": "q"}], "reasoning": "off", "unknown": True},
+        {"action": "send", "content": [], "reasoning": "off"},
+        {"action": "send", "content": [{"type": "text", "text": "   "}], "reasoning": "off"},
+        {"action": "send", "content": [{"type": "file", "attachment_id": "  "}], "reasoning": "off"},
     ],
-    ids=["missing-reasoning", "legacy-xhigh", "legacy-llm-options", "unknown-field"],
+    ids=[
+        "missing-reasoning", "legacy-xhigh", "legacy-llm-options", "unknown-field",
+        "empty-content", "blank-text", "blank-attachment-id",
+    ],
 )
 async def test_run_rejects_missing_reasoning_and_legacy_fields(
     test_engine: Any, temp_roots: tuple[Path, Path], payload: dict[str, Any],

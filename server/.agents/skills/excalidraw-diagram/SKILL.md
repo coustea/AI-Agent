@@ -7,7 +7,7 @@ description: Create Excalidraw diagram JSON files that make visual arguments. Us
 
 Generate `.excalidraw` JSON files that **argue visually**, not just display information.
 
-**Setup:** This skill is mounted read-only at `/skills/excalidraw-diagram` (in Shell, use the path from `execution_paths.shell_skills` + `/excalidraw-diagram`) in Mentorly. Use `references/` for templates and color guidance; write drafts/scripts to `/.temp/diagrams/` and always save final verified `.excalidraw` files directly to `/output/<name>.excalidraw` (even if the user did not specify a path).
+**Setup:** This skill is mounted read-only at `/skills/excalidraw-diagram` (in Shell, use the path from `execution_paths.shell_skills` + `/excalidraw-diagram`) in Mentorly. Use `references/` for templates and color guidance; write drafts/scripts to `.temp/diagrams/` and always save final verified `.excalidraw` files directly to `output/<name>.excalidraw` (even if the user did not specify a path).
 
 ## Customization
 
@@ -446,7 +446,7 @@ See `references/element-templates.md` for copy-paste JSON templates for each ele
 
 ## Validate in Mentorly (MANDATORY)
 
-The deliverable is an editable `.excalidraw` file at the top level of `output/` (`/output/<name>.excalidraw`). Keep any drafts or helper scripts in `/.temp/diagrams/`, never in `output/`. The Shell has no external network access. The bundled PNG preview script loads a browser module from `esm.sh`, so it cannot run inside the Agent sandbox. Do not claim that you rendered or viewed a PNG unless you actually did.
+The deliverable is an editable `.excalidraw` file at the top level of `output/` (`output/<name>.excalidraw`). Keep any drafts or helper scripts in `.temp/diagrams/`, never in `output/`. The Shell has no external network access. The bundled PNG preview script loads a browser module from `esm.sh`, so it cannot run inside the Agent sandbox. Do not claim that you rendered or viewed a PNG unless you actually did.
 
 1. Save the complete Excalidraw JSON to `output/<name>.excalidraw` (such as `output/lesson.excalidraw`).
 2. Run `python3 -m json.tool output/lesson.excalidraw >/dev/null` with `execute` to check JSON syntax.

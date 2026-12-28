@@ -1,16 +1,13 @@
 // ToolExecutionLedger.tsx 渲染工具调用时间线，统一呈现脱敏输入参数（含 edit_file Diff、write_file 预览、execute 终端卡）与执行结果。
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import {
   BookOpen,
-  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Circle,
   CircleAlert,
-  Compass,
-  Cpu,
   Eye,
   FileCode2,
   FilePlus2,
@@ -34,11 +31,7 @@ import { Progress } from "@/components/ui/progress";
 import { useNowTicker } from "@/hooks/useNowTicker";
 import { formatBytes } from "@/lib/files";
 import { formatElapsed, resolveLiveElapsedMs } from "@/lib/format";
-import {
-  extractTodosFromArgs,
-  formatAgentLabel,
-  type TodoEntry,
-} from "@/lib/messageTimeline";
+import { extractTodosFromArgs, type TodoEntry } from "@/lib/messageTimeline";
 import { cn } from "@/lib/utils";
 import type { ToolStep } from "@/types/api";
 
@@ -62,7 +55,6 @@ const TOOL_META: Record<string, ToolMeta> = {
   webfetch: { shortName: "WebFetch", verb: "读取网页", icon: Globe },
   search_knowledge: { shortName: "知识库", verb: "检索本地知识库", icon: BookOpen },
   review: { shortName: "Review", verb: "图像审阅", icon: Eye },
-  task: { shortName: "SubAgent", verb: "委派子代理", icon: Bot },
 };
 
 function getToolMeta(name: string): ToolMeta & { runningVerb: string } {
@@ -126,24 +118,8 @@ function extractTargetSummary(name: string, rawArgs?: Record<string, unknown>): 
     }
     return `${rawArgs.todos.length} 项任务`;
   }
-  if (name === "task") {
-    const kind = pickStringField(rawArgs, "subagent_type");
-    const desc = pickStringField(rawArgs, "description");
-    return kind && desc ? `[${kind}] ${desc}` : kind || desc;
-  }
   const fallback = Object.values(rawArgs).find((v) => typeof v === "string" && v.trim());
   return typeof fallback === "string" ? fallback.trim() : "";
-}
-
-function AgentRoleBadge({ agent }: { agent: string }) {
-  const Icon = agent === "explorer" ? Compass : agent === "worker" ? Cpu : Bot;
-  const variant = agent === "worker" ? "success" : agent === "explorer" ? "accent" : "secondary";
-  return (
-    <Badge variant={variant} className="px-1.5 py-px text-[10.5px]">
-      <Icon className="size-2.5" aria-hidden="true" />
-      <span>{formatAgentLabel(agent)}</span>
-    </Badge>
-  );
 }
 
 function TodoProgressList({ todos }: { todos: TodoEntry[] }) {
@@ -203,7 +179,7 @@ function SectionLabel({ children, copyText, copyLabel }: { children: string; cop
   );
 }
 
-/** 渲染工具结构化输入参数区：针对 edit_file / write_file / execute / task / 通用工具提供专属视图。 */
+/** 渲染工具结构化输入参数区：针对 edit_file / write_file / execute / 通用工具提供专属视图。 */
 function ToolArgsView({ step }: { step: ToolStep }) {
   const args = step.args;
   if (!args || Object.keys(args).length === 0) return null;
@@ -302,26 +278,6 @@ function ToolArgsView({ step }: { step: ToolStep }) {
                 </span>
               )}
             </pre>
-          )}
-        </div>
-      </div>
-    );
-  }
-
-  if (step.name === "task") {
-    const subagent = pickStringField(args, "subagent_type");
-    const description = pickStringField(args, "description");
-    return (
-      <div>
-        <SectionLabel copyText={description || undefined} copyLabel="复制委派说明">
-          委派任务
-        </SectionLabel>
-        <div className="space-y-1.5 rounded-lg bg-card px-3 py-2 text-[12px] ring-1 ring-foreground/[0.06] dark:bg-black/20 dark:ring-white/[0.08]">
-          {subagent && <AgentRoleBadge agent={subagent} />}
-          {description && (
-            <p className="max-h-40 overflow-auto leading-relaxed whitespace-pre-wrap break-words text-foreground/90 thin-scrollbar">
-              {description}
-            </p>
           )}
         </div>
       </div>
@@ -437,13 +393,11 @@ function StepStatusNode({ status }: { status: ToolStep["status"] }) {
 
 function ToolRailRow({
   step,
-  childSteps,
   now,
   defaultExpanded,
   isLast,
 }: {
   step: ToolStep;
-  childSteps?: ToolStep[];
   now: number | null;
   defaultExpanded: boolean;
   isLast: boolean;
@@ -490,7 +444,6 @@ function ToolRailRow({
     <>
       <ToolIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
       <span className="shrink-0 font-medium text-foreground">{meta.verb}</span>
-      {step.agent !== "tutor" && <AgentRoleBadge agent={step.agent} />}
       {target && (
         <span
           title={target}
@@ -663,19 +616,6 @@ function ToolRailRow({
           </div>
         )}
 
-        {childSteps && childSteps.length > 0 && (
-          <div className="mt-2 border-l-2 border-foreground/[0.08] pl-3 dark:border-white/[0.08]">
-            {childSteps.map((child, childIdx) => (
-              <ToolRailRow
-                key={`${child.agent}:${child.parentCallId ?? ""}:${child.callId}`}
-                step={child}
-                now={now}
-                defaultExpanded={child.status === "failed"}
-                isLast={childIdx === childSteps.length - 1}
-              />
-            ))}
-          </div>
-        )}
       </div>
     </div>
   );
@@ -695,29 +635,12 @@ export const ToolExecutionLedger = memo(function ToolExecutionLedger({
     if (hasRunning) setOpen(true);
   }, [hasRunning]);
 
-  const { topLevel, childrenByParent } = useMemo(() => {
-    const callIds = new Set(steps.map((s) => s.callId));
-    const byParent = new Map<string, ToolStep[]>();
-    const roots: ToolStep[] = [];
-    for (const step of steps) {
-      if (step.parentCallId && callIds.has(step.parentCallId)) {
-        const bucket = byParent.get(step.parentCallId);
-        if (bucket) bucket.push(step);
-        else byParent.set(step.parentCallId, [step]);
-      } else {
-        roots.push(step);
-      }
-    }
-    return { topLevel: roots, childrenByParent: byParent };
-  }, [steps]);
-
   if (steps.length === 0) return null;
 
   const activeStep = steps.findLast((s) => s.status === "running");
   const failedCount = steps.filter((s) => s.status === "failed").length;
   const totalElapsed = steps.reduce((sum, s) => sum + (s.elapsedMs ?? 0), 0);
   const uniqueShortNames = Array.from(new Set(steps.map((s) => getToolMeta(s.name).shortName)));
-  const subAgents = Array.from(new Set(steps.map((s) => s.agent).filter((a) => a !== "tutor")));
 
   const activeTarget = activeStep ? extractTargetSummary(activeStep.name, activeStep.args) : "";
   const activeVerb = activeStep ? getToolMeta(activeStep.name).runningVerb : "";
@@ -740,7 +663,6 @@ export const ToolExecutionLedger = memo(function ToolExecutionLedger({
           <>
             <Loader2 className="size-3.5 shrink-0 animate-spin text-accent" aria-hidden="true" />
             <span className="shrink-0 font-medium text-foreground">{activeVerb}</span>
-            {activeStep.agent !== "tutor" && <AgentRoleBadge agent={activeStep.agent} />}
             {activeTarget && (
               <span className="min-w-0 truncate font-mono text-[12px] text-muted-foreground">
                 {activeTarget}
@@ -762,9 +684,6 @@ export const ToolExecutionLedger = memo(function ToolExecutionLedger({
                 {failedCount} 项失败
               </Badge>
             )}
-            {subAgents.map((agent) => (
-              <AgentRoleBadge key={agent} agent={agent} />
-            ))}
             <span className="hidden min-w-0 truncate font-mono text-[11.5px] text-muted-foreground/85 sm:inline">
               {uniqueShortNames.slice(0, 3).join(" · ")}
               {uniqueShortNames.length > 3 ? ` +${uniqueShortNames.length - 3}` : ""}
@@ -792,14 +711,13 @@ export const ToolExecutionLedger = memo(function ToolExecutionLedger({
         forceMount
         className="mt-1.5 rounded-xl bg-muted/35 px-3.5 py-2.5 data-[state=closed]:hidden dark:bg-white/[0.025]"
       >
-        {topLevel.map((step, index) => (
+        {steps.map((step, index) => (
           <ToolRailRow
-            key={`${step.agent}:${step.parentCallId ?? ""}:${step.callId}`}
+            key={step.callId}
             step={step}
-            childSteps={childrenByParent.get(step.callId)}
             now={now}
-            defaultExpanded={step.status === "failed" || (topLevel.length === 1 && index === 0)}
-            isLast={index === topLevel.length - 1}
+            defaultExpanded={step.status === "failed" || (steps.length === 1 && index === 0)}
+            isLast={index === steps.length - 1}
           />
         ))}
       </CollapsibleContent>

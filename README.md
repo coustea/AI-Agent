@@ -12,7 +12,7 @@ Mentorly 是一个 AI 学习工作台。你可以上传课程讲义，围绕原�
 
 ## 快速开始
 
-以下步骤在本机分别运行前端和后端，Docker Compose 只启动 MySQL 和 Redis。建议在独立的开发环境中使用。Tutor 和 Worker 可以在后端所在的主机上执行 Shell 命令。
+主 Agent 可以在后端所在的主机上执行 Shell 命令。
 
 ### 1. 准备环境
 
@@ -117,8 +117,8 @@ npm run dev
 | --- | --- |
 | Web 工作台 | React 19、TypeScript、Vite 7、Tailwind CSS 4。[界面入口](src/App.tsx)负责页面切换，[会话状态](src/stores/chatStore.ts)维护运行状态，[SSE 客户端](src/lib/sse.ts)解析增量事件 |
 | HTTP 接口 | [应用入口](server/app/main.py)管理生命周期、跨域和异常映射。[JWT 中间件](server/app/api/middleware/jwt.py)解析身份，[路由](server/app/api/router.py)处理请求、事件流和文件传输 |
-| 业务服务 | [会话服务](server/app/services/chat.py)管理历史与产物，[运行服务](server/app/services/runs.py)单向编排事务、并发、取消、终态与模型上下文重建，[账号服务](server/app/services/account.py)负责账号认证与默认 Key 获取 |
-| 智能体引擎 | [角色装配](server/app/agent/roles/)、[执行层](server/app/agent/execution/)、[模型访问](server/app/agent/llm.py)、[MCP](server/app/agent/mcp/) 和[Agent 沙箱后端](server/app/agent/sandbox.py)基于 LangChain、Deep Agents 与 LangGraph。服务层提供初始消息和只读工具桥，Agent 只单向产出实时事件、完成消息与终态，无需访问 ORM 或数据库 |
+| 业务服务 | [会话服务](server/app/services/conversation.py)管理会话与产物，[消息服务](server/app/services/messages.py)管理消息历史，[附件服务](server/app/services/attachments.py)管理附件，[运行服务](server/app/services/runs.py)单向编排事务、并发、取消、终态与模型上下文重建 |
+| 智能体引擎 | [主 Agent 装配](server/app/agent/roles/tutor.py)、[执行层](server/app/agent/execution/)、[模型访问](server/app/agent/llm.py)、[MCP](server/app/agent/mcp/) 和[Agent 沙箱后端](server/app/agent/sandbox.py)基于 LangChain、Deep Agents 与 LangGraph。服务层提供初始消息和只读工具桥，Agent 只单向产出实时事件、完成消息与终态，无需访问 ORM 或数据库 |
 | 模型网关 | [ModelGate](model-gate/README.md) 是 Go 服务，负责显式模型目录与每个模型自身的请求参数、由网关计算的输入预算、模型路由与 Usage 持久化/聚合，并通过 HTTP 与 Mentorly 解耦；Mentorly 只调用并展示，不本地累计或持久化 Usage |
 | 持久化 | [SQLModel 模型](server/app/models.py)定义用户、画像、会话、消息、运行、附件与知识库元数据。[RunEventBus](server/app/services/run_events.py)只在单进程内存中做实时转发与状态广播，MySQL 消息表是历史与续跑的唯一事实来源。[本地存储](server/app/storage/)保存原件、产物和索引 |
 
@@ -127,33 +127,26 @@ npm run dev
 | 能力/数据 | ModelGate | Mentorly |
 |---|---|---|
 | 模型目录、当前模型与能力 | `GET /v1/models` 返回显式登记模型、当前模型与每模型能力，`POST /v1/models/select` 保存选择 | 前端直接读取目录；运行启动时读取一次目录快照并固定当前模型与能力，切换不影响已开始运行 |
-| 请求编译与预算 | ModelGate 按 `model.json` 中每个模型自身声明的参数编译请求并计算输入预算 | 调用方只发送统一字段与必填规范 `reasoning`（`off`/`low`/`high`/`max`）；缺失、旧伪档位、旧 `llm_options` 与未知字段被拒绝 |
-| 上下文水位与压缩 | 成功响应头 `X-ModelGate-Context` 返回 `input_tokens` / `input_budget` / `context_window` 与分桶信息，Token 计数与预算由 ModelGate 唯一持有 | `MainContextMiddleware` 按 SSE 上下文水位执行工具结果清理与历史摘要，摘要复用当前模型 |
+| 请求编译与预算 | ModelGate 按 `model.json` 中每个模型自身声明的参数编译标准 OpenAI 请求并计算输入预算 | 调用方只发送标准 `ChatOpenAI` 字段（`reasoning_effort` 由前端 `reasoning` 映射）；模型差异完全由 ModelGate `model.json` 处理 |
+| 上下文水位与压缩 | 模型目录提供标准 profile 字段 `max_input_tokens` / `max_output_tokens` / `input_budget`；标准响应 `usage` 由客户端读取 | `MainContextMiddleware` 用最近标准响应 `usage_metadata.input_tokens` 与目录预算触发清理/历史摘要，并在标准 `context_length_exceeded` 错误时压缩重试；摘要复用当前模型 |
 | 模型参数与 Provider 连接 | `model.json` 中每个模型的自身参数配置、`provider.json` 与上游凭据 | 只发送统一字段，不接触 Provider 连接或厂商参数 |
 | Usage 归一化、持久化与聚合 | `usage_records` 唯一数据源 | 当前不调用 `/v1/usage/*`，不在本地聚合或持久化 Usage；`RunResp` / `MessageResp` 不承载用量字段 |
 
-- **模型调用**：每个物理 `/v1/chat/completions` 请求携带真实 HTTP Header `X-Run-ID`、唯一 `X-Call-ID`（重试生成新 `X-Call-ID`，响应回显并校验）；图片分析工具调用携带 `X-Usage-Mode: off`。需要会话头的渠道由 ModelGate 根据 Run ID 自动生成内部值，客户端不管理渠道私有头。请求体只携带统一字段与前端显式选择的 `reasoning`；ModelGate 对模型自身参数缺失或未知模式 fail-closed，不静默省略关闭字段。
-- **上下文压缩**：ModelGate 返回的 `model_gate_context` 是唯一水位来源；`MainContextMiddleware` 在预算占用达到配置的清理比例时替换旧工具结果，达到摘要比例或超预算时保留配置数量的最近消息并在安全边界前生成摘要；阈值、保留条数与 `0`（禁用）均由 `server/config.yaml` 的 `agent.context` 配置。摘要只影响本次运行图状态，不写数据库快照或派生文件。
+- **模型调用**：Mentorly 只通过标准 `ChatOpenAI` 调用 ModelGate（`model`、`messages`、`stream_usage=True`、`stream_options.include_usage`、`reasoning_effort`、标准 `default_headers`）；可选 `X-Run-ID` 仅用于 Run 关联，`call_id` 由 ModelGate 在每次物理上游调用时内部生成。需要会话头的渠道由 ModelGate 自动生成内部值，客户端不管理渠道私有头。所有调用统一计量，无跳过计量开关。
+- **上下文压缩**：水位来自 ModelGate 标准响应 `usage_metadata.input_tokens` 与模型目录 `input_budget`（无 usage 时仅用字符估算兜底触发，不推送 SSE 水位）；`MainContextMiddleware` 在占用达到配置的清理比例时替换旧工具结果并保留短锚点参数，达到摘要比例且通过 `target_ratio` 冷却线时保留配置数量的最近消息并在安全边界前生成 4 段摘要；修改通过 `Command` 写回本次运行图状态，收到标准 `context_length_exceeded` 错误时先清理旧工具、再摘要并重试。阈值、保留条数、`target_ratio` 与 `0`（禁用）均由 `server/config.yaml` 的 `agent.context` 配置。压缩不写数据库快照或派生文件。
 - **Usage**：当前 Mentorly 不解析、不汇总、不持久化模型用量；Usage 记录与查询由 ModelGate 负责。
-- **Gateway 端点**：Mentorly 使用 `GET /v1/models`、`POST /v1/models/select`、`POST /v1/context/estimate`、`POST /v1/chat/completions`（均使用用户 API Key）与 `POST /api-keys/default`（用户 JWT）。
+- **Gateway 端点**：Mentorly 使用 `GET /v1/models`、`POST /v1/models/select`、`POST /v1/chat/completions`（均使用用户 API Key）与 `POST /api-keys/default`（用户 JWT）；上下文水位直接读取标准响应 `usage` 与模型目录 profile，不调用额外上下文估算端点。
 - **模型切换**：前端直接消费 ModelGate 目录与当前模型；选择由网关按用户保存，切换只影响后续运行，已开始的运行使用提交时固定的模型。
 - **用户 API Key**：每个用户在创建时自动获得一把默认 ModelGate API Key（注册响应一次性返回明文，摘要与加密明文写入 `api_keys` 表同一行；`api_keys` 表由 ModelGate 管理，Mentorly 只能通过用户 JWT 调用网关默认 Key 接口获取当前用户的明文 Key，不能读取或解密该表密文）。Mentorly 不提供 Key 管理面板与 `/api/v1/api-keys` 路由；Key 列表/创建/重命名/撤销属于 ModelGate 的 JWT 管理接口。每个用户的 API Key 仅归属本人，模型调用按用户识别，ModelGate 限流与 Usage 聚合只按 `user_id`，不同用户相互隔离。
 - 知识库嵌入使用 OpenCode Go，由后端直接调用。
 
-### 智能体如何分工
+### 智能体能力与边界
 
-[Tutor](server/app/agent/roles/tutor.py) 是对话入口。它可以直接回答，也可以通过 `task` 工具委派真正独立的大块子任务。三个角色复用主模型与同一会话工作区；Tutor 与 Worker 拥有完整的读写、Shell 执行与文件工具权限，Explorer 为只读研究角色。
+[主 Agent](server/app/agent/roles/tutor.py) 是对话的唯一入口，直接完成教学、检索、文件操作、Shell 执行、产物生成与验收，不设子智能体角色或委派工具。
 
-| 角色 | 典型任务 | 业务边界 |
-| --- | --- | --- |
-| Tutor | 根据学习画像组织讲解、拆分任务、验收结果 | 以只读方式独占 `/memory/` 中的自动生成画像。仅在 `agent.mcp.allow.tutor` 授权时可按需加载 MCP 工具 |
-| [Explorer](server/app/agent/roles/explorer.py) | 查讲义原文、检索知识库、联网查证 | 只读访问工作区与只读技能，仅提供 `ls/read_file/glob/grep` 及检索与联网工具，不可写入或执行 Shell；MCP 工具按角色授权按需加载 |
-| [Worker](server/app/agent/roles/worker.py) | 编写代码、制作课件、生成图表、验证文件 | 与 Tutor 同权；MCP 工具按角色授权按需加载；没有长期记忆挂载 |
+权限模型：**当前会话工作区内完全授权，工作区外禁止越权**，所有平台使用同一套应用层工作区约束（不使用 Docker 或宿主机原生沙箱），公共权限规则统一写入 `server/app/agent/prompts/system.md`。Agent 的 Shell 仅获得最小基础进程环境（项目 Python 环境 `bin` 置于 `PATH` 首位并注入 Node 全局模块目录、`HOME`/`TMPDIR` 隔离到工作区，不注入关键密钥）；技能文档列明预装工具链，Agent 直接执行，仅在真实失败后针对性定位，不预检版本、字体或模块路径；`/skills/` 为只读资源。这是应用层行为约束与常见误操作防护，不能防御任意恶意程序，不适合作为不可信多租户的强安全隔离边界。
 
-权限模型：**当前会话工作区内完全授权，工作区外禁止越权**，所有平台使用同一套应用层工作区约束（不使用 Docker 或宿主机原生沙箱），公共权限规则统一写入 `server/app/agent/prompts/system.md` 的共享段，由 loader 按角色装配给三个角色。Agent 的 Shell 仅获得最小基础进程环境（项目 Python 环境 `bin` 置于 `PATH` 首位并注入 Node 全局模块目录、`HOME`/`TMPDIR` 隔离到工作区，不注入关键密钥）；技能文档列明预装工具链，Agent 直接执行，仅在真实失败后针对性定位，不预检版本、字体或模块路径；`/skills/` 为只读资源。这是应用层行为约束与常见误操作防护，不能防御任意恶意程序，不适合作为不可信多租户的强安全隔离边界。
-
-[角色沙箱后端](server/app/agent/sandbox.py)把附件和技能分别挂载到 `/attachments/`、`/skills/`，会话内用 `.temp/` 保存中间文件，用 `output/` 交付成品。专业技能统一位于 `server/.agents/skills/`，包含官方文档技能和自定义 `academic-document-style`，通过同一个只读 `/skills/` 挂载由现有 `SkillsMiddleware` 渐进发现；普通对话只加载技能元数据，专业文档任务再按需读取 `SKILL.md` 与对应格式参考，字体与排版规范不在运行时或配置文件中维护。[画像服务](server/app/services/learner_profile.py)在成功对话结束后根据真实聊天异步增量生成结构化学习画像与知识点图谱，并渲染只读 `/memory/AGENTS.md` 供 Tutor 参考；注册和首次读取不进行默认初始化，前端只读展示不提供手填。
-
+[Agent 沙箱后端](server/app/agent/sandbox.py)使用会话工作区相对路径管理附件（`attachments/`）、中间文件（`.temp/`）与成品（`output/`），只读挂载技能 `/skills/` 与学习画像 `/memory/`，主 Agent 拥有 `ls/read_file/write_file/edit_file/delete/glob/grep/execute` 工具，可按配置授权加载 MCP 工具。专业技能统一位于 `server/.agents/skills/`，包含官方文档技能和自定义 `academic-document-style`，通过同一个只读 `/skills/` 挂载由现有 `SkillsMiddleware` 渐进发现；普通对话只加载技能元数据，专业文档任务再按需读取 `SKILL.md` 与对应格式参考，字体与排版规范不在运行时或配置文件中维护。[画像服务](server/app/services/learner_profile.py)在成功对话结束后根据真实聊天异步增量生成结构化学习画像与知识点图谱，并渲染只读 `/memory/AGENTS.md` 供主 Agent 按需参考；注册和首次读取不进行默认初始化，前端只读展示不提供手填。
 ## 对话执行流程
 
 一次运行包含两个独立请求。提交成功后，后端在进程内启动后台任务，浏览器拿到运行 ID 后再订阅事件。下面展示正常完成的一轮对话，事件可能在浏览器订阅之前就已经产生。
@@ -173,7 +166,7 @@ npm run dev
 
 ## 知识库检索
 
-Tutor 和 Explorer 使用 `search_knowledge` 检索公共语料和当前用户的上传资料，默认返回相似度最高的四个片段及出处。可以用 `scope="public"` 或 `scope="personal"` 限定范围。
+主 Agent 使用 `search_knowledge` 检索公共语料和当前用户的上传资料，默认返回相似度最高的四个片段及出处。可以用 `scope="public"` 或 `scope="personal"` 限定范围。
 
 ![知识库从文件分块到向量检索的流程](assets/readme/knowledge.svg)
 
@@ -187,12 +180,12 @@ Tutor 和 Explorer 使用 `search_knowledge` 检索公共语料和当前用户�
 | --- | --- | --- |
 | `database.url` | `MENTORLY_DB_URL` | 业务数据库 |
 | `jwt.secret_key` | `MENTORLY_JWT_SECRET` | 至少 32 字节的随机密钥，长期运行时请稳定保存 |
-| `agent.vision.model` | - | 可选的 `review` 图片分析模型覆盖；留空时当前模型支持视觉则复用当前模型，否则回退网关目录中首个支持视觉的模型。`review` 不设总调用次数，每轮所有角色合计最多同时 5 个并发 |
+| `agent.vision.model` | - | 可选的 `review` 图片分析模型覆盖；留空时当前模型支持视觉则复用当前模型，否则回退网关目录中首个支持视觉的模型。`review` 不设总调用次数，每轮最多同时 5 个并发 |
 | `rag.base_url`、`rag.model` | `OPENCODE_API_KEY` | 知识库向量模型配置和访问凭据 |
 | `search.api_key` | `MENTORLY_SEARCH_API_KEY` | Tavily 联网搜索 |
 | `security.cors_origins` | `MENTORLY_CORS_ORIGINS` | 逗号分隔的浏览器来源白名单 |
 
-- `model_gate.base_url` 填 ModelGate SDK 基地址（如 `http://127.0.0.1:9998/v1`，必须以 `/v1` 结尾）；模型目录、当前选择和每个模型的请求参数由 ModelGate 拥有，模型通过 `model-gate/model.json` 的 `default` 与 `providers` 清单登记（`vision/context/output` 由网关声明），Provider 连接位于 `provider.json`。Mentorly 在运行提交时读取完整目录快照，按 `vision` 分别使用多模态或纯文本消息构建函数，并只发送统一字段与前端必填规范 `reasoning`（`off`/`low`/`high`/`max`）；`database.url` 与 ModelGate 指向同一个 MySQL schema。
+- `model_gate.base_url` 填 ModelGate SDK 基地址（如 `http://127.0.0.1:9998/v1`，必须以 `/v1` 结尾）；模型目录、当前选择、默认思考档位、Token 估算参数与每个模型的请求参数由 ModelGate 拥有，模型通过 `model-gate/model.json` 的 `default` 与 `providers` 清单登记（`vision/context/output/default_reasoning/estimate` 由网关声明），Provider 连接位于 `provider.json`。Mentorly 在每轮创建模型客户端时读取一次完整目录快照，按 `image_inputs` 分别使用多模态或纯文本消息构建函数，并只通过标准 `ChatOpenAI` 发送字段（前端 `reasoning` 映射为标准 `reasoning_effort`）；`database.url` 与 ModelGate 指向同一个 MySQL schema。
 - 运行实时事件由 Mentorly 单进程内 `RunEventBus` 保存，按运行结束关闭通道；运行结束后或服务重启后的订阅者由数据库终态补发结束帧。
 - `paths.workspace`、`paths.skills`、`paths.logs` 和 `paths.knowledge_base` 的相对路径以 `server/` 为基准。迁移环境时需同时保留数据库和本地文件。
 - [Vite](vite.config.ts) 将 `/api`、`/healthz` 和 `/readyz` 代理到 `http://127.0.0.1:9999`。后端换端口后，可从根目录运行 `VITE_API_TARGET=http://127.0.0.1:8888 npm run dev`。

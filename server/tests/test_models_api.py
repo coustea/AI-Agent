@@ -191,3 +191,58 @@ def test_resolve_review_model_prefers_override_then_current_then_first_vision() 
     assert vision_runtime.resolve_review_model("") == "b-vision"
     with pytest.raises(ModelGateError, match="没有开启图像输入能力的模型"):
         ModelRuntime(model="a-text", api_key="k", catalog={"a-text": caps(False)}).resolve_review_model("")
+
+
+@pytest.mark.asyncio
+async def test_load_model_runtime_reuses_cached_snapshot_until_invalidated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """45 秒内复用同一 API Key 的目录快照，显式失效后重新请求 ModelGate。"""
+    from app.agent import llm as llm_module
+
+    body = {
+        "object": "list",
+        "data": [{
+            "id": "test-model",
+            "image_inputs": True,
+            "max_input_tokens": 4096,
+            "max_output_tokens": 512,
+            "input_budget": 3380,
+        }],
+        "current": "test-model",
+    }
+    calls: list[int] = []
+
+    class _GatewayClient:
+        async def get(self, *args: Any, **kwargs: Any) -> Any:
+            calls.append(1)
+            return type("R", (), {"status_code": 200, "text": "", "json": lambda self: body})()
+
+    monkeypatch.setattr(llm_module, "gateway_http_client", lambda: _GatewayClient())
+    first = await llm_module.load_model_runtime("mg_cache_key")
+    second = await llm_module.load_model_runtime("mg_cache_key")
+    assert first is second
+    assert len(calls) == 1
+    llm_module.invalidate_model_cache("mg_cache_key")
+    third = await llm_module.load_model_runtime("mg_cache_key")
+    assert third is not first
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_select_model_invalidates_cached_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    """切换模型成功提交后失效对应用户 API Key 的运行时缓存。"""
+    async def resolve_key(user_id: str) -> str:
+        return "mg_key"
+
+    async def fake_request(api_key: str, method: str, path: str, payload: Any = None) -> Any:
+        return {"current": "deepseek-v4.1-flash"}
+
+    invalidated: list[str] = []
+    monkeypatch.setattr(model_service.account_service, "resolve_user_api_key", resolve_key)
+    monkeypatch.setattr(model_service, "_request", fake_request)
+    monkeypatch.setattr(model_service, "invalidate_model_cache", invalidated.append)
+    assert await model_service.select_model("u1", "deepseek-v4.1-flash") == {
+        "current": "deepseek-v4.1-flash",
+    }
+    assert invalidated == ["mg_key"]

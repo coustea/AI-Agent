@@ -3,7 +3,6 @@
 import asyncio
 
 import httpx
-import httpx2
 import openai
 from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
 from langchain.agents.middleware.types import ToolCallRequest
@@ -18,20 +17,28 @@ from langchain_core.tools import ToolException
 from langgraph.errors import GraphRecursionError
 from pydantic import ValidationError
 
-from app.agent.llm import ModelGateError, ModelOutputTruncatedError, ModelProtocolError
+from app.agent.llm import ModelGateError
 from app.core.logger import error_reason, iter_exception_chain, log_exception
 
-# 子任务内部可恢复的模型异常：单个 Worker 失败不能作废其他并发任务的成果。
-# 鉴权、权限、模型不存在与上下文溢出不在其中，这些错误需要用户处理而不是重试。
-_SUBTASK_ERRORS = (
-    ModelCallLimitExceededError,
-    ModelAPIError,
-    ModelConnectionError,
-    ModelRateLimitError,
-    ModelTimeoutError,
-    ModelOutputTruncatedError,
-    ModelProtocolError,
-)
+def model_error_code(exc: BaseException) -> str:
+    """从标准 OpenAI 错误响应体中提取稳定错误码，供上下文压缩与错误分类共用。"""
+    for err in iter_exception_chain(exc):
+        body = getattr(err, "body", None)
+        if isinstance(body, dict):
+            error = body.get("error")
+            if isinstance(error, dict):
+                code = error.get("code")
+                if isinstance(code, str) and code:
+                    return code
+        code = getattr(err, "code", None)
+        if isinstance(code, str) and code:
+            return code
+    return ""
+
+
+def is_context_length_exceeded(exc: BaseException) -> bool:
+    """判断异常是否携带标准 context_length_exceeded 错误码。"""
+    return model_error_code(exc) == "context_length_exceeded"
 
 
 def classify_run_error(exc: BaseException) -> tuple[str, str, bool]:
@@ -51,7 +58,7 @@ def classify_run_error(exc: BaseException) -> tuple[str, str, bool]:
             )
         if isinstance(err, asyncio.CancelledError):
             return ("cancelled", "任务已停止", True)
-        if isinstance(err, ContextOverflowError):
+        if isinstance(err, ContextOverflowError) or is_context_length_exceeded(err):
             return (
                 "context_overflow",
                 "当前对话内容超出模型上下文上限，请精简提问或新建会话后重试",
@@ -64,7 +71,11 @@ def classify_run_error(exc: BaseException) -> tuple[str, str, bool]:
                 "模型当前请求过多，正在限流，请稍等片刻后继续或切换其他模型",
                 True,
             )
-        if isinstance(err, (ModelTimeoutError, openai.APITimeoutError, TimeoutError)):
+        if (
+            isinstance(err, (ModelTimeoutError, openai.APITimeoutError, TimeoutError))
+            or model_error_code(err) == "timeout"
+            or status_code in {408, 504}
+        ):
             return (
                 "timeout",
                 "模型响应超时，可点击继续执行保留已有进度，或重新生成",
@@ -79,18 +90,6 @@ def classify_run_error(exc: BaseException) -> tuple[str, str, bool]:
                 "模型服务鉴权失败，请联系管理员检查模型配置",
                 True,
             )
-        if isinstance(err, ModelOutputTruncatedError):
-            return (
-                "output_truncated",
-                "单次输出达到模型最大长度限制，请缩小本次范围后继续",
-                True,
-            )
-        if isinstance(err, ModelProtocolError):
-            return (
-                "protocol_error",
-                "模型返回了异常数据，请重新生成或切换其他模型",
-                True,
-            )
         if isinstance(err, ModelGateError):
             return ("model_gate", str(err).strip() or "模型服务暂时不可用，请稍后重试", True)
         if (
@@ -102,7 +101,6 @@ def classify_run_error(exc: BaseException) -> tuple[str, str, bool]:
                     ModelAPIError,
                     openai.InternalServerError,
                     httpx.HTTPError,
-                    httpx2.HTTPError,
                 ),
             )
             or (isinstance(status_code, int) and status_code >= 500)
@@ -129,14 +127,7 @@ def format_tool_error(
         保留原始原因的错误文案，或 None 表示继续传播原异常。
     """
     name = request.tool_call["name"]
-    # task 是并发子智能体的边界：只把可恢复的模型异常转成回执，让同批其他 Worker 继续完成。
-    if name == "task" and isinstance(exc, _SUBTASK_ERRORS):
-        # 子智能体异常在 task 边界转换成可恢复结果，保留其他并发 Worker 的成果。
-        result = (
-            f"子任务执行失败：{type(exc).__name__}: {str(exc)[:300]}。"
-            "已经生成的文件保留，请检查工作区进度后决定是否继续、重新委派或自行完成。"
-        )
-    elif not (
+    if not (
         isinstance(exc, (
             ValidationError, ToolException, FileNotFoundError, PermissionError,
             IsADirectoryError, NotADirectoryError, UnicodeError,
@@ -148,9 +139,8 @@ def format_tool_error(
     ):
         # 未列入白名单的异常继续向上传播，避免把编程错误或基础设施故障伪装成工具回执。
         return None
-    else:
-        # 参数、路径与业务校验类错误可安全回传给模型，由模型自行修正后重试。
-        result = f"工具 {name} 执行失败：{str(exc)[:400]}。请检查参数或换用其他方式后继续。"
+    # 参数、路径与业务校验类错误可安全回传给模型，由模型自行修正后重试。
+    result = f"工具 {name} 执行失败：{str(exc)[:400]}。请检查参数或换用其他方式后继续。"
     log_exception(
         exc, "工具异常已转换为错误回执；原因：{}；影响：交由 Agent 决定后续操作",
         error_reason(exc), level="WARNING", tool=name, call_id=request.tool_call["id"],

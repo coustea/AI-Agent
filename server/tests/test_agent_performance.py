@@ -43,8 +43,8 @@ def request(name: str, args: dict[str, Any] | None = None, call_id: str = "call"
     )
 
 
-async def test_failed_calls_do_not_block_other_workers() -> None:
-    """共享同一工具中间件的 Worker 可以在环境修复后执行相同参数。"""
+async def test_failed_calls_do_not_block_followup_calls() -> None:
+    """共享同一工具中间件的后续调用可以在环境修复后执行相同参数。"""
     middleware = ToolErrorMiddleware(on_error=format_tool_error)
     target = request("execute", {"command": "python build.py"})
 
@@ -68,8 +68,8 @@ class FakeVisionClient:
     failures = 0
     options: dict[str, Any] = {}
 
-    def __init__(self, **_kwargs: Any) -> None:
-        """记录全局配置传给 SDK 的参数。"""
+    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+        """记录创建视觉客户端时传入的标准参数。"""
         type(self).options = _kwargs
 
     async def aclose_owned_transport(self) -> None:
@@ -150,10 +150,11 @@ async def test_vision_retry_budget_comes_from_llm_and_failure_is_tool_error(
     )
     fake_vision.failures = 99
     with pytest.raises(ToolException, match="图片分析失败") as raised:
-        with tool_scope("tutor", run_ctx):
+        with tool_scope(run_ctx):
             await review.ainvoke({"url": "https://example.test/image.png", "prompt": "检查版式"})
     assert fake_vision.calls == 1
-    assert fake_vision.options["max_retries"] == settings.model_gate.max_retries
+    assert fake_vision.options["streaming"] is False
+    assert fake_vision.options["reasoning"] == "off"
     assert isinstance(raised.value.__cause__, ModelRateLimitError)
 
 
@@ -177,7 +178,7 @@ async def test_review_uses_current_vision_model_or_falls_back_from_text_model(
         )),
         runtime=ModelRuntime(model="a-text", api_key="test-only", catalog=catalog),
     )
-    with tool_scope("tutor", text_ctx):
+    with tool_scope(text_ctx):
         assert await review.ainvoke({"url": "https://example.test/image.png", "prompt": "看图"}) == "版式正常"
     assert fake_vision.options["model"] == "b-vision"
 
@@ -185,7 +186,7 @@ async def test_review_uses_current_vision_model_or_falls_back_from_text_model(
         text_ctx,
         runtime=ModelRuntime(model="c-vision", api_key="test-only", catalog=catalog),
     )
-    with tool_scope("tutor", vision_ctx):
+    with tool_scope(vision_ctx):
         assert await review.ainvoke({"url": "https://example.test/image.png", "prompt": "复查"}) == "版式正常"
     assert fake_vision.options["model"] == "c-vision"
 
@@ -218,7 +219,7 @@ async def test_search_uses_global_settings_and_reuses_client(
     constructor.assert_called_once_with(
         name="web_search", max_results=1, tavily_api_key="test-global", handle_tool_error=False,
     )
-    with tool_scope("tutor", run_ctx):
+    with tool_scope(run_ctx):
         result = await web_search.ainvoke({"query": "测试全局配置"})
     invoke.assert_awaited_once_with({"query": "测试全局配置"})
     assert "摘要：全局 摘要" in result and "https://example.com/first" in result
@@ -236,25 +237,21 @@ async def test_search_structured_error_does_not_raise_type_error(
 
     loader = Mock(return_value=SimpleNamespace(ainvoke=AsyncMock(return_value={"error": error})))
     monkeypatch.setattr(search, "get_search_client", loader)
-    with tool_scope("tutor", run_ctx):
+    with tool_scope(run_ctx):
         with pytest.raises(ToolException, match="联网搜索服务调用失败"):
             await web_search.ainvoke({"query": "测试"})
     loader.assert_called_once_with()
 
 
 def test_prompts_require_batched_operations_and_no_repeated_work() -> None:
-    """三个智能体的提示词都要求并行独立调用、以质量验收，并禁止重复验证已完成的工作。"""
-    tutor = build_system_prompt(settings, role="tutor").body
-    worker = build_system_prompt(settings, role="worker").body
-    explorer = build_system_prompt(settings, role="explorer").body
+    """主 Agent 提示要求并行独立调用、以质量验收，并禁止重复验证已完成的工作。"""
+    tutor = build_system_prompt()
     assert "调用效率" in tutor and "同一次模型响应" in tutor
     assert "不要连续重试完全相同的调用" in tutor
     assert "复用已有文件和验证结果" in tutor
     assert "不设固定检索次数上限" in tutor and "单轮最多同时 5 个" in tutor
-    assert "最多同时调用 5 个子智能体" in tutor and "等待前一批回执后再发出下一批" in tutor
-    assert "最多同时调用 5 个子智能体" not in worker and "最多同时调用 5 个子智能体" not in explorer
-    assert "调用效率" in worker and "重复回读" in worker
-    assert "并行发出" in explorer and "不设固定检索次数上限" in explorer
+    assert "子智能体" not in tutor and "`task`" not in tutor
+    assert "重复回读" in tutor and "并行发出" in tutor
     assert "确定性检查" in tutor and "不设总次数" in tutor
     # 不可逆操作确认、完成与停止、技能确认边界不得因压缩提示词而丢失。
     assert "不可逆操作" in tutor and "不为了确认" in tutor
@@ -272,19 +269,9 @@ def test_prompts_require_batched_operations_and_no_repeated_work() -> None:
 
 def test_workspace_prompt_batches_deterministic_steps() -> None:
     """工作区规范要求把有确定顺序的检查与执行合并为一次调用。"""
-    for role in ("tutor", "worker"):
-        body = build_system_prompt(settings, role=role).body
-        assert "合并执行" in body
-        assert "只补做未完成部分" in body
-    assert "只补做未完成部分" in build_system_prompt(settings, role="explorer").body
-
-
-def test_generic_api_error_inside_subtask_is_recoverable() -> None:
-    """子智能体的通用 API 失败只在 task 边界降级，不作废整轮任务。"""
-    from langchain_core.exceptions import ModelAPIError
-
-    converted = format_tool_error(ModelAPIError("上游 500"), request("task"))
-    assert converted is not None and "子任务执行失败" in converted
+    body = build_system_prompt()
+    assert "合并执行" in body
+    assert "只补做未完成部分" in body
 
 
 async def test_tool_node_runs_batched_calls_concurrently() -> None:
@@ -357,8 +344,7 @@ async def test_search_tool_concurrency_is_capped_at_five_without_total_limit(
     )
 
     async def invoke(index: int) -> str:
-        role = ("tutor", "worker", "explorer")[index % 3]
-        with tool_scope(role, run_ctx):
+        with tool_scope(run_ctx):
             return await web_search.ainvoke({"query": "会失败" if index == 4 else f"查询 {index}"})
 
     results = await asyncio.gather(*(invoke(index) for index in range(12)), return_exceptions=True)
@@ -368,7 +354,7 @@ async def test_search_tool_concurrency_is_capped_at_five_without_total_limit(
     assert SlowSearchClient.calls == 12
 
     # 失败调用释放许可后，同一个运行上下文仍可继续调用任意多次，没有总次数/额度拒绝。
-    with tool_scope("tutor", run_ctx):
+    with tool_scope(run_ctx):
         assert "完成" in await web_search.ainvoke({"query": "后续查询"})
     assert SlowSearchClient.calls == 13
 
@@ -441,7 +427,7 @@ async def test_search_and_fetch_tools_share_one_concurrency_gate(
             yield b"ok"
 
     class FakeSession:
-        def __init__(self, **_kwargs: Any) -> None:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             pass
 
         async def __aenter__(self) -> "FakeSession":
@@ -458,8 +444,7 @@ async def test_search_and_fetch_tools_share_one_concurrency_gate(
     monkeypatch.setattr(fetch_mod.aiohttp, "ClientSession", FakeSession)
 
     async def invoke(index: int) -> Any:
-        role = ("tutor", "worker", "explorer")[index % 3]
-        with tool_scope(role, run_ctx):
+        with tool_scope(run_ctx):
             if index % 3 == 0:
                 return await search_knowledge.ainvoke({"query": f"查询 {index}", "scope": "public"})
             if index % 3 == 1:
@@ -477,13 +462,13 @@ async def test_review_concurrency_is_capped_at_five_without_total_limit(
 ) -> None:
     """review 最多同时 5 个在途调用，不设总次数上限，也不复用或拒绝后续调用。"""
     class ActiveVisionClient:
-        """模拟视觉模型并记录在所有角色共享下的并发峰值。"""
+        """模拟视觉模型并记录共享并发闸门下的并发峰值。"""
 
         active = 0
         peak = 0
         calls = 0
 
-        def __init__(self, **_kwargs: Any) -> None:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             pass
 
         async def ainvoke(self, _messages: Any, **_kwargs: Any) -> AIMessage:
@@ -518,8 +503,7 @@ async def test_review_concurrency_is_capped_at_five_without_total_limit(
     )
 
     async def invoke(index: int) -> str:
-        role = ("tutor", "worker", "explorer")[index % 3]
-        with tool_scope(role, run_ctx):
+        with tool_scope(run_ctx):
             return await review.ainvoke({
                 "url": f"https://example.test/{index}.png",
                 "prompt": f"检查清晰度 {index}",
@@ -530,7 +514,7 @@ async def test_review_concurrency_is_capped_at_five_without_total_limit(
     assert ActiveVisionClient.peak == 5
     assert ActiveVisionClient.calls == 12
     # 额外的顺序调用仍被允许，证明只有并发上限而没有总次数限制。
-    with tool_scope("tutor", run_ctx):
+    with tool_scope(run_ctx):
         assert await review.ainvoke({
             "url": "https://example.test/after.png",
             "prompt": "复查",

@@ -11,24 +11,20 @@ from typing import Any
 import httpx
 from loguru import logger
 
-from app.agent.llm import ModelGateError, gateway_http_client
+from app.agent.llm import ModelGateError, gateway_http_client, invalidate_model_cache
 from app.core.config import settings
 from app.core.logger import error_reason, redact_log
 from app.services import account as account_service
 
 
-def _gateway_url(path: str) -> str:
-    """拼接 ModelGate API 基地址与资源路径。"""
-    return f"{settings.model_gate.base_url.rstrip('/')}/{path.lstrip('/')}"
-
-
 async def _request(api_key: str, method: str, path: str, payload: dict[str, Any] | None = None) -> Any:
     """携带用户 API Key 请求网关模型资源；连接、状态和 JSON 错误统一转为 ModelGateError。"""
     timeout = min(10.0, settings.model_gate.timeout_seconds)
+    url = f"{settings.model_gate.base_url.rstrip('/')}/{path.lstrip('/')}"
     try:
         response = await gateway_http_client().request(
             method,
-            _gateway_url(path),
+            url,
             headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
             json=payload,
             timeout=timeout,
@@ -72,6 +68,8 @@ async def list_models(user_id: str) -> dict[str, Any]:
 
 
 async def select_model(user_id: str, model: str) -> dict[str, Any]:
-    """把用户选择交给 ModelGate 校验并保存，返回当前模型。"""
+    """把用户选择交给 ModelGate 校验并保存，成功后失效该用户的本地目录缓存。"""
     api_key = await account_service.resolve_user_api_key(user_id)
-    return await _request(api_key, "POST", "models/select", {"model": model})
+    result = await _request(api_key, "POST", "models/select", {"model": model})
+    invalidate_model_cache(api_key)
+    return result

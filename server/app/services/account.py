@@ -93,6 +93,8 @@ async def register(
     """
     email = req.email.strip().lower()
     username = req.username.strip()
+    if len(req.password.encode("utf-8")) > 72:
+        raise ValueError("密码长度不能超过 72 字节")
 
     existing = (await session.exec(select(User).where(User.email == email))).first()
     if existing is not None:

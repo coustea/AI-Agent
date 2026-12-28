@@ -20,13 +20,13 @@ type Mode = "login" | "register";
 
 const loginSchema = z.object({
   email: z.string().trim().email("请输入有效的邮箱地址，例如 you@example.com"),
-  password: z.string().min(1, "请输入密码").max(80, "密码最多 80 位字符"),
+  password: z.string().min(1, "请输入密码").max(72, "密码最多 72 个字符"),
 });
 
 const registerSchema = z.object({
   username: z.string().trim().min(2, "用户名需为 2–50 个字符").max(50, "用户名需为 2–50 个字符"),
   email: z.string().trim().email("请输入有效的邮箱地址，例如 you@example.com"),
-  password: z.string().min(6, "密码至少需要 6 位字符").max(80, "密码最多 80 位字符"),
+  password: z.string().min(6, "密码至少需要 6 位字符").max(72, "密码最多 72 个字符"),
 });
 
 type AuthFormValues = {
@@ -238,7 +238,7 @@ export function AuthView() {
                   </div>
                   {mode === "register" && (
                     <p id="auth-password-hint" className="text-[11.5px] text-muted-foreground">
-                      至少 6 位字符，最多 80 位
+                      至少 6 位字符，最多 72 字节
                     </p>
                   )}
                   <FieldError id="auth-password-err" message={errors.password?.message} />
@@ -297,7 +297,7 @@ export function AuthView() {
                 让每一次追问，都化作清晰可验证的知识图谱与交互图解。
               </p>
               <p className="text-[13px] leading-relaxed text-[#FAF9F5]/80">
-                Tutor、Explorer 与 Worker 协同工作，结合你的课程资料与实时沙箱，直接产出笔记、交互演示与教学课件。
+                单一主助手结合你的课程资料与实时沙箱，直接产出笔记、交互演示与教学课件。
               </p>
             </div>
           </div>

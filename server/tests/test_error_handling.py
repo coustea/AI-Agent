@@ -17,7 +17,7 @@ from app.agent.execution.errors import classify_run_error
 from app.agent.llm import ModelCapabilities, ModelGateError, ModelRuntime
 from app.core.config import settings
 from app.models import AgentRun, Message
-from app.services import chat as chat_service
+from app.services import messages as messages_service
 from app.services import models as model_service
 from app.services.runs import RunService
 
@@ -57,6 +57,18 @@ def test_classify_run_error_maps_operational_and_internal_errors() -> None:
     _forbidden_absent(msg)
 
     cat, msg, operational = classify_run_error(asyncio.TimeoutError())
+    assert cat == "timeout" and operational is True
+    assert "超时" in msg
+    _forbidden_absent(msg)
+
+    # 网关整体请求超时返回标准 504 OpenAI 错误体（code=timeout），后端按标准错误码归类为超时。
+    timeout_body = {"message": "upstream request timeout", "type": "timeout", "code": "timeout"}
+    gateway_timeout = openai.InternalServerError(
+        "upstream request timeout",
+        response=httpx.Response(504, request=request),
+        body=timeout_body,
+    )
+    cat, msg, operational = classify_run_error(gateway_timeout)
     assert cat == "timeout" and operational is True
     assert "超时" in msg
     _forbidden_absent(msg)
@@ -205,7 +217,7 @@ async def test_failed_run_keeps_message_body_clean_and_exposes_run_error(
         assert len(msg_rows) == 1
         assert msg_rows[0].content_blocks == []
 
-        resp_messages = await chat_service.list_messages(session, "c-err", "u-err")
+        resp_messages = await messages_service.list_messages(session, "c-err", "u-err")
         assistant = next(m for m in resp_messages if m.role == "assistant")
         assert assistant.content_blocks == []
         assert assistant.run_error_code == "rate_limit"

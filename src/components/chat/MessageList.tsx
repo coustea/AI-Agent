@@ -1,6 +1,6 @@
 // MessageList.tsx 渲染 Claude 风格会话消息流、Agent 实时工作状态与基于 use-stick-to-bottom 的自动滚底。
 import { memo, useState } from "react";
-import { ArrowDown, Compass, Cpu, Loader2, Play, RotateCcw, Sparkles } from "lucide-react";
+import { ArrowDown, Loader2, Play, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
 import { useStickToBottom } from "use-stick-to-bottom";
 
@@ -22,7 +22,6 @@ import { formatElapsed, resolveLiveElapsedMs } from "@/lib/format";
 import {
   extractCopyText,
   extractLatestTodos,
-  formatAgentLabel,
   groupUserContentBlocks,
   isIncompleteStatus,
 } from "@/lib/messageTimeline";
@@ -44,7 +43,7 @@ interface MessageListProps {
   onPreviewAttachment: (file: PreviewableFile) => void;
 }
 
-/** 展示模型阶段或并行子代理的实时工作状态条。 */
+/** 展示模型阶段的实时工作状态条。 */
 function AgentLiveStatus({ calls }: { calls: ProgressEventData[] }) {
   const hasLiveStart = calls.some((c) => c.state === "running" && c.startedAt !== undefined);
   const now = useNowTicker(hasLiveStart && calls.length > 0, 250);
@@ -59,14 +58,11 @@ function AgentLiveStatus({ calls }: { calls: ProgressEventData[] }) {
           call.startedAt,
           call.elapsed_ms,
         );
-        const isSubAgent = call.agent !== "tutor";
-        const RoleIcon =
-          call.agent === "explorer" ? Compass : call.agent === "worker" ? Cpu : Sparkles;
         const phaseLabel = call.name === "model" ? "等待模型响应" : call.name;
 
         return (
           <div
-            key={`${call.agent}:${call.parent_call_id ?? ""}:${call.call_id}`}
+            key={call.call_id}
             role="status"
             className="flex items-center gap-2.5 rounded-xl bg-accent-soft/45 px-3 py-2 text-xs text-foreground"
           >
@@ -76,15 +72,6 @@ function AgentLiveStatus({ calls }: { calls: ProgressEventData[] }) {
                 aria-hidden="true"
               />
             </span>
-            {isSubAgent && (
-              <Badge
-                variant={call.agent === "worker" ? "success" : "accent"}
-                className="px-1.5 py-px text-[10.5px]"
-              >
-                <RoleIcon className="size-2.5" aria-hidden="true" />
-                <span>{formatAgentLabel(call.agent)}</span>
-              </Badge>
-            )}
             <span className="min-w-0 flex-1 truncate font-medium text-foreground/90">
               {phaseLabel}
             </span>

@@ -21,11 +21,14 @@ from app.agent.execution.contracts import (
 )
 from app.agent.llm import ModelGateError
 from app.agent.roles.tutor import TutorAgent
+from app.chat_records import ROLE_USER, referenced_attachment_ids
 from app.core.cancellation import await_uninterruptible
-from app.core.database import readonly_session, session_scope
+from app.core.database import readonly_session, session_scope, utcnow
 from app.core.logger import error_reason, log_exception
 from app.models import AgentRun
-from app.repositories import chat as repo
+from app.repositories import conversation as conversation_repo
+from app.repositories import messages as message_repo
+from app.repositories import runs as run_repo
 from app.schemas.chat import (
     ConversationContextResp,
     RegenerateRunReq,
@@ -33,9 +36,19 @@ from app.schemas.chat import (
     RunResp,
     SendRunReq,
 )
+from app.services import conversation as conversation_service
 from app.services import learner_profile as learner_profile_service
+from app.services import messages as message_service
 from app.services.run_events import RunEventBus, RunStreamEvent, end_payload
 from app.storage.workspace import safe_join
+
+
+class RunConflictError(Exception):
+    """同一轮次已经存在活动运行。"""
+
+
+class RegenerateUnavailableError(Exception):
+    """会话缺少可重新生成或继续执行的目标轮次。"""
 
 
 def _content_blocks(payload: SendRunReq) -> list[dict[str, Any]]:
@@ -65,12 +78,13 @@ class RunService:
         self._profile_updater = profile_updater
         self._events = events or RunEventBus()
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._context_snapshots: dict[tuple[str, str], dict[str, Any]] = {}
         self._closing = False
 
     async def start(self) -> None:
         """服务启动时结束上次进程遗留的未完成运行，不自动重放工具命令。"""
         async with session_scope() as session:
-            count = await repo.mark_orphaned_runs_interrupted(session)
+            count = await run_repo.mark_orphaned_runs_interrupted(session)
         if count:
             logger.warning("启动清理孤儿运行 count={}", count)
 
@@ -100,27 +114,89 @@ class RunService:
         if self._closing:
             raise ModelGateError("服务正在关闭")
         async with session_scope() as session:
+            conversation = await conversation_repo.get_conversation(
+                session, conversation_id, user_id,
+            )
+            now = utcnow()
             if isinstance(payload, SendRunReq):
-                run = await repo.create_send_run(
+                blocks = _content_blocks(payload)
+                turn, attachments = await message_service.prepare_send_turn(
                     session,
                     user_id=user_id,
                     conversation_id=conversation_id,
-                    content_blocks=_content_blocks(payload),
+                    content_blocks=blocks,
                 )
-            elif isinstance(payload, RegenerateRunReq):
-                run = await repo.create_regenerate_run(
+                assert turn.id is not None
+                run = await run_repo.create_run(
                     session,
                     user_id=user_id,
                     conversation_id=conversation_id,
-                    turn_id=payload.turn_id,
+                    turn_id=turn.id,
+                    action="send",
+                )
+                await message_service.append_message(
+                    session,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    turn_id=turn.id,
+                    run_id=run.id,
+                    role=ROLE_USER,
+                    content_blocks=blocks,
+                )
+                attachment_ids = referenced_attachment_ids(blocks)
+                conversation_service.seed_initial_title(
+                    conversation,
+                    blocks,
+                    [attachments[aid].filename for aid in attachment_ids if aid in attachments],
                 )
             else:
-                run = await repo.create_resume_run(
+                turn = await message_repo.get_turn(
                     session,
                     user_id=user_id,
                     conversation_id=conversation_id,
                     turn_id=payload.turn_id,
                 )
+                assert turn.id is not None
+                if not await message_repo.has_user_message(
+                    session,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    turn_id=turn.id,
+                ):
+                    raise RegenerateUnavailableError("该轮次缺少可继续执行的提问记录")
+                if await run_repo.has_active_run_for_turn(
+                    session,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    turn_id=turn.id,
+                ):
+                    raise RunConflictError("该轮次正在运行")
+                if isinstance(payload, RegenerateRunReq):
+                    await message_repo.delete_generated_messages(
+                        session,
+                        user_id=user_id,
+                        conversation_id=conversation_id,
+                        turn_id=turn.id,
+                    )
+                    action = "regenerate"
+                else:
+                    last_answer = await message_repo.latest_assistant_in_turn(
+                        session,
+                        user_id=user_id,
+                        conversation_id=conversation_id,
+                        turn_id=turn.id,
+                    )
+                    if last_answer is not None and last_answer.status == "completed":
+                        raise RegenerateUnavailableError("该轮对话已完成，请使用重新生成")
+                    action = "resume"
+                run = await run_repo.create_run(
+                    session,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    turn_id=turn.id,
+                    action=action,
+                )
+            conversation.updated_at = now
         # 先登记运行通道再广播状态和启动任务，保证任何拿到 run_id 的订阅都能重放实时事件。
         self._events.open_run(run.id)
         self._events.status(run)
@@ -157,7 +233,7 @@ class RunService:
     async def _persist_message(self, run: AgentRun, output: PersistMessage) -> None:
         """在独立短事务中保存一条已完成消息。"""
         async with session_scope() as session:
-            await repo.append_message(
+            await message_service.append_message(
                 session,
                 user_id=run.user_id,
                 conversation_id=run.conversation_id,
@@ -182,19 +258,17 @@ class RunService:
         run: AgentRun | None = None
         try:
             async with session_scope() as session:
-                claimed = await repo.claim_run(session, run_id)
-            if claimed is None:
-                return
-            run, history = claimed
-            self._events.status_event(
-                run.user_id,
-                conversation_id=run.conversation_id,
-                run_id=run_id,
-                turn_id=run.turn_id,
-                status="running",
-                action=run.action,
-                created_at=run.created_at,
-            )
+                claimed = await run_repo.claim_run(session, run_id)
+                if claimed is None:
+                    return
+                history = await message_service.load_history(
+                    session,
+                    user_id=claimed.user_id,
+                    conversation_id=claimed.conversation_id,
+                    max_turn_id=claimed.turn_id,
+                )
+            run = claimed
+            self._events.status(run)
             principal = self._principal(run.user_id, run.conversation_id)
             # 只创建本轮工作区目录，真实文件操作失败时直接向调用方报告写入错误。
             principal.workspace_dir.mkdir(parents=True, exist_ok=True)
@@ -208,6 +282,8 @@ class RunService:
             ) as agent_run:
                 async for output in agent_run.stream():
                     if isinstance(output, LiveEvent):
+                        if output.name == "context" and isinstance(output.data, dict):
+                            self._context_snapshots[(run.user_id, run.conversation_id)] = dict(output.data)
                         self._events.publish(run_id, output.name, output.data)
                     elif isinstance(output, PersistMessage):
                         # 提交不可被取消打断；若期间收到取消，也先记录落盘结果再向外传播。
@@ -272,15 +348,25 @@ class RunService:
         error_code: str = "",
         fallback_text: str | None,
     ) -> bool:
-        """提交唯一终态；仅本次真正完成状态转移时广播并返回是否成功完成。"""
+        """提交唯一终态；仅本次真正完成状态转移时补齐消息并广播。"""
         try:
             async with session_scope() as session:
-                run, changed = await repo.finalize_run(
-                    session, run_id,
-                    status=status, error=error, error_code=error_code, fallback_text=fallback_text,
+                run, changed = await run_repo.finalize_run(
+                    session,
+                    run_id,
+                    status=status,
+                    error=error,
+                    error_code=error_code,
                 )
-            if run is None or not changed:
-                return False
+                if run is None or not changed:
+                    return False
+                await message_service.close_run_messages(
+                    session,
+                    run,
+                    interrupted=status != STATUS_COMPLETED,
+                    fallback_text=fallback_text,
+                    fallback_status=status,
+                )
             self._events.end(run)
             return run.status == STATUS_COMPLETED
         finally:
@@ -290,7 +376,7 @@ class RunService:
     async def assert_run_access(self, user_id: str, run_id: str) -> None:
         """在建立 SSE 响应前校验运行归属，越权返回普通 404。"""
         async with readonly_session() as session:
-            await repo.get_owned_run(session, user_id, run_id)
+            await run_repo.get_owned_run(session, user_id, run_id)
 
     async def get_conversation_context(
         self,
@@ -299,25 +385,24 @@ class RunService:
         user_id: str,
         conversation_id: str,
     ) -> ConversationContextResp:
-        """按当前所选模型返回最新已发送轮次的上下文占用；空白会话由 Agent 返回零占用。"""
-        await repo.assert_conversation_access(session, conversation_id, user_id)
-        history = await repo.load_latest_history(
-            session, user_id=user_id, conversation_id=conversation_id,
-        )
-        principal = self._principal(user_id, conversation_id)
-        facts = await self._agent.estimate_conversation_context(
-            history,
-            principal=principal,
-            text_budget=self.cfg.chat.max_extract_chars,
-        )
+        """返回最近一次模型标准 usage 观察到的上下文水位；不进行本地 Token 估算。"""
+        await conversation_repo.assert_conversation_access(session, conversation_id, user_id)
+        runtime = await self._agent.resolve_runtime(user_id)
+        capabilities = runtime.capabilities
+        budget = capabilities.effective_input_budget
+        snapshot = self._context_snapshots.get((user_id, conversation_id))
+        input_tokens = 0
+        if snapshot is not None and snapshot.get("model") == runtime.model:
+            value = snapshot.get("input_tokens")
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                input_tokens = value
         ctx_cfg = self.cfg.agent.context
         return ConversationContextResp(
-            model=str(facts.get("model") or ""),
-            input_tokens=int(facts["input_tokens"]),
-            input_budget=int(facts["input_budget"]),
-            context_window=int(facts["context_window"]),
-            exceeds=bool(facts.get("exceeds", False)),
-            breakdown=facts.get("breakdown"),
+            model=runtime.model,
+            input_tokens=input_tokens,
+            input_budget=budget,
+            context_window=capabilities.context_window,
+            exceeds=input_tokens > budget,
             clear_tools_ratio=ctx_cfg.clear_tools_ratio,
             summarize_ratio=ctx_cfg.summarize_ratio,
         )
@@ -325,8 +410,8 @@ class RunService:
     async def cancel_run(self, user_id: str, run_id: str) -> RunResp:
         """取消运行并等待任务清理与终态落盘完成。"""
         async with readonly_session() as session:
-            run = await repo.get_owned_run(session, user_id, run_id)
-        if run.status in repo.ACTIVE_RUN_STATUSES:
+            run = await run_repo.get_owned_run(session, user_id, run_id)
+        if run.status in run_repo.ACTIVE_RUN_STATUSES:
             task = self._tasks.get(run_id)
             if task is not None and not task.done():
                 if not task.cancelling():
@@ -341,7 +426,7 @@ class RunService:
                     fallback_text="",
                 ))
         async with readonly_session() as session:
-            finished = await repo.get_owned_run(session, user_id, run_id)
+            finished = await run_repo.get_owned_run(session, user_id, run_id)
         return RunResp.model_validate(finished, from_attributes=True)
 
     async def stream_events(
@@ -359,7 +444,7 @@ class RunService:
                 return
         # 通道已结束、被清理或服务重启后，只能由数据库终态补发唯一结束帧。
         async with readonly_session() as session:
-            run = await repo.get_owned_run(session, user_id, run_id)
+            run = await run_repo.get_owned_run(session, user_id, run_id)
         yield RunStreamEvent(seq=0, name="end", data=end_payload(run))
 
     async def user_run_events(
@@ -369,7 +454,7 @@ class RunService:
         async def load_snapshot() -> dict[str, Any]:
             """读取数据库当前活动运行，避免把快照缓存在传输层。"""
             async with readonly_session() as session:
-                runs = await repo.list_active_runs(session, user_id)
+                runs = await run_repo.list_active_runs(session, user_id)
             return self._events.snapshot(runs)
 
         async for event in self._events.subscribe_user(
