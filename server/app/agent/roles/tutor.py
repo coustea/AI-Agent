@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Callable, Awaitable, Callable
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from typing import Any
 
@@ -36,10 +36,10 @@ from app.agent.execution.middleware.skill_read import SkillReadMiddleware
 from app.agent.execution.middleware.tool_scope import ToolScopeMiddleware
 from app.agent.execution.stream import stream_graph
 from app.agent.llm import (
-    ModelGateError,
+    ModelError,
     ModelRuntime,
+    build_model_runtime,
     create_model,
-    load_model_runtime,
 )
 from app.agent.mcp.middleware import MCPToolsMiddleware
 from app.agent.mcp.runtime import MCPRuntime, mcp_policy_for
@@ -179,25 +179,23 @@ class TutorAgent:
         cfg: AppSettings | None = None,
         mcp: MCPRuntime | None = None,
         extra_tools: tuple[BaseTool, ...] = (),
-        api_key_for: Callable[[str], Awaitable[str]] | None = None,
+        model_selector: Callable[[str], str | None] | None = None,
     ) -> None:
-        """保存配置、显式注入的 MCP 运行时、额外工具与用户凭据解析入口。"""
+        """保存配置、显式注入的 MCP 运行时、额外工具与用户模型选择器。"""
         self.cfg = cfg or settings
         self.mcp = mcp
         self.extra_tools = tuple(extra_tools)
-        self._api_key_for = api_key_for
+        self._model_selector = model_selector
 
     @property
     def enabled(self) -> bool:
-        """判断当前配置是否具备调用用户模型运行时的网关入口。"""
-        return self.cfg.model_gate.enabled
+        """判断当前 llm 配置是否具备可用的默认模型、接口地址与 API Key。"""
+        return self.cfg.llm.enabled
 
     async def resolve_runtime(self, user_id: str) -> ModelRuntime:
-        """取得用户凭据并读取一次模型目录快照，供本轮创建 LLM 与上下文使用。"""
-        if self._api_key_for is None:
-            raise ModelGateError("未配置用户模型凭据解析入口")
-        api_key = await self._api_key_for(user_id)
-        return await load_model_runtime(api_key)
+        """按配置与当前用户选定模型构建本轮不可变 ModelRuntime 快照。"""
+        selected = self._model_selector(user_id) if self._model_selector is not None else None
+        return build_model_runtime(self.cfg.llm, selected_model=selected)
 
     @asynccontextmanager
     async def create_run(

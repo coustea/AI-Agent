@@ -72,13 +72,13 @@ def isolate_auxiliary_models(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
-def isolate_model_runtime_cache() -> Iterator[None]:
-    """清理 ModelGate 模型目录缓存，防止测试间共享运行时快照。"""
-    from app.agent.llm import invalidate_model_cache
+def isolate_model_selection() -> Iterator[None]:
+    """清理进程内用户模型选择状态，防止测试间互相干扰。"""
+    from app.services.models import clear_selected_models
 
-    invalidate_model_cache()
+    clear_selected_models()
     yield
-    invalidate_model_cache()
+    clear_selected_models()
 
 
 @pytest.fixture(autouse=True)
@@ -144,30 +144,43 @@ def make_test_client(
     profile_updater: Any = None,
 ) -> AsyncClient:
     """构造绑定测试 FastAPI 实例的异步 HTTP 客户端并注入测试模型访问夹具。"""
+    from app.core.config import ModelSpecSettings
+
+    base_cfg = getattr(agent, "cfg", settings)
+    default_runtime = get_default_model_runtime()
+    default_caps = default_runtime.capabilities
+    models = base_cfg.llm.models
+    if not any(spec.id == default_runtime.model for spec in models):
+        models = (
+            ModelSpecSettings(
+                id=default_runtime.model,
+                provider=default_caps.provider,
+                vision=default_caps.vision,
+                context_window=default_caps.context_window,
+                max_output_tokens=default_caps.max_output_tokens,
+                input_budget=default_caps.input_budget,
+            ),
+            *models,
+        )
     agent.cfg = replace(
-        getattr(agent, "cfg", settings),
+        base_cfg,
         chat_workspace_dir=workspace_root,
         memory_dir=memory_root,
         personal_kb_dir=workspace_root.parent / "knowledge",
         chroma_dir=workspace_root.parent / "chroma",
+        llm=replace(
+            base_cfg.llm,
+            default=default_runtime.model,
+            base_url=default_runtime.base_url or base_cfg.llm.base_url or "http://test.local/v1",
+            api_key=base_cfg.llm.api_key or default_runtime.api_key,
+            models=models,
+        ),
     )
-    async def test_api_key(_user_id: str) -> str:
-        """返回默认测试运行时携带的用户 API Key。"""
-        return get_default_model_runtime().api_key
-
-    async def test_load_runtime(_api_key: str) -> Any:
-        """返回测试预置的默认模型运行时。"""
-        return get_default_model_runtime()
 
     async def test_resolve_runtime(_user_id: str) -> Any:
-        """供未继承真实 TutorAgent 的测试桩解析默认运行时。"""
+        """供测试桩返回预置的默认模型运行时。"""
         return get_default_model_runtime()
 
-    if hasattr(agent, "_api_key_for"):
-        agent._api_key_for = test_api_key
-        from app.agent.roles import tutor as tutor_module
-
-        tutor_module.load_model_runtime = test_load_runtime
     if not hasattr(agent, "resolve_runtime"):
         agent.resolve_runtime = test_resolve_runtime
 

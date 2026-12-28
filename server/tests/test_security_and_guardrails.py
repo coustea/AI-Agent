@@ -17,14 +17,18 @@ from app.core.security import validate_jwt_secret
 def test_env_overrides_and_jwt_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     """环境变量可覆写敏感配置；仅缺失的 JWT 密钥被启动校验拒绝。"""
     monkeypatch.setenv("MENTORLY_JWT_SECRET", "prod-secret-key-with-more-than-thirty-two-bytes-1234")
+    monkeypatch.setenv("MENTORLY_LLM_BASE_URL", "https://api.example/v1")
+    monkeypatch.setenv("MENTORLY_LLM_API_KEY", "sk_env_override_key")
+    monkeypatch.setenv("MENTORLY_LLM_DEFAULT_MODEL", "gpt-4o")
     monkeypatch.setenv("MENTORLY_CORS_ORIGINS", "https://a.example.edu, https://b.example.edu")
     cfg = config_mod.load_settings({
         "jwt": {"secret_key": "REPLACE_WITH_A_RANDOM_SECRET_AT_LEAST_32_BYTES"},
-        "model_gate": {"base_url": "https://gateway.example/v1"},
     })
     assert cfg.jwt_secret.startswith("prod-secret-key")
-    assert cfg.model_gate.base_url == "https://gateway.example/v1"
-    assert cfg.model_gate.root_url == "https://gateway.example"
+    assert cfg.llm.base_url == "https://api.example/v1"
+    assert cfg.llm.api_key == "sk_env_override_key"
+    assert cfg.llm.default == "gpt-4o"
+    assert cfg.llm.enabled
     assert cfg.security.cors_origins == ("https://a.example.edu", "https://b.example.edu")
     validate_jwt_secret(cfg.jwt_secret)
     validate_jwt_secret("too-short")

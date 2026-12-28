@@ -37,17 +37,10 @@ const KnowledgeBaseSheet = lazy(() =>
     default: m.KnowledgeBaseSheet,
   })),
 );
-const ApiKeySecretDialog = lazy(() =>
-  import("@/components/api-keys/ApiKeySecretDialog").then((m) => ({
-    default: m.ApiKeySecretDialog,
-  })),
-);
 
 export default function WorkspaceShell() {
   const user = useAuthStore((s) => s.user);
   const logout = useAuthStore((s) => s.logout);
-  const registrationApiKey = useAuthStore((s) => s.registrationApiKey);
-  const dismissRegistrationApiKey = useAuthStore((s) => s.dismissRegistrationApiKey);
 
   const conversations = useChatStore((s) => s.conversations);
   const loadingConversations = useChatStore((s) => s.loadingConversations);
@@ -401,18 +394,6 @@ export default function WorkspaceShell() {
             open={knowledgeOpen}
             onOpenChange={setKnowledgeOpen}
             onInsertSnippet={insertKnowledgeSnippet}
-          />
-        </Suspense>
-      )}
-
-      {registrationApiKey && (
-        <Suspense fallback={null}>
-          <ApiKeySecretDialog
-            open
-            secret={registrationApiKey}
-            onOpenChange={(next) => {
-              if (!next) dismissRegistrationApiKey();
-            }}
           />
         </Suspense>
       )}

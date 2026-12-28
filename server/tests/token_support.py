@@ -1,4 +1,4 @@
-"""测试专用模型运行时替身：保存目录能力快照与用户 Key，不访问 ModelGate。"""
+"""测试专用模型运行时替身：保存目录能力快照与测试凭据，不发起外部网络请求。"""
 
 from __future__ import annotations
 
@@ -62,11 +62,12 @@ def make_runtime(
     *,
     model: str = "test/model",
     api_key: str = "test-only",
+    base_url: str = "http://test.local/v1",
     capabilities: ModelCapabilities | None = None,
 ) -> ModelRuntime:
     """构造单模型测试运行时；目录能力默认包含视觉输入，可按用例覆盖。"""
     resolved = capabilities or make_capabilities()
-    return ModelRuntime(model, api_key=api_key, catalog={model: resolved})
+    return ModelRuntime(model, api_key=api_key, base_url=base_url, catalog={model: resolved})
 
 
 def history_from_messages(messages: list[Any]) -> MessageHistory:
@@ -112,22 +113,27 @@ async def open_tutor_run(
     text_budget: int = 20000,
 ):
     """临时注入测试运行时并打开一轮 TutorAgent 执行上下文。"""
+    from dataclasses import replace
+
     from app.agent.roles import tutor as tutor_module
 
     selected = runtime or get_default_model_runtime()
-    original_loader = tutor_module.load_model_runtime
-    original_key_for = agent._api_key_for
+    original_builder = tutor_module.build_model_runtime
+    original_cfg = agent.cfg
 
-    async def load_runtime(_api_key: str) -> ModelRuntime:
+    def fake_build_runtime(_cfg: Any = None, *, selected_model: str | None = None) -> ModelRuntime:
         """返回测试预置的模型运行时。"""
         return selected
 
-    async def api_key_for(_user_id: str) -> str:
-        """返回测试占位 API Key。"""
-        return "test-only"
-
-    tutor_module.load_model_runtime = load_runtime
-    agent._api_key_for = api_key_for
+    tutor_module.build_model_runtime = fake_build_runtime
+    agent.cfg = replace(
+        agent.cfg,
+        llm=replace(
+            agent.cfg.llm,
+            base_url=selected.base_url or agent.cfg.llm.base_url or "http://test.local/v1",
+            api_key=selected.api_key or "test-only",
+        ),
+    )
     try:
         async with agent.create_run(
             history_from_messages(messages),
@@ -138,8 +144,8 @@ async def open_tutor_run(
         ) as run:
             yield run
     finally:
-        tutor_module.load_model_runtime = original_loader
-        agent._api_key_for = original_key_for
+        tutor_module.build_model_runtime = original_builder
+        agent.cfg = original_cfg
 
 
 async def stream_tutor(

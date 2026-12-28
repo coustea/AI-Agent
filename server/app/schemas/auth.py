@@ -41,5 +41,3 @@ class LoginResp(BaseModel):
 
     token: str
     user: UserResp
-    # 仅注册成功且默认 Key 创建成功时返回一次；登录与其他接口永不返回明文。
-    default_api_key: str | None = None

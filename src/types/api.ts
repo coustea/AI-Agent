@@ -51,8 +51,6 @@ export interface LearnerProfileResponse {
 export interface LoginResp {
   token: string;
   user: User;
-  /** 仅注册成功时一次性返回默认 API Key 明文；登录响应不返回。 */
-  default_api_key?: string | null;
 }
 
 export type RunAction = "send" | "regenerate" | "resume";
@@ -73,7 +71,7 @@ export interface Conversation {
   updated_at: string;
 }
 
-/** ModelGate 标准 `/models` 目录项及其 ChatOpenAI profile 能力字段。 */
+/** 标准 `/models` 目录项及其 ChatOpenAI profile 能力字段。 */
 export interface ModelOption {
   id: string;
   object?: string;
@@ -85,7 +83,7 @@ export interface ModelOption {
   input_budget: number;
 }
 
-/** 主 Agent 会话上下文占用快照（来自标准响应 usage 与 ModelGate 模型预算）。 */
+/** 主 Agent 会话上下文占用快照（来自标准响应 usage 与模型预算）。 */
 export interface ContextUsageSnapshot {
   model?: string;
   input_tokens: number;

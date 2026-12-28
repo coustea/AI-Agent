@@ -20,9 +20,8 @@ Mentorly 是一个 AI 学习工作台。你可以上传课程讲义，围绕原�
 | --- | --- |
 | Git、Node.js 22.12+ 和 npm | 获取源码、运行前端 |
 | Python 3.13 和 [uv](https://docs.astral.sh/uv/getting-started/installation/) | 安装锁定的后端依赖并运行 FastAPI |
-| Go 1.26 或更高版本 | 运行 `model-gate/` 中的 ModelGate 网关 |
-| Docker Compose，或已有的 MySQL 和 Redis | 仓库提供 MySQL 8.4 和 Redis 7.4 的本地配置 |
-| 支持工具调用的对话模型 | 需要 API 基础地址、模型 ID 和访问密钥。普通文字对话可以先跳过视觉、向量与联网搜索配置 |
+| Docker Compose，或已有的 MySQL | 仓库提供 MySQL 8.4 的本地配置 |
+| 任意 OpenAI 兼容模型接口 | 支持 OpenAI、DeepSeek、ModelGate、OpenRouter、Ollama 等，直接在 `server/config.yaml` 的 `llm` 段配置与切换模型 |
 
 ```bash
 git clone --branch mentorly https://github.com/coustea/AI-Agent.git
@@ -30,40 +29,42 @@ cd AI-Agent
 npm ci
 cd server
 uv sync --locked --inexact
-docker compose up -d mysql redis
+docker compose up -d mysql
 docker compose ps
 ```
 
-等两个服务就绪后继续。使用已有数据库时，跳过最后两条命令，提前建好目标数据库。ModelGate 与 Mentorly 使用同一个 MySQL schema；后端和 ModelGate 启动时只创建缺失的表，**不会修改已有表结构**；表结构变更不提供迁移脚本，开发环境请直接删除并重建整个数据库。
+等 MySQL 就绪后继续。使用已有数据库时，跳过最后两条命令，提前建好目标数据库。Mentorly 维护自身独立的 MySQL 数据库；启动时只创建缺失的表，**不会修改已有表结构**；表结构变更不提供迁移脚本，开发环境请直接删除并重建整个数据库。
 
 ### 2. 配置后端
 
 在 `server/` 下编辑 [config.yaml](server/config.yaml)。配置文件受 Git 跟踪，请用自己的服务地址和凭据，提交前检查差异。不要使用仓库里已有的密钥。
 
-1. 对照 [docker-compose.yml](server/docker-compose.yml) 核对 `database.url` 的账号、数据库名和端口。MySQL 连接串格式为 `mysql+aiomysql://用户:密码@127.0.0.1:3306/库名`。本地 Redis 仅供 ModelGate 做限流与模型选择，Mentorly 后端运行事件使用进程内内存通道，不再读取 Redis 配置。
-2. 先启动同仓库的 [ModelGate](model-gate/README.md)：按其说明准备 `config.yaml`、`model.json` 与 `provider.json` 后执行 `cd model-gate && go run ./cmd/server`。ModelGate 是独立的用户级 LLM 网关，负责显式模型目录、当前模型、按模型自身的请求参数编译、上游 Provider 凭据、Token/Usage 记录与按用户限流；`api_keys` 表与其迁移由 ModelGate 负责，Mentorly 通过用户 JWT 调用网关默认 Key 接口获取当前用户自己的明文，不读取或解密 api_keys 密文。
-3. `server/config.yaml` 的 `model_gate.base_url` 填 ModelGate **SDK 基地址**（例如 `http://127.0.0.1:9998/v1`，以 `/v1` 结尾；SDK 自行追加 `/chat/completions`，管理接口从根地址拼接），且 `database.url` 与 ModelGate 的 `database.mysql.database` 指向同一个 MySQL schema。模型目录和当前选择由 ModelGate `model.json` 中显式登记的模型清单提供；每轮运行只发送统一字段，思考模式显式上传，每个模型只使用其自身配置的参数映射。注册提交后由 ModelGate 签发默认 Key，Mentorly 在创建 LLM 客户端时通过用户 JWT 调用 `POST /api-keys/default` 按 `user_id` 获取默认 Key 明文并仅保存在内存，模型调用只使用该 API Key，不使用 JWT。
-4. 启动 ModelGate 前在网关终端设置与签发方共享的 `MODELGATE_JWT_SECRET`（供 `/api-keys` 管理接口验签，示例配置要求该变量非空），并设置 `MODELGATE_KEY_ENCRYPTION_KEY`（至少 32 字节随机值）用于网关加密和复用 `api_keys.encrypted_api_key` 中的默认 API Key；Mentorly 不持有该加密密钥。不再需要 `projects.json` 或 `MENTORLY_MODEL_GATE_PROJECT_TOKEN`。
-5. `agent.vision.model` 是 `review` 图片分析工具的模型覆盖；留空时当前模型支持视觉则复用，否则回退网关目录中首个支持视觉的模型；不用联网搜索时将顶层 `search` 改为 `search: {}`。环境变量传入的非空密钥仍会生效。
+1. 对照 [docker-compose.yml](server/docker-compose.yml) 核对 `database.url` 的账号、数据库名和端口。MySQL 连接串格式为 `mysql+aiomysql://用户:密码@127.0.0.1:3306/库名`。Mentorly 后端运行事件使用进程内内存通道，不依赖 Redis。
+2. 在 `server/config.yaml` 的 `llm` 段直接配置任意 OpenAI 兼容模型（支持 OpenAI、DeepSeek、ModelGate、OpenRouter、Ollama 等）：填写 `default`、`base_url`、`api_key`（或通过环境变量 `MENTORLY_LLM_API_KEY` / `MENTORLY_LLM_BASE_URL` / `MENTORLY_LLM_DEFAULT_MODEL` 覆盖），并在 `models` 下增删需要切换的模型（单模型可单独覆盖 `base_url` 与 `api_key`）。
+3. `agent.vision.model` 是 `review` 图片分析工具的模型覆盖；留空时当前模型支持视觉则复用，否则回退配置目录中首个支持视觉的模型；不用联网搜索时将顶层 `search` 改为 `search: {}`。环境变量传入的非空密钥仍会生效。
 
 ```yaml
-model_gate:
-  base_url: http://127.0.0.1:9998/v1
+llm:
+  default: "deepseek-v4.1-flash"
+  base_url: "http://127.0.0.1:9998/v1"
+  api_key: ""  # 或通过 MENTORLY_LLM_API_KEY 注入
   timeout_seconds: 300.0
-  max_retries: 8
+  max_retries: 3
+  models:
+    - id: "deepseek-v4.1-flash"
+      provider: "model-gate"
+      vision: true
+      context_window: 131072
+      max_output_tokens: 16384
 ```
 
-在启动后端的终端执行下面的命令。第一条生成本次开发会话使用的 JWT 签名密钥（Mentorly 登录认证）；换一个密钥后需要重新登录。启动 ModelGate 的终端也需导出 `MODELGATE_JWT_SECRET`，其值须与 `MENTORLY_JWT_SECRET` 相同；该终端还需导出 `MODELGATE_KEY_ENCRYPTION_KEY`（至少 32 字节随机值），仅由网关用于默认 Key 加解密。
+在启动后端的终端执行下面的命令：
 
 ```bash
 export MENTORLY_JWT_SECRET="$(openssl rand -hex 32)"
-export MODELGATE_JWT_SECRET="$MENTORLY_JWT_SECRET"
+export MENTORLY_LLM_API_KEY="your_api_key"
 uv run --no-sync python -m app.main
 ```
-
-Mentorly 提交用户后用 JWT 调用 `POST /api-keys/default`，由 ModelGate 检查用户状态并在用户行锁下持久化该用户默认 Key 的摘要和密文，同时返回该用户默认 Key 明文供本次注册响应展示；注册响应会一次性返回 `default_api_key`，前端在注册成功弹窗中展示一次。默认 Key 只用于该用户在后端的模型推理、模型目录与视觉调用，不写入前端本地存储；模型目录选择与 Usage 查询使用服务端签发的用户 JWT。加密密钥只由 ModelGate 持有，Mentorly 不读取或解密 api_keys 密文；每个用户的 API Key 相互独立、互不共用；Mentorly 不提供「API 密钥」管理面板或 `/api/v1/api-keys` 路由，Key 的创建/重命名/撤销/列表属于 ModelGate 的 JWT 管理接口，限流与 Usage 只按 `user_id` 计算，不同用户相互隔离。
-
-即使加密或 Key 写入暂时失败，注册仍会成功（网关事务失败会回滚 Key 写入）；首次模型请求会补建默认 Key。任何情况下都不会回退到其他用户或项目的凭据。
 
 可选 MCP Server 在 `server/config/mcp.json` 中声明；该文件不存在时不会加载任何 MCP，可直接体验对话。
 
@@ -77,20 +78,20 @@ curl -fsS http://127.0.0.1:9999/readyz
 npm run dev
 ```
 
-两次请求的 `data.status` 应分别为 `ok` 和 `ready`。第二个探针检查 MySQL 的连接，模型调用需要在首次对话中验证；Redis 仅由 ModelGate 用于限流与模型选择。
+两次请求的 `data.status` 应分别为 `ok` 和 `ready`。第二个探针检查 MySQL 的连接，模型调用需要在首次对话中验证。
 
 打开 [学习工作台](http://localhost:5173)，注册账号并登录。后端的 [交互式接口文档](http://127.0.0.1:9999/docs) 和 [OpenAPI 描述](http://127.0.0.1:9999/openapi.json) 可用于单独调试接口。
 
-本地开发也可以用统一脚本一次管理三个服务（ModelGate `9998`、后端 `9999`、Vite `5173`）：
+本地开发也可以用统一脚本一次管理前后端服务（后端 `9999`、Vite `5173`）：
 
 ```bash
-./script/dev-services.sh start     # 按依赖顺序启动并等待健康检查
-./script/dev-services.sh stop      # 按相反顺序停止
+./script/dev-services.sh start     # 启动前后端并等待健康检查
+./script/dev-services.sh stop      # 停止前后端
 ./script/dev-services.sh restart   # 重启全部
 ./script/dev-services.sh status    # 查看 PID、端口与 HTTP 状态
 ```
 
-脚本不再签发或管理项目级服务令牌；启动 ModelGate 前须导出 `MODELGATE_JWT_SECRET`（若配置中使用占位符）与 `MODELGATE_KEY_ENCRYPTION_KEY`（仅网关读取）。日志和 PID 保存在未跟踪的 `.dev-services/` 目录。也可在命令后加 `gateway`、`backend` 或 `frontend` 只操作单个服务。
+日志和 PID 保存在未跟踪的 `.dev-services/` 目录。也可在命令后加 `backend` 或 `frontend` 只操作单个服务。
 
 ## 第一次使用
 
@@ -119,25 +120,21 @@ npm run dev
 | HTTP 接口 | [应用入口](server/app/main.py)管理生命周期、跨域和异常映射。[JWT 中间件](server/app/api/middleware/jwt.py)解析身份，[路由](server/app/api/router.py)处理请求、事件流和文件传输 |
 | 业务服务 | [会话服务](server/app/services/conversation.py)管理会话与产物，[消息服务](server/app/services/messages.py)管理消息历史，[附件服务](server/app/services/attachments.py)管理附件，[运行服务](server/app/services/runs.py)单向编排事务、并发、取消、终态与模型上下文重建 |
 | 智能体引擎 | [主 Agent 装配](server/app/agent/roles/tutor.py)、[执行层](server/app/agent/execution/)、[模型访问](server/app/agent/llm.py)、[MCP](server/app/agent/mcp/) 和[Agent 沙箱后端](server/app/agent/sandbox.py)基于 LangChain、Deep Agents 与 LangGraph。服务层提供初始消息和只读工具桥，Agent 只单向产出实时事件、完成消息与终态，无需访问 ORM 或数据库 |
-| 模型网关 | [ModelGate](model-gate/README.md) 是 Go 服务，负责显式模型目录与每个模型自身的请求参数、由网关计算的输入预算、模型路由与 Usage 持久化/聚合，并通过 HTTP 与 Mentorly 解耦；Mentorly 只调用并展示，不本地累计或持久化 Usage |
+| 模型网关（外部） | 独立仓库 [ModelGate](https://github.com/coustea/model-gate) 负责模型目录、请求转发、限流、API Key 与 Token 统计；Mentorly 仅通过 `model_gate.base_url` 与 `model_gate.api_key` 调用 |
 | 持久化 | [SQLModel 模型](server/app/models.py)定义用户、画像、会话、消息、运行、附件与知识库元数据。[RunEventBus](server/app/services/run_events.py)只在单进程内存中做实时转发与状态广播，MySQL 消息表是历史与续跑的唯一事实来源。[本地存储](server/app/storage/)保存原件、产物和索引 |
 
 ### 模型网关职责与 Usage 口径
 
-| 能力/数据 | ModelGate | Mentorly |
+| 能力/数据 | 外部 ModelGate | Mentorly |
 |---|---|---|
 | 模型目录、当前模型与能力 | `GET /v1/models` 返回显式登记模型、当前模型与每模型能力，`POST /v1/models/select` 保存选择 | 前端直接读取目录；运行启动时读取一次目录快照并固定当前模型与能力，切换不影响已开始运行 |
-| 请求编译与预算 | ModelGate 按 `model.json` 中每个模型自身声明的参数编译标准 OpenAI 请求并计算输入预算 | 调用方只发送标准 `ChatOpenAI` 字段（`reasoning_effort` 由前端 `reasoning` 映射）；模型差异完全由 ModelGate `model.json` 处理 |
+| 请求编译与预算 | ModelGate 负责按模型配置编译标准 OpenAI 请求并计算输入预算 | 调用方只发送标准 `ChatOpenAI` 字段（`reasoning_effort` 由前端 `reasoning` 映射） |
 | 上下文水位与压缩 | 模型目录提供标准 profile 字段 `max_input_tokens` / `max_output_tokens` / `input_budget`；标准响应 `usage` 由客户端读取 | `MainContextMiddleware` 用最近标准响应 `usage_metadata.input_tokens` 与目录预算触发清理/历史摘要，并在标准 `context_length_exceeded` 错误时压缩重试；摘要复用当前模型 |
-| 模型参数与 Provider 连接 | `model.json` 中每个模型的自身参数配置、`provider.json` 与上游凭据 | 只发送统一字段，不接触 Provider 连接或厂商参数 |
-| Usage 归一化、持久化与聚合 | `usage_records` 唯一数据源 | 当前不调用 `/v1/usage/*`，不在本地聚合或持久化 Usage；`RunResp` / `MessageResp` 不承载用量字段 |
+| API Key 与 Usage 统计 | 由独立 ModelGate 服务与控制台管理 | Mentorly 仅配置一个外部 `model_gate.api_key` 调用，不持久化、不聚合、不查询 Usage；`RunResp` / `MessageResp` 不承载用量字段 |
 
-- **模型调用**：Mentorly 只通过标准 `ChatOpenAI` 调用 ModelGate（`model`、`messages`、`stream_usage=True`、`stream_options.include_usage`、`reasoning_effort`、标准 `default_headers`）；可选 `X-Run-ID` 仅用于 Run 关联，`call_id` 由 ModelGate 在每次物理上游调用时内部生成。需要会话头的渠道由 ModelGate 自动生成内部值，客户端不管理渠道私有头。所有调用统一计量，无跳过计量开关。
-- **上下文压缩**：水位来自 ModelGate 标准响应 `usage_metadata.input_tokens` 与模型目录 `input_budget`（无 usage 时仅用字符估算兜底触发，不推送 SSE 水位）；`MainContextMiddleware` 在占用达到配置的清理比例时替换旧工具结果并保留短锚点参数，达到摘要比例且通过 `target_ratio` 冷却线时保留配置数量的最近消息并在安全边界前生成 4 段摘要；修改通过 `Command` 写回本次运行图状态，收到标准 `context_length_exceeded` 错误时先清理旧工具、再摘要并重试。阈值、保留条数、`target_ratio` 与 `0`（禁用）均由 `server/config.yaml` 的 `agent.context` 配置。压缩不写数据库快照或派生文件。
-- **Usage**：当前 Mentorly 不解析、不汇总、不持久化模型用量；Usage 记录与查询由 ModelGate 负责。
-- **Gateway 端点**：Mentorly 使用 `GET /v1/models`、`POST /v1/models/select`、`POST /v1/chat/completions`（均使用用户 API Key）与 `POST /api-keys/default`（用户 JWT）；上下文水位直接读取标准响应 `usage` 与模型目录 profile，不调用额外上下文估算端点。
-- **模型切换**：前端直接消费 ModelGate 目录与当前模型；选择由网关按用户保存，切换只影响后续运行，已开始的运行使用提交时固定的模型。
-- **用户 API Key**：每个用户在创建时自动获得一把默认 ModelGate API Key（注册响应一次性返回明文，摘要与加密明文写入 `api_keys` 表同一行；`api_keys` 表由 ModelGate 管理，Mentorly 只能通过用户 JWT 调用网关默认 Key 接口获取当前用户的明文 Key，不能读取或解密该表密文）。Mentorly 不提供 Key 管理面板与 `/api/v1/api-keys` 路由；Key 列表/创建/重命名/撤销属于 ModelGate 的 JWT 管理接口。每个用户的 API Key 仅归属本人，模型调用按用户识别，ModelGate 限流与 Usage 聚合只按 `user_id`，不同用户相互隔离。
+- **模型调用**：Mentorly 只通过标准 `ChatOpenAI` 调用外部 ModelGate（`model`、`messages`、`stream_usage=True`、`stream_options.include_usage`、`reasoning_effort`、标准 `default_headers`）；可选 `X-Run-ID` 仅用于 Run 关联。
+- **上下文压缩**：水位来自标准响应 `usage_metadata.input_tokens` 与模型目录 `input_budget`（无 usage 时仅用字符估算兜底触发，不推送 SSE 水位）；`MainContextMiddleware` 在占用达到配置的清理比例时替换旧工具结果并保留短锚点参数，达到摘要比例且通过 `target_ratio` 冷却线时保留配置数量的最近消息并在安全边界前生成 4 段摘要；修改通过 `Command` 写回本次运行图状态，收到标准 `context_length_exceeded` 错误时先清理旧工具、再摘要并重试。阈值、保留条数、`target_ratio` 与 `0`（禁用）均由 `server/config.yaml` 的 `agent.context` 配置。压缩不写数据库快照或派生文件。
+- **Gateway 端点**：Mentorly 使用 `GET /v1/models`、`POST /v1/models/select`、`POST /v1/chat/completions`（均使用配置的 `model_gate.api_key`）。
 - 知识库嵌入使用 OpenCode Go，由后端直接调用。
 
 ### 智能体能力与边界
@@ -180,12 +177,13 @@ npm run dev
 | --- | --- | --- |
 | `database.url` | `MENTORLY_DB_URL` | 业务数据库 |
 | `jwt.secret_key` | `MENTORLY_JWT_SECRET` | 至少 32 字节的随机密钥，长期运行时请稳定保存 |
-| `agent.vision.model` | - | 可选的 `review` 图片分析模型覆盖；留空时当前模型支持视觉则复用当前模型，否则回退网关目录中首个支持视觉的模型。`review` 不设总调用次数，每轮最多同时 5 个并发 |
+| `llm.base_url` / `llm.api_key` / `llm.default` | `MENTORLY_LLM_BASE_URL` / `MENTORLY_LLM_API_KEY` / `MENTORLY_LLM_DEFAULT_MODEL` | 任意 OpenAI 兼容模型接口地址、API Key 与默认模型 ID |
+| `agent.vision.model` | - | 可选的 `review` 图片分析模型覆盖；留空时当前模型支持视觉则复用当前模型，否则回退配置目录中首个支持视觉的模型。`review` 不设总调用次数，每轮最多同时 5 个并发 |
 | `rag.base_url`、`rag.model` | `OPENCODE_API_KEY` | 知识库向量模型配置和访问凭据 |
 | `search.api_key` | `MENTORLY_SEARCH_API_KEY` | Tavily 联网搜索 |
 | `security.cors_origins` | `MENTORLY_CORS_ORIGINS` | 逗号分隔的浏览器来源白名单 |
 
-- `model_gate.base_url` 填 ModelGate SDK 基地址（如 `http://127.0.0.1:9998/v1`，必须以 `/v1` 结尾）；模型目录、当前选择、默认思考档位、Token 估算参数与每个模型的请求参数由 ModelGate 拥有，模型通过 `model-gate/model.json` 的 `default` 与 `providers` 清单登记（`vision/context/output/default_reasoning/estimate` 由网关声明），Provider 连接位于 `provider.json`。Mentorly 在每轮创建模型客户端时读取一次完整目录快照，按 `image_inputs` 分别使用多模态或纯文本消息构建函数，并只通过标准 `ChatOpenAI` 发送字段（前端 `reasoning` 映射为标准 `reasoning_effort`）；`database.url` 与 ModelGate 指向同一个 MySQL schema。
+- `llm.models` 声明可选模型列表及能力（`vision`、`context_window`、`max_output_tokens`，以及可选单模型 `base_url`/`api_key` 覆盖）；修改 `llm.default` 或在前端右下角下拉框即可无缝切换模型。Mentorly 每轮通过标准 `ChatOpenAI` 发起请求，不再内置或耦合任何特定网关代码。
 - 运行实时事件由 Mentorly 单进程内 `RunEventBus` 保存，按运行结束关闭通道；运行结束后或服务重启后的订阅者由数据库终态补发结束帧。
 - `paths.workspace`、`paths.skills`、`paths.logs` 和 `paths.knowledge_base` 的相对路径以 `server/` 为基准。迁移环境时需同时保留数据库和本地文件。
 - [Vite](vite.config.ts) 将 `/api`、`/healthz` 和 `/readyz` 代理到 `http://127.0.0.1:9999`。后端换端口后，可从根目录运行 `VITE_API_TARGET=http://127.0.0.1:8888 npm run dev`。
@@ -259,15 +257,7 @@ npm run build
 uv run --no-sync pytest -q
 ```
 
-在 `model-gate/` 下运行 Go 网关检查。
-
-```bash
-gofmt -l .
-go vet ./...
-go test -race ./...
-```
-
-[Agent 评测脚本](server/scripts/eval_agent.py)用于场景评测，模型能力、上下文预算与输出限制来自 ModelGate 目录快照，脚本只覆盖少量评测用应用策略（模型调用上限与工具保留条数）。运行前设置 `MODELGATE_EVAL_API_KEY` 为实际评测账号的网关 Key，评测 Usage 计入该账号。
+[Agent 评测脚本](server/scripts/eval_agent.py)用于场景评测，模型能力、上下文预算与输出限制来自外部 ModelGate 目录快照，脚本只覆盖少量评测用应用策略（模型调用上限与工具保留条数）。运行前设置 `MODELGATE_EVAL_API_KEY` 为外部网关 API Key。
 
 ## 常见问题
 

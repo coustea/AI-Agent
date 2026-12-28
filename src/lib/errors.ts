@@ -61,7 +61,7 @@ const RUN_ERROR_META: Record<string, RunErrorMeta> = {
     hint: "可以点击继续执行保留已有进度，或重新生成这一轮回答。",
     tone: "warning",
   },
-  model_gate: {
+  model_error: {
     title: "当前所选模型不可用",
     tag: "模型不可用",
     hint: "请在输入框右下角切换为其他可用模型后再试。",

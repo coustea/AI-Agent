@@ -36,11 +36,10 @@ describe("chat run content contract", () => {
 });
 
 describe("auth registration contract", () => {
-  it("returns the one-time default API key from registration", async () => {
+  it("returns token and user from registration without embedded gateway key coupling", async () => {
     const payload = {
       token: "jwt-token",
       user: { id: "user-1", username: "alice", email: "alice@example.edu" },
-      default_api_key: "mg_test-key",
     };
     const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: 0, data: payload })));
     vi.stubGlobal("fetch", fetcher);
@@ -56,7 +55,7 @@ describe("auth registration contract", () => {
 });
 
 describe("model catalog contract", () => {
-  it("lists ModelGate models with providers and posts the selected model", async () => {
+  it("lists configured models with providers and posts the selected model", async () => {
     const catalog = {
       data: [{
         id: "nvidia/model-a",

@@ -192,7 +192,7 @@ export function ContextUsageBadge({ usage }: ContextUsageBadgeProps) {
           </p>
         ) : (
           <p className="py-1 text-[11.5px] leading-relaxed text-muted-foreground">
-            上下文占用来自最近一次模型响应的标准 usage；输入预算来自 ModelGate 模型目录。
+            上下文占用来自最近一次模型响应的标准 usage；输入预算来自当前模型配置。
           </p>
         )}
 

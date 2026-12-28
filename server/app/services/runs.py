@@ -19,7 +19,7 @@ from app.agent.execution.contracts import (
     PersistMessage,
     RunResult,
 )
-from app.agent.llm import ModelGateError
+from app.agent.llm import ModelError
 from app.agent.roles.tutor import TutorAgent
 from app.chat_records import ROLE_USER, referenced_attachment_ids
 from app.core.cancellation import await_uninterruptible
@@ -110,9 +110,9 @@ class RunService:
     ) -> RunResp:
         """建立一轮运行并启动后台执行，立即返回可查询的运行状态。"""
         if not self._agent.enabled:
-            raise ModelGateError("对话能力未启用")
+            raise ModelError("对话能力未启用")
         if self._closing:
-            raise ModelGateError("服务正在关闭")
+            raise ModelError("服务正在关闭")
         async with session_scope() as session:
             conversation = await conversation_repo.get_conversation(
                 session, conversation_id, user_id,
@@ -293,11 +293,11 @@ class RunService:
         except asyncio.CancelledError:
             result = RunResult(STATUS_CANCELLED, "任务已停止", "cancelled")
         except Exception as exc:
-            if isinstance(exc, ModelGateError):
+            if isinstance(exc, ModelError):
                 result = RunResult(
                     STATUS_FAILED,
                     str(exc).strip() or "模型服务暂时不可用，请稍后重试",
-                    "model_gate",
+                    "model_error",
                 )
             else:
                 result = RunResult(

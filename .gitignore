@@ -50,7 +50,7 @@ Thumbs.db
 # Dev/plan files
 IMPLEMENTATION_PLAN.md
 
-# 本地三服务开发脚本的运行状态（PID、日志、构建缓存）
+# 本地开发脚本的运行状态（PID、日志）
 /.dev-services/
 
 # Server excludes
@@ -93,16 +93,6 @@ server/static/
 
 # Local configuration example
 server/config.example.yaml
-
-# ModelGate 本地私有配置与运行产物必须从版本控制隔离
-model-gate/config.yaml
-model-gate/provider.json
-model-gate/logs/
-model-gate/bin/
-model-gate/modelgate
-model-gate/main
-model-gate/*.tmp
-model-gate/*.log
 
 # Local assistant/IDE state (may contain credentials)
 /.openidea/

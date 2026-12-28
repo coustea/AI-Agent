@@ -1,4 +1,4 @@
-"""模型目录与当前模型切换 HTTP 路由：只把 ModelGate 结果放入统一响应信封。"""
+"""模型目录与当前模型切换 HTTP 路由：由 config.yaml 的 llm 段驱动。"""
 
 from __future__ import annotations
 
@@ -15,11 +15,11 @@ router = APIRouter()
 
 @router.get("/models")
 async def list_models(identity: CurrentUser) -> JSONResponse:
-    """返回 ModelGate 已处理好的回答模型目录与当前模型。"""
-    return ok(await model_service.list_models(identity.user_id))
+    """返回配置目录中的可用模型列表与当前模型。"""
+    return ok(model_service.list_models(identity.user_id))
 
 
 @router.post("/models/select")
 async def select_model(payload: SelectModelReq, identity: CurrentUser) -> JSONResponse:
-    """由 ModelGate 校验并保存当前用户模型；切换不影响已经开始的运行。"""
-    return ok(await model_service.select_model(identity.user_id, payload.model))
+    """校验并切换当前用户的活动模型；切换不影响已经开始的运行。"""
+    return ok(model_service.select_model(identity.user_id, payload.model))

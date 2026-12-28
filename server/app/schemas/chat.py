@@ -164,7 +164,7 @@ class OutputFileResp(BaseModel):
 
 
 class ConversationContextResp(BaseModel):
-    """当前会话在当前所选模型下的主 Agent 上下文占用快照（由 ModelGate 实时估算）。"""
+    """当前会话在当前所选模型下的主 Agent 上下文占用快照。"""
 
     model: str
     input_tokens: int

@@ -14,7 +14,6 @@ from httpx import ASGITransport, AsyncClient
 from starlette.types import Receive, Scope, Send
 import pytest
 
-from app.agent.llm import ModelGateError
 from app.core.config import settings
 from app.core.database import session_scope
 from app.core.security import (
@@ -137,169 +136,25 @@ async def test_jwt_middleware_restores_identity(fail: bool) -> None:
 
 
 @pytest.mark.asyncio
-async def test_resolve_user_api_key_uses_gateway_root_path_and_user_jwt(
-    test_engine: Any, monkeypatch: pytest.MonkeyPatch,
+async def test_register_and_login_do_not_depend_on_llm_config(
+    test_engine: Any, temp_roots: tuple[Path, Path],
 ) -> None:
-    """默认 Key 获取必须访问网关根路径 /api-keys/default，并携带该用户的用户 JWT。"""
-    captured: dict[str, Any] = {}
-
-    class _Handler(BaseHTTPRequestHandler):
-        """返回网关管理接口信封，并记录请求路径与鉴权头。"""
-
-        def log_message(self, format: str, *args: Any) -> None:
-            return
-
-        def do_POST(self) -> None:  # noqa: N802
-            captured["path"] = self.path
-            captured["authorization"] = self.headers.get("Authorization", "")
-            captured["content_length"] = int(self.headers.get("Content-Length") or 0)
-            body = json.dumps({
-                "code": 0,
-                "message": "ok",
-                "data": {"api_key": "mg_gateway_default_key"},
-            }).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        gateway = replace(
-            settings.model_gate,
-            base_url=f"http://127.0.0.1:{server.server_port}/v1",
-        )
-        monkeypatch.setattr(account_service, "settings", replace(settings, model_gate=gateway))
-        async with session_scope() as session:
-            user = User(email="resolve@example.com", username="Resolve", password_hash="x")
-            session.add(user)
-            await session.flush()
-            user_id = user.id
-        resolved = await account_service.resolve_user_api_key(user_id)
-    finally:
-        server.shutdown()
-        thread.join(timeout=2)
-        server.server_close()
-    assert resolved == "mg_gateway_default_key"
-    assert captured["path"] == "/api-keys/default"
-    assert captured["authorization"].startswith("Bearer ")
-    assert decode_token(captured["authorization"][7:]).user_id == user_id
-    assert captured["content_length"] == 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("status", "raw_body"),
-    [
-        (503, '{"code":503,"message":"unavailable","data":null}'),
-        (200, '{"code":0,"data":{}}'),
-        (200, '{"code":0,"data":null}'),
-        (200, "not-json"),
-        (200, '{"api_key":"mg_gateway_default_key"}'),
-    ],
-)
-async def test_resolve_user_api_key_rejects_invalid_gateway_response(
-    test_engine: Any,
-    monkeypatch: pytest.MonkeyPatch,
-    status: int,
-    raw_body: str,
-) -> None:
-    """网关错误状态或缺失 Key 响应统一映射为脱敏的 ModelGateError。"""
-    class _Handler(BaseHTTPRequestHandler):
-        """返回指定异常响应，验证调用方不信任错误响应正文。"""
-
-        def log_message(self, format: str, *args: Any) -> None:
-            return
-
-        def do_POST(self) -> None:  # noqa: N802
-            body = raw_body.encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        gateway = replace(
-            settings.model_gate,
-            base_url=f"http://127.0.0.1:{server.server_port}/v1",
-        )
-        monkeypatch.setattr(account_service, "settings", replace(settings, model_gate=gateway))
-        async with session_scope() as session:
-            user = User(email="badresp@example.com", username="BadResp", password_hash="x")
-            session.add(user)
-            await session.flush()
-            user_id = user.id
-        with pytest.raises(ModelGateError):
-            await account_service.resolve_user_api_key(user_id)
-    finally:
-        server.shutdown()
-        thread.join(timeout=2)
-        server.server_close()
-
-
-@pytest.mark.asyncio
-async def test_resolve_user_api_key_rejects_inactive_user_without_gateway(
-    test_engine: Any, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """停用账号在请求管理接口前即被拒绝。"""
-    async with session_scope() as session:
-        user = User(
-            email="disabled@example.com", username="Disabled", password_hash="x", status=0,
-        )
-        session.add(user)
-        await session.flush()
-        user_id = user.id
-
-    class _FailClient:
-        async def post(self, *args: Any, **kwargs: Any) -> Any:
-            """若被调用说明停用用户仍访问了网关。"""
-            raise AssertionError("停用用户不应请求网关默认 Key")
-
-    monkeypatch.setattr(account_service, "gateway_http_client", lambda: _FailClient())
-    with pytest.raises(ModelGateError, match="不存在或已停用"):
-        await account_service.resolve_user_api_key(user_id)
-
-
-@pytest.mark.asyncio
-async def test_register_returns_default_key_and_tolerates_gateway_outage(
-    test_engine: Any, temp_roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """注册成功时可一次性返回默认 Key；网关不可用不阻断账号创建与后续登录。"""
-    async def resolved(_user_id: str) -> str:
-        """模拟网关返回默认 Key。"""
-        return "mg_register_key"
-
-    monkeypatch.setattr(account_service, "resolve_user_api_key", resolved)
+    """Mentorly 账号注册与登录完全独立，不依赖外部模型配置，也不返回 default_api_key。"""
     async with make_test_client(
         agent=_DisabledAgent(), workspace_root=temp_roots[0], memory_root=temp_roots[1],
     ) as client:
-        issued = await client.post(
+        registered = await client.post(
             "/api/v1/auth/register",
             json={"username": "Reg", "email": "reg@example.com", "password": "password123"},
         )
-        assert issued.status_code == 200
-        assert issued.json()["data"]["default_api_key"] == "mg_register_key"
+        assert registered.status_code == 200
+        data = registered.json()["data"]
+        assert data["token"]
+        assert "default_api_key" not in data
 
-        async def unavailable(_user_id: str) -> str:
-            """模拟网关暂不可用。"""
-            raise ModelGateError("gateway down")
-
-        monkeypatch.setattr(account_service, "resolve_user_api_key", unavailable)
-        tolerated = await client.post(
-            "/api/v1/auth/register",
-            json={"username": "Reg2", "email": "reg2@example.com", "password": "password123"},
-        )
-        assert tolerated.status_code == 200
-        assert tolerated.json()["data"]["default_api_key"] is None
         logged_in = await client.post(
             "/api/v1/auth/login",
-            json={"email": "reg2@example.com", "password": "password123"},
+            json={"email": "reg@example.com", "password": "password123"},
         )
         assert logged_in.status_code == 200
+        assert logged_in.json()["data"]["token"]

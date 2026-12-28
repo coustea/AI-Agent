@@ -6,6 +6,6 @@ from pydantic import BaseModel
 
 
 class SelectModelReq(BaseModel):
-    """选择后续聊天运行使用的 ModelGate 模型。"""
+    """选择后续聊天运行使用的已配置模型。"""
 
     model: str

@@ -40,6 +40,9 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
     mapping = {
         "MENTORLY_DB_URL": "database.url",
         "MENTORLY_JWT_SECRET": "jwt.secret_key",
+        "MENTORLY_LLM_BASE_URL": "llm.base_url",
+        "MENTORLY_LLM_API_KEY": "llm.api_key",
+        "MENTORLY_LLM_DEFAULT_MODEL": "llm.default",
         "MENTORLY_SEARCH_API_KEY": "search.api_key",
     }
     for env_key, cfg_path in mapping.items():
@@ -54,30 +57,95 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 @dataclass(frozen=True)
-class ModelGatewaySettings:
-    """调用 ModelGate 所需的连接配置；当前模型由网关目录与选择决定。"""
+class ModelSpecSettings:
+    """单个 OpenAI 兼容模型的连接覆盖与能力声明。"""
 
-    # SDK 基地址（以 /v1 结尾）；SDK 自行追加 /chat/completions，控制面从 root_url 拼接。
+    id: str
+    provider: str = "openai"
     base_url: str = ""
-    # 调网关的 HTTP 分阶段超时（秒）。
+    api_key: str = field(default="", repr=False)
+    vision: bool = False
+    context_window: PositiveInt = 128000
+    max_output_tokens: PositiveInt = 8192
+    input_budget: int = 0
+
+    @property
+    def effective_input_budget(self) -> int:
+        """返回可用输入预算：显式配置优先，否则按上下文窗口留 5% 余量并扣减输出上限。"""
+        if self.input_budget > 0:
+            return self.input_budget
+        return max(1, int(self.context_window * 0.95) - self.max_output_tokens)
+
+
+@dataclass(frozen=True)
+class LLMSettings:
+    """OpenAI 兼容 LLM 配置：统一管理默认连接、可选模型清单与默认模型。"""
+
+    default: str = ""
+    base_url: str = ""
+    api_key: str = field(default="", repr=False)
     timeout_seconds: float = 300.0
-    # OpenAI SDK 模型请求重试次数（额外重试，总尝试数 = 1 + max_retries）。
-    max_retries: int = 8
+    max_retries: int = 3
+    models: tuple[ModelSpecSettings, ...] = ()
+
+    def __post_init__(self) -> None:
+        """规范化模型列表、补齐默认模型并校验无重复模型 ID。"""
+        seen: set[str] = set()
+        normalized: list[ModelSpecSettings] = []
+        for spec in self.models:
+            model_id = spec.id.strip()
+            if not model_id:
+                raise ValueError("llm.models[].id 不能为空")
+            if model_id in seen:
+                raise ValueError(f"llm.models 存在重复模型 ID：{model_id}")
+            seen.add(model_id)
+            normalized.append(
+                ModelSpecSettings(
+                    id=model_id,
+                    provider=spec.provider.strip() or "openai",
+                    base_url=spec.base_url.strip(),
+                    api_key=spec.api_key.strip(),
+                    vision=spec.vision,
+                    context_window=spec.context_window,
+                    max_output_tokens=spec.max_output_tokens,
+                    input_budget=spec.input_budget,
+                )
+            )
+        default_id = self.default.strip()
+        if not normalized and default_id:
+            normalized.append(ModelSpecSettings(id=default_id))
+        if not default_id and normalized:
+            default_id = normalized[0].id
+        object.__setattr__(self, "default", default_id)
+        object.__setattr__(self, "base_url", self.base_url.strip())
+        object.__setattr__(self, "api_key", self.api_key.strip())
+        object.__setattr__(self, "models", tuple(normalized))
+
+    def find_model(self, model_id: str | None = None) -> ModelSpecSettings | None:
+        """按模型 ID 查找声明；未传入时返回默认模型声明。"""
+        target = (model_id or self.default).strip()
+        for spec in self.models:
+            if spec.id == target:
+                return spec
+        return None
+
+    def effective_connection(self, spec: ModelSpecSettings) -> tuple[str, str]:
+        """解析单个模型生效的 (base_url, api_key)，单模型配置优先于顶层默认值。"""
+        return (spec.base_url or self.base_url, spec.api_key or self.api_key)
 
     @property
     def enabled(self) -> bool:
-        """判断网关地址是否已配置。"""
-        return bool(self.base_url)
-
-    @property
-    def root_url(self) -> str:
-        """返回去掉 SDK 基地址 /v1 后缀的网关根地址，供根路径管理接口使用。"""
-        return self.base_url.rstrip("/").removesuffix("/v1")
+        """判断默认模型是否已配置且具备有效的 base_url 与 api_key。"""
+        target = self.find_model()
+        if target is None:
+            return False
+        base_url, api_key = self.effective_connection(target)
+        return bool(base_url and api_key)
 
 
 @dataclass(frozen=True)
 class VisionSettings:
-    """应用层图片分析模型配置：可选指定模型覆盖，连接与参数由网关提供。"""
+    """应用层图片分析模型配置：可选指定配置目录中的视觉模型覆盖。"""
 
     # review 图片分析模型覆盖；留空时当前模型具备视觉能力则复用，否则回退目录首个视觉模型。
     model: str = ""
@@ -149,7 +217,7 @@ class MCPSettings:
 
 @dataclass(frozen=True)
 class AgentSettings:
-    """Agent 引擎的执行、上下文、图片分析工具与扩展配置；模型能力由 ModelGate 目录提供。"""
+    """Agent 引擎的执行、上下文、图片分析工具与扩展配置。"""
 
     mcp: MCPSettings = field(default_factory=MCPSettings)
     vision: VisionSettings = field(default_factory=VisionSettings)
@@ -242,7 +310,7 @@ class RootConfigSettings:
     security: SecuritySettings = field(default_factory=SecuritySettings)
     agent: AgentSettings = field(default_factory=AgentSettings)
     rag: RagSettings = field(default_factory=RagSettings)
-    model_gate: ModelGatewaySettings = field(default_factory=ModelGatewaySettings)
+    llm: LLMSettings = field(default_factory=LLMSettings)
     search: SearchSettings = field(default_factory=SearchSettings)
     paths: PathsSettings = field(default_factory=PathsSettings)
     logging: LoggingSettings = field(default_factory=LoggingSettings)
@@ -273,7 +341,7 @@ class AppSettings:
     knowledge_base_dir: Path
     logging: LoggingSettings
     agent: AgentSettings
-    model_gate: ModelGatewaySettings
+    llm: LLMSettings
     search: SearchSettings
     chat: ChatSettings
     rag: RagSettings = field(default_factory=RagSettings)
@@ -333,7 +401,7 @@ def load_settings(raw: dict[str, Any] | None = None) -> AppSettings:
         logging=root.logging,
         agent=root.agent,
         rag=root.rag,
-        model_gate=root.model_gate,
+        llm=root.llm,
         search=root.search,
         chat=root.attachments,
         security=root.security,

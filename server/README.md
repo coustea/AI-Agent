@@ -44,11 +44,11 @@ app/
 │   └── routes/{auth,chat,knowledge,models,profile}.py  HTTP/SSE 路由
 ├── schemas/{auth,chat,knowledge,models,profile}.py  HTTP 请求与响应模型
 ├── services/                     业务逻辑与外部协作编排
-│   ├── account.py                账号认证与默认模型 Key 获取
+│   ├── account.py                账号注册、登录与个人资料
 │   ├── learner_profile.py        聊天自动生成学习画像、只读记忆投影与后台增量更新
 │   ├── chat.py                   会话 CRUD、消息历史、附件与产物访问控制
 │   └── runs.py                   唯一运行编排、模型运行时组装与单进程内存实时事件流
-├── models.py                     SQLModel 表结构（api_keys/usage_records 由 ModelGate 维护）
+├── models.py                     SQLModel 表结构（Mentorly 自有业务表）
 ├── repositories/
 │   └── chat.py                   会话、消息、附件位置投影与查询（事务提交由 Service 负责）
 ├── rag/                          个人与公共知识库领域包
@@ -62,7 +62,7 @@ app/
 └── agent/                        独立 Agent 引擎
     ├── compaction.py             主 Agent 上下文压缩、短锚点、4 段摘要与字符估算兜底
     ├── execution/                单轮执行：contracts.py、errors.py、stream.py、middleware/*
-    ├── llm.py                    ModelGate 能力快照、模型客户端、上下文估算与网关协议适配
+    ├── llm.py                    配置驱动的模型能力快照与标准 ChatOpenAI 工厂
     ├── mcp/                      runtime.py（连接与会话）、middleware.py、tools.py
     ├── sandbox.py                虚拟挂载、路径与 Shell 沙箱、进程组生命周期、build_backend
     ├── roles/                    tutor.py（单主 Agent 显式装配中间件与工具）
@@ -75,13 +75,9 @@ app/
 ```text
 HTTP 入口：main.py → JWTAuthMiddleware → RequestLogMiddleware → api/routes/*
 认证：routes/auth.py → services/account.py → models.User + core/security.py
-      注册提交 → services/account.py → POST /api-keys/default → 直接获取网关返回的默认 API Key 明文
 画像：routes/profile.py → services/learner_profile.py → models.LearnerProfile + storage/workspace.py
       成功运行终态 → LearnerProfileUpdater 后台增量抽取 → 更新画像并渲染只读 AGENTS.md（注册与首次读取不初始化）
-API Key：ModelGate 独占签发、加密保存与解密获取；Mentorly 通过用户 JWT 调用管理接口获取默认 Key，
-           仅在当前模型客户端内存使用，不读取或解密 api_keys 密文。
-           ModelGate 负责 API Key 管理接口（JWT）与推理/目录接口（API Key）；Mentorly 不提供 Key 管理路由/面板
-模型目录：routes/models.py → RunService.list_models/select_model → ModelGate GET /v1/models（API Key，ModelGate 侧使用 Redis 缓存选择）
+模型目录：routes/models.py → services/models.py → 读取 config.yaml 的 llm.models 并维护用户级当前模型选择
 运行提交：routes/chat.py:start_run → RunService.start_run → services/{conversation,messages}.py + repositories/runs.py 单事务建单
 后台执行：RunService._execute → TutorAgent.create_run（内部解析凭据与目录快照、创建 LLM 并由 agent/execution/history.py 构建历史）→ TutorRun.stream → stream_graph
           → LiveEvent / PersistMessage / RunResult；实时事件 → RunEventBus 内存通道，完成消息 → services/messages.py
@@ -106,30 +102,26 @@ Agent 检索：agent/tools/knowledge_search.py → rag/store.py
 | 模型请求参数 | `POST /v1/chat/completions` 使用标准 OpenAI 字段（含 `stream_options.include_usage`、`max_completion_tokens`、`stop`、`user`、`parallel_tool_calls`、`reasoning_effort`）；模型差异由网关按 `model.json` 中每个模型自身参数显式映射 | 前端 `reasoning`（`off`/`low`/`high`/`max`）在 `create_model` 中只映射为标准 `reasoning_effort`；标准 `ChatOpenAI(stream_usage=True)` 请求标准 SSE usage chunk；不发送自定义字段、厂商字段或本地输出上限 |
 | 模型调用 | `POST /v1/chat/completions` 鉴权、转发与标准 Usage 记录 | 只使用标准 `ChatOpenAI`；`create_model` 是薄工厂，不挂自定义请求/响应钩子 |
 | 上下文水位 | 模型目录提供标准 profile 字段 `max_input_tokens` / `max_output_tokens`；运行时预算由目录 `input_budget` 给出 | `MainContextMiddleware` 用最近标准响应 `usage_metadata.input_tokens` 与目录预算触发清理/摘要，并在标准 `context_length_exceeded` 错误时压缩重试，推送上下文事件 |
-| Usage 归一化、持久化与聚合 | `usage_records` 唯一数据源 | 当前不调用 `/v1/usage/*`，不在本地聚合或持久化 Usage；`RunResp` / `MessageResp` 不承载用量字段 |
+| Usage 归一化、持久化与聚合 | 由独立 ModelGate 服务维护 | 当前不调用 Usage 接口，不在本地聚合或持久化 Usage；`RunResp` / `MessageResp` 不承载用量字段 |
 
 统一数据流：
 
-1. **模型选择与准备**：`GET /api/v1/models` 与 `POST /api/v1/models/select` 读取 ModelGate 标准模型目录并维护用户选择；每轮 Run 用用户 API Key 读取一次 `GET /v1/models`，把 `current` 与全部模型 profile 能力保存为不可变 `ModelRuntime` 快照。
-2. **模型调用**：`TutorAgent.create_run` 解析凭据与目录快照并创建本轮 LLM，随后在 `agent/execution/history.py::build_history` 按 `image_inputs` 一次性把数据库消息行构建为 LangChain 历史消息并流式执行；`create_model` 只调用标准 `ChatOpenAI(profile=..., reasoning_effort=..., stream_usage=True, default_headers={"X-Run-ID": run_id})`。请求发送标准 OpenAI 字段，不发送自定义字段、本地输出上限覆盖或调用头。
+1. **模型选择与准备**：`GET /api/v1/models` 与 `POST /api/v1/models/select` 使用配置的 `model_gate.api_key` 读取外部 ModelGate 标准模型目录并切换选择；每轮 Run 读取一次 `GET /v1/models`，把 `current` 与全部模型 profile 能力保存为不可变 `ModelRuntime` 快照。
+2. **模型调用**：`TutorAgent.create_run` 读取 `model_gate.api_key` 与目录快照并创建本轮 LLM，随后在 `agent/execution/history.py::build_history` 按 `image_inputs` 一次性把数据库消息行构建为 LangChain 历史消息并流式执行；`create_model` 只调用标准 `ChatOpenAI(profile=..., reasoning_effort=..., stream_usage=True, default_headers={"X-Run-ID": run_id})`。请求发送标准 OpenAI 字段，不发送自定义字段、本地输出上限覆盖或调用头。
 3. **上下文压缩**：`MainContextMiddleware` 用最近响应 `usage_metadata.input_tokens` 与目录 `input_budget` 按 `agent.context` 配置的清理与摘要比例处理旧工具结果与历史消息；收到标准 `context_length_exceeded` 时先清理旧工具再摘要并有限重试。摘要复用当前运行模型，只影响本次运行图状态，不写入数据库上下文快照。
-4. **持久化与收尾**：Agent 流只产出实时事件、已完成消息与终态；完成的助手/工具消息立即写入 `messages`，终态写入 `agent_runs`。Usage 的查询与汇总属于 ModelGate 侧职责，不在 Mentorly 本地持久化。
+4. **持久化与收尾**：Agent 流只产出实时事件、已完成消息与终态；完成的助手/工具消息立即写入 `messages`，终态写入 `agent_runs`。Usage 的查询与汇总由外部 ModelGate 侧负责，不在 Mentorly 本地持久化。
 
-Mentorly 当前使用的 ModelGate 端点：
+Mentorly 当前使用的外部 ModelGate 端点（均使用配置的 `model_gate.api_key`）：
 
-- `GET /v1/models`：使用用户默认 API Key；返回标准 OpenAI 模型列表与 profile 能力快照。
-- `POST /v1/chat/completions`：使用用户默认 API Key；标准 Chat Completions 请求（含可选 `reasoning_effort`）。
-- `POST /api-keys/default`：使用当前用户 JWT；按用户幂等签发或复用默认 API Key。
-- ModelGate 另提供 `/v1/usage/*` 等 JWT 计量接口；Mentorly 当前代码不调用它们。
+- `GET /v1/models`：返回标准 OpenAI 模型列表与 profile 能力快照。
+- `POST /v1/models/select`：更新当前选中模型。
+- `POST /v1/chat/completions`：标准 Chat Completions 请求（含可选 `reasoning_effort`）。
 
-### 用户 API Key 与默认凭据
+### 外部 ModelGate 凭据配置
 
-- ModelGate 与 Mentorly 使用同一 MySQL schema。`api_keys` 和 `usage_records` 由 ModelGate 写入，管理与查询接口使用 JWT，推理与目录接口使用 API Key；两类认证均检查 `users.status`。每个用户的 API Key 仅归属本人，互不共享。
-- 注册先提交用户，再通过用户 JWT 请求 `POST /api-keys/default`。网关锁定用户行并原子保存摘要和密文，返回该用户默认 Key 明文；注册成功时可返回一次默认 Key，网关暂不可用时保留注册结果，首次创建模型客户端再次申请。加密密钥只由 ModelGate 持有。
-- 默认凭据由 `services/account.py::resolve_user_api_key` 通过用户 JWT 调用网关 `POST /api-keys/default` 获取，并只在内存返回；`RunService` 在创建 LLM 客户端时按 Run 用户解析该 `mg_` API Key，并读取一次模型目录快照，把当前模型与目录能力一起固定到本轮运行；聊天模型客户端只携带这个 API Key，不携带 JWT。`GET /api/v1/models` 与 `POST /api/v1/models/select` 在模型入口读取目录并维护选择；目录中不存在当前模型时明确报错，不静默切换。
-- Key 创建、查询、重命名和撤销由 ModelGate 管理。Mentorly 仅在注册成功后一次性展示默认 Key。
-- 模型调用使用用户自己的 API Key；ModelGate 只按 `user_id` 限流（`ratelimit:user:<user_id>`）并聚合 Usage，不同用户相互隔离；`usage_records` 保留 `api_key_id` 用于调用关联与审计，无 `project_id`。`AgentRun` 只持久化状态、动作、错误与时间字段，不保存 Usage 或模型窗口快照。
-- 会话列表、消息历史与运行事件读路径不要求调用 ModelGate Usage 接口；当前后端不本地汇总 Usage，ModelGate 不可用时不会伪造 Token 数据。
+- Mentorly 与 ModelGate 完全解耦（独立仓库、独立数据库、独立 JWT）。
+- 在外部 ModelGate 控制台注册账号并创建 API Key 后，将其配置到 `server/config.yaml` 的 `model_gate.api_key` 或环境变量 `MENTORLY_MODELGATE_API_KEY`。
+- `AgentRun` 只持久化状态、动作、错误与时间字段，不保存 Usage 或模型窗口快照。
 
 知识库从环境变量 `OPENCODE_API_KEY` 读取凭据，直接调用 `rag.base_url` 下的嵌入接口，默认使用 `qwen3-embedding-8b`（4096 维）。公共语料导入方式见[知识库说明](knowledge_base/README.md)。
 
@@ -342,8 +334,8 @@ uv run --no-sync playwright install chromium
 ### 9.2 配置与数据库
 
 - 后端直接读取仓库中的 `server/config.yaml`。
-- 必填项：`database.url`（`mysql+aiomysql://...`，必须与 ModelGate 的 `database.mysql.database` 指向同一个 MySQL schema）、`jwt.secret_key`、`model_gate.base_url`（SDK 基地址，约定以 `/v1` 结尾；控制面 `/api-keys/default` 使用去掉 `/v1` 后的根地址）。`MODELGATE_KEY_ENCRYPTION_KEY` 只由 ModelGate 设置，用于加密与复用默认 API Key，Mentorly 不读取该变量。ModelGate 管理接口与 `/v1/usage/*` 使用 JWT，ModelGate 的 `MODELGATE_JWT_SECRET` 应与签发方保持一致；`/v1/chat/completions`、`/v1/models` 与 `/v1/models/select` 使用用户 API Key。Mentorly 不保存或使用任何项目服务令牌。模型目录、当前模型选择、模型 profile 能力（`max_input_tokens`、`max_output_tokens`、`image_inputs`、`image_tool_message`、`input_budget`）、上下文预算与输出上限全部由 ModelGate 持有（模型定义位于 `model-gate/model.json`）；Mentorly 每轮在构建消息前读取一次目录快照，按 `image_inputs` 选择消息构建函数，不保存静态能力开关，也不接收旧 `llm_options` 或客户端预算字段。
-- 数据库可用 `docker compose up -d mysql` 启动；Mentorly 与 ModelGate 使用同一 MySQL schema，`api_keys`/`usage_records` 的 schema 与迁移由 ModelGate 维护，其余业务表由 `SQLModel.metadata.create_all` 启动时创建。`create_all` 与 ModelGate 的 AutoMigrate 都不会删除旧列或修改已有表；结构变更（包括去项目化与单表化后的 `api_keys` schema）不写迁移脚本，直接删除并重建整个开发数据库。
+- 必填项：`database.url`（`mysql+aiomysql://...`）、`jwt.secret_key`、`llm.base_url`、`llm.api_key`（或环境变量 `MENTORLY_LLM_API_KEY`）与 `llm.models`。直接在 `server/config.yaml` 的 `llm` 段即可配置或切换任意 OpenAI 兼容模型（单模型可单独覆盖 `base_url` 与 `api_key`）。
+- 数据库可用 `docker compose up -d mysql` 启动，由 `SQLModel.metadata.create_all` 启动时创建缺失表；结构变更不写迁移脚本，直接删除并重建整个开发数据库。
 - 可选 MCP Server 在 `server/config/mcp.json` 中声明；该文件不存在时不加载任何 MCP。
 
 ### 9.3 启动服务
@@ -450,7 +442,7 @@ POST /conversations/{id}/runs
 
 上下文压缩水位由 `MainContextMiddleware` 按最近标准响应 `usage_metadata.input_tokens / input_budget` 控制（无 usage 时仅以字符估算兜底触发，不推送 SSE 水位）：先按 `clear_tools_ratio` 清理旧工具结果，再按 `summarize_ratio` 生成 4 段摘要并受 `target_ratio` 冷却线约束；标准 `context_length_exceeded` 错误触发应急清理/摘要重试。
 
-模型能力不再由 Mentorly `agent` 顶层静态配置决定：每轮在 `TutorAgent` 创建 LLM 时通过 `load_model_runtime` 读取 ModelGate 标准模型目录中的 profile 字段 `image_inputs`、`image_tool_message`、`max_input_tokens`、`max_output_tokens` 与 `input_budget`；`image_inputs` 决定 `build_history` 对最新轮附件块是生成图片块与文档展开文本，还是生成纯文本与 `review` 指引，`create_model` 据同一快照生成标准 `ChatOpenAI.profile`。模型输出上限、默认思考档位、Token 估算参数与各模型请求参数由 ModelGate 按 `model.json` 中该模型自身的配置处理，Mentorly 不在请求中注入本地输出上限或自定义字段。旧 `agent.context_window`、`agent.max_output_tokens`、`agent.supports_vision`、`agent.supports_tools`、`llm_options` 与自定义网关协议均已删除。用户默认 API Key 由 ModelGate 签发、加密保存并按用户返回，Mentorly 仅在创建模型客户端时通过用户 JWT 获取明文，聊天调用只使用该 API Key，不使用全局 Key 或 JWT。
+模型能力与连接均在 `server/config.yaml` 的 `llm` 段声明：每轮在 `TutorAgent` 创建 LLM 时通过 `build_model_runtime` 读取当前模型的 `vision`、`context_window`、`max_output_tokens` 与 `input_budget`，并直接用标准 `ChatOpenAI` 调用目标 OpenAI 兼容接口。
 
 固定提示词和工具定义本身超过预算时，摘要无法解决，直接报错；不会删除用户当前问题来伪装成功。
 

@@ -17,7 +17,7 @@ from langchain_core.tools import ToolException
 from langgraph.errors import GraphRecursionError
 from pydantic import ValidationError
 
-from app.agent.llm import ModelGateError
+from app.agent.llm import ModelError
 from app.core.logger import error_reason, iter_exception_chain, log_exception
 
 def model_error_code(exc: BaseException) -> str:
@@ -90,8 +90,8 @@ def classify_run_error(exc: BaseException) -> tuple[str, str, bool]:
                 "模型服务鉴权失败，请联系管理员检查模型配置",
                 True,
             )
-        if isinstance(err, ModelGateError):
-            return ("model_gate", str(err).strip() or "模型服务暂时不可用，请稍后重试", True)
+        if isinstance(err, ModelError):
+            return ("model_error", str(err).strip() or "模型服务暂时不可用，请稍后重试", True)
         if (
             isinstance(
                 err,

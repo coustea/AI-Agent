@@ -29,7 +29,7 @@ from langgraph.types import Command
 from loguru import logger
 
 from app.agent.execution.errors import is_context_length_exceeded
-from app.agent.llm import ModelGateError, ModelRuntime
+from app.agent.llm import ModelError, ModelRuntime
 from app.core.config import ContextSettings
 from app.core.logger import error_reason
 
@@ -215,11 +215,11 @@ class MainContextMiddleware(AgentMiddleware):
         self._summarize_cooldown = False
 
     def _capabilities(self, model: BaseChatModel) -> tuple[str, int, int]:
-        """返回当前主模型 id、上下文窗口与输入预算；能力来自 ModelGate 目录快照。"""
+        """返回当前主模型 id、上下文窗口与输入预算；能力来自配置目录快照。"""
         model_name = getattr(model, "model_name", None) or self.runtime.model
         try:
             capabilities = self.runtime.capabilities_for(model_name)
-        except ModelGateError:
+        except ModelError:
             capabilities = self.runtime.capabilities
         return (
             model_name,

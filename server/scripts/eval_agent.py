@@ -34,9 +34,8 @@ from app.agent.execution.contracts import (  # noqa: E402
     RunResult,
 )
 from app.agent.llm import (  # noqa: E402
-    close_model_client,
+    build_model_runtime,
     create_model,
-    load_model_runtime,
 )
 from app.chat_records import (  # noqa: E402
     ROLE_ASSISTANT,
@@ -1599,16 +1598,12 @@ async def _run_single_case(
                 workspace_dir=ws_dir,
                 memory_dir=mem_dir,
             )
-            async def eval_api_key(_user_id: str) -> str:
-                """返回评测场景预置的用户 API Key。"""
-                return runtime.api_key
-
-            async def eval_load_runtime(_api_key: str) -> Any:
+            def eval_build_runtime(_cfg: Any = None, *, selected_model: str | None = None) -> Any:
                 """返回评测场景预置的模型运行时快照。"""
                 return runtime
 
-            tutor_module.load_model_runtime = eval_load_runtime
-            agent = TutorAgent(cfg=eval_cfg, api_key_for=eval_api_key)
+            tutor_module.build_model_runtime = eval_build_runtime
+            agent = TutorAgent(cfg=eval_cfg)
             history_rows: list[MessageRow] = _build_seeded_history(case.title)
             turn_records: list[TurnRecord] = []
 
@@ -1774,11 +1769,10 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
             ),
         ),
     )
-    # 评测用量归属实际账号，凭据由调用者从 ModelGate 签发的用户默认 API Key 提供。
-    api_key = os.environ.get("MODELGATE_EVAL_API_KEY", "").strip()
+    api_key = os.environ.get("MENTORLY_LLM_API_KEY", "").strip() or settings.llm.api_key
     if not api_key:
-        raise RuntimeError("请设置由 ModelGate 签发的 MODELGATE_EVAL_API_KEY")
-    runtime = await load_model_runtime(api_key)
+        raise RuntimeError("请在 server/config.yaml 的 llm 段配置 api_key 或设置 MENTORLY_LLM_API_KEY")
+    runtime = build_model_runtime(replace(eval_cfg.llm, api_key=api_key))
     judge_model = create_model(runtime, streaming=False, reasoning="off")
     all_cases = _build_eval_cases()
     cases = [c for c in all_cases if selected_ids is None or c.case_id in selected_ids]

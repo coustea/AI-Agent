@@ -1,4 +1,4 @@
-// useModelSelection.ts 基于 TanStack Query 管理 ModelGate 模型目录与用户模型切换。
+// useModelSelection.ts 基于 TanStack Query 管理模型目录与用户模型切换。
 import { useEffect } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -25,7 +25,7 @@ export function pickRandomModel(
   return candidates[index];
 }
 
-/** 读取 ModelGate 模型目录并切换当前用户的默认回答模型（持久化在网关 Redis）。 */
+/** 读取后端配置模型目录并切换当前用户的默认回答模型。 */
 export function useModelSelection() {
   const queryClient = useQueryClient();
 

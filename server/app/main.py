@@ -24,7 +24,7 @@ try:
     setup_logger(settings.logs_dir, settings.logging)
     from app.agent.roles.tutor import TutorAgent
     from app.agent.mcp.runtime import MCPRuntime
-    from app.agent.llm import ModelGateError, close_gateway_http_clients
+    from app.agent.llm import ModelError
     from app.api.middleware.jwt import JWTAuthMiddleware, RequestLogMiddleware
     from app.api.response import fail
     from app.api.router import api_router
@@ -39,9 +39,9 @@ try:
         InvalidCredentialsError,
         UserDisabledError,
         UserNotFoundError,
-        resolve_user_api_key,
     )
     from app.rag.service import KnowledgeNotFoundError
+    from app.services import models as model_service
     from app.services.learner_profile import LearnerProfileUpdater
     from app.services.runs import (
         RegenerateUnavailableError,
@@ -57,7 +57,7 @@ except Exception as exc:
 
 
 _DOMAIN_ERRORS = {
-    ModelGateError: 503,
+    ModelError: 503,
     EmailTakenError: 409,
     InvalidCredentialsError: 401,
     UserDisabledError: 403,
@@ -152,7 +152,11 @@ def create_app() -> FastAPI:
     """装配正式运行的应用及其生命周期。"""
     cfg = settings
     mcp_runtime = MCPRuntime.load()
-    tutor = TutorAgent(cfg=cfg, mcp=mcp_runtime, api_key_for=resolve_user_api_key)
+    tutor = TutorAgent(
+        cfg=cfg,
+        mcp=mcp_runtime,
+        model_selector=model_service.get_selected_model,
+    )
     run_service = RunService(
         agent=tutor,
         profile_updater=LearnerProfileUpdater(cfg, runtime_for=tutor.resolve_runtime),
@@ -169,7 +173,6 @@ def create_app() -> FastAPI:
                 await init_db()
                 if mcp_runtime is not None:
                     stack.push_async_callback(mcp_runtime.aclose)
-                stack.push_async_callback(close_gateway_http_clients)
                 stack.push_async_callback(run_service.close)
                 await run_service.start()
                 logger.info("服务启动 app={}", cfg.app_name)

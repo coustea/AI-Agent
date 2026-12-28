@@ -1,6 +1,6 @@
 # =============================================================================
 # Mentorly 服务配置
-# 模型目录、能力、上下文预算与生成参数由 ModelGate 统一拥有；Mentorly 只保存应用层策略。
+# 支持任意 OpenAI 兼容模型接口，在下方 llm 段即可直接配置与切换模型。
 # =============================================================================
 
 # ------------------------------ 应用服务 -------------------------------------
@@ -29,11 +29,36 @@ security:
     - "http://localhost:5173"
     - "http://127.0.0.1:5173"
 
-# ------------------------------ ModelGate 连接 ------------------------------
-model_gate:
-  base_url: "http://127.0.0.1:9998/v1"  # SDK 基地址（以 /v1 结尾）；SDK 自动追加 /chat/completions
-  timeout_seconds: 300.0             # 调网关 HTTP 分阶段超时（秒）
-  max_retries: 3                     # 客户端额外重试次数（总尝试数 = 1 + max_retries）
+# ------------------------------ LLM 模型配置 ----------------------------------
+# 支持任意 OpenAI 兼容接口（OpenAI、DeepSeek、ModelGate、OpenRouter、Ollama、vLLM 等）。
+# 修改 default 或增删 models 条目即可切换模型；单模型可单独覆盖 base_url 与 api_key。
+llm:
+  default: "deepseek-v4.1-flash"          # 默认模型 ID（对应下方 models 中的 id）
+  base_url: "http://127.0.0.1:9998/v1"    # 默认 OpenAI 兼容基地址（可用 MENTORLY_LLM_BASE_URL 覆盖）
+  api_key: ""                             # 默认 API Key（可用 MENTORLY_LLM_API_KEY 覆盖）
+  timeout_seconds: 300.0                  # HTTP 分阶段超时（秒）
+  max_retries: 3                          # 客户端额外重试次数（总尝试数 = 1 + max_retries）
+  models:
+    - id: "deepseek-v4.1-flash"
+      provider: "model-gate"              # 展示分组名（如 openai / deepseek / model-gate / ollama）
+      vision: true                        # 是否支持图片多模态输入
+      context_window: 131072              # 上下文总窗口（Token）
+      max_output_tokens: 16384            # 单次最大输出（Token）
+    # 示例：直接配置其他 OpenAI 兼容模型（取消注释并填写对应 api_key 即可切换）
+    # - id: "deepseek-chat"
+    #   provider: "deepseek"
+    #   base_url: "https://api.deepseek.com/v1"
+    #   api_key: ""
+    #   vision: false
+    #   context_window: 65536
+    #   max_output_tokens: 8192
+    # - id: "gpt-4o"
+    #   provider: "openai"
+    #   base_url: "https://api.openai.com/v1"
+    #   api_key: ""
+    #   vision: true
+    #   context_window: 128000
+    #   max_output_tokens: 16384
 
 # 知识库嵌入直连 OpenCode Go，凭据从 OPENCODE_API_KEY 环境变量读取。
 rag:
@@ -60,7 +85,7 @@ agent:
     max_concurrency: 6             # 单轮图执行中允许同时运行的工具并发上限。
     shell_timeout: 300             # 单次 Shell 命令默认超时，也是 execute 工具可指定的上限（秒）。
 
-  # review 图片分析模型覆盖；留空时当前模型支持视觉则复用，否则回退网关目录首个支持视觉的模型。
+  # review 图片分析模型覆盖；留空时当前模型支持视觉则复用，否则回退配置目录首个支持视觉的模型。
   vision:
     model: ""
 

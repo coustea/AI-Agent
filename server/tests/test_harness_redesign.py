@@ -531,8 +531,8 @@ def test_summary_transcript_keeps_tool_calls_and_anchors() -> None:
         assert section in _SUMMARY_SYSTEM_PROMPT
 
 
-def test_model_capabilities_effective_input_budget_prefers_gateway_value() -> None:
-    """预算优先使用 ModelGate 下发的 input_budget，仅在缺失时按窗口扣减输出回退。"""
+def test_model_capabilities_effective_input_budget_prefers_explicit_value() -> None:
+    """预算优先使用显式声明的 input_budget，仅在缺失时按窗口扣减输出回退。"""
     from app.agent.llm import ModelCapabilities
 
     assert ModelCapabilities(True, 1000, 100, input_budget=850).effective_input_budget == 850
@@ -706,14 +706,21 @@ async def test_stream_and_persistence_work_without_observability_middleware(tmp_
 
 
 def test_standard_chat_model_payload_uses_reasoning_effort() -> None:
-    """薄 ChatOpenAI 客户端发送标准 reasoning_effort，不发送自定义 reasoning 字段。"""
+    """薄 ChatOpenAI 客户端在 off 时省略 reasoning_effort，开启时发送标准字段且无自定义扩展。"""
     runtime = make_runtime()
-    client = create_model(runtime, streaming=True, reasoning="off")
-    payload = client._get_request_payload([HumanMessage(content="hello")])
-    assert payload["reasoning_effort"] == "none"
-    assert "reasoning" not in payload
-    assert "extra_body" not in payload
-    assert "extra_headers" not in payload
+    off_payload = create_model(runtime, streaming=True, reasoning="off")._get_request_payload(
+        [HumanMessage(content="hello")]
+    )
+    assert "reasoning_effort" not in off_payload
+    assert "reasoning" not in off_payload
+    assert "extra_body" not in off_payload
+    assert "extra_headers" not in off_payload
+
+    high_payload = create_model(runtime, streaming=True, reasoning="high")._get_request_payload(
+        [HumanMessage(content="hello")]
+    )
+    assert high_payload["reasoning_effort"] == "high"
+    assert "reasoning" not in high_payload
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,5 @@
 // thinking.ts 集中维护前端唯一规范的思考开关、档位选项、持久化校验与显示名称。
-// 思考模式由前端每轮显式上传；仅支持与 ModelGate 一致的低/高/最高档和 off。
+// 思考模式由前端每轮显式上传；支持低/高/最高档和 off。
 import type { ReasoningEffort, ReasoningMode } from "@/types/api";
 
 /** 可选的规范启用档位；默认使用 high，不保留旧别名或过渡映射。 */
