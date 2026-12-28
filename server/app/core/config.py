@@ -58,7 +58,7 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class LLMSettings:
-    """标准 OpenAI 兼容模型接口配置；可指向 ModelGate 或任意兼容厂商端点。"""
+    """标准 OpenAI 兼容模型接口配置；可指向任意兼容厂商或自建服务。"""
 
     base_url: str = ""
     api_key: str = field(default="", repr=False)

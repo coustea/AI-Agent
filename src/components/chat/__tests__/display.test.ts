@@ -99,7 +99,6 @@ describe("display components SSR rendering", () => {
       },
     }));
     expect(blankHtml).toContain("0 / 566K");
-    expect(blankHtml).not.toContain("ModelGate");
     expect(formatTokenCount(566_000)).toBe("566K");
     expect(formatTokenCount(1_000_000)).toBe("1M");
     const usageHtml = renderToStaticMarkup(createElement(ContextUsageBadge, {
@@ -111,7 +110,6 @@ describe("display components SSR rendering", () => {
       },
     }));
     expect(usageHtml).toContain("75K / 100K");
-    expect(usageHtml).not.toContain("ModelGate");
   });
 
   it.each(["cancelled", "interrupted", "failed"] as const)("offers resume and regenerate actions for an empty %s response", (status) => {

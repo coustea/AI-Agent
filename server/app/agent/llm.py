@@ -1,4 +1,4 @@
-"""标准 OpenAI 协议模型客户端：支持任意 OpenAI 兼容端点（含 ModelGate）与通用思考字段透传。"""
+"""标准 OpenAI 协议模型客户端：支持任意 OpenAI 兼容端点与通用思考字段透传。"""
 
 from __future__ import annotations
 
@@ -338,7 +338,7 @@ def create_chat_model(
     run_id: str = "",
     cfg: LLMSettings | None = None,
 ) -> ChatOpenAI:
-    """使用标准 OpenAI 参数构造 ChatOpenAI 实例，可无缝对接 ModelGate 或任意 OpenAI 兼容厂商。"""
+    """使用标准 OpenAI 参数构造 ChatOpenAI 实例，可对接任意 OpenAI 兼容模型服务。"""
     target_cfg = cfg or settings.llm
     if not target_cfg.enabled:
         raise ModelError("未配置模型接口地址或 API Key")

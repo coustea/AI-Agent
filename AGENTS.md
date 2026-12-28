@@ -1,15 +1,15 @@
 # AGENTS.md
 
-React 19 + TypeScript + Vite frontend (`src/`) + FastAPI + SQLModel backend (`server/`). Calls models through any standard OpenAI-compatible endpoint configured in `server/config.yaml` (`llm:` section — defaults to ModelGate at `http://127.0.0.1:9998/v1`, or any OpenAI / DeepSeek / OpenRouter / Ollama / vLLM provider). ModelGate (standalone repo) owns model forwarding, API keys, and token statistics.
+React 19 + TypeScript + Vite frontend (`src/`) + FastAPI + SQLModel backend (`server/`). Calls models through any standard OpenAI-compatible endpoint configured in `server/config.yaml` (`llm:` section — supports OpenAI / DeepSeek / OpenRouter / Ollama / vLLM or any self-hosted compatible service). The upstream LLM service owns model forwarding, API keys, and token statistics.
 
 ## 模型调用边界（硬性规范，禁止违背）
 
-Mentorly 只负责**使用标准 OpenAI 协议调用模型**：通过标准 `openai.AsyncOpenAI`（模型目录发现）与 `ChatOpenAI`（对话流式/非流式调用）发送标准 OpenAI 请求，并原样消费响应中的标准字段。**Token 的管理与统计、上下文估算与预算控制全部由独立 ModelGate 或上游负责，不是 Mentorly 的职责。**
+Mentorly 只负责**使用标准 OpenAI 协议调用模型**：通过标准 `openai.AsyncOpenAI`（模型目录发现）与 `ChatOpenAI`（对话流式/非流式调用）发送标准 OpenAI 请求，并原样消费响应中的标准字段。**Token 的管理与统计、上下文估算与预算控制全部由上游 OpenAI 兼容模型服务负责，不是 Mentorly 的职责。**
 
-- **ModelGate 负责（Mentorly 不得在本地实现）**：模型转发与协议归一化、API Key 与限流、Token 计量与 Usage 持久化/聚合/计费、上下文 Token 估算与预算控制。
+- **上游模型服务负责（Mentorly 不得在本地实现）**：模型转发与协议归一化、API Key 与限流、Token 计量与 Usage 持久化/聚合/计费、上下文 Token 估算与预算控制。
 - **Mentorly 只允许**：通过标准 `llm:` 配置（`base_url`、`api_key`、`model`）调用 `/v1/models` 与 `/v1/chat/completions`；原样透传响应中的标准 `usage` 与可选目录元数据（观测日志、界面展示、SSE `context` 事件、`GET /conversations/{id}/context`）；对标准错误（`context_length_exceeded`、`finish_reason=length`、429 等）做错误归类与提示。
 - **严禁在 Mentorly 新增或恢复**：本地 tokenizer/Token 计数、中英文字符数→Token 估算（包括兜底估算）；上下文窗口或输入预算的本地计算；阈值/比例配置（如 `agent.context.*`）；清理/摘要/压缩中间件（如 `MainContextMiddleware`、`compaction.py`）；Usage/Token 的本地累计、聚合或持久化（`AgentRun`/`Message` 不加 token/usage 列，`RunResp`/`MessageResp` 不加用量字段）；针对单一模型的硬编码优化。
-- 需要 Token 预算或上下文控制时，在 ModelGate 侧实现；Mentorly 只消费其标准协议返回值。任何 Agent 修改都必须保持该边界。
+- 需要 Token 预算或上下文控制时，在上游模型服务侧实现；Mentorly 只消费其标准协议返回值。任何 Agent 修改都必须保持该边界。
 
 ## Commands
 
@@ -80,7 +80,7 @@ MySQL via `aiomysql`. Single source of truth:
 
 `init_db()` runs `SQLModel.metadata.create_all` at startup, which creates missing tables but **never alters existing ones**. After changing a column or table layout, write no migration: drop and recreate the entire development database before starting the services.
 
-Mentorly owns its own MySQL schema and identity system (`server/app/models.py`) and calls any OpenAI-compatible endpoint configured under `llm:` (`MENTORLY_LLM_BASE_URL`, `MENTORLY_LLM_API_KEY`, `MENTORLY_LLM_MODEL`). Before each run, `TutorAgent` discovers available models via standard `openai.AsyncOpenAI.models.list()` (optionally reading extended catalog metadata when provided by ModelGate) and instantiates a standard `ChatOpenAI` client (`ReasoningChatOpenAI`, adding only generic `reasoning_content` read/write and clean string normalization). Mentorly never estimates tokens, calculates context budgets, compacts history, or hardcodes model-specific logic; it only forwards standard usage and optional metadata for display and streams `context` SSE events. The main Agent uses a lean 4-layer middleware stack (`ModelCallLimitMiddleware`, `RunExecutionMiddleware`, `ToolErrorMiddleware`, optional `MCPToolsMiddleware`) with native workspace tools (`app/agent/tools/workspace.py`) backed by `sandbox.py`. Knowledge-base embeddings (`rag/store.py`) call OpenCode Go directly with `OPENCODE_API_KEY`.
+Mentorly owns its own MySQL schema and identity system (`server/app/models.py`) and calls any OpenAI-compatible endpoint configured under `llm:` (`MENTORLY_LLM_BASE_URL`, `MENTORLY_LLM_API_KEY`, `MENTORLY_LLM_MODEL`). Before each run, `TutorAgent` discovers available models via standard `openai.AsyncOpenAI.models.list()` (optionally reading extended catalog metadata when provided by the upstream service) and instantiates a standard `ChatOpenAI` client (`ReasoningChatOpenAI`, adding only generic `reasoning_content` read/write and clean string normalization). Mentorly never estimates tokens, calculates context budgets, compacts history, or hardcodes model-specific logic; it only forwards standard usage and optional metadata for display and streams `context` SSE events. The main Agent uses a lean 4-layer middleware stack (`ModelCallLimitMiddleware`, `RunExecutionMiddleware`, `ToolErrorMiddleware`, optional `MCPToolsMiddleware`) with native workspace tools (`app/agent/tools/workspace.py`) backed by `sandbox.py`. Knowledge-base embeddings (`rag/store.py`) call OpenCode Go directly with `OPENCODE_API_KEY`.
 
 MySQL-specific conventions:
 - Time columns use `UtcDateTime` (`app/core/database.py`) — stored as UTC `DATETIME(6)`, read back as aware UTC
@@ -105,10 +105,10 @@ Shared public infrastructure lives in `core/{config,database,logger,security}.py
 `app/agent/` is an independent engine organized into `execution/` (`contracts.py`, `errors.py`, `history.py`, `middleware.py`, `stream.py`), `llm.py`, `mcp/` (`runtime.py`, `middleware.py`, `tools.py`), `sandbox.py`, `roles/tutor.py`, `tools/` (`workspace.py`, `attachments.py`, `knowledge_search.py`, `vision.py`, `web_fetch.py`, `web_search.py`), and `prompts/` (`loader.py` + `system.md` + `profile/extract.md`). Agent code must not import `api`, `schemas`, `services`, `repositories`, `models`, or `core/database`. Services prepare messages and authorized paths, invoke Agent, then persist results and events. The single main-Agent module (`roles/tutor.py`) directly assembles its single plain-string system prompt, native tools, and 4-layer middleware stack. User context messages are built in `app/agent/execution/history.py` as standard plain-string / OpenAI multimodal messages without random block IDs, retaining `reasoning_content` only for the active turn's tool-calling loop.
 
 Model access contract:
-- Mentorly connects to any OpenAI-compatible endpoint via `llm.base_url`, `llm.api_key`, `llm.model`, `timeout_seconds`, `max_retries` in `server/config.yaml` (env overrides `MENTORLY_LLM_BASE_URL`, `MENTORLY_LLM_API_KEY`, `MENTORLY_LLM_MODEL`; defaults to ModelGate).
+- Mentorly connects to any OpenAI-compatible endpoint via `llm.base_url`, `llm.api_key`, `llm.model`, `timeout_seconds`, `max_retries` in `server/config.yaml` (env overrides `MENTORLY_LLM_BASE_URL`, `MENTORLY_LLM_API_KEY`, `MENTORLY_LLM_MODEL`).
 - `GET /api/v1/models` discovers models via standard `openai.AsyncOpenAI.models.list()` and overlays Mentorly's per-user selection; `POST /api/v1/models/select` saves that local selection and all chat requests send the selected model explicitly.
 - Each run calls `app/agent/llm.py::create_chat_model` using standard `ChatOpenAI` (`model`, `base_url`, `api_key`, `stream_usage=True`, standard `reasoning_effort`, optional `X-Run-ID` header). A thin ~35-line generic transport subclass (`ReasoningChatOpenAI`) preserves `reasoning_content` in responses/stream chunks and round-trips it only within the active turn's tool-call loop.
-- ModelGate owns all token estimation, context budget enforcement and usage accounting; Mentorly does not maintain local token estimators, context thresholds, compactions or summaries. Usage and budget fields are only forwarded for display and SSE `context` events.
+- The upstream OpenAI-compatible LLM service owns all token estimation, context budget enforcement and usage accounting; Mentorly does not maintain local token estimators, context thresholds, compactions or summaries. Usage and budget fields are only forwarded for display and SSE `context` events.
 
 Upload parsing/storage, document retrieval, and shared workspace file operations live in `storage/{files,documents,workspace}.py`; attachment message assembly and per-run history construction live in `app/agent/execution/history.py`. There are no compatibility shims or forwarding modules for removed legacy paths.
 

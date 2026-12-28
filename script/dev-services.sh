@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 本地 Mentorly 双服务统一启停脚本：FastAPI 后端(9999) → Vite 前端(5173)。
-# 外部模型服务（如 ModelGate 或任意 OpenAI 兼容端点）通过 server/config.yaml 的 llm 段配置连接。
+# 外部 OpenAI 兼容模型服务通过 server/config.yaml 的 llm 段配置连接。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -262,7 +262,7 @@ status_one() {
 usage() {
     cat <<'EOF'
 用法: script/dev-services.sh {start|stop|restart|status} [backend|frontend]
-注意: 请在 server/config.yaml 的 llm 段（或 MENTORLY_LLM_BASE_URL / MENTORLY_LLM_API_KEY）配置可用的 OpenAI 兼容模型服务（如 ModelGate）。
+注意: 请在 server/config.yaml 的 llm 段（或 MENTORLY_LLM_BASE_URL / MENTORLY_LLM_API_KEY）配置可用的 OpenAI 兼容模型服务。
 EOF
 }
 

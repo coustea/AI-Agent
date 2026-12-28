@@ -32,7 +32,6 @@ def test_config_loads_declared_fields_and_ignores_extras(monkeypatch: pytest.Mon
     assert loaded.port == 0
     assert loaded.agent.execution.max_model_calls == 50
     assert not hasattr(loaded.agent, "supports_vision")
-    assert not hasattr(loaded, "model_gate")
 
 
 def test_llm_requires_base_url_and_api_key() -> None:
@@ -48,7 +47,7 @@ def test_llm_requires_base_url_and_api_key() -> None:
 def test_deployment_config_declares_openai_v1_base_url() -> None:
     """仓库默认配置声明标准 /v1 基地址，不绑定特定网关私有字段。"""
     assert settings.llm.base_url.rstrip("/").endswith("/v1")
-    assert not hasattr(settings, "model_gate")
+    assert settings.llm.base_url
 
 
 def test_agent_settings_keep_application_policies_only() -> None:

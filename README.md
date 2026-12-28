@@ -21,7 +21,7 @@ Mentorly 是一个 AI 学习工作台。你可以上传课程讲义，围绕原�
 | Git、Node.js 22.12+ 和 npm | 获取源码、运行前端 |
 | Python 3.13 和 [uv](https://docs.astral.sh/uv/getting-started/installation/) | 安装锁定的后端依赖并运行 FastAPI |
 | Docker Compose，或已有的 MySQL | 仓库提供 MySQL 8.4 的本地配置 |
-| 任意 OpenAI 兼容模型接口 | 支持 OpenAI、DeepSeek、ModelGate、OpenRouter、Ollama 等，直接在 `server/config.yaml` 的 `llm` 段配置与切换模型 |
+| 任意 OpenAI 兼容模型接口 | 支持 OpenAI、DeepSeek、OpenRouter、Ollama、vLLM 等任意 OpenAI 兼容服务，直接在 `server/config.yaml` 的 `llm` 段配置与切换模型 |
 
 ```bash
 git clone --branch mentorly https://github.com/coustea/AI-Agent.git
@@ -40,7 +40,7 @@ docker compose ps
 在 `server/` 下编辑 [config.yaml](server/config.yaml)。配置文件受 Git 跟踪，请用自己的服务地址和凭据，提交前检查差异。不要使用仓库里已有的密钥。
 
 1. 对照 [docker-compose.yml](server/docker-compose.yml) 核对 `database.url` 的账号、数据库名和端口。MySQL 连接串格式为 `mysql+aiomysql://用户:密码@127.0.0.1:3306/库名`。Mentorly 后端运行事件使用进程内内存通道，不依赖 Redis。
-2. 在 `server/config.yaml` 的 `llm` 段直接配置任意 OpenAI 兼容模型（支持 ModelGate、OpenAI、DeepSeek、OpenRouter、Ollama 等）：填写 `base_url`、`api_key` 与可选默认 `model`（或通过环境变量 `MENTORLY_LLM_BASE_URL` / `MENTORLY_LLM_API_KEY` / `MENTORLY_LLM_MODEL` 覆盖）。可用模型列表通过标准 `GET /v1/models` 动态发现。
+2. 在 `server/config.yaml` 的 `llm` 段直接配置任意 OpenAI 兼容模型（支持 OpenAI、DeepSeek、OpenRouter、Ollama、vLLM 等）：填写 `base_url`、`api_key` 与可选默认 `model`（或通过环境变量 `MENTORLY_LLM_BASE_URL` / `MENTORLY_LLM_API_KEY` / `MENTORLY_LLM_MODEL` 覆盖）。可用模型列表通过标准 `GET /v1/models` 动态发现。
 3. `agent.vision.model` 是 `review` 图片分析工具的模型覆盖；留空时当前模型支持视觉则复用，否则回退目录中首个支持视觉的模型；不用联网搜索时将顶层 `search` 改为 `search: {}`。环境变量传入的非空密钥仍会生效。
 
 ```yaml
@@ -114,17 +114,17 @@ npm run dev
 | HTTP 接口 | [应用入口](server/app/main.py)管理生命周期、跨域和异常映射。[JWT 中间件](server/app/api/middleware/jwt.py)解析身份，[路由](server/app/api/router.py)处理请求、事件流和文件传输 |
 | 业务服务 | [会话服务](server/app/services/conversation.py)管理会话与产物，[消息服务](server/app/services/messages.py)管理消息历史，[附件服务](server/app/services/attachments.py)管理附件，[运行服务](server/app/services/runs.py)单向编排事务、并发、取消、终态与模型上下文重建 |
 | 智能体引擎 | [主 Agent 装配](server/app/agent/roles/tutor.py)、[执行层](server/app/agent/execution/)、[模型访问](server/app/agent/llm.py)、[原生工作区工具](server/app/agent/tools/workspace.py)、[MCP](server/app/agent/mcp/) 和[Agent 沙箱后端](server/app/agent/sandbox.py)基于 LangChain、LangGraph 与精简 4 层中间件栈（`ModelCallLimitMiddleware`、`RunExecutionMiddleware`、`ToolErrorMiddleware`、可选 `MCPToolsMiddleware`）。服务层提供初始消息和授权路径，Agent 只单向产出实时事件、完成消息与终态，无需访问 ORM 或数据库 |
-| 模型服务（外部） | 可对接独立仓库 [ModelGate](https://github.com/coustea/model-gate) 或任意 OpenAI 兼容服务；Mentorly 仅通过 `llm.base_url`、`llm.api_key` 与可选 `llm.model` 调用标准 `/v1/models` 与 `/v1/chat/completions` |
+| 模型服务（外部） | 对接任意 OpenAI 兼容模型服务；Mentorly 仅通过 `llm.base_url`、`llm.api_key` 与可选 `llm.model` 调用标准 `/v1/models` 与 `/v1/chat/completions` |
 | 持久化 | [SQLModel 模型](server/app/models.py)定义用户、画像、会话、消息、运行、附件与知识库元数据。[RunEventBus](server/app/services/run_events.py)只在单进程内存中做实时转发与状态广播，MySQL 消息表是历史与续跑的唯一事实来源。[本地存储](server/app/storage/)保存原件、产物和索引 |
 
 ### 模型服务职责与 Usage 口径
 
-| 能力/数据 | 外部 ModelGate / 上游模型服务 | Mentorly |
+| 能力/数据 | 外部上游模型服务 | Mentorly |
 |---|---|---|
 | 模型目录与能力 | 标准 `GET /v1/models` 返回可用模型列表（可选附带 `image_inputs` / `max_input_tokens` / `max_output_tokens` / `input_budget` / `reasoning_modes`） | 通过官方 `openai.AsyncOpenAI.models.list()` 读取并叠加用户级选择；切换不影响已开始运行 |
 | 请求编译与预算 | 负责协议归一化、思考档位对齐、输出上限、API Key 鉴权与输入预算控制 | 通过标准 `ChatOpenAI`（及通用 `ReasoningChatOpenAI` 思考字段透传）发起请求 |
 | 上下文水位 | 响应中返回标准 `usage`，目录中可选提供 `input_budget` / `context_window` | 原样透传至观测日志、SSE `context` 事件与 `GET /conversations/{id}/context`；不在本地做 Token 估算、预算计算或历史压缩 |
-| API Key 与 Usage 统计 | 由独立 ModelGate 服务与控制台或上游厂商管理 | Mentorly 仅配置一个 `llm.api_key` 调用，不持久化、不聚合、不查询 Usage；`RunResp` / `MessageResp` 不承载用量字段 |
+| API Key 与 Usage 统计 | 由上游模型服务或自建网关管理 | Mentorly 仅配置一个 `llm.api_key` 调用，不持久化、不聚合、不查询 Usage；`RunResp` / `MessageResp` 不承载用量字段 |
 
 - **模型调用**：Mentorly 只通过标准 `openai.AsyncOpenAI` 与 `ChatOpenAI` 调用配置的 `llm.base_url`（`model`、`messages`、`stream_usage=True`、`reasoning_effort`、可选 `X-Run-ID` 请求头）。
 - 知识库嵌入使用 OpenCode Go，由后端直接调用。

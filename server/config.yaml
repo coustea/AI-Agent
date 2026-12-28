@@ -30,7 +30,7 @@ security:
     - "http://127.0.0.1:5173"
 
 # ------------------------------ OpenAI 兼容模型接口 ---------------------------
-# 使用标准 OpenAI 协议调用模型（默认指向 ModelGate，也可直接替换为 OpenAI / DeepSeek / OpenRouter / Ollama 等）。
+# 使用标准 OpenAI 协议调用模型，可指向任意 OpenAI / DeepSeek / OpenRouter / Ollama / vLLM 或自建兼容服务。
 llm:
   base_url: "http://127.0.0.1:9998/v1"  # OpenAI 兼容基地址（以 /v1 结尾）
   api_key: ""                            # API Key；可用 MENTORLY_LLM_API_KEY 覆盖

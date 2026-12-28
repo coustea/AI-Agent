@@ -95,22 +95,22 @@ Agent 检索：agent/tools/knowledge_search.py → rag/store.py
 
 ### 模型协议边界、上下文与 Usage 口径
 
-| 能力/数据 | 外部 ModelGate / 上游服务 | Mentorly |
+| 能力/数据 | 外部上游模型服务 | Mentorly |
 |---|---|---|
 | 模型目录与能力 | 标准 `GET /v1/models` 返回 `{object:"list", data:[...]}`（可选附带 `max_input_tokens` / `max_output_tokens` / `image_inputs` / `input_budget` / `reasoning_modes` 与 `current`） | `llm.py::fetch_model_catalog` 使用官方 `openai.AsyncOpenAI.models.list()` 读取，叠加用户选择；`image_inputs` 决定多模态/纯文本构建与 `review` 视觉回退 |
 | 模型请求参数 | `POST /v1/chat/completions` 处理协议归一化、思考档位对齐、输出上限与鉴权 | `llm.py::create_chat_model` 只发送标准 `ChatOpenAI` 参数（`model`、`base_url`、`api_key`、`stream_usage=True`、`reasoning_effort`、可选 `X-Run-ID`）；`ReasoningChatOpenAI` 仅做通用 `reasoning_content` 读写与纯字符串归一化 |
 | 上下文水位 | 响应中返回标准 `usage`，目录可选提供 `input_budget` / `context_window` | 原样透传至观测日志、SSE `context` 事件与 `GET /conversations/{id}/context`，不在本地估算 Token、计算预算或压缩历史 |
-| Usage 归一化、持久化与聚合 | 由独立 ModelGate 服务或上游维护 | 当前不调用 Usage 接口，不在本地聚合或持久化 Usage；`RunResp` / `MessageResp` 不承载用量字段 |
+| Usage 归一化、持久化与聚合 | 由上游模型服务维护 | 当前不调用 Usage 接口，不在本地聚合或持久化 Usage；`RunResp` / `MessageResp` 不承载用量字段 |
 
 统一数据流：
 
 1. **模型选择与准备**：`GET /api/v1/models` 与 `POST /api/v1/models/select` 使用 `llm.base_url` + `llm.api_key` 发现模型并维护进程内每用户选择。
 2. **模型调用**：`TutorAgent.create_run` 调用 `fetch_model_catalog` 与 `create_chat_model`，随后在 `agent/execution/history.py::build_history` 一次性把数据库消息行构建为标准纯字符串/多模态历史消息（无随机 `lc_<uuid>`，仅当前活动轮工具链附带 `reasoning_content`）。
-3. **持久化与收尾**：Agent 流只产出实时事件、已完成消息与终态；完成的助手/工具消息立即写入 `messages`，终态写入 `agent_runs`。Usage 的查询与汇总由外部 ModelGate 或上游侧负责，不在 Mentorly 本地持久化。
+3. **持久化与收尾**：Agent 流只产出实时事件、已完成消息与终态；完成的助手/工具消息立即写入 `messages`，终态写入 `agent_runs`。Usage 的查询与汇总由外部上游模型服务侧负责，不在 Mentorly 本地持久化。
 
 ### 外部模型服务凭据配置
 
-- Mentorly 与 ModelGate 完全解耦（独立仓库、独立数据库、独立 JWT），支持对接 ModelGate 或任意 OpenAI 兼容服务。
+- Mentorly 与上游模型服务完全解耦，支持对接任意 OpenAI 兼容服务。
 - 在 `server/config.yaml` 的 `llm` 段配置 `base_url`、`api_key`（或环境变量 `MENTORLY_LLM_BASE_URL` / `MENTORLY_LLM_API_KEY` / `MENTORLY_LLM_MODEL`）。
 - `AgentRun` 只持久化状态、动作、错误与时间字段，不保存 Usage 或模型窗口快照。
 
@@ -414,7 +414,7 @@ POST /conversations/{id}/runs
 
 `stream_graph` 将 LangGraph 流转为实时 `LiveEvent`、待落盘 `PersistMessage` 与唯一 `RunResult` 终态：模型分片按消息 ID 对齐思考/正文，根图 `model`/`tools` 节点新增的 AI/工具消息立即由 `RunService` 落库，运行结束后在单一事务中写入终态。
 
-模型能力与连接由 `server/config.yaml` 的 `llm` 段与标准 `/v1/models` 动态提供；Token 估算、上下文预算控制与 Usage 统计均由 ModelGate 或上游服务负责，Mentorly 不维护本地压缩中间件、`agent.context` 或 Token 计数。
+模型能力与连接由 `server/config.yaml` 的 `llm` 段与标准 `/v1/models` 动态提供；Token 估算、上下文预算控制与 Usage 统计均由上游 OpenAI 兼容模型服务负责，Mentorly 不维护本地压缩中间件、`agent.context` 或 Token 计数。
 
 ### 多模态与文档附件
 
