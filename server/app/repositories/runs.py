@@ -125,8 +125,12 @@ async def finalize_run(
     status: str,
     error: str,
     error_code: str = "",
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    reasoning_tokens: int = 0,
+    cached_tokens: int = 0,
 ) -> tuple[AgentRun | None, bool]:
-    """带活动状态检查地写入运行终态并返回是否发生状态转移。"""
+    """带活动状态检查地写入运行终态与 Token 统计并返回是否发生状态转移。"""
     run = (await session.exec(
         select(AgentRun).where(AgentRun.id == run_id).with_for_update()
     )).first()
@@ -137,6 +141,10 @@ async def finalize_run(
     run.status = status
     run.error = error
     run.error_code = error_code
+    run.input_tokens = input_tokens
+    run.output_tokens = output_tokens
+    run.reasoning_tokens = reasoning_tokens
+    run.cached_tokens = cached_tokens
     run.finished_at = utcnow()
     session.add(run)
     await session.flush()

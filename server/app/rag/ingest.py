@@ -10,7 +10,7 @@ from itertools import batched
 from pathlib import Path
 from urllib.parse import quote
 
-from app.core import config
+from app.config import config
 from app.rag import store
 from app.storage.files import KIND_IMAGE, SUPPORTED_EXTS, extract_document_text, get_attachment_kind
 from app.storage.workspace import safe_join

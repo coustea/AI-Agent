@@ -19,8 +19,8 @@ from app.agent.tools.attachments import list_attachments
 from app.agent.tools.knowledge_search import search_knowledge
 from app.agent.tools.vision import review
 from app.chat_records import AttachmentRecord, MessageHistory, MessageRow
-from app.core.config import settings
-from tests.token_support import make_catalog
+from app.config.config import settings
+from tests.token_support import make_registry
 from app.rag import store
 
 
@@ -116,8 +116,9 @@ async def test_review_local_path_respects_agent_mounts(tmp_path: Path, monkeypat
         Mock(return_value=SimpleNamespace(ainvoke=invoke)),
     )
     run_ctx = _run_ctx(tmp_path, user_id="alice")
-    catalog = make_catalog()
-    run_ctx = replace(run_ctx, model=catalog.resolve(), catalog=catalog)
+    registry = make_registry()
+    monkeypatch.setattr("app.agent.tools.vision.resolve_model", lambda _model_id: registry.models[0])
+    run_ctx = replace(run_ctx, model=registry.models[0])
 
     with tool_scope(run_ctx):
         assert await review.ainvoke({"url": "/memory/picture.png", "prompt": "看图"}) == "图片内容"

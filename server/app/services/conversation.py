@@ -14,7 +14,7 @@ from loguru import logger
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.chat_records import blocks_text
-from app.core.config import AppSettings, settings
+from app.config.config import AppSettings, settings
 from app.core.database import utcnow
 from app.core.logger import error_reason
 from app.models import AgentRun, Conversation

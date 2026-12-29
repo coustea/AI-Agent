@@ -24,7 +24,7 @@ from app.agent.execution.contracts import (
     ChatPrincipal,
     tool_scope,
 )
-from app.core.config import VisionSettings, settings
+from app.config.config import settings
 
 
 def build_model() -> ChatOpenAI:
@@ -68,9 +68,9 @@ class FakeVisionClient:
     failures = 0
     options: dict[str, Any] = {}
 
-    def __init__(self, model: str = "", *_args: Any, **_kwargs: Any) -> None:
-        """记录创建视觉客户端时传入的标准参数。"""
-        type(self).options = {"model": model, **_kwargs}
+    def __init__(self, spec: Any = None, *_args: Any, **_kwargs: Any) -> None:
+        """记录创建视觉客户端时传入的模型规格与参数。"""
+        type(self).options = {"model": getattr(spec, "id", ""), **_kwargs}
 
     async def aclose_owned_transport(self) -> None:
         """模拟关闭 SDK 自有连接池。"""
@@ -109,22 +109,18 @@ def test_run_context_replace_reuses_concurrency_gates(run_ctx: AgentRunContext) 
     assert derived.review_slots is run_ctx.review_slots
 
 
-@pytest.mark.parametrize("configured_model", ["test/model", ""])
 def test_review_registration_binds_workspace_without_loading_client(
     tmp_path: Path,
-    configured_model: str,
 ) -> None:
     """系统装配直接挂载 review 工具且构图不会加载图片分析客户端。"""
     from app.agent.execution.contracts import AgentRunContext, ChatPrincipal
     from app.agent.roles.tutor import build_tutor_agent
-    from tests.token_support import make_catalog
-    vision_cfg = VisionSettings(model=configured_model)
-    cfg = replace(settings, agent=replace(settings.agent, vision=vision_cfg))
-    local_cfg = replace(cfg, skills_dir=tmp_path / "skills")
+    from tests.token_support import make_registry
+    local_cfg = replace(settings, skills_dir=tmp_path / "skills")
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    catalog = make_catalog()
+    registry = make_registry()
     graphs = [
-        build_tutor_agent(build_model(), AgentRunContext(principal, local_cfg, model=catalog.resolve(), catalog=catalog))
+        build_tutor_agent(build_model(), AgentRunContext(principal, local_cfg, model=registry.models[0]))
         for _ in range(2)
     ]
     for graph in graphs:
@@ -138,16 +134,16 @@ async def test_vision_retry_budget_comes_from_llm_and_failure_is_tool_error(
     fake_vision: type[FakeVisionClient], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """视觉调用关闭思考且失败以工具错误报告，不叠加重试。"""
-    from tests.token_support import make_catalog
+    from tests.token_support import make_registry
 
-    catalog = make_catalog()
+    registry = make_registry()
+    monkeypatch.setattr("app.agent.tools.vision.resolve_model", lambda _model_id: registry.models[0])
     run_ctx = AgentRunContext(
         principal=ChatPrincipal("u", "c", tmp_path, tmp_path / "memory"),
         cfg=replace(settings, skills_dir=tmp_path / "skills", agent=replace(
             settings.agent, vision=replace(settings.agent.vision, model="test/model"),
         )),
-        model=catalog.resolve(),
-        catalog=catalog,
+        model=registry.models[0],
     )
     fake_vision.failures = 99
     with pytest.raises(ToolException, match="图片分析失败") as raised:
@@ -159,33 +155,28 @@ async def test_vision_retry_budget_comes_from_llm_and_failure_is_tool_error(
     assert isinstance(raised.value.__cause__, ModelRateLimitError)
 
 
-async def test_review_uses_current_vision_model_or_falls_back_from_text_model(
+async def test_review_uses_configured_vision_model(
     tmp_path: Path,
     fake_vision: type[FakeVisionClient],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """多模态模型可直接调用 review；文本模型留空覆盖时回退目录首个视觉模型。"""
-    from tests.token_support import make_catalog, make_model_spec
+    """review 直接使用 config.yaml 指定的视觉模型。"""
+    from tests.token_support import make_model_spec, make_registry
 
     text_spec = make_model_spec(model="a-text", vision=False)
     vision_b = make_model_spec(model="b-vision", vision=True)
-    vision_c = make_model_spec(model="c-vision", vision=True)
-    catalog = make_catalog(text_spec, vision_b, vision_c, default_model="a-text")
-    text_ctx = AgentRunContext(
+    registry = make_registry(text_spec, vision_b)
+    monkeypatch.setattr("app.agent.tools.vision.resolve_model", lambda model_id: registry.get(model_id))
+    run_ctx = AgentRunContext(
         principal=ChatPrincipal("u", "c", tmp_path, tmp_path / "memory"),
         cfg=replace(settings, skills_dir=tmp_path / "skills", agent=replace(
-            settings.agent, vision=replace(settings.agent.vision, model=""),
+            settings.agent, vision=replace(settings.agent.vision, model="b-vision"),
         )),
         model=text_spec,
-        catalog=catalog,
     )
-    with tool_scope(text_ctx):
+    with tool_scope(run_ctx):
         assert await review.ainvoke({"url": "https://example.test/image.png", "prompt": "看图"}) == "版式正常"
     assert fake_vision.options["model"] == "b-vision"
-
-    vision_ctx = replace(text_ctx, model=vision_c)
-    with tool_scope(vision_ctx):
-        assert await review.ainvoke({"url": "https://example.test/image.png", "prompt": "复查"}) == "版式正常"
-    assert fake_vision.options["model"] == "c-vision"
 
 
 def test_web_search_only_exposes_query_argument() -> None:
@@ -470,9 +461,10 @@ async def test_review_concurrency_is_capped_at_five_without_total_limit(
             """模拟关闭独立视觉客户端连接池。"""
 
     monkeypatch.setattr("app.agent.tools.vision.create_chat_model", ActiveVisionClient)
-    from tests.token_support import make_catalog
+    from tests.token_support import make_registry
 
-    catalog = make_catalog()
+    registry = make_registry()
+    monkeypatch.setattr("app.agent.tools.vision.resolve_model", lambda _model_id: registry.models[0])
     cfg = replace(
         settings,
         skills_dir=tmp_path / "skills",
@@ -484,8 +476,7 @@ async def test_review_concurrency_is_capped_at_five_without_total_limit(
     run_ctx = AgentRunContext(
         principal=ChatPrincipal("u", "c", tmp_path, tmp_path / "memory"),
         cfg=cfg,
-        model=catalog.resolve(),
-        catalog=catalog,
+        model=registry.models[0],
     )
 
     async def invoke(index: int) -> str:

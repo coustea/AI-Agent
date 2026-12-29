@@ -19,12 +19,13 @@ from app.core.logger import error_reason, log_exception, setup_console_logger, s
 # 配置校验和客户端构建发生前，启动错误也必须经过同一脱敏出口。
 setup_console_logger()
 try:
-    from app.core.config import settings
+    from app.config.config import settings
 
     setup_logger(settings.logs_dir, settings.logging)
     from app.agent.roles.tutor import TutorAgent
+    from app.agent.sandbox import probe_os_sandbox
     from app.agent.mcp.runtime import MCPRuntime
-    from app.agent.llm import ModelError
+    from app.agent.llm import ModelError, validate_model_config
     from app.api.middleware.jwt import JWTAuthMiddleware, RequestLogMiddleware
     from app.api.response import fail
     from app.api.router import api_router
@@ -146,11 +147,17 @@ def _check_runtime_dirs(cfg: object) -> None:
     ok, detail = _probe_directory(cfg.skills_dir, writable=False)
     if not ok:
         logger.warning("可选资源目录不可读（skills_dir）：{}；相关技能将不可用", detail)
+    if cfg.agent.execution.sandbox == "required":
+        probe_os_sandbox(cfg.chat_workspace_dir)
+    else:
+        logger.warning("OS 级沙箱已显式关闭（agent.execution.sandbox=disabled），Shell 子进程将不具备内核级隔离")
 
 
 def create_app() -> FastAPI:
     """装配正式运行的应用及其生命周期。"""
     cfg = settings
+    # 主模型与视觉模型配置错误必须阻止应用启动，避免请求期才暴露模型缺失。
+    validate_model_config(cfg)
     mcp_runtime = MCPRuntime.load()
     tutor = TutorAgent(
         cfg=cfg,

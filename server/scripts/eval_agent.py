@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import json
 import mimetypes
-import os
 import re
 import shutil
 import sys
@@ -25,7 +24,6 @@ SERVER_ROOT = Path(__file__).resolve().parents[1]
 if str(SERVER_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVER_ROOT))
 
-from app.agent.roles import tutor as tutor_module  # noqa: E402
 from app.agent.roles.tutor import TutorAgent  # noqa: E402
 from app.agent.execution.contracts import (  # noqa: E402
     ChatPrincipal,
@@ -33,10 +31,7 @@ from app.agent.execution.contracts import (  # noqa: E402
     PersistMessage,
     RunResult,
 )
-from app.agent.llm import (  # noqa: E402
-    create_chat_model,
-    fetch_model_catalog,
-)
+from app.agent.llm import create_chat_model, resolve_model
 from app.chat_records import (  # noqa: E402
     ROLE_ASSISTANT,
     ROLE_TOOL,
@@ -47,7 +42,7 @@ from app.chat_records import (  # noqa: E402
     blocks_text,
     text_blocks,
 )
-from app.core.config import AppSettings, settings  # noqa: E402
+from app.config.config import AppSettings, settings  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -1570,9 +1565,8 @@ async def _run_single_case(
     eval_cfg: AppSettings,
     judge_model: Any,
     semaphore: asyncio.Semaphore,
-    runtime: Any,
 ) -> CaseEvalResult:
-    """在独立隔离工作区中运行单条端到端用例，统计真实压缩、用量与双轨得分。"""
+    """在独立隔离工作区中运行单条端到端用例，统计用量与双轨得分。"""
     async with semaphore:
         t_case_start = time.perf_counter()
         tmp_root = Path(tempfile.mkdtemp(prefix=f"mentorly-eval-{case.case_id}-"))
@@ -1598,11 +1592,6 @@ async def _run_single_case(
                 workspace_dir=ws_dir,
                 memory_dir=mem_dir,
             )
-            def eval_build_runtime(_cfg: Any = None, *, selected_model: str | None = None) -> Any:
-                """返回评测场景预置的模型运行时快照。"""
-                return runtime
-
-            tutor_module.build_model_runtime = eval_build_runtime
             agent = TutorAgent(cfg=eval_cfg)
             history_rows: list[MessageRow] = _build_seeded_history(case.title)
             turn_records: list[TurnRecord] = []
@@ -1753,29 +1742,19 @@ async def _run_single_case(
 
 
 async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None = None) -> dict[str, Any]:
-    """在真实触发上下文裁剪与摘要的预算下执行全部 20 条端到端评测并保存报告。"""
-    # 工具历史清理条数与调用上限属于应用策略；模型能力、预算与输出上限来自网关目录。
+    """按 server/models.json 的默认模型执行全部 20 条端到端评测并保存报告。"""
     eval_cfg = replace(
         settings,
         agent=replace(
             settings.agent,
-            context=replace(
-                settings.agent.context,
-                tool_results_keep=2,
-            ),
             execution=replace(
                 settings.agent.execution,
                 max_model_calls=25,
             ),
         ),
     )
-    api_key = os.environ.get("MENTORLY_LLM_API_KEY", "").strip() or settings.llm.api_key
-    if not api_key:
-        raise RuntimeError("请在 server/config.yaml 的 llm 段配置 api_key 或设置 MENTORLY_LLM_API_KEY")
-    eval_llm = replace(eval_cfg.llm, api_key=api_key)
-    catalog = await fetch_model_catalog(eval_llm)
-    spec = catalog.resolve(fallback_model=eval_llm.model)
-    judge_model = create_chat_model(spec.id, streaming=False, reasoning="off", spec=spec, cfg=eval_llm)
+    spec = resolve_model(eval_cfg.agent.model)
+    judge_model = create_chat_model(spec, streaming=False, reasoning="off")
     all_cases = _build_eval_cases()
     cases = [c for c in all_cases if selected_ids is None or c.case_id in selected_ids]
     t_start = time.perf_counter()
@@ -1784,7 +1763,7 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
         results: list[CaseEvalResult] = await asyncio.gather(
             *(
                 _run_single_case(
-                    c, eval_cfg=eval_cfg, judge_model=judge_model, semaphore=sem, runtime=runtime,
+                    c, eval_cfg=eval_cfg, judge_model=judge_model, semaphore=sem,
                 )
                 for c in cases
             )
@@ -1829,13 +1808,12 @@ async def run_evaluation(*, concurrency: int = 3, selected_ids: set[str] | None 
 
     report: dict[str, Any] = {
         "meta": {
-            "model": runtime.model,
+            "model": spec.id,
             "vision_model": eval_cfg.agent.vision.model,
             "model_capabilities": {
-                "vision": runtime.capabilities.vision,
-                "context_window": runtime.capabilities.context_window,
-                "max_output_tokens": runtime.capabilities.max_output_tokens,
-                "tool_results_keep": eval_cfg.agent.context.tool_results_keep,
+                "vision": spec.vision,
+                "context_window": spec.context_window,
+                "max_output_tokens": spec.max_output_tokens,
             },
             "concurrency": concurrency,
             "total_elapsed_sec": total_elapsed,

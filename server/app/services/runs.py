@@ -19,6 +19,7 @@ from app.agent.execution.contracts import (
     PersistMessage,
     RunResult,
 )
+from app.agent.execution.errors import ContextCapacityError
 from app.agent.llm import ModelError
 from app.agent.roles.tutor import TutorAgent
 from app.chat_records import ROLE_USER, referenced_attachment_ids
@@ -78,7 +79,6 @@ class RunService:
         self._profile_updater = profile_updater
         self._events = events or RunEventBus()
         self._tasks: dict[str, asyncio.Task[None]] = {}
-        self._context_snapshots: dict[tuple[str, str], dict[str, Any]] = {}
         self._closing = False
 
     async def start(self) -> None:
@@ -256,6 +256,9 @@ class RunService:
         """领取运行、调用本轮 Agent 并保证最终只进入一次终态归档。"""
         result: RunResult | None = None
         run: AgentRun | None = None
+        context_snapshot: dict[str, Any] | None = None
+        input_estimate = 0
+        usage_totals = {"output_tokens": 0, "reasoning_tokens": 0, "cached_tokens": 0}
         try:
             async with session_scope() as session:
                 claimed = await run_repo.claim_run(session, run_id)
@@ -281,10 +284,21 @@ class RunService:
                 reasoning=reasoning,
                 run_id=run_id,
             ) as agent_run:
+                context_snapshot = dict(agent_run.context_snapshot)
+                estimated = context_snapshot.get("input_tokens")
+                if isinstance(estimated, int) and not isinstance(estimated, bool):
+                    input_estimate = estimated
+                self._events.publish(run_id, "context", context_snapshot)
                 async for output in agent_run.stream():
                     if isinstance(output, LiveEvent):
-                        if output.name == "context" and isinstance(output.data, dict):
-                            self._context_snapshots[(run.user_id, run.conversation_id)] = dict(output.data)
+                        if output.name == "usage":
+                            for key in usage_totals:
+                                value = output.data.get(key)
+                                if isinstance(value, int) and not isinstance(value, bool):
+                                    usage_totals[key] += value
+                            continue
+                        if output.name == "context":
+                            context_snapshot = dict(output.data)
                         self._events.publish(run_id, output.name, output.data)
                     elif isinstance(output, PersistMessage):
                         # 提交不可被取消打断；若期间收到取消，也先记录落盘结果再向外传播。
@@ -299,6 +313,12 @@ class RunService:
                     STATUS_FAILED,
                     str(exc).strip() or "模型服务暂时不可用，请稍后重试",
                     "model_error",
+                )
+            elif isinstance(exc, ContextCapacityError):
+                result = RunResult(
+                    STATUS_FAILED,
+                    str(exc).strip() or "当前对话内容已超出所选模型的上下文容量，请新建对话、移除部分附件或切换更大上下文模型",
+                    "context_overflow",
                 )
             else:
                 result = RunResult(
@@ -327,6 +347,9 @@ class RunService:
                         error=error,
                         error_code=error_code,
                         fallback_text=fallback,
+                        input_tokens=input_estimate,
+                        usage=usage_totals,
+                        context_snapshot=context_snapshot,
                     )
                 )
             if (
@@ -347,8 +370,12 @@ class RunService:
         error: str,
         error_code: str = "",
         fallback_text: str | None,
+        input_tokens: int = 0,
+        usage: dict[str, int] | None = None,
+        context_snapshot: dict[str, Any] | None = None,
     ) -> bool:
-        """提交唯一终态；仅本次真正完成状态转移时补齐消息并广播。"""
+        """提交唯一终态、运行 Token 统计与会话上下文快照，并广播结束事件。"""
+        tally = usage or {}
         try:
             async with session_scope() as session:
                 run, changed = await run_repo.finalize_run(
@@ -357,9 +384,17 @@ class RunService:
                     status=status,
                     error=error,
                     error_code=error_code,
+                    input_tokens=input_tokens,
+                    output_tokens=tally.get("output_tokens", 0),
+                    reasoning_tokens=tally.get("reasoning_tokens", 0),
+                    cached_tokens=tally.get("cached_tokens", 0),
                 )
                 if run is None or not changed:
                     return False
+                if context_snapshot:
+                    await conversation_repo.save_context_snapshot(
+                        session, run.conversation_id, context_snapshot,
+                    )
                 await message_service.close_run_messages(
                     session,
                     run,
@@ -385,20 +420,27 @@ class RunService:
         user_id: str,
         conversation_id: str,
     ) -> ConversationContextResp:
-        """返回最近一次模型标准 usage 观察到的上下文水位；不进行本地 Token 估算。"""
-        await conversation_repo.assert_conversation_access(session, conversation_id, user_id)
-        spec, _ = await self._agent.resolve_model(user_id)
-        snapshot = self._context_snapshots.get((user_id, conversation_id))
-        input_tokens = 0
-        if snapshot is not None and snapshot.get("model") == spec.id:
-            value = snapshot.get("input_tokens")
-            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-                input_tokens = value
+        """返回会话最近一次上下文快照；模型变化时返回当前模型的空快照。"""
+        conversation = await conversation_repo.get_conversation(
+            session, conversation_id, user_id,
+        )
+        spec = await self._agent.resolve_model(user_id)
+        snapshot = conversation.context_snapshot or {}
+        if isinstance(snapshot, dict) and snapshot.get("model") == spec.id:
+            try:
+                return ConversationContextResp.model_validate(snapshot)
+            except ValueError:
+                pass
         return ConversationContextResp(
             model=spec.id,
-            input_tokens=input_tokens,
+            phase="estimate",
+            estimated=True,
+            input_tokens=0,
+            output_tokens=0,
             input_budget=spec.input_budget,
             context_window=spec.context_window,
+            overflow=False,
+            breakdown=[],
         )
 
     async def cancel_run(self, user_id: str, run_id: str) -> RunResp:

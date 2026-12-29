@@ -9,12 +9,12 @@ import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-import app.core.config as config_mod
+import app.config.config as config_mod
 from app.agent.execution.contracts import ChatPrincipal
 from app.agent.prompts.loader import build_system_prompt, build_xml_block, join_blocks, load_prompt
 from app.agent.roles.tutor import TutorAgent
-from app.agent.sandbox import build_backend
-from tests.token_support import get_default_model_catalog, stream_tutor
+from app.agent.sandbox import SandboxPolicy, build_backend
+from tests.token_support import get_default_model_registry, stream_tutor
 
 
 def test_xml_block_and_compose_blocks() -> None:
@@ -104,12 +104,12 @@ async def test_tutor_agent_uses_single_string_system_prompt_without_host_leaks(
     )
     agent = TutorAgent(cfg=config_mod.settings)
     principal = ChatPrincipal("u1", "c1", ws, mem)
-    build_backend(principal, skills_dir=agent.cfg.skills_dir, shell_timeout=2)
+    build_backend(SandboxPolicy.from_settings(principal, agent.cfg), shell_timeout=2)
     async for _ in stream_tutor(
         agent,
         [HumanMessage(content="解释一下 goroutine")],
         principal=principal,
-        catalog=get_default_model_catalog(),
+        registry=get_default_model_registry(),
         reasoning="off",
     ):
         pass

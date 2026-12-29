@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.core import config
+from app.config import config
 from app.core.database import utcnow
 from app.core.cancellation import await_uninterruptible
 from app.core.logger import error_reason

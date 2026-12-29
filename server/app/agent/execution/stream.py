@@ -25,7 +25,7 @@ from app.agent.execution.contracts import (
 from app.agent.execution.errors import classify_run_error
 from app.agent.llm import extract_reasoning_text
 from app.chat_records import text_blocks
-from app.core.config import AppSettings
+from app.config.config import AppSettings
 from app.core.logger import error_reason, log_exception
 
 
@@ -35,14 +35,8 @@ _PERSISTED_UPDATE_NODES = frozenset({"model", "tools"})
 class _StreamAccumulator:
     """独立解析根图节点更新，一次性产出事件、归一化消息、草稿正文与终态事实。"""
 
-    def __init__(
-        self,
-        *,
-        initial_messages: list[BaseMessage],
-        model_name: str = "",
-        input_budget: int = 0,
-        context_window: int = 0,
-    ) -> None:
+    def __init__(self, *, initial_messages: list[BaseMessage]) -> None:
+        """记录初始消息 ID 集合，避免把历史消息重复当作新产出。"""
         self._known_ids: set[str] = {
             str(message_id)
             for message in initial_messages
@@ -50,9 +44,6 @@ class _StreamAccumulator:
         }
         self._draft: list[tuple[str | None, str]] = []
         self.final_message: AIMessage | None = None
-        self._model_name = model_name
-        self._input_budget = input_budget
-        self._context_window = context_window
 
     def draft_text(self) -> str:
         """拼接尚未完成落库的流式正文草稿。"""
@@ -115,15 +106,6 @@ class _StreamAccumulator:
                         if key in self._known_ids:
                             continue
                         self._known_ids.add(key)
-                    if isinstance(message, AIMessage) and self._input_budget > 0:
-                        tokens = _input_tokens(message)
-                        if tokens is not None:
-                            outputs.append(LiveEvent("context", {
-                                "model": self._model_name,
-                                "input_tokens": tokens,
-                                "input_budget": self._input_budget,
-                                "context_window": self._context_window,
-                            }))
                     outputs.append(self._persist(message))
                     if isinstance(message, AIMessage) and not message.tool_calls:
                         self.final_message = message
@@ -172,26 +154,12 @@ class _StreamAccumulator:
         return [LiveEvent(str(event_type), dict(payload))]
 
 
-def _input_tokens(message: AIMessage) -> int | None:
-    """读取网关返回的标准 usage 输入 Token，仅用于展示，不在本地计算预算。"""
-    usage = message.usage_metadata
-    if not isinstance(usage, dict):
-        return None
-    value = usage.get("input_tokens")
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-        return value
-    return None
-
-
 async def stream_graph(
     graph: CompiledStateGraph[Any, Any],
     messages: list[BaseMessage],
     *,
     principal: ChatPrincipal,
     cfg: AppSettings,
-    model_name: str = "",
-    input_budget: int = 0,
-    context_window: int = 0,
 ) -> AsyncIterator[AgentOutput]:
     """无状态消费图流，唯一产出实时事件、完成消息与终态。"""
     execution = cfg.agent.execution
@@ -199,12 +167,7 @@ async def stream_graph(
         "recursion_limit": (execution.max_model_calls + 1) * len(graph.get_graph().nodes),
         "max_concurrency": execution.max_concurrency,
     }
-    acc = _StreamAccumulator(
-        initial_messages=messages,
-        model_name=model_name,
-        input_budget=input_budget,
-        context_window=context_window,
-    )
+    acc = _StreamAccumulator(initial_messages=messages)
 
     try:
         async with aclosing(graph.astream(

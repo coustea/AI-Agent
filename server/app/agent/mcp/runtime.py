@@ -30,8 +30,8 @@ from mcp import MCPError
 from mcp_types import CONNECTION_CLOSED, REQUEST_TIMEOUT
 from pydantic import ValidationError
 
-from app.agent.sandbox import minimal_shell_env
-from app.core.config import AppSettings, SERVER_DIR
+from app.agent.sandbox import SandboxPolicy, minimal_shell_env, wrap_exec_command
+from app.config.config import AppSettings, SERVER_DIR
 from app.core.logger import error_reason, redact_log
 
 DEFAULT_MCP_CONFIG = SERVER_DIR / "config" / "mcp.json"
@@ -159,13 +159,24 @@ class MCPServerSpec:
     server: StdioMCPServer | RemoteMCPServer
     timeout: float | None
 
-    def build_client(self, workspace: Path | None) -> Client[Any]:
-        """在连接建立时构造 Client；run 作用域此刻才注入工作区 cwd 与 `${WORKSPACE}`。"""
+    def build_client(
+        self,
+        workspace: Path | None,
+        *,
+        sandbox_policy: SandboxPolicy | None = None,
+    ) -> Client[Any]:
+        """在连接建立时构造 Client；run 作用域注入会话工作区环境、cwd 与 OS 级沙箱。"""
         body = self.server
         if isinstance(body, StdioMCPServer):
             args = list(body.args)
-            env: dict[str, Any] = {**minimal_shell_env(), **(body.env or {})}
+            base_env = (
+                sandbox_policy.shell_env()
+                if sandbox_policy is not None
+                else minimal_shell_env(workspace)
+            )
+            env: dict[str, Any] = {**base_env, **(body.env or {})}
             cwd = body.cwd
+            command = body.command
             if workspace is not None:
                 args = [_substitute_workspace(item, workspace) for item in args]
                 env = {
@@ -173,7 +184,10 @@ class MCPServerSpec:
                     for key, value in env.items()
                 }
                 cwd = str(workspace)
-            body = body.model_copy(update={"args": args, "env": env, "cwd": cwd})
+            if sandbox_policy is not None:
+                wrapped = wrap_exec_command([command, *args], sandbox_policy)
+                command, args = wrapped[0], wrapped[1:]
+            body = body.model_copy(update={"command": command, "args": args, "env": env, "cwd": cwd})
         elif isinstance(body, RemoteMCPServer) and workspace is not None:
             body = body.model_copy(update={
                 "url": _substitute_workspace(body.url, workspace),
@@ -255,9 +269,17 @@ class _Generation:
 class _ServerConnection:
     """单个 Server 的连接：单飞建连、按代交付、排水清零后关闭，旧代关闭完成才允许建新代。"""
 
-    def __init__(self, spec: MCPServerSpec, workspace: Path | None, names: _ToolNames) -> None:
+    def __init__(
+        self,
+        spec: MCPServerSpec,
+        workspace: Path | None,
+        names: _ToolNames,
+        *,
+        sandbox_policy: SandboxPolicy | None = None,
+    ) -> None:
         self.spec = spec
         self._workspace = workspace
+        self._sandbox_policy = sandbox_policy
         self._names = names
         self._lock = asyncio.Lock()
         self._current: _Generation | None = None
@@ -371,7 +393,7 @@ class _ServerConnection:
 
     async def _open_generation(self) -> _Generation:
         """建连并发现：建连/list_tools 失败为 server 级；清理失败不覆盖原始异常。"""
-        client = self.spec.build_client(self._workspace)
+        client = self.spec.build_client(self._workspace, sandbox_policy=self._sandbox_policy)
         stack = AsyncExitStack()
         try:
             if isinstance(client.transport, StdioTransport):
@@ -589,11 +611,16 @@ class MCPRuntime:
         """取 process 作用域的连接对象（不存在则返回 None）。"""
         return self._process.get(server)
 
-    def open_session(self, workspace: Path) -> "MCPSession":
-        """为一次 Run 构造会话（run 作用域连接对象 + 工作区）；同步、不连接。"""
+    def open_session(
+        self,
+        workspace: Path,
+        *,
+        sandbox_policy: SandboxPolicy | None = None,
+    ) -> "MCPSession":
+        """为一次 Run 构造会话（run 作用域连接对象 + 工作区 + 可选 OS 沙箱策略）；同步、不连接。"""
         if self._closed:
             raise MCPServerClosed("runtime")
-        return MCPSession(self, workspace)
+        return MCPSession(self, workspace, sandbox_policy=sandbox_policy)
 
     async def aclose(self) -> None:
         """应用关闭：并发关闭全部 process 作用域连接；幂等，单个失败不影响其它连接。"""
@@ -606,12 +633,21 @@ class MCPRuntime:
 class MCPSession:
     """一次 Run 拥有的 run 连接对象与工作区；不跨 Run 共享连接，不在初始化时连接。"""
 
-    def __init__(self, runtime: MCPRuntime, workspace: Path) -> None:
+    def __init__(
+        self,
+        runtime: MCPRuntime,
+        workspace: Path,
+        *,
+        sandbox_policy: SandboxPolicy | None = None,
+    ) -> None:
         self.runtime = runtime
         self._workspace = workspace
+        self._sandbox_policy = sandbox_policy
         self._closed = False
         self._run: dict[str, _ServerConnection] = {
-            spec.name: _ServerConnection(spec, workspace, runtime.names)
+            spec.name: _ServerConnection(
+                spec, workspace, runtime.names, sandbox_policy=sandbox_policy,
+            )
             for spec in runtime.specs if spec.scope == "run"
         }
 

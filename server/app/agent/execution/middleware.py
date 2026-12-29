@@ -1,11 +1,11 @@
-"""单主 Agent 统一执行中间件：运行上下文作用域、进度观测、usage 日志、并发写保护与截断拦截。"""
+"""单主 Agent 统一执行中间件：运行上下文作用域、进度观测、Token 统计、并发写保护与截断拦截。"""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 from uuid import uuid4
 
@@ -23,7 +23,7 @@ from langgraph.types import Command
 from loguru import logger
 
 from app.agent.execution.contracts import AgentRunContext, tool_scope
-from app.agent.execution.errors import OutputTruncatedError
+from app.agent.execution.errors import ContextCapacityError, OutputTruncatedError
 from app.core.logger import redact_log
 
 _RAW_RESULT_LIMIT = 2000
@@ -193,12 +193,19 @@ def _parallel_mutation_conflict(request: ToolCallRequest) -> ToolMessage | None:
 
 
 class RunExecutionMiddleware(AgentMiddleware):
-    """统一管理单轮运行的工具作用域、实时进度事件、usage 日志、并发写保护与输出截断拦截。"""
+    """统一管理单轮运行的工具作用域、实时进度事件、Token 统计、并发写保护与输出截断拦截。"""
 
-    def __init__(self, run_ctx: AgentRunContext) -> None:
-        """保存当前运行上下文。"""
+    def __init__(
+        self,
+        run_ctx: AgentRunContext,
+        *,
+        breakdown: Sequence[dict[str, Any]] = (),
+    ) -> None:
+        """保存当前运行上下文与运行开始时一次性估算的输入构成。"""
         self._run_ctx = run_ctx
         self.principal = run_ctx.principal
+        self._breakdown = [dict(item) for item in breakdown]
+        self._overflow = False
 
     def _bound_logger(self, phase: str, call_id: str) -> Any:
         """返回绑定阶段、调用与会话标识的日志记录器。"""
@@ -244,13 +251,17 @@ class RunExecutionMiddleware(AgentMiddleware):
             event["sources"] = sources
         if exit_code is not None:
             event["exit_code"] = exit_code
+        self._push_custom(event)
+        self._log(phase, name, call_id, state, elapsed_ms)
+
+    def _push_custom(self, event: dict[str, Any]) -> None:
+        """向 LangGraph 自定义流推送结构化事件。"""
         try:
             writer = get_stream_writer()
         except (KeyError, RuntimeError):
             writer = None
         if writer is not None:
             writer(event)
-        self._log(phase, name, call_id, state, elapsed_ms)
 
     async def _observe_call(
         self,
@@ -316,6 +327,7 @@ class RunExecutionMiddleware(AgentMiddleware):
             cached,
             finish_reason or "-",
         )
+        self._record_usage(usage)
         if truncated_ai is not None:
             model_log.warning(
                 "模型输出达到最大长度被拦截 output_tokens={} has_tool_calls={}",
@@ -325,12 +337,53 @@ class RunExecutionMiddleware(AgentMiddleware):
             self._emit(phase="model", name="model", call_id=call_id, state="failed", elapsed_ms=elapsed_ms)
             raise OutputTruncatedError("模型输出达到最大长度，响应不完整")
 
+    def _record_usage(self, usage: dict[str, Any]) -> None:
+        """上报单次响应的标准 usage，并用实际占用更新上下文快照与超限标记。"""
+        input_tokens = usage.get("input_tokens")
+        if not isinstance(input_tokens, int) or isinstance(input_tokens, bool):
+            return
+        output_tokens = usage.get("output_tokens")
+        output_value = output_tokens if isinstance(output_tokens, int) and not isinstance(output_tokens, bool) else 0
+        input_details = usage.get("input_token_details")
+        cached = input_details.get("cache_read", 0) if isinstance(input_details, dict) else 0
+        output_details = usage.get("output_token_details")
+        reasoning = output_details.get("reasoning", 0) if isinstance(output_details, dict) else 0
+        self._push_custom({
+            "type": "usage",
+            "input_tokens": input_tokens,
+            "output_tokens": output_value,
+            "reasoning_tokens": reasoning if isinstance(reasoning, int) and not isinstance(reasoning, bool) else 0,
+            "cached_tokens": cached if isinstance(cached, int) and not isinstance(cached, bool) else 0,
+        })
+        spec = self._run_ctx.model
+        if spec is None:
+            return
+        overflow = (
+            input_tokens > spec.input_budget
+            or input_tokens + output_value > spec.context_window
+        )
+        self._overflow = overflow
+        self._push_custom({
+            "type": "context",
+            "model": spec.id,
+            "phase": "usage",
+            "estimated": False,
+            "input_tokens": input_tokens,
+            "output_tokens": output_value,
+            "input_budget": spec.input_budget,
+            "context_window": spec.context_window,
+            "overflow": overflow,
+            "breakdown": self._breakdown,
+        })
+
     async def awrap_model_call(
         self,
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse | ExtendedModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
-        """观测模型调用耗时、记录 usage 并拦截输出截断响应。"""
+        """观测模型调用耗时、记录 usage 并拦截上下文超限或输出截断响应。"""
+        if self._overflow:
+            raise ContextCapacityError()
         call_id = uuid4().hex
         response, elapsed_ms = await self._observe_call(
             phase="model", name="model", call_id=call_id, call=lambda: handler(request),

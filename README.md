@@ -21,7 +21,7 @@ Mentorly 是一个 AI 学习工作台。你可以上传课程讲义，围绕原�
 | Git、Node.js 22.12+ 和 npm | 获取源码、运行前端 |
 | Python 3.13 和 [uv](https://docs.astral.sh/uv/getting-started/installation/) | 安装锁定的后端依赖并运行 FastAPI |
 | Docker Compose，或已有的 MySQL | 仓库提供 MySQL 8.4 的本地配置 |
-| 任意 OpenAI 兼容模型接口 | 支持 OpenAI、DeepSeek、OpenRouter、Ollama、vLLM 等任意 OpenAI 兼容服务，直接在 `server/config.yaml` 的 `llm` 段配置与切换模型 |
+| 任意 OpenAI 兼容模型接口 | 在独立文件 `server/models.json` 中登记厂商与模型（`base_url`、`api_key`、模型能力与思考档位参数），支持 OpenAI、DeepSeek、OpenRouter、Ollama、vLLM 等 |
 
 ```bash
 git clone --branch mentorly https://github.com/coustea/AI-Agent.git
@@ -37,26 +37,43 @@ docker compose ps
 
 ### 2. 配置后端
 
-在 `server/` 下编辑 [config.yaml](server/config.yaml)。配置文件受 Git 跟踪，请用自己的服务地址和凭据，提交前检查差异。不要使用仓库里已有的密钥。
+在 `server/` 下编辑 [config.yaml](server/config.yaml) 与 [models.json](server/models.json)。两个文件都受 Git 跟踪，请使用自己的服务地址和凭据，提交前检查差异。不要使用仓库里已有的密钥。
 
 1. 对照 [docker-compose.yml](server/docker-compose.yml) 核对 `database.url` 的账号、数据库名和端口。MySQL 连接串格式为 `mysql+aiomysql://用户:密码@127.0.0.1:3306/库名`。Mentorly 后端运行事件使用进程内内存通道，不依赖 Redis。
-2. 在 `server/config.yaml` 的 `llm` 段直接配置任意 OpenAI 兼容模型（支持 OpenAI、DeepSeek、OpenRouter、Ollama、vLLM 等）：填写 `base_url`、`api_key` 与可选默认 `model`（或通过环境变量 `MENTORLY_LLM_BASE_URL` / `MENTORLY_LLM_API_KEY` / `MENTORLY_LLM_MODEL` 覆盖）。可用模型列表通过标准 `GET /v1/models` 动态发现。
-3. `agent.vision.model` 是 `review` 图片分析工具的模型覆盖；留空时当前模型支持视觉则复用，否则回退目录中首个支持视觉的模型；不用联网搜索时将顶层 `search` 改为 `search: {}`。环境变量传入的非空密钥仍会生效。
+2. 在 `server/models.json` 中登记厂商与模型：一个厂商下可配置多个模型；厂商填写 `base_url`、`api_key`（直接写配置中的字面量，不读取环境变量）与 `models` 数组；每个模型必须完整声明 `id`、`upstream_model`、`inputs`（`text` / `image`）、`context_window`、`max_output_tokens`、`output_limit_field`（`max_tokens` / `max_completion_tokens` / 空字符串）、`stream_usage`、`reasoning`（按 `off` / `low` / `high` / `max` 档位配置的请求参数映射）。所有字段必填，缺失或非法时启动失败；模型目录完全来自该文件，不调用 `/v1/models` 动态发现；顶部必须声明 `timeout_seconds`、`max_retries`。
+3. `agent.model` 是系统主模型（填写 `models.json` 中的模型 `id`，用户未选择模型时使用）；`agent.vision.model` 是 `review` 图片分析工具使用的视觉模型（必须指向 `models.json` 中支持 `image` 输入的模型）；两者启动时校验，不存在或不支持图片输入会阻止启动。不用联网搜索时保留 `search` 段并将 `search.api_key` 留空。
 
-```yaml
-llm:
-  base_url: "http://127.0.0.1:9998/v1"
-  api_key: ""  # 或通过 MENTORLY_LLM_API_KEY 注入
-  model: ""    # 可选默认模型；留空时使用 /v1/models 返回的默认项或首项
-  timeout_seconds: 300.0
-  max_retries: 3
+```json
+{
+  "timeout_seconds": 300.0,
+  "max_retries": 3,
+  "providers": {
+    "deepseek": {
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "your_deepseek_api_key",
+      "models": [
+        {
+          "id": "deepseek-chat",
+          "upstream_model": "deepseek-chat",
+          "inputs": ["text"],
+          "context_window": 131072,
+          "max_output_tokens": 8192,
+          "output_limit_field": "max_tokens",
+          "stream_usage": true,
+          "reasoning": {
+            "off": { "reasoning_effort": "none" },
+            "high": { "reasoning_effort": "high" }
+          }
+        }
+      ]
+    }
+  }
+}
 ```
 
 在启动后端的终端执行下面的命令：
 
 ```bash
-export MENTORLY_JWT_SECRET="$(openssl rand -hex 32)"
-export MENTORLY_LLM_API_KEY="your_api_key"
 uv run --no-sync python -m app.main
 ```
 
@@ -114,19 +131,19 @@ npm run dev
 | HTTP 接口 | [应用入口](server/app/main.py)管理生命周期、跨域和异常映射。[JWT 中间件](server/app/api/middleware/jwt.py)解析身份，[路由](server/app/api/router.py)处理请求、事件流和文件传输 |
 | 业务服务 | [会话服务](server/app/services/conversation.py)管理会话与产物，[消息服务](server/app/services/messages.py)管理消息历史，[附件服务](server/app/services/attachments.py)管理附件，[运行服务](server/app/services/runs.py)单向编排事务、并发、取消、终态与模型上下文重建 |
 | 智能体引擎 | [主 Agent 装配](server/app/agent/roles/tutor.py)、[执行层](server/app/agent/execution/)、[模型访问](server/app/agent/llm.py)、[原生工作区工具](server/app/agent/tools/workspace.py)、[MCP](server/app/agent/mcp/) 和[Agent 沙箱后端](server/app/agent/sandbox.py)基于 LangChain、LangGraph 与精简 4 层中间件栈（`ModelCallLimitMiddleware`、`RunExecutionMiddleware`、`ToolErrorMiddleware`、可选 `MCPToolsMiddleware`）。服务层提供初始消息和授权路径，Agent 只单向产出实时事件、完成消息与终态，无需访问 ORM 或数据库 |
-| 模型服务（外部） | 对接任意 OpenAI 兼容模型服务；Mentorly 仅通过 `llm.base_url`、`llm.api_key` 与可选 `llm.model` 调用标准 `/v1/models` 与 `/v1/chat/completions` |
+| 模型服务（外部） | 上游 OpenAI 兼容模型厂商；Mentorly 在 `server/models.json` 登记厂商连接与模型规格，通过标准 `/v1/chat/completions` 调用 |
 | 持久化 | [SQLModel 模型](server/app/models.py)定义用户、画像、会话、消息、运行、附件与知识库元数据。[RunEventBus](server/app/services/run_events.py)只在单进程内存中做实时转发与状态广播，MySQL 消息表是历史与续跑的唯一事实来源。[本地存储](server/app/storage/)保存原件、产物和索引 |
 
-### 模型服务职责与 Usage 口径
+### 模型接入与 Token 口径
 
 | 能力/数据 | 外部上游模型服务 | Mentorly |
 |---|---|---|
-| 模型目录与能力 | 标准 `GET /v1/models` 返回可用模型列表（可选附带 `image_inputs` / `max_input_tokens` / `max_output_tokens` / `input_budget` / `reasoning_modes`） | 通过官方 `openai.AsyncOpenAI.models.list()` 读取并叠加用户级选择；切换不影响已开始运行 |
-| 请求编译与预算 | 负责协议归一化、思考档位对齐、输出上限、API Key 鉴权与输入预算控制 | 通过标准 `ChatOpenAI`（及通用 `ReasoningChatOpenAI` 思考字段透传）发起请求 |
-| 上下文水位 | 响应中返回标准 `usage`，目录中可选提供 `input_budget` / `context_window` | 原样透传至观测日志、SSE `context` 事件与 `GET /conversations/{id}/context`；不在本地做 Token 估算、预算计算或历史压缩 |
-| API Key 与 Usage 统计 | 由上游模型服务或自建网关管理 | Mentorly 仅配置一个 `llm.api_key` 调用，不持久化、不聚合、不查询 Usage；`RunResp` / `MessageResp` 不承载用量字段 |
+| 模型注册与目录 | — | [`models.json`](server/models.json) 声明厂商 `base_url`、`api_key` 字面量与各模型能力（`context_window`、`max_output_tokens`、`inputs`、`reasoning` 档位参数映射）；目录不依赖 `/v1/models` 发现；用户选择持久化在 `users.selected_model`，切换不影响已开始运行 |
+| 请求编译 | 接收标准 Chat Completions 请求并返回标准响应 | [llm.py](server/app/agent/llm.py) 用标准 `ChatOpenAI`（及通用 `ReasoningChatOpenAI` 思考字段透传）发起请求；按模型声明映射思考档位参数、输出上限字段与 `stream_usage` |
+| 上下文与 Token | 响应中返回标准 `usage`（输入、输出、思考与缓存 Token） | [token.py](server/app/agent/token.py) 在运行开始时一次性估算输入 Token 并保存按消息类型（system / tools / user / assistant / tool）的构成；`RunExecutionMiddleware` 读取响应 `usage` 累计输出 Token，写入 `agent_runs` 用量列；与 `input_budget = context_window - max_output_tokens` 对照，超限时以 `context_overflow` 终止 |
+| 上下文展示 | — | `context` SSE 事件与 `GET /conversations/{id}/context` 返回最近一次快照（占用、预算、构成占比），持久化在 `conversations.context_snapshot` |
 
-- **模型调用**：Mentorly 只通过标准 `openai.AsyncOpenAI` 与 `ChatOpenAI` 调用配置的 `llm.base_url`（`model`、`messages`、`stream_usage=True`、`reasoning_effort`、可选 `X-Run-ID` 请求头）。
+- **模型调用**：Mentorly 通过标准 `ChatOpenAI` 调用当前模型所属厂商的 `base_url`（`model` 为 `upstream_model`、`messages`、`stream_usage`、模型声明的思考参数、可选 `X-Run-ID` 请求头）。
 - 知识库嵌入使用 OpenCode Go，由后端直接调用。
 
 ### 智能体能力与边界
@@ -163,19 +180,21 @@ npm run dev
 
 ## 配置参考
 
-[配置加载器](server/app/core/config.py)读取 `server/config.yaml`，然后应用下表中的非空环境变量。后端不会自动读取 `.env`。修改后重启后端。
+[配置加载器](server/app/config/config.py)只读取 `server/config.yaml`；模型注册表加载器 [models.py](server/app/config/models.py) 只读取 `server/models.json`。不从环境变量或 `.env` 读取，也不在代码中写默认值；修改后重启后端。
 
-| 设置 | 可覆盖的环境变量 | 说明 |
-| --- | --- | --- |
-| `database.url` | `MENTORLY_DB_URL` | 业务数据库 |
-| `jwt.secret_key` | `MENTORLY_JWT_SECRET` | 至少 32 字节的随机密钥，长期运行时请稳定保存 |
-| `llm.base_url` / `llm.api_key` / `llm.model` | `MENTORLY_LLM_BASE_URL` / `MENTORLY_LLM_API_KEY` / `MENTORLY_LLM_MODEL` | 任意 OpenAI 兼容模型接口地址、API Key 与可选默认模型 ID |
-| `agent.vision.model` | - | 可选的 `review` 图片分析模型覆盖；留空时当前模型支持视觉则复用当前模型，否则回退配置目录中首个支持视觉的模型。`review` 不设总调用次数，每轮最多同时 5 个并发 |
-| `rag.base_url`、`rag.model` | `OPENCODE_API_KEY` | 知识库向量模型配置和访问凭据 |
-| `search.api_key` | `MENTORLY_SEARCH_API_KEY` | Tavily 联网搜索 |
-| `security.cors_origins` | `MENTORLY_CORS_ORIGINS` | 逗号分隔的浏览器来源白名单 |
+| 设置 | 说明 |
+| --- | --- |
+| `database.url` | 业务数据库 |
+| `jwt.secret_key` | 至少 32 字节的随机密钥，长期运行时请稳定保存 |
+| `models.json` | 独立模型注册表：厂商 `base_url`、`api_key` 与模型列表；所有字段必填，不接受 `default`，文件缺失、字段缺失或格式错误都会阻止启动 |
+| `agent.model` | 系统主模型 ID（`models.json` 中的模型 `id`）；用户有效选择优先，未选择或选择失效时使用该模型；启动校验必须存在 |
+| `agent.vision.model` | 视觉分析模型 ID；必须存在于 `models.json` 且声明 `image` 输入，启动校验；供 `review` 工具使用，不设总调用次数，每轮最多同时 5 个并发 |
+| `rag.api_key`、`rag.base_url`、`rag.model` | 知识库向量模型配置和访问凭据 |
+| `search.api_key` | Tavily 联网搜索；留空时不注册联网搜索工具 |
+| `security.cors_origins` | 浏览器来源白名单 |
 
-- 可用模型由 `GET /v1/models` 动态发现（若接口不可用且配置了 `llm.model`，则临时回退为该默认模型）；在前端右下角下拉框即可切换当前用户使用的模型。Mentorly 每轮通过标准 `ChatOpenAI` 发起请求，不内置或耦合任何特定网关代码。
+- 可用模型与能力参数由 `server/models.json` 声明；`server/config.yaml` 的 `agent.model` 是系统主模型、`agent.vision.model` 是视觉模型；在前端右下角模型下拉框按厂商分组切换当前用户使用的模型（有效选择持久化在 `users.selected_model`，优先于配置主模型）。Mentorly 每轮通过标准 `ChatOpenAI` 发起请求。
+- 运行开始时一次性估算输入 Token 并记录按消息类型的构成；模型响应返回的标准 `usage` 累计写入 `agent_runs`；最近一次上下文快照保存在 `conversations.context_snapshot` 并由 `GET /api/v1/conversations/{id}/context` 与 SSE `context` 事件展示。
 - 运行实时事件由 Mentorly 单进程内 `RunEventBus` 保存，按运行结束关闭通道；运行结束后或服务重启后的订阅者由数据库终态补发结束帧。
 - `paths.workspace`、`paths.skills`、`paths.logs` 和 `paths.knowledge_base` 的相对路径以 `server/` 为基准。迁移环境时需同时保留数据库和本地文件。
 - [Vite](vite.config.ts) 将 `/api`、`/healthz` 和 `/readyz` 代理到 `http://127.0.0.1:9999`。后端换端口后，可从根目录运行 `VITE_API_TARGET=http://127.0.0.1:8888 npm run dev`。
@@ -249,7 +268,7 @@ npm run build
 uv run --no-sync pytest -q
 ```
 
-[Agent 评测脚本](server/scripts/eval_agent.py)用于场景评测，模型发现与调用统一使用 `server/config.yaml` 的 `llm` 段（运行前配置 `llm.api_key` 或设置 `MENTORLY_LLM_API_KEY`）。
+[Agent 评测脚本](server/scripts/eval_agent.py)用于场景评测，评测主模型取 `config.yaml` 的 `agent.model`（密钥直接写在 `server/models.json` 中）。
 
 ## 常见问题
 
@@ -259,7 +278,7 @@ uv run --no-sync pytest -q
 | 前端请求报 500 或连接被拒绝 | 先直连后端 `/readyz`，再访问前端同路径。仅前端失败时检查 `VITE_API_TARGET` 和实际端口 |
 | 就绪探针正常，但对话失败 | 检查模型 ID、基础地址、密钥与工具调用支持，核对后端日志。主模型未启用时创建运行会返回 503 |
 | 事件在最后一次性出现 | 用上面的 `curl -N` 示例直连后端，对比代理路径是否缓冲 SSE |
-| 个人知识库没有结果 | 确认文档状态为 `ready`，检查后端环境中的 `OPENCODE_API_KEY`。公共资料还需先执行语料导入命令 |
+| 个人知识库没有结果 | 确认文档状态为 `ready`，检查 `server/config.yaml` 中的 `rag.api_key`。公共资料还需先执行语料导入命令 |
 
 ## 项目与许可
 

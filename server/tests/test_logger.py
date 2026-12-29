@@ -14,7 +14,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from loguru import logger
 
-from app.core.config import LoggingSettings, settings
+from app.config.config import LoggingSettings, settings
 from app.core.logger import error_reason, redact_log, setup_logger
 from app.main import create_app
 
@@ -414,7 +414,7 @@ import runpy
 from unittest.mock import patch
 original = builtins.__import__
 def load(name, *args, **kwargs):
-    if name == "app.core.config":
+    if name == "app.config.config":
         raise RuntimeError("configuration failed api_key=private-bootstrap-token")
     return original(name, *args, **kwargs)
 with patch("builtins.__import__", load):
@@ -434,7 +434,7 @@ def test_error_reason_deduplicates_identical_wrapped_exception() -> None:
 
     from app.core.logger import extract_error_meta
 
-    request = httpx.Request("POST", "http://127.0.0.1:9998/v1/chat/completions")
+    request = httpx.Request("POST", "http://test.local/v1/chat/completions")
     response = httpx.Response(429, request=request, headers={"x-request-id": "req-dup-1"})
     inner = openai.RateLimitError("Too many requests.", response=response, body=None)
 
@@ -461,7 +461,7 @@ def test_error_reason_deduplicates_identical_wrapped_exception() -> None:
     assert meta["status_code"] == 429
     assert meta["provider_request_id"] == "req-dup-1"
     assert meta["call_id"] == "call-123"
-    assert meta["url"] == "http://127.0.0.1:9998/v1/chat/completions"
+    assert meta["url"] == "http://test.local/v1/chat/completions"
 
 
 def test_log_exception_can_suppress_traceback_for_operational_errors(tmp_path: Path) -> None:
@@ -472,7 +472,7 @@ def test_log_exception_can_suppress_traceback_for_operational_errors(tmp_path: P
     from app.core.logger import log_exception
 
     path = setup_logger(tmp_path, settings.logging, enqueue=False)
-    request = httpx.Request("POST", "http://127.0.0.1:9998/v1/chat/completions")
+    request = httpx.Request("POST", "http://test.local/v1/chat/completions")
     response = httpx.Response(429, request=request, headers={"x-request-id": "req-op-1"})
     exc = openai.RateLimitError("Too many requests.", response=response, body=None)
 

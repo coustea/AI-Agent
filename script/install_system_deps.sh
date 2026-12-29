@@ -163,7 +163,8 @@ system_deps() {
       tool tesseract-ocr tesseract
       library tesseract-ocr-chi-sim; library tesseract-ocr-eng
       ocr_ready || fail 'OCR 中英文语言包不可用'
-      tool imagemagick convert; tool antiword antiword ;;
+      tool imagemagick convert; tool antiword antiword
+      tool bubblewrap bwrap ;;
   esac
 }
 

@@ -18,15 +18,15 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
-from tests.token_support import get_default_model_catalog, stream_tutor
+from tests.token_support import get_default_model_registry, stream_tutor
 from app.agent.execution.middleware import RunExecutionMiddleware
 from app.agent.roles.tutor import TutorAgent
 from app.agent.tools.workspace import WORKSPACE_TOOLS
-from app.agent.sandbox import check_shell_command, build_backend
+from app.agent.sandbox import SandboxPolicy, build_backend
 from langchain.agents.middleware import ToolErrorMiddleware
 from app.agent.execution.errors import format_tool_error
 from app.agent.execution.contracts import AgentRunContext, ChatPrincipal, RunResult
-from app.core.config import settings
+from app.config.config import settings
 
 
 class FileModel(FakeMessagesListChatModel):
@@ -40,8 +40,13 @@ class FileModel(FakeMessagesListChatModel):
 @pytest.fixture()
 def backend(tmp_path: Path) -> CompositeBackend:
     """为每个测试装配隔离会话的原生 Tutor 后端。"""
-    return build_backend(ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory"),
-                         skills_dir=tmp_path / "skills", shell_timeout=2)
+    return build_backend(
+        SandboxPolicy.from_settings(
+            ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory"),
+            replace(settings, skills_dir=tmp_path / "skills"),
+        ),
+        shell_timeout=2,
+    )
 
 
 async def run_tools(
@@ -134,7 +139,13 @@ async def test_concurrent_edits_share_file_lock_across_backends(
 
     monkeypatch.setattr(native, "perform_string_replacement", delayed)
     principal = ChatPrincipal("u", "c", backend.default.cwd, backend.routes["/memory/"].cwd)
-    other = build_backend(principal, skills_dir=backend.routes["/skills/"].cwd, shell_timeout=2)
+    other = build_backend(
+        SandboxPolicy.from_settings(
+            principal,
+            replace(settings, skills_dir=backend.routes["/skills/"].cwd),
+        ),
+        shell_timeout=2,
+    )
     tokens = [f"old-{i:02d}" for i in range(12)]
     await backend.awrite("shared.txt", "\n".join(tokens))
     results = await asyncio.gather(*[
@@ -174,7 +185,7 @@ async def test_production_agent_writes_and_edits(backend: CompositeBackend, monk
     agent = TutorAgent(cfg=cfg)
     principal = ChatPrincipal("u", "c", backend.default.cwd, backend.routes["/memory/"].cwd)
     result: RunResult | None = None
-    async for item in stream_tutor(agent, [HumanMessage(content="编写文件")], principal=principal, catalog=get_default_model_catalog(), reasoning="off"):
+    async for item in stream_tutor(agent, [HumanMessage(content="编写文件")], principal=principal, registry=get_default_model_registry(), reasoning="off"):
         if isinstance(item, RunResult):
             result = item
     assert (backend.default.cwd / "output/a.txt").read_text() == "完成"
@@ -186,15 +197,6 @@ def test_exported_schemas_are_native(backend: CompositeBackend) -> None:
     schemas = {t.name: convert_to_openai_tool(t)["function"]["parameters"] for t in WORKSPACE_TOOLS}
     assert set(schemas) == {"ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep", "execute", "write_todos"}
     assert set(schemas["write_file"]["properties"]) == {"file_path", "content"}
-
-
-@pytest.mark.parametrize("command,denied", [
-    ("echo ok > /dev/null", False), ("echo bad > /dev/sda", True),
-    ("rm -rf ./build", False), ("sudo ls", True),
-])
-def test_device_precheck_respects_shell_words(tmp_path: Path, command: str, denied: bool) -> None:
-    """极简命令预检拦截块设备与宿主机高危命令，工作区内删除放行。"""
-    assert (check_shell_command(command, workspace_dir=tmp_path) is not None) == denied
 
 
 async def test_explicit_bash_pipefail_keeps_failed_install_status(backend: CompositeBackend) -> None:

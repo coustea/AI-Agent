@@ -89,13 +89,18 @@ describe("display components SSR rendering", () => {
     expect(html).toContain('data-state="on"');
   });
 
-  it("renders ContextUsageBadge with raw usage and budget", () => {
+  it("renders ContextUsageBadge with occupancy and input breakdown", () => {
     const blankHtml = renderToStaticMarkup(createElement(ContextUsageBadge, {
       usage: {
         model: "test/model",
+        phase: "estimate",
+        estimated: true,
         input_tokens: 0,
+        output_tokens: 0,
         input_budget: 566_000,
         context_window: 1_000_000,
+        overflow: false,
+        breakdown: [],
       },
     }));
     expect(blankHtml).toContain("0 / 566K");
@@ -104,12 +109,21 @@ describe("display components SSR rendering", () => {
     const usageHtml = renderToStaticMarkup(createElement(ContextUsageBadge, {
       usage: {
         model: "test/model",
+        phase: "usage",
+        estimated: false,
         input_tokens: 75_000,
+        output_tokens: 1200,
         input_budget: 100_000,
         context_window: 200_000,
+        overflow: false,
+        breakdown: [
+          { type: "system", tokens: 10_000 },
+          { type: "user", tokens: 15_000 },
+        ],
       },
     }));
     expect(usageHtml).toContain("75K / 100K");
+    expect(usageHtml).toContain("aria-label=\"主会话上下文占用 75K / 100K tokens\"");
   });
 
   it.each(["cancelled", "interrupted", "failed"] as const)("offers resume and regenerate actions for an empty %s response", (status) => {

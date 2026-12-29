@@ -21,9 +21,9 @@ from app.storage.workspace import (
     safe_join,
 )
 from app.agent.prompts.loader import build_system_prompt
-from app.agent.sandbox import build_backend
+from app.agent.sandbox import SandboxPolicy, build_backend
 from app.agent.tools.workspace import WORKSPACE_TOOLS
-from app.core.config import settings
+from app.config.config import settings
 from tests.test_file_writing import call, run_tools
 
 
@@ -33,8 +33,11 @@ def backend(tmp_path: Path) -> CompositeBackend:
     skills = tmp_path / "skills"
     skills.mkdir()
     (skills / "SKILL.md").write_text("技能原件")
-    value = build_backend(ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory"),
-                          skills_dir=skills, shell_timeout=1)
+    cfg = replace(settings, skills_dir=skills)
+    value = build_backend(
+        SandboxPolicy.from_settings(ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory"), cfg),
+        shell_timeout=2,
+    )
     (value.default.cwd / "attachments" / "a.txt").write_text("附件原件")
     return value
 
@@ -64,21 +67,18 @@ async def test_skills_mounts_are_readonly_for_file_tools(
 
 @pytest.mark.parametrize("operation", ["write_file", "edit_file", "delete"])
 @pytest.mark.parametrize("path", ["/attachments/a.txt", "attachments/a.txt"])
-async def test_workspace_attachments_are_fully_writable(
+async def test_workspace_attachments_are_readonly(
     backend: CompositeBackend, operation: str, path: str,
 ) -> None:
-    """工作区完全放行：附件位于会话目录内，可被直接修改与删除。"""
+    """用户上传附件目录为只读，禁止通过文件工具覆写、编辑或删除。"""
     args = {"file_path": path}
     if operation == "write_file":
         args["content"] = "更新"
     elif operation == "edit_file":
         args.update(old_string="原件", new_string="更新")
     result = await run_tools(backend, [call(operation, args)])
-    assert result[0].status == "success"
-    if operation == "write_file":
-        assert (backend.default.cwd / "attachments/a.txt").read_text() == "更新"
-    elif operation == "edit_file":
-        assert (backend.default.cwd / "attachments/a.txt").read_text() == "附件更新"
+    assert result[0].status == "error"
+    assert (backend.default.cwd / "attachments/a.txt").read_text() == "附件原件"
 
 
 @pytest.mark.parametrize("operation", ["read_file", "write_file", "edit_file", "delete"])
@@ -110,9 +110,7 @@ def test_main_agent_backend_and_memory_boundaries(tmp_path: Path) -> None:
     """单主 Agent 后端始终挂载只读技能与记忆，并暴露完整读写与 Shell 工具。"""
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
     cfg = replace(settings, skills_dir=tmp_path / "skills")
-    backend = build_backend(
-        principal, skills_dir=cfg.skills_dir, shell_timeout=2,
-    )
+    backend = build_backend(SandboxPolicy.from_settings(principal, cfg), shell_timeout=2)
     prompt = build_system_prompt()
     assert "/memory/" in backend.routes and "/skills/" in backend.routes
     assert isinstance(backend.default, LocalShellBackend)
@@ -125,7 +123,7 @@ def test_main_agent_backend_and_memory_boundaries(tmp_path: Path) -> None:
     }
 
 
-@pytest.mark.parametrize("operation", ["read_file", "write_file"])
+@pytest.mark.parametrize("operation", ["read_file", "write_file", "ls", "glob", "grep"])
 @pytest.mark.parametrize("path", [
     "/Users/apple/Code/project/output/report.pdf",
     "/home/student/work.txt",
@@ -135,10 +133,17 @@ def test_main_agent_backend_and_memory_boundaries(tmp_path: Path) -> None:
 async def test_host_absolute_paths_are_rejected(
     backend: CompositeBackend, operation: str, path: str,
 ) -> None:
-    """文件工具只接受虚拟路径，宿主绝对路径不会被拼成工作区嵌套目录。"""
-    args: dict[str, str] = {"file_path": path}
+    """全部文件工具（含 ls/glob/grep）只接受虚拟路径，拒绝宿主机绝对路径。"""
     if operation == "write_file":
-        args["content"] = "x"
+        args: dict[str, str] = {"file_path": path, "content": "x"}
+    elif operation == "read_file":
+        args = {"file_path": path}
+    elif operation == "ls":
+        args = {"path": path}
+    elif operation == "glob":
+        args = {"pattern": "*", "path": path}
+    else:
+        args = {"pattern": "x", "path": path}
     result = await run_tools(backend, [call(operation, args)])
     assert result[0].status == "error"
     assert "虚拟路径" in str(result[0].content) and "宿主机绝对路径" in str(result[0].content)
@@ -180,8 +185,8 @@ async def test_delete_symlink_removes_link_only(backend: CompositeBackend) -> No
 
 
 @pytest.mark.parametrize("operation", ["write_file", "edit_file"])
-async def test_attachment_symlink_alias_is_writable(backend: CompositeBackend, operation: str) -> None:
-    """工作区内指向附件的链接可正常修改，附件本身仍留在会话目录内。"""
+async def test_attachment_symlink_alias_is_readonly(backend: CompositeBackend, operation: str) -> None:
+    """工作区内指向附件的符号链接同样不可篡改只读附件原件。"""
     (backend.default.cwd / "alias.txt").symlink_to(backend.default.cwd / "attachments/a.txt")
     args = {"file_path": "/alias.txt"}
     if operation == "write_file":
@@ -189,9 +194,8 @@ async def test_attachment_symlink_alias_is_writable(backend: CompositeBackend, o
     elif operation == "edit_file":
         args.update(old_string="原件", new_string="更新")
     result = await run_tools(backend, [call(operation, args)])
-    assert result[0].status != "error"
-    expected = "更新" if operation == "write_file" else "附件更新"
-    assert (backend.default.cwd / "attachments/a.txt").read_text() == expected
+    assert result[0].status == "error"
+    assert (backend.default.cwd / "attachments/a.txt").read_text() == "附件原件"
 
 
 async def test_delete_attachment_symlink_keeps_original(backend: CompositeBackend) -> None:
@@ -217,9 +221,9 @@ async def test_shell_uses_minimal_env_with_original_path(
     monkeypatch.setenv("MENTORLY_JWT_SECRET", "secret")
     for key in ("WORKSPACE", "SKILLS_DIR", "SERVER_PYTHON"):
         monkeypatch.delenv(key, raising=False)
+    cfg = replace(settings, skills_dir=tmp_path / "skills")
     backend = build_backend(
-        ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory"),
-        skills_dir=tmp_path / "skills",
+        SandboxPolicy.from_settings(ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory"), cfg),
         shell_timeout=1,
     )
     runtime_bin = str(Path(sys.prefix) / "bin")

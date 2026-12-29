@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 import pytest
 
-from app.core import config as app_config
+from app.config import config as app_config
 from app.rag import store
 from app.rag.ingest import ingest_path, ingest_public
 from app.storage.documents import read_document_excerpt
@@ -145,15 +145,23 @@ def test_write_chunks_keeps_vectors_aligned_across_concurrent_batches(
         assert by_doc[f"doc-{i}"][0] == pytest.approx(expected)
 
 
-def test_embed_validates_env_and_retries_transient_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    """嵌入接口对空列表短路、缺环境变量报错，并在瞬态 429/网络异常时退避重试。"""
+def test_embed_validates_config_key_and_retries_transient_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """嵌入接口对空列表短路、缺 rag.api_key 报错，并在瞬态 429/网络异常时退避重试。"""
     assert store.embed([]) == []
 
-    monkeypatch.delenv("OPENCODE_API_KEY", raising=False)
-    with pytest.raises(ValueError, match="OPENCODE_API_KEY"):
+    empty_cfg = replace(
+        app_config.settings, rag=replace(app_config.settings.rag, api_key=""),
+    )
+    monkeypatch.setattr(app_config, "settings", empty_cfg)
+    with pytest.raises(ValueError, match="rag\\.api_key"):
         store.embed(["hello"])
 
-    monkeypatch.setenv("OPENCODE_API_KEY", "test-key")
+    keyed_cfg = replace(
+        app_config.settings, rag=replace(app_config.settings.rag, api_key="test-key"),
+    )
+    monkeypatch.setattr(app_config, "settings", keyed_cfg)
     monkeypatch.setattr("app.rag.store.time.sleep", lambda _sec: None)
 
     calls = 0

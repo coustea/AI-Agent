@@ -12,41 +12,25 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import ToolException, tool
 from langgraph.errors import GraphBubbleUp
 
-from app.agent.sandbox import resolve_workspace_path, workspace_mount_roots
+from app.agent.sandbox import SandboxPolicy
 from app.agent.execution.contracts import AgentRunContext, require_run_context
-from app.agent.llm import create_chat_model
-from app.storage.workspace import UnsafePathError, ensure_single_link, ensure_within
+from app.agent.llm import create_chat_model, resolve_model
 
 # 这些异常代表任务已终止或图正在非正常退出，不能被图片分析工具的恢复式工具错误吞掉。
 _TERMINAL_VISION_ERRORS = (ModelCallLimitExceededError, GraphBubbleUp)
 
 
 def _resolve_review_image(target: str, run_ctx: AgentRunContext) -> Path:
-    """解析 review 的本地图片路径，允许虚拟路径及授权根内绝对路径并拒绝越界访问。"""
-    workspace_dir = run_ctx.principal.workspace_dir.resolve()
-    skills_dir = run_ctx.cfg.skills_dir.resolve()
-    memory_dir = run_ctx.principal.memory_dir.resolve()
-    mounts = workspace_mount_roots(
-        skills_dir=skills_dir, memory_dir=memory_dir,
+    """统一复用 SandboxPolicy 解析 review 本地图片虚拟路径，拒绝宿主机绝对路径与越界访问。"""
+    policy = (
+        run_ctx.backend.default.policy
+        if run_ctx.backend is not None
+        else SandboxPolicy.from_settings(run_ctx.principal, run_ctx.cfg)
     )
-    if Path(target).is_absolute():
-        allowed_roots = (workspace_dir, *(Path(root).resolve() for root in mounts.values()))
-        try:
-            checked = ensure_within(Path(target), allowed_roots, follow=True)
-        except UnsafePathError:
-            # 形如 /output/x、/memory/x、/skills/x 的虚拟挂载路径不是真实宿主绝对路径，交给统一解析器处理。
-            checked = None
-        if checked is not None:
-            ensure_single_link(checked)
-            if not checked.is_file():
-                raise FileNotFoundError(f"图片文件不存在或不是普通文件：{target}")
-            return checked
-    return resolve_workspace_path(
-        target,
-        workspace_dir=workspace_dir,
-        skills_dir=skills_dir,
-        memory_dir=memory_dir,
-    )
+    checked = policy.resolve_file_path(target)
+    if not checked.is_file():
+        raise FileNotFoundError(f"图片文件不存在或不是普通文件：{target}")
+    return checked
 
 
 @tool
@@ -67,8 +51,6 @@ async def review(url: str, prompt: str) -> str:
     """
     try:
         run_ctx = require_run_context()
-        if run_ctx.model is None or run_ctx.catalog is None:
-            raise RuntimeError("当前模型目录上下文不可用")
         target = url.strip()
         if not target:
             raise ValueError("请提供图片原件路径或 HTTP/HTTPS 地址")
@@ -77,20 +59,18 @@ async def review(url: str, prompt: str) -> str:
         image_path: Path | None = None
         if not target.startswith(("http://", "https://")):
             image_path = _resolve_review_image(target, run_ctx)
-        vision_model = run_ctx.catalog.resolve_review_model(run_ctx.model, run_ctx.cfg.agent.vision.model)
-        vision_spec = run_ctx.catalog.get(vision_model)
+        # 固定使用 config.yaml 配置的视觉模型，启动阶段已校验存在性与图片输入能力。
+        vision_spec = resolve_model(run_ctx.cfg.agent.vision.model)
         async with run_ctx.review_slots:
             if image_path is not None:
                 data = await asyncio.to_thread(image_path.read_bytes)
                 mime = mimetypes.guess_type(image_path.name)[0] or "image/png"
                 target = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
             model = create_chat_model(
-                vision_model,
+                vision_spec,
                 streaming=False,
                 reasoning="off",
-                spec=vision_spec,
                 run_id=run_ctx.run_id,
-                cfg=run_ctx.cfg.llm,
             )
             response = await model.ainvoke([
                 SystemMessage(

@@ -13,7 +13,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from app.agent.execution.contracts import LiveEvent, PersistMessage, RunResult
 from app.agent.execution.history import build_history
 from app.chat_records import text_blocks
-from app.core.config import settings
+from app.config.config import settings
 from app.core.database import readonly_session, session_scope
 from app.models import AgentRun, Message, User
 from app.repositories import conversation as conversation_repo
@@ -30,6 +30,17 @@ class ScriptedRun:
         self._agent = agent
         self._messages = messages
         self._kwargs = kwargs
+        self.context_snapshot = {
+            "model": "test/model",
+            "phase": "estimate",
+            "estimated": True,
+            "input_tokens": 10,
+            "output_tokens": 0,
+            "input_budget": 1000,
+            "context_window": 1200,
+            "overflow": False,
+            "breakdown": [],
+        }
 
     async def stream(self):
         """按脚本产出输出，并在取消时把未落盘正文作为 draft_text 带回。"""

@@ -60,11 +60,13 @@ describe("model catalog contract", () => {
       data: [{
         id: "nvidia/model-a",
         object: "model",
+        provider: "nvidia",
         owned_by: "nvidia",
-        image_inputs: true,
-        max_input_tokens: 131072,
+        vision: true,
+        context_window: 131072,
         max_output_tokens: 4096,
-        input_budget: 120000,
+        input_budget: 126976,
+        reasoning_modes: ["low", "high"],
       }],
       current: "nvidia/model-a",
     };

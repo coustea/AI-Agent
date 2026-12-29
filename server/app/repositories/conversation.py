@@ -58,6 +58,20 @@ async def get_conversation(
     return conversation
 
 
+async def save_context_snapshot(
+    session: AsyncSession,
+    conversation_id: str,
+    snapshot: dict[str, object],
+) -> None:
+    """把最新的上下文占用快照写入会话记录。"""
+    conversation = await session.get(Conversation, conversation_id)
+    if conversation is None:
+        return
+    conversation.context_snapshot = dict(snapshot)
+    session.add(conversation)
+    await session.flush()
+
+
 async def list_conversations(
     session: AsyncSession,
     user_id: str,

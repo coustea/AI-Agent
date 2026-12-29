@@ -46,6 +46,9 @@ class User(SQLModel, table=True):
     username: str = Field(sa_column=Column(String(100), nullable=False))
     password_hash: str = Field(sa_column=Column(String(255), nullable=False))
     status: int = Field(default=1, sa_column=Column(SmallInteger, nullable=False, default=1))
+    selected_model: str = Field(
+        default="", sa_column=Column(String(191), nullable=False, default="")
+    )
     created_at: datetime = Field(
         default_factory=utcnow,
         sa_column=Column(UtcDateTime(), nullable=False),
@@ -95,6 +98,10 @@ class Conversation(SQLModel, table=True):
     user_id: str = Field(sa_column=Column(String(36), nullable=False))
     title: str = Field(
         default="", sa_column=Column(String(200), nullable=False, default="")
+    )
+    # 当前会话最近一次上下文占用快照，供 GET /conversations/{id}/context 直接读取。
+    context_snapshot: dict[str, Any] = Field(
+        default_factory=dict, sa_column=Column(JSON, nullable=False),
     )
     created_at: datetime = Field(
         default_factory=utcnow,
@@ -219,6 +226,11 @@ class AgentRun(SQLModel, table=True):
     )
     error: str = Field(default="", sa_column=Column(Text, nullable=False))
     error_code: str = Field(default="", sa_column=Column(String(32), nullable=False, default=""))
+    # 运行开始时一次性估算的输入 Token 与模型响应 usage 的累计输出 Token。
+    input_tokens: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
+    output_tokens: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
+    reasoning_tokens: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
+    cached_tokens: int = Field(default=0, sa_column=Column(Integer, nullable=False, default=0))
     created_at: datetime = Field(default_factory=utcnow, sa_column=Column(UtcDateTime(), nullable=False))
     finished_at: datetime | None = Field(default=None, sa_column=Column(UtcDateTime()))
 

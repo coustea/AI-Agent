@@ -19,7 +19,7 @@ from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.core.cancellation import await_uninterruptible
-from app.core.config import settings
+from app.config.config import settings
 
 
 def utcnow() -> datetime:

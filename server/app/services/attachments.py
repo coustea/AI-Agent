@@ -14,7 +14,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from app.chat_records import AttachmentRecord
 from app.core.cancellation import await_uninterruptible
-from app.core.config import AppSettings, settings
+from app.config.config import AppSettings, settings
 from app.core.database import utcnow
 from app.models import Attachment
 from app.repositories import attachments as repo

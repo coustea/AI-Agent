@@ -1,0 +1,63 @@
+{
+  "timeout_seconds": 300.0,
+  "max_retries": 3,
+  "providers": {
+    "deepseek": {
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "REPLACE_WITH_DEEPSEEK_API_KEY",
+      "models": [
+        {
+          "id": "deepseek-chat",
+          "upstream_model": "deepseek-chat",
+          "inputs": ["text"],
+          "context_window": 131072,
+          "max_output_tokens": 8192,
+          "output_limit_field": "max_tokens",
+          "stream_usage": true,
+          "reasoning": {
+            "off": { "reasoning_effort": "none" },
+            "low": { "reasoning_effort": "low" },
+            "high": { "reasoning_effort": "high" },
+            "max": { "reasoning_effort": "high" }
+          }
+        }
+      ]
+    },
+    "opencode-go": {
+      "base_url": "https://opencode.ai/inference/go/openai/v1",
+      "api_key": "REPLACE_WITH_OPENCODE_API_KEY",
+      "models": [
+        {
+          "id": "deepseek-v4.1-flash",
+          "upstream_model": "deepseek-v4.1-flash",
+          "inputs": ["text", "image"],
+          "context_window": 1000000,
+          "max_output_tokens": 384000,
+          "output_limit_field": "",
+          "stream_usage": false,
+          "reasoning": {
+            "off": { "thinking": { "type": "disabled" } },
+            "low": { "thinking": { "type": "enabled" }, "reasoning_effort": "low" },
+            "high": { "thinking": { "type": "enabled" }, "reasoning_effort": "high" },
+            "max": { "thinking": { "type": "enabled" }, "reasoning_effort": "high" }
+          }
+        },
+        {
+          "id": "deepseek-v4.1-flash-fast",
+          "upstream_model": "deepseek-v4.1-flash-fast",
+          "inputs": ["text", "image"],
+          "context_window": 1000000,
+          "max_output_tokens": 384000,
+          "output_limit_field": "",
+          "stream_usage": false,
+          "reasoning": {
+            "off": { "thinking": { "type": "disabled" } },
+            "low": { "thinking": { "type": "enabled" }, "reasoning_effort": "low" },
+            "high": { "thinking": { "type": "enabled" }, "reasoning_effort": "high" },
+            "max": { "thinking": { "type": "enabled" }, "reasoning_effort": "high" }
+          }
+        }
+      ]
+    }
+  }
+}

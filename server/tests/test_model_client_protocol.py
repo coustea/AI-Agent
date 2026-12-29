@@ -1,65 +1,91 @@
-"""标准 OpenAI 客户端契约：ChatOpenAI 参数直传、纯字符串归一化与当轮思考字段透传。"""
+"""标准 OpenAI 客户端契约：按模型规格直传参数、纯字符串归一化与当轮思考字段透传。"""
 
 from __future__ import annotations
+
+from dataclasses import replace
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_openai import ChatOpenAI
 
-from app.agent.llm import ModelError, ModelSpec, create_chat_model
-from app.core.config import LLMSettings
-
-_CFG = LLMSettings(base_url="http://127.0.0.1:9998/v1", api_key="sk-test")
+from app.agent.llm import ModelError, create_chat_model
+from tests.token_support import DEFAULT_REASONING, make_model_spec
 
 
-def test_create_chat_model_maps_reasoning_modes_generically() -> None:
-    """按目录 reasoning_modes 动态映射标准 reasoning_effort，无硬编码模型名。"""
-    full_spec = ModelSpec(id="full-model", reasoning_modes=("none", "low", "high", "xhigh"))
+def test_create_chat_model_uses_model_spec_connection_and_reasoning_mapping() -> None:
+    """按模型规格构造 ChatOpenAI：上游模型名、厂商连接与思考档位参数映射生效。"""
+    full_spec = make_model_spec(model="full-model", provider="p1")
     for mode, effort in (("off", "none"), ("low", "low"), ("high", "high"), ("max", "xhigh")):
-        model = create_chat_model(full_spec.id, streaming=True, reasoning=mode, spec=full_spec, cfg=_CFG)
+        model = create_chat_model(full_spec, streaming=True, reasoning=mode)
         assert isinstance(model, ChatOpenAI)
         assert model.reasoning_effort == effort
-        assert model.openai_api_base == _CFG.base_url
-        assert model.openai_api_key.get_secret_value() == "sk-test"
+        assert model.model_name == "full-model"
+        assert model.openai_api_base == full_spec.base_url
+        assert model.openai_api_key.get_secret_value() == "test-only"
         assert model.streaming is True
 
-    # 仅支持部分思考档位的任意模型自动就近对齐，不报 400。
-    partial_spec = ModelSpec(id="partial-model", reasoning_modes=("none", "high"))
-    assert create_chat_model(partial_spec.id, streaming=False, reasoning="low", spec=partial_spec, cfg=_CFG).reasoning_effort == "high"
-    assert create_chat_model(partial_spec.id, streaming=False, reasoning="max", spec=partial_spec, cfg=_CFG).reasoning_effort == "high"
-    assert create_chat_model(partial_spec.id, streaming=False, reasoning="off", spec=partial_spec, cfg=_CFG).reasoning_effort == "none"
+    partial_spec = make_model_spec(
+        model="partial-model",
+        reasoning={"off": {"reasoning_effort": "none"}, "high": {"reasoning_effort": "high"}},
+    )
+    assert create_chat_model(partial_spec, streaming=False, reasoning="high").reasoning_effort == "high"
+    with pytest.raises(ModelError, match="不支持思考模式"):
+        create_chat_model(partial_spec, streaming=False, reasoning="low")
 
-    # 标准 OpenAI/第三方模型未声明 reasoning_modes 时，off 省略 reasoning_effort。
-    plain_spec = ModelSpec(id="plain-model", reasoning_modes=None)
-    assert create_chat_model(plain_spec.id, streaming=False, reasoning="off", spec=plain_spec, cfg=_CFG).reasoning_effort is None
-    assert create_chat_model(plain_spec.id, streaming=False, reasoning="high", spec=plain_spec, cfg=_CFG).reasoning_effort == "high"
+    plain_spec = make_model_spec(model="plain-model", reasoning={})
+    assert create_chat_model(plain_spec, streaming=False, reasoning="off").reasoning_effort is None
+    assert create_chat_model(plain_spec, streaming=False, reasoning="high").reasoning_effort is None
 
 
-def test_create_chat_model_rejects_unknown_reasoning_mode() -> None:
-    """未知用户思考档位在创建客户端前直接拒绝。"""
-    with pytest.raises(ModelError):
-        create_chat_model("demo-model", streaming=False, reasoning="unknown", cfg=_CFG)  # type: ignore[arg-type]
+def test_create_chat_model_rejects_unknown_reasoning_mode_and_applies_limit_field() -> None:
+    """未知思考档位直接拒绝；输出上限按 output_limit_field 写入请求体。"""
+    spec = make_model_spec()
+    with pytest.raises(ModelError, match="不支持思考模式"):
+        create_chat_model(spec, streaming=False, reasoning="unknown")  # type: ignore[arg-type]
+
+    limited = replace(
+        make_model_spec(context_window=64000, max_output_tokens=8192),
+        output_limit_field="max_tokens",
+    )
+    payload = create_chat_model(limited, streaming=False, reasoning="off")._get_request_payload(
+        [HumanMessage(content="hello")]
+    )
+    assert payload["extra_body"] == {"max_tokens": 8192}
+
+    modern = replace(make_model_spec(), output_limit_field="max_completion_tokens")
+    modern_payload = create_chat_model(modern, streaming=False, reasoning="off")._get_request_payload(
+        [HumanMessage(content="hello")]
+    )
+    assert modern_payload["max_completion_tokens"] == 32768
 
 
 def test_create_chat_model_headers_and_stream_usage() -> None:
-    """启用 stream_usage，按需注入 X-Run-ID，不携带私有字段。"""
-    with_run = create_chat_model("demo-model", streaming=True, reasoning="high", run_id="run-123", cfg=_CFG)
+    """启用 stream_usage，按需注入 X-Run-ID，不使用思考时省略 reasoning_effort。"""
+    spec = make_model_spec(model="demo-model", reasoning=DEFAULT_REASONING)
+    with_run = create_chat_model(spec, streaming=True, reasoning="high", run_id="run-123")
     assert with_run.stream_usage is True
     assert with_run._should_stream_usage() is True
     assert with_run.default_headers == {"X-Run-ID": "run-123"}
     payload = with_run._get_request_payload([HumanMessage(content="hello")])
     assert payload["model"] == "demo-model"
     assert payload["reasoning_effort"] == "high"
-    assert "extra_body" not in payload and "extra_headers" not in payload
 
-    without_run = create_chat_model("demo-model", streaming=False, reasoning="off", cfg=_CFG)
+    without_run = create_chat_model(spec, streaming=False, reasoning="off")
     assert not without_run.default_headers
-    assert "reasoning_effort" not in without_run._get_request_payload([HumanMessage(content="hello")])
+    off_payload = without_run._get_request_payload([HumanMessage(content="hello")])
+    assert off_payload["reasoning_effort"] == "none"
+    plain_spec = make_model_spec(model="plain-model", reasoning={})
+    assert "reasoning_effort" not in create_chat_model(
+        plain_spec, streaming=False, reasoning="off"
+    )._get_request_payload([HumanMessage(content="hello")])
+
+    silent = replace(make_model_spec(model="silent-model", reasoning={}), stream_usage=False)
+    assert create_chat_model(silent, streaming=True, reasoning="off").stream_usage is False
 
 
 def test_reasoning_chat_openai_preserves_reasoning_and_strips_prior_turns() -> None:
     """响应中的 reasoning_content 被保留；仅当前活动轮回传，已完成历史轮自动剥离且纯文本归一化为 str。"""
-    model = create_chat_model("demo-model", streaming=False, reasoning="high", cfg=_CFG)
+    model = create_chat_model(make_model_spec(model="demo-model"), streaming=False, reasoning="high")
     response = {
         "id": "chatcmpl-test",
         "model": "demo-model",
@@ -106,7 +132,7 @@ def test_reasoning_chat_openai_preserves_reasoning_and_strips_prior_turns() -> N
 
 def test_reasoning_chat_openai_preserves_streaming_reasoning_delta() -> None:
     """流式 delta 中的思考字段写入 AIMessageChunk 扩展字段，不混入正文。"""
-    model = create_chat_model("demo-model", streaming=True, reasoning="high", cfg=_CFG)
+    model = create_chat_model(make_model_spec(model="demo-model"), streaming=True, reasoning="high")
     generation = model._convert_chunk_to_generation_chunk(
         {
             "choices": [{

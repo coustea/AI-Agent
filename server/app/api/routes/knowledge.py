@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.deps import CurrentUser, DbSession
 from app.api.response import ok
-from app.core import config
+from app.config import config
 from app.schemas.knowledge import (
     CreateKnowledgeCollectionReq,
     KnowledgeCollectionResp,

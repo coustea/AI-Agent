@@ -17,7 +17,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.agent.prompts.loader import load_prompt
 from app.agent.llm import ModelSpec, create_chat_model
 from app.chat_records import ROLE_ASSISTANT, ROLE_USER, MessageRow, blocks_text
-from app.core.config import AppSettings, settings
+from app.config.config import AppSettings, settings
 from app.core.database import readonly_session, session_scope, utcnow
 from app.core.logger import error_reason
 from app.models import LearnerProfile
@@ -225,7 +225,6 @@ async def _extract_profile(
     *,
     model_spec: ModelSpec,
     run_id: str = "",
-    cfg: AppSettings = settings,
 ) -> LearnerProfileData:
     """调用当前用户模型以关闭思考模式（reasoning=off）抽取完整画像 JSON。"""
     prompt = load_prompt("profile/extract")
@@ -237,12 +236,10 @@ async def _extract_profile(
         ensure_ascii=False,
     )
     model = create_chat_model(
-        model_spec.id,
+        model_spec,
         streaming=False,
         reasoning="off",
-        spec=model_spec,
         run_id=run_id,
-        cfg=cfg.llm,
     )
     response = await model.ainvoke([
         SystemMessage(content=prompt.body),
@@ -257,7 +254,6 @@ async def update_profile_for_user(
     model_spec: ModelSpec,
     memory_root: Path,
     run_id: str = "",
-    cfg: AppSettings = settings,
 ) -> bool:
     """按未同步聊天消息增量更新画像；无可更新消息或失败时保留旧画像。"""
     try:
@@ -276,7 +272,6 @@ async def update_profile_for_user(
             conversation,
             model_spec=model_spec,
             run_id=run_id,
-            cfg=cfg,
         )
         await _save_profile(user_id, updated, latest_id, memory_root)
         return True
@@ -338,7 +333,6 @@ class LearnerProfileUpdater:
                         model_spec=model_spec,
                         memory_root=self._cfg.memory_dir,
                         run_id=request.run_id,
-                        cfg=self._cfg,
                     )
                 except Exception as exc:
                     logger.bind(user_id=user_id, run_id=request.run_id).warning(

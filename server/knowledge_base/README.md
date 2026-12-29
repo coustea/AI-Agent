@@ -14,7 +14,7 @@ knowledge_base/
 
 ## 导入与检索
 
-在后端进程的环境中设置 `OPENCODE_API_KEY`。准备好本地清单和语料后，在 `server/` 运行：
+在 `server/config.yaml` 的 `rag.api_key` 中填写 OpenCode Go 访问凭据。准备好本地清单和语料后，在 `server/` 运行：
 
 ```sh
 uv run python -m app.rag.ingest

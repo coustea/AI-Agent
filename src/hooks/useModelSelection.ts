@@ -47,7 +47,7 @@ export function useModelSelection() {
   }, [currentModel, currentOption, models.length]);
 
   useEffect(() => {
-    if (!currentOption?.reasoning_modes) return;
+    if (!currentOption) return;
     const efforts = availableReasoningEfforts(currentOption.reasoning_modes);
     const state = useChatStore.getState();
     if (efforts.length === 0) {
@@ -67,7 +67,7 @@ export function useModelSelection() {
         models.find((m) => m.id === result.current) ??
         models.find((m) => m.id === requestedModel);
       if (applied) {
-        toast.success(`已切换到 ${applied.owned_by} · ${applied.id}`);
+        toast.success(`已切换到 ${applied.provider} · ${applied.id}`);
       }
       const chatState = useChatStore.getState();
       const activeId = chatState.activeId;

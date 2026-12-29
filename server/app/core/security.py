@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import bcrypt
 import jwt
 
-from app.core.config import settings
+from app.config.config import settings
 from app.core.database import utcnow
 
 if TYPE_CHECKING:
@@ -35,7 +35,7 @@ def validate_jwt_secret(secret: str | None = None) -> str:
     """返回非空的 JWT 签名密钥。"""
     value = (settings.jwt_secret if secret is None else secret).strip()
     if not value:
-        raise RuntimeError("jwt.secret_key 未配置，请在 server/config.yaml 或 MENTORLY_JWT_SECRET 中设置")
+        raise RuntimeError("jwt.secret_key 未配置，请在 server/config.yaml 中设置")
     return value
 
 

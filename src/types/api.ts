@@ -71,25 +71,35 @@ export interface Conversation {
   updated_at: string;
 }
 
-/** 标准 `/models` 目录项及其 ChatOpenAI profile 能力字段。 */
+/** models.json 目录项与模型能力字段。 */
 export interface ModelOption {
   id: string;
   object?: string;
+  provider: string;
   owned_by: string;
-  max_input_tokens: number;
+  vision: boolean;
+  context_window: number;
   max_output_tokens: number;
-  image_inputs: boolean;
-  image_tool_message?: boolean;
   input_budget: number;
-  reasoning_modes?: string[];
+  reasoning_modes: string[];
 }
 
-/** 主 Agent 会话上下文占用快照（来自标准响应 usage 与模型预算）。 */
+export interface ContextBreakdownItem {
+  type: string;
+  tokens: number;
+}
+
+/** 主 Agent 会话上下文占用快照。 */
 export interface ContextUsageSnapshot {
   model: string;
+  phase: "estimate" | "usage";
+  estimated: boolean;
   input_tokens: number;
+  output_tokens: number;
   input_budget: number;
   context_window: number;
+  overflow: boolean;
+  breakdown: ContextBreakdownItem[];
 }
 
 export interface ModelCatalog {

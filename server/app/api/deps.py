@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import Depends, Request
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.core.config import AppSettings
+from app.config.config import AppSettings
 from app.core.database import get_session
 from app.core.security import AuthIdentity, get_current_user
 from app.services.runs import RunService

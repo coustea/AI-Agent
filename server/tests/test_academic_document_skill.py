@@ -24,11 +24,11 @@ from app.agent.execution.contracts import (
 )
 from app.agent.prompts.loader import load_skills_index
 from app.agent.roles.tutor import TutorAgent
-from app.agent.sandbox import build_backend
+from app.agent.sandbox import SandboxPolicy, build_backend
 from app.chat_records import blocks_text
-from app.core.config import settings
+from app.config.config import settings
 from tests.test_file_writing import call, run_tools
-from tests.token_support import get_default_model_catalog, stream_tutor
+from tests.token_support import get_default_model_registry, stream_tutor
 
 SERVER_ROOT = Path(__file__).resolve().parents[1]
 PROMPTS_ROOT = SERVER_ROOT / "app" / "agent" / "prompts"
@@ -78,7 +78,7 @@ class _SkillProbeModel(BaseChatModel):
 
     @property
     def _llm_type(self) -> str:
-        """声明独立测试模型类型，避免与真实网关模型混淆。"""
+        """声明独立测试模型类型，避免与真实配置模型混淆。"""
         return "skill-probe"
 
     def bind_tools(self, tools: Sequence[BaseTool | dict[str, Any]], **kwargs: Any) -> BaseChatModel:
@@ -133,7 +133,7 @@ async def _run_tutor(
     async for item in stream_tutor(agent,
         [HumanMessage(content=prompt)],
         principal=principal,
-        catalog=get_default_model_catalog(),
+        registry=get_default_model_registry(),
         reasoning="off",
     ):
         if isinstance(item, RunResult):
@@ -303,7 +303,10 @@ async def test_custom_skill_is_readonly_on_skill_mount_and_shell(tmp_path: Path)
     (copied_skill / "references" / "leak.md").symlink_to(outside)
 
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "memory")
-    backend = build_backend(principal, skills_dir=skills, shell_timeout=5)
+    backend = build_backend(
+        SandboxPolicy.from_settings(principal, replace(settings, skills_dir=skills)),
+        shell_timeout=5,
+    )
     shell_target = copied_skill / "SKILL.md"
     results = await run_tools(backend, [
         call("write_file", {"file_path": SKILL_PATH, "content": "篡改"}, "write-skill"),
@@ -319,7 +322,7 @@ async def test_custom_skill_is_readonly_on_skill_mount_and_shell(tmp_path: Path)
     ])
     assert [result.status for result in results] == ["error"] * 4
     shell = await backend.aexecute(f"printf x >> {shell_target}")
-    assert shell.exit_code != 0 and "只读资源" in shell.output
+    assert shell.exit_code != 0
     assert copied_skill.joinpath("SKILL.md").read_text(encoding="utf-8") == original_skill
     assert copied_skill.joinpath("references/docx.md").read_text(encoding="utf-8") == original_docx
     assert outside.read_text(encoding="utf-8") == "宿主机私有内容"
@@ -329,7 +332,7 @@ def test_removed_font_config_and_delivery_gate_do_not_reappear() -> None:
     """字体配置、运行时别名和交付产物检测器已移除，仅主 Agent 保留配置驱动的模型调用上限。"""
     assert not hasattr(settings, "fonts")
     assert not (SERVER_ROOT / "app" / "agent" / "execution" / "artifacts.py").exists()
-    config_source = (SERVER_ROOT / "app" / "core" / "config.py").read_text(encoding="utf-8")
+    config_source = (SERVER_ROOT / "app" / "config" / "config.py").read_text(encoding="utf-8")
     sandbox_source = (SERVER_ROOT / "app" / "agent" / "sandbox.py").read_text(encoding="utf-8")
     tutor_source = (SERVER_ROOT / "app" / "agent" / "roles" / "tutor.py").read_text(encoding="utf-8")
     assert "FontSettings" not in config_source and "font_aliases" not in config_source

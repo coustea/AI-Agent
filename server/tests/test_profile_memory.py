@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from app.core.config import settings
+from app.config.config import settings
 from app.core.database import readonly_session
 from app.chat_records import ROLE_ASSISTANT, ROLE_USER, text_blocks
 from app.core.database import utcnow
@@ -424,8 +424,8 @@ async def test_extract_profile_always_disables_reasoning(monkeypatch: pytest.Mon
         async def ainvoke(self, _messages: Any) -> Any:
             return type("Resp", (), {"text": _sample_profile().model_dump_json()})()
 
-    def fake_create(model: str, **kwargs: Any) -> Any:
-        captured.update(model=model, **kwargs)
+    def fake_create(spec: Any, **kwargs: Any) -> Any:
+        captured.update(model=spec.id, **kwargs)
         return _FakeModel()
 
     monkeypatch.setattr(profile_service, "create_chat_model", fake_create)

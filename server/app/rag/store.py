@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import time
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +13,7 @@ from typing import Any, Literal
 import chromadb
 import httpx
 
-from app.core import config
+from app.config import config
 from app.storage.documents import split_document
 
 Scope = Literal["all", "public", "personal"]
@@ -54,14 +53,14 @@ def _embed_query_cached(base_url: str, model: str, text: str) -> tuple[float, ..
 
 
 def embed(texts: list[str]) -> list[list[float]]:
-    """直连 OpenCode Go 嵌入接口生成向量，API Key 从环境变量 OPENCODE_API_KEY 读取。"""
+    """直连 OpenCode Go 嵌入接口生成向量，API Key 读取 config.yaml 的 rag.api_key。"""
     if not texts:
         return []
-    key = os.environ.get("OPENCODE_API_KEY", "").strip()
-    if not key:
-        raise ValueError("知识库向量化需要设置环境变量 OPENCODE_API_KEY")
-
     rag = config.settings.rag
+    if not rag.api_key.strip():
+        raise ValueError("知识库向量化需要在 server/config.yaml 配置 rag.api_key")
+
+    key = rag.api_key.strip()
     url = f"{rag.base_url.rstrip('/')}/embeddings"
     headers = {"Authorization": f"Bearer {key}"}
     payload = {"model": rag.model, "input": texts}

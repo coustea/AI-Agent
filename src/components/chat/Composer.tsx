@@ -99,7 +99,7 @@ function ComposerModelSelector({ disabled }: { disabled: boolean }) {
   } = useModelSelection();
 
   const modelName = currentOption?.id ?? currentModel;
-  const modelProvider = currentOption?.owned_by ?? "";
+  const modelProvider = currentOption?.provider ?? "";
   const busy = loading || switching;
   const shortLabel = modelName
     ? formatShortModelName(modelName)
@@ -111,9 +111,9 @@ function ComposerModelSelector({ disabled }: { disabled: boolean }) {
     () =>
       Array.from(
         models.reduce((groups, model) => {
-          const items = groups.get(model.owned_by) ?? [];
+          const items = groups.get(model.provider) ?? [];
           items.push(model);
-          groups.set(model.owned_by, items);
+          groups.set(model.provider, items);
           return groups;
         }, new Map<string, ModelOption[]>()),
       ),
@@ -249,9 +249,14 @@ export const Composer = memo(function Composer({
     if (currentOption && currentOption.input_budget > 0) {
       return {
         model: currentOption.id,
+        phase: "estimate",
+        estimated: true,
         input_tokens: 0,
+        output_tokens: 0,
         input_budget: currentOption.input_budget,
-        context_window: currentOption.max_input_tokens,
+        context_window: currentOption.context_window,
+        overflow: false,
+        breakdown: [],
       };
     }
     return null;
@@ -655,7 +660,7 @@ export const Composer = memo(function Composer({
             <ThinkingControl
               enableThinking={enableThinking}
               reasoningEffort={reasoningEffort}
-              availableEfforts={availableReasoningEfforts(currentOption?.reasoning_modes)}
+              availableEfforts={currentOption ? availableReasoningEfforts(currentOption.reasoning_modes) : []}
               onEnableThinkingChange={onEnableThinkingChange}
               onReasoningEffortChange={onReasoningEffortChange}
             />

@@ -32,34 +32,39 @@ if str(SERVER_ROOT) not in sys.path:
 
 from app.core import database as db_mod  # noqa: E402
 from app import models as _models  # noqa: E402, F401
-from app.agent.sandbox import build_backend
+from app.agent.sandbox import SandboxPolicy, build_backend
 from app.agent.execution.contracts import ChatPrincipal
 from tests.token_support import (  # noqa: E402
-    clear_default_model_catalog,
-    get_default_model_catalog,
-    make_catalog,
-    set_default_model_catalog,
+    clear_default_model_registry,
+    get_default_model_registry,
+    make_registry,
+    set_default_model_registry,
 )
 from app.agent.tools.web_search import get_search_client  # noqa: E402
 from app.main import create_app  # noqa: E402
-from app.core.config import settings  # noqa: E402
+from app.config.config import settings  # noqa: E402
 
 
 def workspace_backend(root: Path) -> CompositeBackend:
     """按测试提供的会话目录装配 Tutor 的真实文件挂载。"""
-    return build_backend(ChatPrincipal("u", "c", root, root / "private-memory"),
-                         skills_dir=root / "test-skills", shell_timeout=2)
+    return build_backend(
+        SandboxPolicy.from_settings(
+            ChatPrincipal("u", "c", root, root / "private-memory"),
+            replace(settings, skills_dir=root / "test-skills"),
+        ),
+        shell_timeout=2,
+    )
 
 
 @pytest.fixture(autouse=True)
-def default_model_catalog() -> Iterator[Any]:
-    """为 API 测试夹具安装离线模型目录替身。"""
-    catalog = make_catalog()
-    set_default_model_catalog(catalog)
+def default_model_registry() -> Iterator[Any]:
+    """为 API 测试夹具安装离线模型注册表替身。"""
+    registry = make_registry()
+    set_default_model_registry(registry)
     try:
-        yield catalog
+        yield registry
     finally:
-        clear_default_model_catalog()
+        clear_default_model_registry()
 
 
 @pytest.fixture(autouse=True)
@@ -68,16 +73,6 @@ def isolate_auxiliary_models(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     get_search_client.cache_clear()
     yield
     get_search_client.cache_clear()
-
-
-@pytest.fixture(autouse=True)
-def isolate_model_selection() -> Iterator[None]:
-    """清理进程内用户模型选择状态，防止测试间互相干扰。"""
-    from app.services.models import clear_selected_models
-
-    clear_selected_models()
-    yield
-    clear_selected_models()
 
 
 @pytest.fixture(autouse=True)
@@ -150,21 +145,15 @@ def make_test_client(
         memory_dir=memory_root,
         personal_kb_dir=workspace_root.parent / "knowledge",
         chroma_dir=workspace_root.parent / "chroma",
-        llm=replace(
-            base_cfg.llm,
-            base_url=base_cfg.llm.base_url or "http://test.local/v1",
-            api_key=base_cfg.llm.api_key or "test-only",
-        ),
     )
 
     async def test_resolve_model(_user_id: str) -> Any:
-        """供测试桩返回预置的默认模型规格与目录。"""
-        catalog = get_default_model_catalog()
-        return catalog.resolve(), catalog
+        """供测试桩返回预置的默认模型规格。"""
+        return get_default_model_registry().models[0]
 
     async def test_resolve_model_spec(_user_id: str) -> Any:
         """供测试桩返回预置的默认模型规格。"""
-        return get_default_model_catalog().resolve()
+        return get_default_model_registry().models[0]
 
     agent.resolve_model = test_resolve_model
     agent.resolve_model_spec = test_resolve_model_spec
@@ -194,7 +183,7 @@ async def run_to_end(client: AsyncClient, url: str, **kwargs: Any) -> Any:
 @pytest.fixture
 def rag_embeddings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
     """离线测试替换嵌入请求并隔离 Chroma 与个人知识库目录，其余文件与检索走真实实现。"""
-    from app.core import config as app_config
+    from app.config import config as app_config
     from app.rag import store as rag_store
 
     def embed(texts: list[str]) -> list[list[float]]:

@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-# 前端与网关共享的唯一规范思考模式；旧伪档位和任意字符串不再接受。
+# 前端与后端共享的唯一规范思考模式；旧伪档位和任意字符串不再接受。
 ReasoningMode = Literal["off", "low", "high", "max"]
 
 
@@ -84,7 +84,7 @@ class ActiveRunBrief(BaseModel):
 
 
 class RunResp(BaseModel):
-    """对外暴露的运行状态；不承载已移除的本地用量快照。"""
+    """对外暴露的运行状态与运行 Token 统计。"""
 
     id: str
     conversation_id: str
@@ -93,6 +93,8 @@ class RunResp(BaseModel):
     action: str
     error: str = ""
     error_code: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
     created_at: datetime
     finished_at: datetime | None = None
 
@@ -163,10 +165,22 @@ class OutputFileResp(BaseModel):
     download_url: str
 
 
+class ContextBreakdownItem(BaseModel):
+    """单类输入内容的 Token 估算数量。"""
+
+    type: str
+    tokens: int
+
+
 class ConversationContextResp(BaseModel):
-    """当前会话在当前所选模型下的主 Agent 上下文占用快照。"""
+    """当前会话在当前所选模型下的上下文占用快照。"""
 
     model: str
+    phase: Literal["estimate", "usage"]
+    estimated: bool
     input_tokens: int
+    output_tokens: int
     input_budget: int
     context_window: int
+    overflow: bool = False
+    breakdown: list[ContextBreakdownItem] = Field(default_factory=list)

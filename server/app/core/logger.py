@@ -18,7 +18,7 @@ from uuid import uuid4
 from loguru import logger
 
 if TYPE_CHECKING:
-    from app.core.config import LoggingSettings
+    from app.config.config import LoggingSettings
 
 CONSOLE_FORMAT = (
     "<green>{time:HH:mm:ss}</green> "

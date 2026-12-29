@@ -1,15 +1,13 @@
 # AGENTS.md
 
-React 19 + TypeScript + Vite frontend (`src/`) + FastAPI + SQLModel backend (`server/`). Calls models through any standard OpenAI-compatible endpoint configured in `server/config.yaml` (`llm:` section — supports OpenAI / DeepSeek / OpenRouter / Ollama / vLLM or any self-hosted compatible service). The upstream LLM service owns model forwarding, API keys, and token statistics.
+React 19 + TypeScript + Vite frontend (`src/`) + FastAPI + SQLModel backend (`server/`). Model providers and models are registered in `server/models.json` (per provider: `base_url`, literal `api_key`, `models[]` with capabilities and reasoning parameter mapping). Mentorly owns model routing, input token estimation and usage tracking in-process; no external model gateway.
 
-## 模型调用边界（硬性规范，禁止违背）
+## 模型接入与 Token 管理（硬性规范）
 
-Mentorly 只负责**使用标准 OpenAI 协议调用模型**：通过标准 `openai.AsyncOpenAI`（模型目录发现）与 `ChatOpenAI`（对话流式/非流式调用）发送标准 OpenAI 请求，并原样消费响应中的标准字段。**Token 的管理与统计、上下文估算与预算控制全部由上游 OpenAI 兼容模型服务负责，不是 Mentorly 的职责。**
-
-- **上游模型服务负责（Mentorly 不得在本地实现）**：模型转发与协议归一化、API Key 与限流、Token 计量与 Usage 持久化/聚合/计费、上下文 Token 估算与预算控制。
-- **Mentorly 只允许**：通过标准 `llm:` 配置（`base_url`、`api_key`、`model`）调用 `/v1/models` 与 `/v1/chat/completions`；原样透传响应中的标准 `usage` 与可选目录元数据（观测日志、界面展示、SSE `context` 事件、`GET /conversations/{id}/context`）；对标准错误（`context_length_exceeded`、`finish_reason=length`、429 等）做错误归类与提示。
-- **严禁在 Mentorly 新增或恢复**：本地 tokenizer/Token 计数、中英文字符数→Token 估算（包括兜底估算）；上下文窗口或输入预算的本地计算；阈值/比例配置（如 `agent.context.*`）；清理/摘要/压缩中间件（如 `MainContextMiddleware`、`compaction.py`）；Usage/Token 的本地累计、聚合或持久化（`AgentRun`/`Message` 不加 token/usage 列，`RunResp`/`MessageResp` 不加用量字段）；针对单一模型的硬编码优化。
-- 需要 Token 预算或上下文控制时，在上游模型服务侧实现；Mentorly 只消费其标准协议返回值。任何 Agent 修改都必须保持该边界。
+- **模型注册**：仅通过受 Git 跟踪的 `server/models.json` 声明厂商（`base_url`、`api_key` 字面量）与模型（`id`、`upstream_model`、`inputs`、`context_window`、`max_output_tokens`、`output_limit_field`、`stream_usage`、`reasoning` 档位参数映射）。系统主模型与视觉模型在 `server/config.yaml` 的 `agent.model`、`agent.vision.model` 中声明并启动校验（视觉模型必须支持 `image`）。所有字段必须显式配置，代码不提供默认值也不读取环境变量；`server/config.yaml` 不包含厂商或模型能力定义；不调用 `/v1/models` 动态发现；禁止在代码中硬编码模型能力、厂商列表或单一模型特判。
+- **模型调用**：`app/agent/llm.py` 只用标准 `ChatOpenAI`（及通用 `ReasoningChatOpenAI`）按 `ModelSpec` 连接对应厂商并编译模型声明的参数。用户模型选择持久化在 `users.selected_model`。
+- **Token 管理**：`app/agent/token.py::estimate_input` 在运行开始时一次性估算输入 Token 与消息类型构成（system/tools/user/assistant/tool），不逐次重估；`RunExecutionMiddleware` 读取响应标准 `usage`，累计输出 Token 写入 `agent_runs`，上下文快照写入 `conversations.context_snapshot` 并经 SSE `context` 事件与 `GET /conversations/{id}/context` 展示；输入估算超过 `input_budget` 或 usage 超过 `context_window` 时以 `context_overflow` 终止。
+- 禁止重新引入外部模型网关、历史压缩/摘要中间件、本地调用外部目录接口或 Usage 外部服务；不做每用户 API Key 管理与限流。
 
 ## Commands
 
@@ -50,7 +48,7 @@ uv run --no-sync pytest -x               # stop on first failure
 - **全局架构与极简原则（必须严格遵守）**：
   - 开发任何新功能或改动前，必须先通读相关全链路代码并做**全局设计**，严禁局部打补丁或堆叠兼容性代码（需要改表结构时直接更新模型并重建表，不写过渡/兜底兼容层）。
   - **减少过度封装与边界样板**：拒绝无意义的 1 行透传包装、过度拆分的单函数子包、纯转发 `__all__` 样板及无关平台的防御规则；每次改动同步删除多余代码和文件。
-- **工具声明规范（严格禁止违背）**：所有工具声明（包括 `@tool` 工具函数及工具客户端辅助函数）**严禁**将 `settings` 或子配置对象作为函数参数传入，必须直接导入使用全局配置对象（`from app.core.config import settings`）。
+- **工具声明规范（严格禁止违背）**：所有工具声明（包括 `@tool` 工具函数及工具客户端辅助函数）**严禁**将 `settings` 或子配置对象作为函数参数传入，必须直接导入使用全局配置对象（`from app.config.config import settings`）。
 - **Function Contract & Docstrings**: 每个函数/方法（包括异步函数、内部辅助函数及闭包）**必须**具备完整的参数与返回值类型注解，并第一行提供精炼准确的中文 docstring 说明，格式规范如下：
   ```python
   async def build_messages(ctx: TutorInput) -> list[Message]:
@@ -80,7 +78,7 @@ MySQL via `aiomysql`. Single source of truth:
 
 `init_db()` runs `SQLModel.metadata.create_all` at startup, which creates missing tables but **never alters existing ones**. After changing a column or table layout, write no migration: drop and recreate the entire development database before starting the services.
 
-Mentorly owns its own MySQL schema and identity system (`server/app/models.py`) and calls any OpenAI-compatible endpoint configured under `llm:` (`MENTORLY_LLM_BASE_URL`, `MENTORLY_LLM_API_KEY`, `MENTORLY_LLM_MODEL`). Before each run, `TutorAgent` discovers available models via standard `openai.AsyncOpenAI.models.list()` (optionally reading extended catalog metadata when provided by the upstream service) and instantiates a standard `ChatOpenAI` client (`ReasoningChatOpenAI`, adding only generic `reasoning_content` read/write and clean string normalization). Mentorly never estimates tokens, calculates context budgets, compacts history, or hardcodes model-specific logic; it only forwards standard usage and optional metadata for display and streams `context` SSE events. The main Agent uses a lean 4-layer middleware stack (`ModelCallLimitMiddleware`, `RunExecutionMiddleware`, `ToolErrorMiddleware`, optional `MCPToolsMiddleware`) with native workspace tools (`app/agent/tools/workspace.py`) backed by `sandbox.py`. Knowledge-base embeddings (`rag/store.py`) call OpenCode Go directly with `OPENCODE_API_KEY`.
+Mentorly owns its own MySQL schema and identity system (`server/app/models.py`) and calls any OpenAI-compatible endpoint registered in `server/models.json` (`app/config/models.py`), including model selection (`users.selected_model`), standard `ChatOpenAI` client creation (`ReasoningChatOpenAI`), one-shot input token estimation (`app/agent/token.py`), response `usage` accounting and context snapshots (`conversations.context_snapshot`, `agent_runs` token columns). The main Agent uses a lean 4-layer middleware stack (`ModelCallLimitMiddleware`, `RunExecutionMiddleware`, `ToolErrorMiddleware`, optional `MCPToolsMiddleware`) with native workspace tools (`app/agent/tools/workspace.py`) backed by `sandbox.py`. Knowledge-base embeddings (`rag/store.py`) call OpenCode Go directly with `config.yaml` `rag.api_key`.
 
 MySQL-specific conventions:
 - Time columns use `UtcDateTime` (`app/core/database.py`) — stored as UTC `DATETIME(6)`, read back as aware UTC
@@ -93,22 +91,23 @@ Session patterns:
 - `session_scope()` — context manager, auto-commit, for background tasks
 
 ### Configuration
-`server/config.yaml` only (no `.env`). Loaded by `app/core/config.py`. Key groups: `app`, `database`, `jwt`, `agent`, `search`, `paths`, `logging`, `attachments`.
+`server/config.yaml` (app settings) + `server/models.json` (model providers/models), no `.env`, no environment-variable overrides or expansion, and no code defaults — every field must be present in the config files. Loaded by `app/config/config.py` and `app/config/models.py`. `config.yaml` groups: `app`, `database`, `jwt`, `security`, `agent`, `search`, `paths`, `logging`, `attachments`, `rag`; `agent.model` and `agent.vision.model` are required model IDs from `models.json`. `models.json`: `timeout_seconds`, `max_retries`, `providers.<id>.{base_url, api_key, models[]}`; no `default` field.
 
 ### Backend module pattern
 Ordinary backend business follows `api/routes/{auth,profile,chat}.py` → `services/{conversation,messages,attachments,runs}.py` → `repositories/{conversation,messages,attachments,runs}.py` / `models.py`; knowledge-base use cases live in `rag/service.py` with their indexes and retrieval inside `rag/`.
 
 Learner profile behavior: profiles are never initialized at registration or first GET; `GET /api/v1/learner-profile` returns `{"profile": null}` until generated, and there is no manual update route or hand-written memory notes. On a truly completed and persisted Run, `RunService` schedules `LearnerProfileUpdater` per user (single-flight with pending merge) with `reasoning="off"`; the updater resolves the user's active model spec through the same provider used by `TutorAgent`; it incrementally reads messages after `last_synced_message_id`, validates the structured profile + graph JSON, stores it in `LearnerProfile`, and renders the read-only memory projection `/memory/AGENTS.md`. `/memory/` is read-only for the main Agent; failed extraction keeps the previous profile and cursor. The frontend displays the read-only profile as a local-layout knowledge graph (React Flow + d3-force) without persisting coordinates.
 
-Shared public infrastructure lives in `core/{config,database,logger,security}.py`; HTTP DTOs live in `schemas/`. API routes own HTTP/SSE transport; services own business rules, authorization and transactions. Do not add pass-through repository classes for simple existing queries.
+Config loaders live in `config/` (`config.py` for `server/config.yaml`, `models.py` for `server/models.json`); shared public infrastructure lives in `core/{database,logger,security}.py`; HTTP DTOs live in `schemas/`. API routes own HTTP/SSE transport; services own business rules, authorization and transactions. Do not add pass-through repository classes for simple existing queries.
 
-`app/agent/` is an independent engine organized into `execution/` (`contracts.py`, `errors.py`, `history.py`, `middleware.py`, `stream.py`), `llm.py`, `mcp/` (`runtime.py`, `middleware.py`, `tools.py`), `sandbox.py`, `roles/tutor.py`, `tools/` (`workspace.py`, `attachments.py`, `knowledge_search.py`, `vision.py`, `web_fetch.py`, `web_search.py`), and `prompts/` (`loader.py` + `system.md` + `profile/extract.md`). Agent code must not import `api`, `schemas`, `services`, `repositories`, `models`, or `core/database`. Services prepare messages and authorized paths, invoke Agent, then persist results and events. The single main-Agent module (`roles/tutor.py`) directly assembles its single plain-string system prompt, native tools, and 4-layer middleware stack. User context messages are built in `app/agent/execution/history.py` as standard plain-string / OpenAI multimodal messages without random block IDs, retaining `reasoning_content` only for the active turn's tool-calling loop.
+`app/agent/` is an independent engine organized into `execution/` (`contracts.py`, `errors.py`, `history.py`, `middleware.py`, `stream.py`), `llm.py`, `token.py`, `mcp/` (`runtime.py`, `middleware.py`, `tools.py`), `sandbox.py`, `roles/tutor.py`, `tools/` (`workspace.py`, `attachments.py`, `knowledge_search.py`, `vision.py`, `web_fetch.py`, `web_search.py`), and `prompts/` (`loader.py` + `system.md` + `profile/extract.md`). Agent code must not import `api`, `schemas`, `services`, `repositories`, `models`, or `core/database` (shared read-only records live in `app/chat_records.py`; config comes from `config/config.py` and `config/models.py`). Services prepare messages and authorized paths, invoke Agent, then persist results and events. The single main-Agent module (`roles/tutor.py`) directly assembles its single plain-string system prompt, native tools, and 4-layer middleware stack. User context messages are built in `app/agent/execution/history.py` as standard plain-string / OpenAI multimodal messages without random block IDs, retaining `reasoning_content` only for the active turn's tool-calling loop.
 
 Model access contract:
-- Mentorly connects to any OpenAI-compatible endpoint via `llm.base_url`, `llm.api_key`, `llm.model`, `timeout_seconds`, `max_retries` in `server/config.yaml` (env overrides `MENTORLY_LLM_BASE_URL`, `MENTORLY_LLM_API_KEY`, `MENTORLY_LLM_MODEL`).
-- `GET /api/v1/models` discovers models via standard `openai.AsyncOpenAI.models.list()` and overlays Mentorly's per-user selection; `POST /api/v1/models/select` saves that local selection and all chat requests send the selected model explicitly.
-- Each run calls `app/agent/llm.py::create_chat_model` using standard `ChatOpenAI` (`model`, `base_url`, `api_key`, `stream_usage=True`, standard `reasoning_effort`, optional `X-Run-ID` header). A thin ~35-line generic transport subclass (`ReasoningChatOpenAI`) preserves `reasoning_content` in responses/stream chunks and round-trips it only within the active turn's tool-call loop.
-- The upstream OpenAI-compatible LLM service owns all token estimation, context budget enforcement and usage accounting; Mentorly does not maintain local token estimators, context thresholds, compactions or summaries. Usage and budget fields are only forwarded for display and SSE `context` events.
+- Providers and models come from `server/models.json` (`providers.<id>.base_url`, literal `api_key`, `models[]`). `app/config/models.py` validates and loads it at startup (`REGISTRY`), requiring every field explicitly; any missing or invalid field fails startup.
+- `app/agent/llm.py` exposes `resolve_model(model_id)`, `resolve_user_model(selected, default_model)` (valid user selection wins, otherwise `config.yaml` `agent.model`) and `validate_model_config(cfg)` (called by `create_app()`; `agent.model` must exist and `agent.vision.model` must exist with `vision=True`). Vision `review` always uses `agent.vision.model`; there is no fallback chain.
+- `GET /api/v1/models` returns the configured catalog (`id`, `provider`, `owned_by`, `vision`, `context_window`, `max_output_tokens`, `input_budget`, `reasoning_modes`) plus the user's current selection; `POST /api/v1/models/select` persists `users.selected_model`.
+- Each run calls `app/agent/llm.py::create_chat_model(spec, streaming=..., reasoning=..., run_id=...)` using standard `ChatOpenAI` (`model=upstream_model`, provider `base_url`/`api_key`, `stream_usage`, reasoning parameter mapping, `output_limit_field`, optional `X-Run-ID`). A thin generic subclass (`ReasoningChatOpenAI`) preserves `reasoning_content` in responses/stream chunks and round-trips it only within the active turn's tool-call loop.
+- Token management is local: `token.py::estimate_input` estimates input once per run with a message-type breakdown; `RunExecutionMiddleware` reads response `usage`, accumulates run token totals, emits `context` SSE events and blocks with `context_overflow` when input estimate exceeds `input_budget` or usage exceeds `context_window`. No re-estimation, compaction or summarization.
 
 Upload parsing/storage, document retrieval, and shared workspace file operations live in `storage/{files,documents,workspace}.py`; attachment message assembly and per-run history construction live in `app/agent/execution/history.py`. There are no compatibility shims or forwarding modules for removed legacy paths.
 

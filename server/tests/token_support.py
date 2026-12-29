@@ -1,8 +1,8 @@
-"""测试专用模型目录与规格替身：离线提供标准模型快照，不发起外部网络请求。"""
+"""测试专用模型注册表与规格替身：离线提供模型目录快照，不发起外部网络请求。"""
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any
@@ -10,65 +10,70 @@ from typing import Any
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from app.agent.execution.contracts import AgentOutput, ChatPrincipal
-from app.agent.llm import ModelCatalog, ModelSpec
 from app.chat_records import MessageHistory, MessageRow, text_blocks
+from app.config import models as model_config
+from app.config.models import ModelRegistry, ModelSpec
 
-_default_catalog: ModelCatalog | None = None
+DEFAULT_REASONING: dict[str, dict[str, Any]] = {
+    "off": {"reasoning_effort": "none"},
+    "low": {"reasoning_effort": "low"},
+    "high": {"reasoning_effort": "high"},
+    "max": {"reasoning_effort": "xhigh"},
+}
+
+_default_registry: ModelRegistry | None = None
 
 
 def make_model_spec(
     *,
     model: str = "test/model",
-    owned_by: str = "test",
+    provider: str = "test",
     vision: bool = True,
     context_window: int = 204800,
     max_output_tokens: int = 32768,
-    input_budget: int | None = None,
-    reasoning_modes: tuple[str, ...] | None = ("none", "low", "high", "xhigh"),
+    reasoning: Mapping[str, dict[str, Any]] | None = None,
 ) -> ModelSpec:
-    """构造测试用模型规格，默认支持视觉与标准思考档位。"""
-    resolved_budget = (
-        input_budget
-        if input_budget is not None
-        else max(1, context_window - max_output_tokens)
-    )
+    """构造测试用模型规格，默认支持视觉与四个规范思考档位。"""
     return ModelSpec(
         id=model,
-        owned_by=owned_by,
+        provider=provider,
+        upstream_model=model,
+        base_url="http://test.local/v1",
+        api_key="test-only",
         vision=vision,
         context_window=context_window,
         max_output_tokens=max_output_tokens,
-        input_budget=resolved_budget,
-        reasoning_modes=reasoning_modes,
+        output_limit_field="",
+        stream_usage=True,
+        reasoning=DEFAULT_REASONING if reasoning is None else reasoning,
+        timeout_seconds=300.0,
+        max_retries=3,
     )
 
 
-def make_catalog(
-    *specs: ModelSpec,
-    default_model: str = "",
-) -> ModelCatalog:
-    """构造测试用模型目录快照。"""
+def make_registry(*specs: ModelSpec) -> ModelRegistry:
+    """构造测试用模型注册表。"""
     items = specs or (make_model_spec(),)
-    return ModelCatalog(models=tuple(items), default_model=default_model or items[0].id)
+    return ModelRegistry(models=tuple(items))
 
 
-def set_default_model_catalog(catalog: ModelCatalog | None) -> None:
-    """测试夹具专用：注册默认测试模型目录。"""
-    global _default_catalog
-    _default_catalog = catalog
+def set_default_model_registry(registry: ModelRegistry | None) -> None:
+    """测试夹具专用：注册默认测试模型注册表。"""
+    global _default_registry
+    _default_registry = registry
 
 
-def get_default_model_catalog() -> ModelCatalog:
-    """测试夹具专用：读取默认测试模型目录。"""
-    if _default_catalog is None:
-        raise RuntimeError("测试默认模型目录尚未安装")
-    return _default_catalog
+def get_default_model_registry() -> ModelRegistry:
+    """测试夹具专用：读取默认测试模型注册表。"""
+    if _default_registry is None:
+        raise RuntimeError("测试默认模型注册表尚未安装")
+    return _default_registry
 
 
-def clear_default_model_catalog() -> None:
-    """测试夹具专用：清空默认测试模型目录。"""
-    global _default_catalog
-    _default_catalog = None
+def clear_default_model_registry() -> None:
+    """测试夹具专用：清空默认测试模型注册表。"""
+    global _default_registry
+    _default_registry = None
 
 
 def history_from_messages(messages: list[Any]) -> MessageHistory:
@@ -104,29 +109,24 @@ async def open_tutor_run(
     messages: list[Any],
     *,
     principal: ChatPrincipal,
-    catalog: ModelCatalog | None = None,
+    registry: ModelRegistry | None = None,
     reasoning: str = "off",
     run_id: str = "test-run",
     text_budget: int = 20000,
 ):
-    """临时注入测试模型目录并打开一轮 TutorAgent 执行上下文。"""
-    from app.agent.roles import tutor as tutor_module
-
-    selected_catalog = catalog or get_default_model_catalog()
-    original_fetcher = tutor_module.fetch_model_catalog
+    """临时注入测试模型注册表与配置模型 ID 并打开一轮 TutorAgent 执行上下文。"""
+    selected_registry = registry or get_default_model_registry()
+    main_spec = selected_registry.models[0]
+    vision_spec = next((spec for spec in selected_registry.models if spec.vision), main_spec)
+    original_registry = model_config.REGISTRY
     original_cfg = agent.cfg
-
-    async def fake_fetch_catalog(_cfg: Any = None) -> ModelCatalog:
-        """返回测试预置的模型目录。"""
-        return selected_catalog
-
-    tutor_module.fetch_model_catalog = fake_fetch_catalog
+    model_config.REGISTRY = selected_registry
     agent.cfg = replace(
-        agent.cfg,
-        llm=replace(
-            agent.cfg.llm,
-            base_url=agent.cfg.llm.base_url or "http://test.local/v1",
-            api_key=agent.cfg.llm.api_key or "test-only",
+        original_cfg,
+        agent=replace(
+            original_cfg.agent,
+            model=main_spec.id,
+            vision=replace(original_cfg.agent.vision, model=vision_spec.id),
         ),
     )
     try:
@@ -139,8 +139,8 @@ async def open_tutor_run(
         ) as run:
             yield run
     finally:
-        tutor_module.fetch_model_catalog = original_fetcher
         agent.cfg = original_cfg
+        model_config.REGISTRY = original_registry
 
 
 async def stream_tutor(
@@ -148,17 +148,17 @@ async def stream_tutor(
     messages: list[Any],
     *,
     principal: ChatPrincipal,
-    catalog: ModelCatalog | None = None,
+    registry: ModelRegistry | None = None,
     reasoning: str = "off",
     run_id: str = "test-run",
     text_budget: int = 20000,
 ) -> AsyncIterator[AgentOutput]:
-    """用测试目录打开一轮 Agent 并直接流式产出输出。"""
+    """用测试注册表打开一轮 Agent 并直接流式产出输出。"""
     async with open_tutor_run(
         agent,
         messages,
         principal=principal,
-        catalog=catalog,
+        registry=registry,
         reasoning=reasoning,
         run_id=run_id,
         text_budget=text_budget,

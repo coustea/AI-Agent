@@ -11,8 +11,7 @@ from langchain_core.tools import ToolException, tool
 from pydantic import BaseModel, Field
 
 from app.agent.execution.contracts import require_run_context
-from app.agent.sandbox import resolve_workspace_path
-from app.core.config import settings
+from app.config.config import settings
 
 _DEFAULT_READ_LIMIT = 500
 _SKILL_READ_LIMIT = 1000
@@ -57,7 +56,7 @@ def _normalize_path(path: str) -> str:
 
 @tool("ls")
 async def ls(path: str = ".") -> str:
-    """列出目录中的文件和子目录（使用工作区相对路径如 `.`、`output`、`.temp`，或只读挂载 `/skills`）。"""
+    """列出目录中的文件和子目录（使用工作区相对路径如 `.`、`attachments`（只读）、`output`、`.temp`，或只读挂载 `/skills`）。"""
     backend = _require_backend()
     result = await backend.als(_normalize_path(path))
     if result.error:
@@ -90,21 +89,14 @@ async def read_file(
     """
     backend = _require_backend()
     target = _normalize_path(file_path)
-    run_ctx = require_run_context()
-    try:
-        resolve_workspace_path(
-            target,
-            workspace_dir=run_ctx.principal.workspace_dir,
-            skills_dir=run_ctx.cfg.skills_dir,
-            memory_dir=run_ctx.principal.memory_dir,
-        )
-    except Exception as exc:
-        raise ToolException(f"Error reading file '{file_path}': {exc}") from exc
-
     suffix = Path(target).suffix.lower()
-    if suffix in _IMAGE_EXTS:
-        return f"'{file_path}' 是图片文件，请调用 review(url='{file_path}', prompt=...) 查看图片内容。"
-    if suffix in _BINARY_EXTS:
+    if suffix in _IMAGE_EXTS or suffix in _BINARY_EXTS:
+        try:
+            backend.default.policy.resolve_file_path(target)
+        except Exception as exc:
+            raise ToolException(f"Error reading file '{file_path}': {exc}") from exc
+        if suffix in _IMAGE_EXTS:
+            return f"'{file_path}' 是图片文件，请调用 review(url='{file_path}', prompt=...) 查看图片内容。"
         return f"'{file_path}' 是二进制文档或媒体文件，请使用 read_document 或脚本工具解析。"
 
     is_skill = target.startswith("/skills/")
@@ -137,7 +129,7 @@ async def read_file(
 
 @tool("write_file")
 async def write_file(file_path: str, content: str) -> str:
-    """新建或完整覆写工作区文本文件（无需先读取；大段修改或新建脚本/网页优先直接完整写入）。"""
+    """新建或完整覆写工作区文本文件（无需先读取；`attachments/`、`/skills/`、`/memory/` 为只读）。"""
     backend = _require_backend()
     result = await backend.awrite(_normalize_path(file_path), content)
     if result.error:
@@ -152,7 +144,7 @@ async def edit_file(
     new_string: str,
     replace_all: bool = False,
 ) -> str:
-    """精确替换已有文件中的局部文本片段（仅适合 1-2 处小改；多处修改优先直接 write_file 覆写）。"""
+    """精确替换已有文件中的局部文本片段（仅适合 1-2 处小改；`attachments/`、`/skills/`、`/memory/` 为只读）。"""
     backend = _require_backend()
     result = await backend.aedit(
         _normalize_path(file_path),
@@ -168,7 +160,7 @@ async def edit_file(
 
 @tool("delete")
 async def delete(file_path: str) -> str:
-    """永久删除工作区内的指定文件或目录（只读目录与工作区根目录受保护）。"""
+    """永久删除工作区内的指定文件或目录（`attachments/`、只读挂载与工作区根目录受保护）。"""
     backend = _require_backend()
     result = await backend.adelete(_normalize_path(file_path))
     if result.error:

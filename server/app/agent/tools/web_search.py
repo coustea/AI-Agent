@@ -10,7 +10,7 @@ from langchain_core.tools import ToolException, tool
 from langchain_tavily import TavilySearch
 
 from app.agent.execution.contracts import search_slot
-from app.core.config import settings
+from app.config.config import settings
 
 # 单条检索结果保留的正文字符数：摘要足够支撑判断，避免把整页内容塞进上下文。
 _RESULT_CHARS = 400

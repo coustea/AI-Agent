@@ -15,7 +15,7 @@ from langchain_core.exceptions import ContextOverflowError
 
 from app.agent.execution.errors import classify_run_error
 from app.agent.llm import ModelError
-from app.core.config import settings
+from app.config.config import settings
 from app.models import AgentRun, Message
 from app.services import messages as messages_service
 from app.services.runs import RunService
@@ -29,7 +29,7 @@ def _forbidden_absent(message: str) -> None:
 
 def test_classify_run_error_maps_operational_and_internal_errors() -> None:
     """各类异常均转换为清晰中文提示与稳定错误码，并区分预期外部故障与内部异常。"""
-    request = httpx.Request("POST", "http://127.0.0.1:9998/v1/chat/completions")
+    request = httpx.Request("POST", "http://test.local/v1/chat/completions")
     rate_err = openai.RateLimitError(
         "Too many requests.",
         response=httpx.Response(429, request=request, headers={"x-request-id": "req-429"}),
@@ -55,19 +55,26 @@ def test_classify_run_error_maps_operational_and_internal_errors() -> None:
     assert "上下文" in msg
     _forbidden_absent(msg)
 
+    from app.agent.execution.errors import ContextCapacityError
+
+    cat, msg, operational = classify_run_error(ContextCapacityError("上下文已超出容量，请新建对话"))
+    assert cat == "context_overflow" and operational is True
+    assert "新建对话" in msg
+    _forbidden_absent(msg)
+
     cat, msg, operational = classify_run_error(asyncio.TimeoutError())
     assert cat == "timeout" and operational is True
     assert "超时" in msg
     _forbidden_absent(msg)
 
-    # 网关整体请求超时返回标准 504 OpenAI 错误体（code=timeout），后端按标准错误码归类为超时。
+    # 上游整体请求超时返回标准 504 OpenAI 错误体（code=timeout），后端按标准错误码归类为超时。
     timeout_body = {"message": "upstream request timeout", "type": "timeout", "code": "timeout"}
-    gateway_timeout = openai.InternalServerError(
+    upstream_timeout = openai.InternalServerError(
         "upstream request timeout",
         response=httpx.Response(504, request=request),
         body=timeout_body,
     )
-    cat, msg, operational = classify_run_error(gateway_timeout)
+    cat, msg, operational = classify_run_error(upstream_timeout)
     assert cat == "timeout" and operational is True
     assert "超时" in msg
     _forbidden_absent(msg)
@@ -122,6 +129,12 @@ async def test_failed_run_keeps_message_body_clean_and_exposes_run_error(
             class _Run:
                 """失败运行句柄。"""
 
+                context_snapshot = {
+                    "model": "test/model", "phase": "estimate", "estimated": True,
+                    "input_tokens": 10, "output_tokens": 0, "input_budget": 1000,
+                    "context_window": 1200, "overflow": False, "breakdown": [],
+                }
+
                 async def stream(self):
                     """产出限流失败终态。"""
                     yield RunResult("failed", "模型当前请求过多，正在限流，请稍等片刻后继续或切换其他模型", "rate_limit")
@@ -172,7 +185,7 @@ async def test_stream_graph_classifies_exceptions_into_failed_result(tmp_path: P
             return type("G", (), {"nodes": {"model": None}})()
 
         async def astream(self, *args: object, **kwargs: object):
-            request = httpx.Request("POST", "http://127.0.0.1:9998/v1/chat/completions")
+            request = httpx.Request("POST", "http://test.local/v1/chat/completions")
             raise openai.RateLimitError(
                 "Too many requests.",
                 response=httpx.Response(429, request=request),

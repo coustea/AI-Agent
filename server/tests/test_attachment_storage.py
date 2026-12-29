@@ -35,7 +35,7 @@ from app.storage.documents import READ_PAGE_BYTES
 from app.storage.files import InvalidUploadError
 from app.storage.workspace import UnsafePathError, read_verified_bytes, safe_join
 from app.models import AgentRun, Attachment
-from app.core.config import settings
+from app.config.config import settings
 from tests.conftest import make_test_client, run_to_end
 from tests.test_chat_api_sse import ScriptAgent, login
 

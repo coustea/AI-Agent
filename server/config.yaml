@@ -1,6 +1,6 @@
 # =============================================================================
 # Mentorly 服务配置
-# 支持任意 OpenAI 兼容模型接口，在下方 llm 段即可直接配置与切换模型。
+# 对话模型与厂商配置在独立文件 server/models.json 中维护。
 # =============================================================================
 
 # ------------------------------ 应用服务 -------------------------------------
@@ -19,7 +19,7 @@ database:
 
 # ------------------------------ JWT ------------------------------------------
 jwt:
-  secret_key: "mentorly-local-dev-secret-9f4e2a8c7b1d6034a5e8f2c1b7d49012"  # 生产环境请通过 MENTORLY_JWT_SECRET 覆写。
+  secret_key: "mentorly-local-dev-secret-9f4e2a8c7b1d6034a5e8f2c1b7d49012"  # JWT 签名密钥，至少 32 字节随机值；长期运行时请稳定保存。
   algorithm: "HS256"             # JWT 签名算法。
   expire_days: 7                 # 登录令牌有效期（天）。
 
@@ -29,17 +29,10 @@ security:
     - "http://localhost:5173"
     - "http://127.0.0.1:5173"
 
-# ------------------------------ OpenAI 兼容模型接口 ---------------------------
-# 使用标准 OpenAI 协议调用模型，可指向任意 OpenAI / DeepSeek / OpenRouter / Ollama / vLLM 或自建兼容服务。
-llm:
-  base_url: "http://127.0.0.1:9998/v1"  # OpenAI 兼容基地址（以 /v1 结尾）
-  api_key: ""                            # API Key；可用 MENTORLY_LLM_API_KEY 覆盖
-  model: ""                              # 可选默认模型；留空时使用 /v1/models 返回的默认项或首项
-  timeout_seconds: 300.0                 # HTTP 分阶段超时（秒）
-  max_retries: 3                         # 客户端额外重试次数（总尝试数 = 1 + max_retries）
-
-# 知识库嵌入直连 OpenCode Go，凭据从 OPENCODE_API_KEY 环境变量读取。
+# ------------------------------ 知识库嵌入 ------------------------------------
+# 知识库嵌入直连 OpenCode Go；对话模型与厂商配置在独立文件 server/models.json 中维护。
 rag:
+  api_key: "REPLACE_WITH_OPENCODE_API_KEY"  # OpenCode Go 嵌入接口访问凭据。
   directory: "chroma-qwen3-embedding-8b"  # 相对于 paths.workspace 的持久化目录；按嵌入模型区分
   base_url: "https://opencode.ai/inference/go/openai/v1"
   model: "qwen3-embedding-8b"
@@ -49,15 +42,25 @@ rag:
 
 # ------------------------------ Agent Harness -------------------------------
 agent:
+  # 主模型 ID（models.json 中的模型 id）；用户未选择模型时使用。
+  model: "deepseek-chat"
+
   # 执行与资源限制。
   execution:
     max_model_calls: 200           # 主 Agent 单次运行正常模型调用次数上限。
     max_concurrency: 6             # 单轮图执行中允许同时运行的工具并发上限。
     shell_timeout: 300             # 单次 Shell 命令默认超时，也是 execute 工具可指定的上限（秒）。
+    sandbox: "required"            # OS 级沙箱策略：required（强制启用并启动自检）| disabled（显式关闭）。
 
-  # review 图片分析模型覆盖；留空时当前模型支持视觉则复用，否则回退配置目录首个支持视觉的模型。
+  # MCP 工具授权与加载限制。
+  mcp:
+    allow: []                    # 授权模式列表（"*"、"server/*"、"server/tool"）；空列表拒绝全部。
+    max_loaded: 6                # 单次模型请求内最多可见的 MCP 工具数。
+    max_schema_bytes: 32768      # 已加载 MCP 工具 Schema 总字节上限。
+
+  # 视觉分析模型 ID（models.json 中的模型 id，必须支持图片输入）；供 review 工具使用。
   vision:
-    model: ""
+    model: "deepseek-v4.1-flash"
 
 # ------------------------------ 联网搜索 -------------------------------------
 search:

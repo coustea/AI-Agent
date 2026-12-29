@@ -14,7 +14,7 @@ from httpx import ASGITransport, AsyncClient
 from starlette.types import Receive, Scope, Send
 import pytest
 
-from app.core.config import settings
+from app.config.config import settings
 from app.core.database import session_scope
 from app.core.security import (
     AuthError,

@@ -31,13 +31,13 @@ from app.agent.execution.errors import OutputTruncatedError, classify_run_error
 from app.agent.execution.history import build_history
 from app.agent.execution.middleware import RunExecutionMiddleware
 from app.agent.execution.stream import _StreamAccumulator, stream_graph
-from app.agent.llm import ModelSpec, ReasoningChatOpenAI, create_chat_model
+from app.agent.llm import ReasoningChatOpenAI, create_chat_model
 from app.agent.roles.tutor import build_tutor_agent
-from app.agent.sandbox import AsyncLocalShellBackend, build_backend
+from app.agent.sandbox import AsyncLocalShellBackend, SandboxPolicy, build_backend
 from app.agent.tools.workspace import read_file
 from app.chat_records import MessageHistory, MessageRow, text_blocks
-from app.core.config import LLMSettings, settings
-from tests.token_support import make_catalog, make_model_spec
+from app.config.config import settings
+from tests.token_support import make_model_spec, make_registry
 
 
 class _BoundFakeModel(GenericFakeChatModel):
@@ -80,19 +80,18 @@ async def test_first_step_openai_wire_payload_is_compact_clean_and_deterministic
     principal = ChatPrincipal("u1", "c1", tmp_path / "work", tmp_path / "mem")
     principal.workspace_dir.mkdir(parents=True)
     principal.memory_dir.mkdir(parents=True)
-    catalog = make_catalog()
+    registry = make_registry()
     model = _WireCaptureModel(
         model="test/model",
         api_key="sk-test",
-        base_url="http://127.0.0.1:9998/v1",
+        base_url="http://test.local/v1",
         streaming=False,
         reasoning_effort="high",
     )
     run_ctx = AgentRunContext(
         principal=principal,
         cfg=settings,
-        model=catalog.resolve(),
-        catalog=catalog,
+        model=registry.models[0],
         run_id="r1",
     )
     graph = build_tutor_agent(model, run_ctx)
@@ -115,7 +114,7 @@ async def test_read_file_reads_full_skill_and_reference_docs_in_one_call(tmp_pat
     principal = ChatPrincipal("u", "c", tmp_path / "work", tmp_path / "mem")
     principal.workspace_dir.mkdir(parents=True)
     (principal.workspace_dir / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-    backend = build_backend(principal, skills_dir=settings.skills_dir, shell_timeout=5)
+    backend = build_backend(SandboxPolicy.from_settings(principal, settings), shell_timeout=5)
     run_ctx = AgentRunContext(principal=principal, cfg=settings, backend=backend)
 
     with tool_scope(run_ctx):
@@ -251,7 +250,8 @@ async def _ok_tool(call_id: str) -> ToolMessage:
 
 async def test_shell_backend_bounded_output(tmp_path: Path) -> None:
     """Shell 输出上限生效，工作区边界由后端守卫。"""
-    shell = AsyncLocalShellBackend(root_dir=tmp_path, timeout=10, max_output_bytes=256)
+    policy = SandboxPolicy.from_settings(ChatPrincipal("u", "c", tmp_path, tmp_path / "mem"), settings)
+    shell = AsyncLocalShellBackend(policy=policy, timeout=10, max_output_bytes=256)
     result = await shell.aexecute("python3 -c \"print('X' * 5000)\"")
     assert result.truncated is True and result.exit_code == 0
     assert len(result.output.encode("utf-8")) < 512
@@ -275,16 +275,15 @@ async def test_stream_and_persistence_work_without_extra_middleware(tmp_path: Pa
 
 
 def test_standard_chat_model_payload_uses_reasoning_effort() -> None:
-    """按目录 reasoning_modes 透传或省略 reasoning_effort，无厂商私有字段。"""
-    cfg = LLMSettings(base_url="http://127.0.0.1:9998/v1", api_key="sk-test")
+    """按模型注册的思考映射透传或省略 reasoning_effort，不使用私有字段。"""
     spec = make_model_spec()
-    off_payload = create_chat_model(spec.id, streaming=True, reasoning="off", spec=spec, cfg=cfg)._get_request_payload(
+    off_payload = create_chat_model(spec, streaming=True, reasoning="off")._get_request_payload(
         [HumanMessage(content="hello")]
     )
     assert off_payload["reasoning_effort"] == "none"
     assert "extra_body" not in off_payload and "extra_headers" not in off_payload
 
-    high_payload = create_chat_model(spec.id, streaming=True, reasoning="high", spec=spec, cfg=cfg)._get_request_payload(
+    high_payload = create_chat_model(spec, streaming=True, reasoning="high")._get_request_payload(
         [HumanMessage(content="hello")]
     )
     assert high_payload["reasoning_effort"] == "high"

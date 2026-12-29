@@ -1,193 +1,47 @@
-"""标准 OpenAI 协议模型客户端：支持任意 OpenAI 兼容端点与通用思考字段透传。"""
+"""标准 OpenAI 协议模型客户端：按 models.json 注册表构造模型客户端。"""
 
 from __future__ import annotations
 
-import time
-from dataclasses import dataclass
 from typing import Any, Literal
 
-import openai
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
 from langchain_openai import ChatOpenAI
-from loguru import logger
 
-from app.core.config import LLMSettings, settings
-from app.core.logger import error_reason
+from app.config import models
+from app.config.config import AppSettings
+from app.config.models import ModelSpec
 
 ReasoningInput = Literal["off", "low", "high", "max"]
-_REASONING_EFFORTS: dict[str, str] = {
-    "off": "none",
-    "low": "low",
-    "high": "high",
-    "max": "xhigh",
-}
-_ENABLED_EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh")
 _REASONING_BLOCK_TYPES = frozenset({"thinking", "reasoning", "reasoning_content"})
-_CATALOG_TTL_SECONDS = 30.0
-_CATALOG_CACHE: tuple[str, str, float, "ModelCatalog"] | None = None
 
 
 class ModelError(RuntimeError):
     """模型配置缺失、服务端不可用或目标模型不存在。"""
 
 
-@dataclass(frozen=True)
-class ModelSpec:
-    """模型基础信息与可选目录能力元数据（未提供时使用安全默认值）。"""
-
-    id: str
-    owned_by: str = "openai"
-    vision: bool = True
-    context_window: int = 0
-    max_output_tokens: int = 0
-    input_budget: int = 0
-    reasoning_modes: tuple[str, ...] | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        """转换为 `/api/v1/models` 响应项。"""
-        data: dict[str, Any] = {
-            "id": self.id,
-            "object": "model",
-            "owned_by": self.owned_by,
-            "image_inputs": self.vision,
-            "max_input_tokens": self.context_window,
-            "max_output_tokens": self.max_output_tokens,
-            "input_budget": self.input_budget,
-        }
-        if self.reasoning_modes is not None:
-            data["reasoning_modes"] = list(self.reasoning_modes)
-        return data
+def resolve_model(model_id: str) -> ModelSpec:
+    """按模型 ID 从注册表取模型规格，缺失时抛出 ModelError。"""
+    spec = models.REGISTRY.get(model_id)
+    # 配置引用了不存在的模型时直接报错，不做猜测性回退。
+    if spec is None:
+        raise ModelError(f"模型目录中不存在模型：{model_id}")
+    return spec
 
 
-@dataclass(frozen=True)
-class ModelCatalog:
-    """来自标准 `/v1/models` 或配置的只读模型目录快照。"""
-
-    models: tuple[ModelSpec, ...]
-    default_model: str
-
-    def get(self, model_id: str) -> ModelSpec | None:
-        """按模型 ID 查找模型信息。"""
-        target = model_id.strip()
-        for item in self.models:
-            if item.id == target:
-                return item
-        return None
-
-    def resolve(self, selected: str | None = None, *, fallback_model: str = "") -> ModelSpec:
-        """按用户选择 -> 配置默认模型 -> 服务端默认模型 -> 首项的顺序确定目标模型。"""
-        for candidate in (selected or "", fallback_model, self.default_model):
-            if candidate and (spec := self.get(candidate)) is not None:
-                return spec
-        if self.models:
-            return self.models[0]
-        raise ModelError("模型目录为空")
-
-    def resolve_review_model(self, current: ModelSpec, override: str = "") -> str:
-        """解析图片分析模型：显式覆盖优先，其次当前视觉模型，再回退目录首个视觉模型。"""
-        target = override.strip()
-        if target:
-            spec = self.get(target)
-            if spec is not None and not spec.vision:
-                raise ModelError(f"模型 {target} 未开启图像输入能力")
-            return target
-        if current.vision:
-            return current.id
-        for item in self.models:
-            if item.vision:
-                return item.id
-        raise ModelError("模型目录中没有开启图像输入能力的模型")
+def resolve_user_model(selected: str | None, default_model: str) -> ModelSpec:
+    """解析用户当前使用的模型：有效的用户选择优先，否则使用配置主模型。"""
+    spec = models.REGISTRY.get(selected or "")
+    # 已保存的选择可能被移出目录，此时回落到 config.yaml 指定的主模型。
+    return spec if spec is not None else resolve_model(default_model)
 
 
-def invalidate_model_cache() -> None:
-    """清除进程内模型目录缓存。"""
-    global _CATALOG_CACHE
-    _CATALOG_CACHE = None
-
-
-def _positive_int(value: Any) -> int:
-    """读取正整数元数据，非正数或布尔值返回 0。"""
-    return value if type(value) is int and value > 0 else 0
-
-
-def _parse_model_item(item: Any) -> ModelSpec | None:
-    """解析标准 OpenAI Model 对象或字典，并可选读取扩展能力字段。"""
-    is_dict = isinstance(item, dict)
-    raw_id = item.get("id") if is_dict else getattr(item, "id", None)
-    if not isinstance(raw_id, str) or not raw_id.strip():
-        return None
-    owned_by = str((item.get("owned_by") if is_dict else getattr(item, "owned_by", None)) or "openai")
-    extra = item if is_dict else (getattr(item, "model_extra", None) or {})
-    raw_vision = extra.get("image_inputs")
-    raw_modes = extra.get("reasoning_modes")
-    modes = (
-        tuple(str(m).strip() for m in raw_modes if isinstance(m, str) and m.strip())
-        if isinstance(raw_modes, list)
-        else None
-    )
-    return ModelSpec(
-        id=raw_id.strip(),
-        owned_by=owned_by,
-        vision=raw_vision if isinstance(raw_vision, bool) else True,
-        context_window=_positive_int(extra.get("max_input_tokens")),
-        max_output_tokens=_positive_int(extra.get("max_output_tokens")),
-        input_budget=_positive_int(extra.get("input_budget")),
-        reasoning_modes=modes,
-    )
-
-
-async def fetch_model_catalog(cfg: LLMSettings | None = None) -> ModelCatalog:
-    """通过标准 OpenAI SDK 读取 `/v1/models`，失败时仅在显式配置默认模型时临时回退。"""
-    global _CATALOG_CACHE
-    target = cfg or settings.llm
-    if not target.enabled:
-        raise ModelError("未配置模型接口地址或 API Key")
-    now = time.monotonic()
-    if (
-        _CATALOG_CACHE is not None
-        and _CATALOG_CACHE[:2] == (target.base_url, target.api_key)
-        and now < _CATALOG_CACHE[2]
-    ):
-        return _CATALOG_CACHE[3]
-
-    client = openai.AsyncOpenAI(
-        base_url=target.base_url,
-        api_key=target.api_key,
-        timeout=min(10.0, target.timeout_seconds),
-        max_retries=0,
-    )
-    try:
-        page = await client.models.list()
-    except Exception as exc:
-        logger.bind(phase="model").warning("读取 /v1/models 失败；原因：{}", error_reason(exc))
-        if target.model:
-            return ModelCatalog(models=(ModelSpec(id=target.model),), default_model=target.model)
-        raise ModelError("模型服务连接失败，请稍后重试") from exc
-    finally:
-        await client.close()
-
-    specs: list[ModelSpec] = []
-    seen: set[str] = set()
-    for item in page.data or ():
-        spec = _parse_model_item(item)
-        if spec is not None and spec.id not in seen:
-            seen.add(spec.id)
-            specs.append(spec)
-    if not specs and target.model:
-        specs.append(ModelSpec(id=target.model))
-    if not specs:
-        raise ModelError("模型目录为空")
-
-    page_extra = getattr(page, "model_extra", None) or {}
-    remote_current = str(page_extra.get("current") or "").strip()
-    default_model = (
-        target.model
-        if target.model and target.model in seen
-        else (remote_current if remote_current in seen else specs[0].id)
-    )
-    catalog = ModelCatalog(models=tuple(specs), default_model=default_model)
-    _CATALOG_CACHE = (target.base_url, target.api_key, now + _CATALOG_TTL_SECONDS, catalog)
-    return catalog
+def validate_model_config(cfg: AppSettings) -> None:
+    """启动时校验配置的主模型与视觉模型均存在，且视觉模型支持图片输入。"""
+    resolve_model(cfg.agent.model)
+    vision = resolve_model(cfg.agent.vision.model)
+    # 视觉模型必须声明 image 输入，否则 review 工具在运行期才失败。
+    if not vision.vision:
+        raise ModelError(f"视觉模型 {vision.id} 未开启图像输入能力")
 
 
 def extract_reasoning_text(message: BaseMessage) -> str:
@@ -303,59 +157,50 @@ class ReasoningChatOpenAI(ChatOpenAI):
         return payload
 
 
-def _resolve_reasoning_effort(reasoning: str, spec: ModelSpec | None) -> str | None:
-    """将思考模式转为标准 OpenAI reasoning_effort；未启用且目录无显式 none 时省略该字段。"""
-    try:
-        effort = _REASONING_EFFORTS[reasoning]
-    except KeyError:
-        raise ModelError(f"不支持的 reasoning 模式：{reasoning}") from None
-
-    modes = spec.reasoning_modes if spec is not None else None
-    if effort == "none":
-        return "none" if (modes is not None and "none" in modes) else None
-    if not modes:
-        return effort
-    if effort in modes:
-        return effort
-    target_idx = _ENABLED_EFFORT_ORDER.index(effort)
-    candidates = [
-        (abs(_ENABLED_EFFORT_ORDER.index(mode) - target_idx), -_ENABLED_EFFORT_ORDER.index(mode), mode)
-        for mode in modes
-        if mode in _ENABLED_EFFORT_ORDER
-    ]
-    if candidates:
-        candidates.sort()
-        return candidates[0][2]
-    return "none" if "none" in modes else None
+def _reasoning_kwargs(spec: ModelSpec, reasoning: ReasoningInput) -> tuple[str | None, dict[str, Any]]:
+    """按模型注册的思考档位映射拆分 reasoning_effort 与其余请求参数。"""
+    if not spec.reasoning:
+        return None, {}
+    params = spec.reasoning.get(reasoning)
+    if params is None:
+        raise ModelError(f"模型 {spec.id} 不支持思考模式：{reasoning}")
+    effort: str | None = None
+    extra: dict[str, Any] = {}
+    for key, value in params.items():
+        if key == "reasoning_effort":
+            effort = str(value) if value is not None else None
+        else:
+            extra[key] = value
+    return effort, extra
 
 
 def create_chat_model(
-    model: str,
+    spec: ModelSpec,
     *,
     streaming: bool,
     reasoning: ReasoningInput = "off",
-    spec: ModelSpec | None = None,
     run_id: str = "",
-    cfg: LLMSettings | None = None,
 ) -> ChatOpenAI:
-    """使用标准 OpenAI 参数构造 ChatOpenAI 实例，可对接任意 OpenAI 兼容模型服务。"""
-    target_cfg = cfg or settings.llm
-    if not target_cfg.enabled:
-        raise ModelError("未配置模型接口地址或 API Key")
-    target_model = model.strip()
-    if not target_model:
-        raise ModelError("未指定目标模型")
-    effort = _resolve_reasoning_effort(reasoning, spec)
+    """按模型规格与所属厂商连接参数构造标准 ChatOpenAI 客户端。"""
+    effort, extra_body = _reasoning_kwargs(spec, reasoning)
+    limit_kwargs: dict[str, Any] = {}
+    if spec.output_limit_field and spec.max_output_tokens > 0:
+        if spec.output_limit_field == "max_tokens":
+            extra_body.setdefault("max_tokens", spec.max_output_tokens)
+        else:
+            limit_kwargs["max_completion_tokens"] = spec.max_output_tokens
     headers = {"X-Run-ID": run_id} if run_id else None
     return ReasoningChatOpenAI(
-        model=target_model,
-        api_key=target_cfg.api_key,
-        base_url=target_cfg.base_url,
-        timeout=target_cfg.timeout_seconds,
-        max_retries=target_cfg.max_retries,
+        model=spec.upstream_model,
+        api_key=spec.api_key,
+        base_url=spec.base_url,
+        timeout=spec.timeout_seconds,
+        max_retries=spec.max_retries,
         streaming=streaming,
-        stream_usage=True,
+        stream_usage=spec.stream_usage,
         use_responses_api=False,
         reasoning_effort=effort,
         default_headers=headers,
+        extra_body=extra_body or None,
+        **limit_kwargs,
     )

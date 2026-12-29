@@ -1,4 +1,4 @@
-"""账号认证服务：Mentorly 独立的用户注册、登录与资料查询，不耦合外部模型网关。"""
+"""账号认证服务：Mentorly 独立的用户注册、登录与资料查询。"""
 
 from __future__ import annotations
 

@@ -20,7 +20,7 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from loguru import logger
 from mcp import MCPError
 
-from tests.token_support import get_default_model_catalog, stream_tutor
+from tests.token_support import get_default_model_registry, stream_tutor
 from app.agent.mcp.middleware import MCPToolsMiddleware
 from app.agent.mcp.runtime import (
     MCPConfigError,
@@ -52,7 +52,12 @@ class BoundModel(GenericFakeChatModel):
 
 def _runtime(monkeypatch: pytest.MonkeyPatch, servers: dict[str, FastMCP], *, scope: str = "run") -> MCPRuntime:
     """把配置中的每个 Server 的 Client 替换为进程内 FastMCP，返回真实 Runtime。"""
-    def build_client(self: MCPServerSpec, workspace: Path | None) -> Client[Any]:
+    def build_client(
+        self: MCPServerSpec,
+        workspace: Path | None,
+        *,
+        sandbox_policy: Any = None,
+    ) -> Client[Any]:
         return Client(servers[self.name], timeout=self.timeout)
 
     monkeypatch.setattr(MCPServerSpec, "build_client", build_client)
@@ -377,7 +382,12 @@ async def test_connection_failure_message_and_log_are_redacted(
         session=session, policy=_policy(frozenset({"local/*"})),
     )
 
-    def fail_build(self: MCPServerSpec, workspace: Path | None) -> Client[Any]:
+    def fail_build(
+        self: MCPServerSpec,
+        workspace: Path | None,
+        *,
+        sandbox_policy: Any = None,
+    ) -> Client[Any]:
         raise RuntimeError(f"cannot connect {secret_url}")
 
     monkeypatch.setattr(MCPServerSpec, "build_client", fail_build)
@@ -420,7 +430,12 @@ async def test_load_tool_checks_permission_before_lookup_and_connect(
 
     builds: list[str] = []
 
-    def build_client(self: MCPServerSpec, workspace: Path | None) -> Client[Any]:
+    def build_client(
+        self: MCPServerSpec,
+        workspace: Path | None,
+        *,
+        sandbox_policy: Any = None,
+    ) -> Client[Any]:
         builds.append(self.name)
         return Client(server, timeout=self.timeout)
 
@@ -680,7 +695,7 @@ async def test_end_to_end_load_inject_execute_unload(
     """真实图流程：搜索 → 加载 → 模型请求出现 mcp__ 工具 → 执行 → 卸载后不再可见。"""
     from app.agent.roles.tutor import TutorAgent
     from app.agent.execution.contracts import ChatPrincipal, RunResult
-    from app.core.config import settings
+    from app.config.config import settings
 
     server = FastMCP("local")
     received: list[int] = []
@@ -713,7 +728,7 @@ async def test_end_to_end_load_inject_execute_unload(
         async for item in stream_tutor(agent,
             [HumanMessage(content="调用外部工具")],
             principal=principal,
-            catalog=get_default_model_catalog(),
+            registry=get_default_model_registry(),
             reasoning="off",
         ):
             if isinstance(item, RunResult):

@@ -1,44 +1,48 @@
-"""模型目录与每用户模型选择服务：通过标准 `/v1/models` 发现模型并保存用户选择。"""
+"""模型目录与每用户模型选择服务：读取 models.json 目录并持久化用户选择。"""
 
 from __future__ import annotations
 
 from typing import Any
 
-from app.agent.llm import ModelError, fetch_model_catalog
-from app.core.config import settings
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
-_USER_SELECTED_MODELS: dict[str, str] = {}
+from app.agent.llm import ModelError, resolve_user_model
+from app.config import models
+from app.config.config import settings
+from app.core.database import readonly_session
+from app.models import User
 
 
-def get_selected_model(user_id: str) -> str | None:
-    """读取用户当前在进程内选定的模型 ID，未选过返回 None。"""
-    return _USER_SELECTED_MODELS.get(user_id)
-
-
-def clear_selected_models() -> None:
-    """清空进程内用户模型选择缓存（主要用于测试隔离）。"""
-    _USER_SELECTED_MODELS.clear()
+async def get_selected_model(user_id: str) -> str | None:
+    """读取用户在 users 表中保存的模型 ID；尚未选择时返回 None。"""
+    async with readonly_session() as session:
+        value = (await session.exec(
+            select(User.selected_model).where(User.id == user_id)
+        )).first()
+    return value or None
 
 
 async def list_models(user_id: str) -> dict[str, Any]:
-    """返回标准模型目录并用当前用户选择覆盖 current 字段。"""
-    catalog = await fetch_model_catalog(settings.llm)
-    current = catalog.resolve(
-        _USER_SELECTED_MODELS.get(user_id),
-        fallback_model=settings.llm.model,
-    )
+    """返回 models.json 模型目录并用当前用户选择覆盖 current 字段。"""
+    selected = await get_selected_model(user_id)
+    current = resolve_user_model(selected, settings.agent.model)
     return {
         "object": "list",
-        "data": [item.to_dict() for item in catalog.models],
+        "data": [spec.to_dict() for spec in models.REGISTRY.models],
         "current": current.id,
     }
 
 
-async def select_model(user_id: str, model: str) -> dict[str, str]:
-    """校验目标模型存在于目录后保存当前用户选择。"""
-    catalog = await fetch_model_catalog(settings.llm)
+async def select_model(session: AsyncSession, user_id: str, model: str) -> dict[str, str]:
+    """校验目标模型存在于目录后保存用户的模型选择。"""
     target = model.strip()
-    if catalog.get(target) is None:
+    if models.REGISTRY.get(target) is None:
         raise ModelError(f"模型目录中不存在模型：{target}")
-    _USER_SELECTED_MODELS[user_id] = target
+    user = (await session.exec(select(User).where(User.id == user_id))).first()
+    if user is None:
+        raise ModelError("用户不存在")
+    user.selected_model = target
+    session.add(user)
+    await session.commit()
     return {"current": target}

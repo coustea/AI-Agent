@@ -14,7 +14,7 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from app.agent.roles.tutor import TutorAgent
-from app.core.config import settings
+from app.config.config import settings
 from app.storage.documents import split_document
 from tests.conftest import make_test_client, run_to_end
 from tests.test_chat_api_sse import parse_sse

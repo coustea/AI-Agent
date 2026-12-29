@@ -16,7 +16,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from app.agent.execution.contracts import LiveEvent, PersistMessage, RunResult
 from app.agent.execution.history import build_history
 from app.chat_records import text_blocks
-from app.core.config import settings
+from app.config.config import settings
 from app.models import AgentRun, Attachment, Conversation, Message
 from tests.conftest import make_test_client, run_to_end
 
@@ -24,10 +24,21 @@ from tests.conftest import make_test_client, run_to_end
 
 
 class _FakeRun:
-    """假 Agent 的本轮流：把旧脚本生成器包装成 stream() 接口。"""
+    """假 Agent 的本轮流：提供初始上下文快照并包装脚本生成器。"""
 
     def __init__(self, stream_factory: Any) -> None:
         self._stream_factory = stream_factory
+        self.context_snapshot = {
+            "model": "test/model",
+            "phase": "estimate",
+            "estimated": True,
+            "input_tokens": 12,
+            "output_tokens": 0,
+            "input_budget": 1000,
+            "context_window": 1200,
+            "overflow": False,
+            "breakdown": [],
+        }
 
     async def stream(self):
         """逐条产出脚本生成器的事件。"""
@@ -86,13 +97,13 @@ class ScriptAgent:
         )
 
         async def stream():
-            from app.agent.sandbox import build_backend
+            from app.agent.sandbox import SandboxPolicy, build_backend
 
             self.inputs.append(messages)
             self.principals.append(principal)
             self.started.set()
             backend = build_backend(
-                principal, skills_dir=self.cfg.skills_dir,
+                SandboxPolicy.from_settings(principal, self.cfg),
                 shell_timeout=self.cfg.agent.execution.shell_timeout,
             )
             await backend.awrite("/output/demo.md", "# Demo\nHello Mentorly")

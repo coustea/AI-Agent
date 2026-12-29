@@ -25,6 +25,13 @@ class OutputTruncatedError(RuntimeError):
     """模型响应因达到输出 Token 上限而提前截断。"""
 
 
+class ContextCapacityError(RuntimeError):
+    """输入估算或上一轮响应已超出所选模型的上下文容量。"""
+
+
+_CONTEXT_CAPACITY_MESSAGE = "当前对话内容已超出所选模型的上下文容量，请新建对话、移除部分附件或切换更大上下文模型"
+
+
 def model_error_code(exc: BaseException) -> str:
     """从标准 OpenAI 错误响应体中提取稳定错误码，供上下文压缩与错误分类共用。"""
     for err in iter_exception_chain(exc):
@@ -53,6 +60,12 @@ def classify_run_error(exc: BaseException) -> tuple[str, str, bool]:
             return (
                 "output_truncated",
                 "模型输出达到上限，本轮未完成；请缩小单次任务或分段继续",
+                True,
+            )
+        if isinstance(err, ContextCapacityError):
+            return (
+                "context_overflow",
+                str(err).strip() or _CONTEXT_CAPACITY_MESSAGE,
                 True,
             )
         if isinstance(err, ModelCallLimitExceededError):
